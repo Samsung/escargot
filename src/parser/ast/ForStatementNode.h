@@ -20,6 +20,7 @@
 #ifndef ForStatementNode_h
 #define ForStatementNode_h
 
+#include "EqualityExpressionNode.h"
 #include "ExpressionNode.h"
 #include "StatementNode.h"
 
@@ -145,8 +146,7 @@ public:
                 m_test->generateExpressionByteCode(codeBlock, &newContext, REGISTER_LIMIT);
                 testPos = codeBlock->lastCodePosition<JumpIfNotFulfilled>();
             } else if (m_test->isEqualityOperation()) {
-                m_test->generateExpressionByteCode(codeBlock, &newContext, REGISTER_LIMIT);
-                testPos = codeBlock->lastCodePosition<JumpIfEqual>();
+                testPos = static_cast<EqualityExpressionNode*>(m_test)->generateJumpIfFalse(codeBlock, &newContext);
             } else {
                 testIndex = m_test->getRegister(codeBlock, &newContext);
                 m_test->generateExpressionByteCode(codeBlock, &newContext, testIndex);

@@ -20,38 +20,15 @@
 #ifndef BinaryExpressionNotEqualNode_h
 #define BinaryExpressionNotEqualNode_h
 
-#include "BinaryExpressionNode.h"
+#include "EqualityExpressionNode.h"
 
 namespace Escargot {
 
-class BinaryExpressionNotEqualNode : public BinaryExpressionNode {
+class BinaryExpressionNotEqualNode : public EqualityExpressionNode {
 public:
-    using BinaryExpressionNode::BinaryExpressionNode;
+    using EqualityExpressionNode::EqualityExpressionNode;
 
     virtual ASTNodeType type() override { return ASTNodeType::BinaryExpressionNotEqual; }
-    virtual void generateExpressionByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex dstRegister) override
-    {
-        bool isSlow = !canUseDirectRegister(context, m_left, m_right);
-        bool directBefore = context->m_canSkipCopyToRegister;
-        if (isSlow) {
-            context->m_canSkipCopyToRegister = false;
-        }
-        size_t src0 = m_left->getRegister(codeBlock, context);
-        size_t src1 = m_right->getRegister(codeBlock, context);
-        m_left->generateExpressionByteCode(codeBlock, context, src0);
-        m_right->generateExpressionByteCode(codeBlock, context, src1);
-
-        context->giveUpRegister();
-        context->giveUpRegister();
-
-        if (dstRegister == REGISTER_LIMIT) {
-            codeBlock->pushCode(JumpIfEqual(ByteCodeLOC(m_loc.index), src0, src1, false, false), context, this->m_loc.index);
-        } else {
-            codeBlock->pushCode(BinaryEqual(ByteCodeLOC(m_loc.index), src0, src1, dstRegister, 1), context, this->m_loc.index);
-        }
-
-        context->m_canSkipCopyToRegister = directBefore;
-    }
 };
 } // namespace Escargot
 
