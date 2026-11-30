@@ -495,7 +495,10 @@ public:
 
     static Object* fastToObject(ExecutionState& state, const Value& obj, size_t programCounter);
 
-    static Value getGlobalVariableSlowCase(ExecutionState& state, Object* go, GlobalVariableAccessCacheItem* slot, ByteCodeBlock* block, size_t programCounter);
+    template <bool canReturnUndefined>
+    static Value getGlobalVariable(ExecutionState& state, GetGlobalVariable* code);
+    template <bool canReturnUndefined>
+    static Value getGlobalVariableSlowCase(ExecutionState& state, GlobalObject* globalObject, GlobalVariableAccessCacheItem* slot, const ByteCode* code);
     static void setGlobalVariableSlowCase(ExecutionState& state, Object* go, GlobalVariableAccessCacheItem* slot, const Value& value, ByteCodeBlock* block, size_t programCounter);
     static void initializeGlobalVariable(ExecutionState& state, InitializeGlobalVariable* code, const Value& value);
 
@@ -542,6 +545,7 @@ public:
     static void getObjectOpcodeSlowCase(ExecutionState& state, GetObject* code, Value* registerFile);
     static void setObjectOpcodeSlowCase(ExecutionState& state, SetObjectOperation* code, Value* registerFile);
 
+    static String* typeofValue(ExecutionState& state, const Value& val);
     static void unaryTypeof(ExecutionState& state, UnaryTypeof* code, Value* registerFile);
 
     static void iteratorBindValueSlowCase(ExecutionState& state, IteratorBindValue* code, Value* registerFile);
@@ -758,6 +762,31 @@ private:
     ByteCode* m_code;
 };
 
+template <bool canReturnUndefined>
+ALWAYS_INLINE Value InterpreterSlowPath::getGlobalVariable(ExecutionState& state, GetGlobalVariable* code)
+{
+    Context* ctx = state.context();
+    GlobalObject* globalObject = ctx->globalObject();
+    auto* slot = code->m_slot;
+    size_t idx = slot->m_lexicalIndexCache;
+    if (LIKELY(idx != std::numeric_limits<size_t>::max())) {
+        if (LIKELY(ctx->globalDeclarativeStorage()->size() == idx && structureKey(globalObject) == cachedStructureKey(slot->m_cachedStructure))) {
+            ASSERT(globalObject->m_values.data() <= slot->m_cachedAddress);
+            ASSERT(slot->m_cachedAddress < (globalObject->m_values.data() + globalObject->structure()->propertyCount()));
+            return interpreterValue(*((ObjectPropertyValue*)slot->m_cachedAddress));
+        }
+        if (slot->m_cachedStructure == nullptr) {
+            const EncodedValueVectorElement& val = ctx->globalDeclarativeStorage()->at(idx);
+            if (UNLIKELY(val.isEmpty())) {
+                publishProgramCounter(state, code);
+                ErrorObject::throwBuiltinError(state, ErrorCode::ReferenceError, ctx->globalDeclarativeRecord()->at(idx).m_name.string(), false, String::emptyString(), ErrorObject::Messages::IsNotInitialized);
+            }
+            return interpreterValue(val);
+        }
+    }
+    return getGlobalVariableSlowCase<canReturnUndefined>(state, globalObject, slot, code);
+}
+
 ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock, size_t entryProgramCounter, Value* registerFile)
 {
 #if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
@@ -884,31 +913,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
         {
             GetGlobalVariable* code = (GetGlobalVariable*)programCounter;
             ASSERT(byteCodeBlock->m_codeBlock->context() == state->context());
-            Context* ctx = state->context();
-            GlobalObject* globalObject = ctx->globalObject();
-            auto slot = code->m_slot;
-            auto idx = slot->m_lexicalIndexCache;
-            bool isCacheWork = false;
-
-            if (LIKELY(idx != std::numeric_limits<size_t>::max())) {
-                if (LIKELY(ctx->globalDeclarativeStorage()->size() == slot->m_lexicalIndexCache && InterpreterSlowPath::structureKey(globalObject) == cachedStructureKey(slot->m_cachedStructure))) {
-                    ASSERT(globalObject->m_values.data() <= slot->m_cachedAddress);
-                    ASSERT(slot->m_cachedAddress < (globalObject->m_values.data() + globalObject->structure()->propertyCount()));
-                    registerFile[code->m_registerIndex] = interpreterValue(*((ObjectPropertyValue*)slot->m_cachedAddress));
-                    isCacheWork = true;
-                } else if (slot->m_cachedStructure == nullptr) {
-                    const EncodedValueVectorElement& val = ctx->globalDeclarativeStorage()->at(idx);
-                    isCacheWork = true;
-                    if (UNLIKELY(val.isEmpty())) {
-                        PUBLISH_PROGRAM_COUNTER();
-                        ErrorObject::throwBuiltinError(*state, ErrorCode::ReferenceError, ctx->globalDeclarativeRecord()->at(idx).m_name.string(), false, String::emptyString(), ErrorObject::Messages::IsNotInitialized);
-                    }
-                    registerFile[code->m_registerIndex] = interpreterValue(val);
-                }
-            }
-            if (UNLIKELY(!isCacheWork)) {
-                registerFile[code->m_registerIndex] = InterpreterSlowPath::getGlobalVariableSlowCase(*state, globalObject, slot, byteCodeBlock, programCounter);
-            }
+            registerFile[code->m_registerIndex] = InterpreterSlowPath::getGlobalVariable<false>(*state, code);
             ADVANCE_AND_DISPATCH(GetGlobalVariable);
         }
 
@@ -2181,6 +2186,16 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             NewOperation* code = (NewOperation*)programCounter;
             registerFile[code->m_resultIndex] = InterpreterSlowPath::constructOperation(*state, registerFile[code->m_calleeIndex], code->m_argumentCount, &registerFile[code->m_argumentsStartIndex], programCounter);
             ADVANCE_AND_DISPATCH(NewOperation);
+        }
+
+        DEFINE_OPCODE(TypeofGlobalVariable)
+            :
+        {
+            TypeofGlobalVariable* code = (TypeofGlobalVariable*)programCounter;
+            ASSERT(byteCodeBlock->m_codeBlock->context() == state->context());
+            Value val = InterpreterSlowPath::getGlobalVariable<true>(*state, code);
+            registerFile[code->m_registerIndex] = InterpreterSlowPath::typeofValue(*state, val);
+            ADVANCE_AND_DISPATCH(TypeofGlobalVariable);
         }
 
         DEFINE_OPCODE(UnaryTypeof)
@@ -4532,9 +4547,10 @@ NEVER_INLINE Object* InterpreterSlowPath::fastToObject(ExecutionState& state, co
     return obj.toObject(state);
 }
 
-NEVER_INLINE Value InterpreterSlowPath::getGlobalVariableSlowCase(ExecutionState& state, Object* go, GlobalVariableAccessCacheItem* slot, ByteCodeBlock* block, size_t programCounter)
+template <bool canReturnUndefined>
+NEVER_INLINE Value InterpreterSlowPath::getGlobalVariableSlowCase(ExecutionState& state, GlobalObject* go, GlobalVariableAccessCacheItem* slot, const ByteCode* code)
 {
-    publishProgramCounter(state, programCounter);
+    publishProgramCounter(state, code);
     Context* ctx = state.context();
     auto& records = *ctx->globalDeclarativeRecord();
     AtomicString name = slot->m_propertyName;
@@ -4554,7 +4570,10 @@ NEVER_INLINE Value InterpreterSlowPath::getGlobalVariableSlowCase(ExecutionState
     }
 
     auto findResult = go->structure()->findProperty(slot->m_propertyName);
-    if (UNLIKELY(findResult.first == SIZE_MAX)) {
+    // A native global such as Temporal can disappear during getOwnProperty.
+    // Let ordinary lookup continue on the prototype chain in that case.
+    if (UNLIKELY(findResult.first == SIZE_MAX)
+        || (canReturnUndefined && UNLIKELY(findResult.second.value()->isNativeAccessorProperty()))) {
         ObjectGetResult res = go->get(state, ObjectPropertyName(state, slot->m_propertyName));
         if (res.hasValue()) {
             return res.value(state, go);
@@ -4563,6 +4582,9 @@ NEVER_INLINE Value InterpreterSlowPath::getGlobalVariableSlowCase(ExecutionState
                 Value virtialIdResult = state.context()->virtualIdentifierCallback()(state, name.string());
                 if (!virtialIdResult.isEmpty())
                     return virtialIdResult;
+            }
+            if (canReturnUndefined) {
+                return Value();
             }
             ErrorObject::throwBuiltinError(state, ErrorCode::ReferenceError, name.string(), false, String::emptyString(), ErrorObject::Messages::IsNotDefined);
             ASSERT_NOT_REACHED();
@@ -6890,37 +6912,40 @@ NEVER_INLINE void InterpreterSlowPath::unaryTypeof(ExecutionState& state, UnaryT
     } else {
         val = registerFile[code->m_srcIndex];
     }
+    registerFile[code->m_dstIndex] = typeofValue(state, val);
+}
+
+String* InterpreterSlowPath::typeofValue(ExecutionState& state, const Value& val)
+{
     if (val.isUndefined()) {
-        val = state.context()->staticStrings().undefined.string();
+        return state.context()->staticStrings().undefined.string();
     } else if (val.isNull()) {
-        val = state.context()->staticStrings().object.string();
+        return state.context()->staticStrings().object.string();
     } else if (val.isBoolean()) {
-        val = state.context()->staticStrings().boolean.string();
+        return state.context()->staticStrings().boolean.string();
     } else if (val.isNumber()) {
-        val = state.context()->staticStrings().number.string();
+        return state.context()->staticStrings().number.string();
     } else if (val.isString()) {
-        val = state.context()->staticStrings().string.string();
+        return state.context()->staticStrings().string.string();
     } else {
         ASSERT(val.isPointerValue());
         PointerValue* p = val.asPointerValue();
         if (p->isSymbol()) {
-            val = state.context()->staticStrings().symbol.string();
+            return state.context()->staticStrings().symbol.string();
         } else if (p->isBigInt()) {
-            val = state.context()->staticStrings().bigint.string();
+            return state.context()->staticStrings().bigint.string();
         } else {
             ASSERT(p->isObject());
             Object* object = p->asObject();
             if (UNLIKELY(object->isHTMLDDA())) {
-                val = state.context()->staticStrings().undefined.string();
+                return state.context()->staticStrings().undefined.string();
             } else if (object->isCallable()) {
-                val = state.context()->staticStrings().function.string();
+                return state.context()->staticStrings().function.string();
             } else {
-                val = state.context()->staticStrings().object.string();
+                return state.context()->staticStrings().object.string();
             }
         }
     }
-
-    registerFile[code->m_dstIndex] = val;
 }
 
 NEVER_INLINE void InterpreterSlowPath::iteratorBindValueSlowCase(ExecutionState& state, IteratorBindValue* code, Value* registerFile)

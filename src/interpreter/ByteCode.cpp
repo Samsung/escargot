@@ -97,6 +97,11 @@ void GetGlobalVariable::dump()
     printf("get global variable r%u <- global.%s", m_registerIndex, m_slot->m_propertyName.string()->toUTF8StringData().data());
 }
 
+void TypeofGlobalVariable::dump()
+{
+    printf("typeof global variable r%u <- typeof global.%s", m_registerIndex, m_slot->m_propertyName.string()->toUTF8StringData().data());
+}
+
 void SetGlobalVariable::dump()
 {
     printf("set global variable global.%s <- r%u", m_slot->m_propertyName.string()->toUTF8StringData().data(), m_registerIndex);

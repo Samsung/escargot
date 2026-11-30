@@ -641,7 +641,8 @@ void CodeCacheWriter::storeByteCodeStream(ByteCodeBlock* block, ByteCodeStringLi
                 STORE_ATOMICSTRING_RELOC(m_propertyName.asAtomicString());
                 break;
             }
-            case GetGlobalVariableOpcode: {
+            case GetGlobalVariableOpcode:
+            case TypeofGlobalVariableOpcode: {
                 GetGlobalVariable* bc = static_cast<GetGlobalVariable*>(currentCode);
                 ASSERT(!!bc->m_slot);
                 STORE_ATOMICSTRING_RELOC(m_slot->m_propertyName);
@@ -1330,7 +1331,8 @@ void CodeCacheReader::loadByteCodeStream(Context* context, ByteCodeBlock* block)
                 LOAD_ATOMICSTRING_RELOC(m_propertyName);
                 break;
             }
-            case GetGlobalVariableOpcode: {
+            case GetGlobalVariableOpcode:
+            case TypeofGlobalVariableOpcode: {
                 GetGlobalVariable* bc = static_cast<GetGlobalVariable*>(currentCode);
                 size_t stringIndex = info.dataOffset;
                 bc->m_slot = context->ensureGlobalVariableAccessCacheSlot(m_stringTable->get(stringIndex));

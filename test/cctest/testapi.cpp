@@ -6181,3 +6181,39 @@ TEST(CAPI, TemplatesAndBackingStores)
 }
 
 #endif
+
+TEST(Evaluator, TypeOfUnresolvedIdentifier)
+{
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("typeof __non_existent__"), StringRef::createFromASCII("typeof-unresolved.js"), false), "undefined");
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("(function() { var a = 1; return (function() { return typeof __non_existent_inner__; })(); })()"), StringRef::createFromASCII("typeof-unresolved.js"), false), "undefined");
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("typeof undefined"), StringRef::createFromASCII("typeof-undefined.js"), false), "undefined");
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("(function() { return typeof undefined; })()"), StringRef::createFromASCII("typeof-undefined-inner.js"), false), "undefined");
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("globalThis.__test_global_var__ = 123; typeof __test_global_var__;"), StringRef::createFromASCII("typeof-global.js"), false), "number");
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("delete globalThis.__test_global_var__; typeof __test_global_var__;"), StringRef::createFromASCII("typeof-deleted.js"), false), "undefined");
+}
+
+TEST(Evaluator, TypeOfAndReadMissingGlobal)
+{
+    const char source[] = R"JS(
+        function read() { return missingGlobalForTypeof; }
+        function type() { return typeof missingGlobalForTypeof; }
+        globalThis.missingGlobalForTypeof = 42;
+        const cached = read() === 42 && type() === "number";
+        delete globalThis.missingGlobalForTypeof;
+        try {
+            read();
+        } catch (e) {
+            cached && e instanceof ReferenceError && type() === "undefined";
+        }
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("typeof-and-read.js"), false), "true");
+}
+
+TEST(Evaluator, TypeOfLazyGlobal)
+{
+    auto context = ContextRef::create(g_instance.get());
+    const char source[] = "Object.prototype.Temporal = 1;"
+                          "typeof Temporal === typeof globalThis.Temporal;";
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("typeof-temporal.js"), false), "true");
+}
