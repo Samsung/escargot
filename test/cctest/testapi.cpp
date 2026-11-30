@@ -1559,9 +1559,13 @@ TEST(EvalScript, ClassInitializerThisBinding)
             return true;
         })();
     )JS";
-    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
-                         StringRef::createFromASCII("class-initializer-this.js"), false),
-              "true");
+    auto* script = StringRef::createFromASCII(source);
+    auto* fileName = StringRef::createFromASCII("class-initializer-this.js");
+    EXPECT_EQ(evalScript(g_context.get(), script, fileName, false), "true");
+#if defined(ENABLE_CODE_CACHE)
+    auto freshContext = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(freshContext.get(), script, fileName, false), "true");
+#endif
 }
 
 TEST(EvalScript, ClassInitializerPreservesConstructorThisTDZ)
