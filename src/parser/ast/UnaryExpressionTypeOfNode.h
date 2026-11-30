@@ -44,8 +44,13 @@ public:
                     m_argument->generateExpressionByteCode(codeBlock, context, srcIndex);
                     codeBlock->pushCode(UnaryTypeof(ByteCodeLOC(m_loc.index), srcIndex, dstRegister, AtomicString()), context, this->m_loc.index);
                     context->giveUpRegister();
-                } else {
+                } else if (!codeBlock->m_codeBlock->canUseIndexedVariableStorage() || codeBlock->m_codeBlock->hasAncestorUsesNonIndexedVariableStorage()) {
                     codeBlock->pushCode(UnaryTypeof(ByteCodeLOC(m_loc.index), SIZE_MAX, dstRegister, name), context, this->m_loc.index);
+                } else if (context->m_codeBlock->context()->staticStrings().undefined == name) {
+                    codeBlock->pushCode(LoadLiteral(ByteCodeLOC(m_loc.index), dstRegister, Value(context->m_codeBlock->context()->staticStrings().undefined.string())), context, this->m_loc.index);
+                } else {
+                    auto* slot = context->m_codeBlock->context()->ensureGlobalVariableAccessCacheSlot(name);
+                    codeBlock->pushCode(TypeofGlobalVariable(ByteCodeLOC(m_loc.index), dstRegister, slot), context, this->m_loc.index);
                 }
                 return;
             }

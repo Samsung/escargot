@@ -207,6 +207,7 @@ struct GlobalVariableAccessCacheItem;
     FOR_EACH_SPECIALIZED_TYPEDARRAY_TYPE(SPECIALIZED_TYPEDARRAY_GET_BYTECODE_OP, F) \
     F(SetTypedArrayObjectOperation)                                                 \
     FOR_EACH_SPECIALIZED_TYPEDARRAY_TYPE(SPECIALIZED_TYPEDARRAY_SET_BYTECODE_OP, F) \
+    F(TypeofGlobalVariable)                                                         \
     F(FillOpcodeTable)                                                              \
     F(End)
 
@@ -1844,8 +1845,8 @@ COMPILE_ASSERT(sizeof(SetObjectPreComputedCaseComplexInlineCache) == sizeof(SetO
 
 class GetGlobalVariable : public ByteCode {
 public:
-    GetGlobalVariable(const ByteCodeLOC& loc, const size_t registerIndex, GlobalVariableAccessCacheItem* slot)
-        : ByteCode(Opcode::GetGlobalVariableOpcode, loc)
+    GetGlobalVariable(const ByteCodeLOC& loc, const size_t registerIndex, GlobalVariableAccessCacheItem* slot, Opcode opcode = GetGlobalVariableOpcode)
+        : ByteCode(opcode, loc)
         , m_registerIndex(registerIndex)
         , m_slot(slot)
     {
@@ -1853,6 +1854,18 @@ public:
 
     ByteCodeRegisterIndex m_registerIndex;
     GlobalVariableAccessCacheItem* m_slot;
+
+#ifndef NDEBUG
+    void dump();
+#endif
+};
+
+class TypeofGlobalVariable : public GetGlobalVariable {
+public:
+    TypeofGlobalVariable(const ByteCodeLOC& loc, const size_t registerIndex, GlobalVariableAccessCacheItem* slot)
+        : GetGlobalVariable(loc, registerIndex, slot, TypeofGlobalVariableOpcode)
+    {
+    }
 
 #ifndef NDEBUG
     void dump();
