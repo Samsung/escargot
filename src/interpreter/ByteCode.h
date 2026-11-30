@@ -207,6 +207,8 @@ struct GlobalVariableAccessCacheItem;
     FOR_EACH_SPECIALIZED_TYPEDARRAY_TYPE(SPECIALIZED_TYPEDARRAY_GET_BYTECODE_OP, F) \
     F(SetTypedArrayObjectOperation)                                                 \
     FOR_EACH_SPECIALIZED_TYPEDARRAY_TYPE(SPECIALIZED_TYPEDARRAY_SET_BYTECODE_OP, F) \
+    F(TypeofIs)                                                                     \
+    F(JumpIfTypeof)                                                                 \
     F(TypeofGlobalVariable)                                                         \
     F(FillOpcodeTable)                                                              \
     F(End)
@@ -2101,6 +2103,44 @@ public:
 #endif
 };
 
+enum class TypeofKind : uint8_t {
+    Number,
+    String,
+    Undefined,
+    Object,
+    Function,
+    Boolean,
+    Symbol,
+    BigInt,
+    Count
+};
+
+const char* typeofKindName(TypeofKind kind);
+
+class TypeofIs : public ByteCode {
+public:
+    TypeofIs(const ByteCodeLOC& loc, ByteCodeRegisterIndex src, ByteCodeRegisterIndex dst, TypeofKind kind, bool negate)
+        : ByteCode(TypeofIsOpcode, loc)
+        , m_srcIndex(src)
+        , m_dstIndex(dst)
+        , m_kind(kind)
+        , m_negate(negate)
+    {
+    }
+
+    ByteCodeRegisterIndex m_srcIndex;
+    ByteCodeRegisterIndex m_dstIndex;
+    TypeofKind m_kind;
+    bool m_negate;
+
+#ifndef NDEBUG
+    void dump()
+    {
+        printf("r%u <- typeof r%u %s %s", m_dstIndex, m_srcIndex, m_negate ? "!=" : "==", typeofKindName(m_kind));
+    }
+#endif
+};
+
 class UnaryTypeof : public ByteCode {
 public:
     UnaryTypeof(const ByteCodeLOC& loc, const size_t srcIndex, const size_t dstIndex, AtomicString name)
@@ -2538,6 +2578,28 @@ public:
             }
         }
         printf("jump if r%u is not %s r%u -> %zu", m_leftIndex, op, m_rightIndex, dumpJumpPosition(m_jumpPosition));
+    }
+#endif
+};
+
+class JumpIfTypeof : public Jump {
+public:
+    JumpIfTypeof(const ByteCodeLOC& loc, ByteCodeRegisterIndex src, TypeofKind kind, bool jumpIfMatch)
+        : Jump(JumpIfTypeofOpcode, loc, SIZE_MAX)
+        , m_srcIndex(src)
+        , m_kind(kind)
+        , m_jumpIfMatch(jumpIfMatch)
+    {
+    }
+
+    ByteCodeRegisterIndex m_srcIndex;
+    TypeofKind m_kind;
+    bool m_jumpIfMatch;
+
+#ifndef NDEBUG
+    void dump()
+    {
+        printf("jump if typeof r%u %s %s -> %zu", m_srcIndex, m_jumpIfMatch ? "==" : "!=", typeofKindName(m_kind), dumpJumpPosition(m_jumpPosition));
     }
 #endif
 };

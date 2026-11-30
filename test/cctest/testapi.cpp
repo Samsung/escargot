@@ -801,6 +801,7 @@ TEST(ObjectRef, IsHTMLDDA)
     run("function hostFunction() {} hostFunction")->asObject()->setIsHTMLDDA();
 
     EXPECT_TRUE(run("[hostObject, hostFunction].every(x => "
+                    "typeof x !== 'object' && 'function' != typeof x && "
                     "typeof x === 'undefined' && !x && x == null && null == x && "
                     "x == undefined && undefined == x && x !== null && x !== undefined && (x ?? 1) === x)")
                     ->asBoolean());
@@ -6208,6 +6209,57 @@ TEST(Evaluator, TypeOfAndReadMissingGlobal)
     )JS";
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("typeof-and-read.js"), false), "true");
+}
+
+TEST(Evaluator, TypeOfLiteralComparisons)
+{
+    const char source[] = R"JS(
+        (function () {
+            const tests = [undefined, null, false, 1, "", Symbol(), 1n, {}, function () {}];
+            const kinds = ["undefined", "object", "boolean", "number", "string", "symbol", "bigint", "function", "invalid"];
+            for (const kind of kinds) {
+                for (const op of ["==", "===", "!=", "!=="]) {
+                    for (const reversed of [false, true]) {
+                        const lit = JSON.stringify(kind);
+                        const expr = reversed ? lit + op + "typeof v" : "typeof v" + op + lit;
+                        const check = Function("v", "if (" + expr + ") return [" + expr + ", true]; return [" + expr + ", false]");
+                        for (const v of tests) {
+                            const expected = (typeof v === kind) !== op.startsWith("!");
+                            const pair = check(v);
+                            if (pair[0] !== expected || pair[1] !== expected) return false;
+                        }
+                    }
+                }
+            }
+            const sequence = [1, 2, null];
+            let index = 0;
+            while (typeof sequence[index] === "number") {
+                if (++index > sequence.length) return false;
+            }
+            if (index !== 2) return false;
+            let reads = 0;
+            const obj = { get key() { ++reads; return 42; } };
+            for (let i = 0; typeof i === "number"; i = null) {
+                if ("number" != typeof obj.key) return false;
+            }
+            try { typeof x === "undefined"; let x; return false; } catch (e) {
+                if (!(e instanceof ReferenceError)) return false;
+            }
+            const throwing = { get value() { throw 17; } };
+            try { "number" == typeof throwing.value; return false; } catch (e) {
+                if (e !== 17) return false;
+            }
+            let converted = 0;
+            const stringObject = { toString() { ++converted; return "number"; } };
+            if (!(typeof obj.key == stringObject) || converted !== 1) return false;
+            with ({ absentTypeofTest: 1 }) {
+                if (typeof absentTypeofTest !== "number") return false;
+            }
+            return reads === 2 && typeof absentTypeofTest === "undefined";
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("typeof-test.js"), false), "true");
 }
 
 TEST(Evaluator, TypeOfLazyGlobal)

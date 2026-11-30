@@ -355,6 +355,31 @@ OpcodeTable::OpcodeTable()
 }
 
 
+static bool matchesTypeof(const Value& value, TypeofKind kind)
+{
+    switch (kind) {
+    case TypeofKind::Number:
+        return value.isNumber();
+    case TypeofKind::String:
+        return value.isString();
+    case TypeofKind::Undefined:
+        return value.isUndefined() || (value.isObject() && value.asObject()->isHTMLDDA());
+    case TypeofKind::Object:
+        return value.isNull() || (value.isObject() && !value.asObject()->isHTMLDDA() && !value.asObject()->isCallable());
+    case TypeofKind::Function:
+        return value.isObject() && !value.asObject()->isHTMLDDA() && value.asObject()->isCallable();
+    case TypeofKind::Boolean:
+        return value.isBoolean();
+    case TypeofKind::Symbol:
+        return value.isSymbol();
+    case TypeofKind::BigInt:
+        return value.isBigInt();
+    default:
+        ASSERT_NOT_REACHED();
+        return false;
+    }
+}
+
 class InterpreterSlowPath {
 public:
     static ALWAYS_INLINE InterpreterStructureKey structureKey(const Object* object)
@@ -2897,6 +2922,25 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
 
         FOR_EACH_SPECIALIZED_TYPEDARRAY_TYPE(DEFINE_SPECIALIZED_SET_TYPEDARRAY_OPCODE)
 #undef DEFINE_SPECIALIZED_SET_TYPEDARRAY_OPCODE
+
+        DEFINE_OPCODE(TypeofIs)
+            :
+        {
+            TypeofIs* code = (TypeofIs*)programCounter;
+            registerFile[code->m_dstIndex] = Value(matchesTypeof(registerFile[code->m_srcIndex], code->m_kind) != code->m_negate);
+            ADVANCE_AND_DISPATCH(TypeofIs);
+        }
+
+        DEFINE_OPCODE(JumpIfTypeof)
+            :
+        {
+            JumpIfTypeof* code = (JumpIfTypeof*)programCounter;
+            if (matchesTypeof(registerFile[code->m_srcIndex], code->m_kind) == code->m_jumpIfMatch) {
+                programCounter = code->m_jumpPosition;
+                NEXT_INSTRUCTION();
+            }
+            ADVANCE_AND_DISPATCH(JumpIfTypeof);
+        }
 
         // Rarely-used; see InterpreterSlowPath::setExecutionStateInStrictModeOperation.
 #if defined(ENABLE_TCO)

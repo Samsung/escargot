@@ -612,6 +612,12 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_storeIndex, stackBase, stackBaseWillBe, stackVariableSize);
             break;
         }
+        case TypeofIsOpcode: {
+            auto* cd = static_cast<TypeofIs*>(currentCode);
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_srcIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_dstIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            break;
+        }
         case UnaryTypeofOpcode: {
             UnaryTypeof* cd = (UnaryTypeof*)currentCode;
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_srcIndex, stackBase, stackBaseWillBe, stackVariableSize);
@@ -723,6 +729,12 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
             cd->m_jumpPosition = cd->m_jumpPosition + codeBase;
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_leftIndex, stackBase, stackBaseWillBe, stackVariableSize);
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_rightIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            break;
+        }
+        case JumpIfTypeofOpcode: {
+            auto* cd = static_cast<JumpIfTypeof*>(currentCode);
+            cd->m_jumpPosition += codeBase;
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_srcIndex, stackBase, stackBaseWillBe, stackVariableSize);
             break;
         }
         case JumpIfEqualOpcode: {

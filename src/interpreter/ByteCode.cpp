@@ -30,6 +30,13 @@
 
 namespace Escargot {
 
+const char* typeofKindName(TypeofKind kind)
+{
+    static const char* const names[] = { "number", "string", "undefined", "object", "function", "boolean", "symbol", "bigint" };
+    static_assert(sizeof(names) / sizeof(names[0]) == static_cast<size_t>(TypeofKind::Count), "missing typeof name");
+    return names[static_cast<size_t>(kind)];
+}
+
 OpcodeTable g_opcodeTable;
 #ifndef NDEBUG
 // Represent start code position which is used for bytecode dump

@@ -32,6 +32,18 @@ public:
     {
     }
 
+    Optional<Node*> operandForTypeTest(ByteCodeGenerateContext* context)
+    {
+        if (m_argument->isIdentifier()) {
+            auto* id = m_argument->asIdentifier();
+            if (!id->isPointsArgumentsObject(context) && !context->m_codeBlock->indexedIdentifierInfo(id->name(), context).m_isResultSaved) {
+                // Named typeof has special lookup semantics for an absent binding.
+                return NullOption;
+            }
+        }
+        return m_argument;
+    }
+
     virtual void generateExpressionByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex dstRegister) override
     {
         if (m_argument->isIdentifier()) {

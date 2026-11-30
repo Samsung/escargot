@@ -20,6 +20,7 @@
 #ifndef IfStatementNode_h
 #define IfStatementNode_h
 
+#include "EqualityExpressionNode.h"
 #include "StatementNode.h"
 
 namespace Escargot {
@@ -51,8 +52,7 @@ public:
             m_test->generateExpressionByteCode(codeBlock, context, REGISTER_LIMIT);
             jPos = codeBlock->lastCodePosition<JumpIfNotFulfilled>();
         } else if (m_test->isEqualityOperation()) {
-            m_test->generateExpressionByteCode(codeBlock, context, REGISTER_LIMIT);
-            jPos = codeBlock->lastCodePosition<JumpIfEqual>();
+            jPos = static_cast<EqualityExpressionNode*>(m_test)->generateJumpIfFalse(codeBlock, context);
         } else {
             size_t testReg = m_test->getRegister(codeBlock, context);
             m_test->generateExpressionByteCode(codeBlock, context, testReg);
