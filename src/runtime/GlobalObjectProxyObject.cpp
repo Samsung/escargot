@@ -38,12 +38,18 @@ void* GlobalObjectProxyObject::operator new(size_t size)
 #endif
 }
 
+Optional<GlobalObjectProxyObject*> GlobalObjectProxyObject::checkPropertyRead(ExecutionState& state, const ObjectPropertyName& property)
+{
+    if (!property.isUIntType() && property.objectStructurePropertyName().hasAtomicString()) {
+        return checkSecurity(state, GlobalObjectProxyObjectRef::Read, property.objectStructurePropertyName().asAtomicString());
+    }
+    return checkSecurity(state, GlobalObjectProxyObjectRef::Read, Optional<AtomicString>());
+}
+
 ObjectGetResult GlobalObjectProxyObject::get(ExecutionState& state, const ObjectPropertyName& P, const Value& receiver)
 {
-    if (!P.isUIntType() && P.objectStructurePropertyName().hasAtomicString()) {
-        checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Read, P.objectStructurePropertyName().asAtomicString());
-    } else {
-        checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Read, Optional<AtomicString>());
+    if (auto child = checkPropertyRead(state, P)) {
+        return ObjectGetResult(Value(child.value()), false, false, true);
     }
     return m_target->get(state, P, receiver);
 }
@@ -60,20 +66,16 @@ bool GlobalObjectProxyObject::set(ExecutionState& state, const ObjectPropertyNam
 
 ObjectHasPropertyResult GlobalObjectProxyObject::hasProperty(ExecutionState& state, const ObjectPropertyName& P)
 {
-    if (!P.isUIntType() && P.objectStructurePropertyName().hasAtomicString()) {
-        checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Read, P.objectStructurePropertyName().asAtomicString());
-    } else {
-        checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Read, Optional<AtomicString>());
+    if (auto child = checkPropertyRead(state, P)) {
+        return ObjectGetResult(Value(child.value()), false, false, true);
     }
     return m_target->hasProperty(state, P);
 }
 
 ObjectGetResult GlobalObjectProxyObject::getOwnProperty(ExecutionState& state, const ObjectPropertyName& P)
 {
-    if (!P.isUIntType() && P.objectStructurePropertyName().hasAtomicString()) {
-        checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Read, P.objectStructurePropertyName().asAtomicString());
-    } else {
-        checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Read, Optional<AtomicString>());
+    if (auto child = checkPropertyRead(state, P)) {
+        return ObjectGetResult(Value(child.value()), false, false, true);
     }
     return m_target->getOwnProperty(state, P);
 }

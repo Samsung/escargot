@@ -33,6 +33,15 @@ public:
         : DerivedObject(state, Object::PrototypeIsNull)
         , m_target(target)
         , m_securityCheckCallback(securityCheckCallback)
+        , m_returnsProperty(false)
+    {
+    }
+
+    GlobalObjectProxyObject(ExecutionState& state, GlobalObject* target, GlobalObjectProxyObjectRef::SecurityCheckWithResult callback)
+        : DerivedObject(state, Object::PrototypeIsNull)
+        , m_target(target)
+        , m_securityCheckWithResult(callback)
+        , m_returnsProperty(true)
     {
     }
 
@@ -98,17 +107,28 @@ protected:
     CompressibleHeapPointer<GlobalObject> m_target;
 
     // I use public type directly for performance
-    GlobalObjectProxyObjectRef::SecurityCheckCallback m_securityCheckCallback;
+    union {
+        GlobalObjectProxyObjectRef::SecurityCheckCallback m_securityCheckCallback;
+        GlobalObjectProxyObjectRef::SecurityCheckWithResult m_securityCheckWithResult;
+    };
+    bool m_returnsProperty;
 
-    void checkSecurity(ExecutionState& state, GlobalObjectProxyObjectRef::AccessOperationType type, Optional<AtomicString> nonIndexedStringPropertyNameIfExists)
+    Optional<GlobalObjectProxyObject*> checkSecurity(ExecutionState& state, GlobalObjectProxyObjectRef::AccessOperationType type, Optional<AtomicString> name)
     {
+        auto key = name ? OptionalRef<AtomicStringRef>(reinterpret_cast<AtomicStringRef*>(name.value().string())) : OptionalRef<AtomicStringRef>();
         GlobalObject* target = m_target;
-        if (nonIndexedStringPropertyNameIfExists) {
-            m_securityCheckCallback((ExecutionStateRef*)&state, (GlobalObjectProxyObjectRef*)this, (GlobalObjectRef*)target, type, OptionalRef<AtomicStringRef>(reinterpret_cast<AtomicStringRef*>(nonIndexedStringPropertyNameIfExists.value().string())));
+        if (m_returnsProperty) {
+            auto result = m_securityCheckWithResult((ExecutionStateRef*)&state, (GlobalObjectProxyObjectRef*)this, (GlobalObjectRef*)target, type, key);
+            if (result) {
+                ASSERT(type == GlobalObjectProxyObjectRef::Read && name);
+                return reinterpret_cast<GlobalObjectProxyObject*>(result.value());
+            }
         } else {
-            m_securityCheckCallback((ExecutionStateRef*)&state, (GlobalObjectProxyObjectRef*)this, (GlobalObjectRef*)target, type, OptionalRef<AtomicStringRef>());
+            m_securityCheckCallback((ExecutionStateRef*)&state, (GlobalObjectProxyObjectRef*)this, (GlobalObjectRef*)target, type, key);
         }
+        return Optional<GlobalObjectProxyObject*>();
     }
+    Optional<GlobalObjectProxyObject*> checkPropertyRead(ExecutionState& state, const ObjectPropertyName& property);
 };
 } // namespace Escargot
 

@@ -1674,6 +1674,10 @@ public:
 
     static GlobalObjectProxyObjectRef* create(ExecutionStateRef* state, GlobalObjectRef* target, SecurityCheckCallback callback);
 
+    // A named read may be satisfied with a restricted child proxy. Returning
+    // it supplies the actual property value without reading the target global.
+    using SecurityCheckWithResult = OptionalRef<GlobalObjectProxyObjectRef> (*)(ExecutionStateRef*, GlobalObjectProxyObjectRef*, GlobalObjectRef*, AccessOperationType, OptionalRef<AtomicStringRef>);
+    static GlobalObjectProxyObjectRef* createWithSecurityCheckResult(ExecutionStateRef* state, GlobalObjectRef* target, SecurityCheckWithResult callback);
     GlobalObjectRef* target();
     void setTarget(GlobalObjectRef* target);
 };
