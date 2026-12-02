@@ -85,7 +85,7 @@ struct StackTraceData : public gc {
     TightVector<StackTraceNonGCData, GCUtil::gc_malloc_atomic_allocator<StackTraceNonGCData>> nonGCValues;
     Value exception;
 
-    void buildStackTrace(Context* context, StringBuilder& builder);
+    void buildStackTrace(Context* context, StringBuilder& builder, bool includeException = true);
     static StackTraceData* create(SandBox* sandBox, const Value& exception);
     static StackTraceData* create(StackTraceDataOnStackVector& data);
 

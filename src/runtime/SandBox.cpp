@@ -387,9 +387,9 @@ StackTraceData* StackTraceData::create(StackTraceDataOnStackVector& stackData)
     return data;
 }
 
-void StackTraceData::buildStackTrace(Context* context, StringBuilder& builder)
+void StackTraceData::buildStackTrace(Context* context, StringBuilder& builder, bool includeException)
 {
-    if (exception.isObject()) {
+    if (includeException && exception.isObject()) {
         ExecutionState state(context);
         try {
             auto getResult = exception.asObject()->get(state, state.context()->staticStrings().name);

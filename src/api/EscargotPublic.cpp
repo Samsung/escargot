@@ -4326,6 +4326,11 @@ ErrorObjectRef* ErrorObjectRef::create(ExecutionStateRef* state, ErrorObjectRef:
     return toRef(ErrorObject::createError(*toImpl(state), (ErrorCode)code, toImpl(errorMessage)));
 }
 
+StringRef* ErrorObjectRef::stackString(ExecutionStateRef* state)
+{
+    return toRef(toImpl(this)->stackString(*toImpl(state), false));
+}
+
 void ErrorObjectRef::updateStackTraceData(ExecutionStateRef* state)
 {
     toImpl(this)->updateStackTraceData(*toImpl(state));

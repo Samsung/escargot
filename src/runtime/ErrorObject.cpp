@@ -184,14 +184,18 @@ static Value builtinErrorObjectStackInfoGet(ExecutionState& state, Value thisVal
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "get Error.prototype.stack called on incompatible receiver");
     }
 
-    ErrorObject* obj = thisValue.asObject()->asErrorObject();
-    if (!obj->stackTraceData()) {
+    return thisValue.asObject()->asErrorObject()->stackString(state);
+}
+
+String* ErrorObject::stackString(ExecutionState& state, bool includeException)
+{
+    if (!stackTraceData()) {
         return String::emptyString();
     }
 
-    auto stackTraceData = obj->stackTraceData().value();
+    auto* trace = stackTraceData().value();
     StringBuilder builder;
-    stackTraceData->buildStackTrace(state.context(), builder);
+    trace->buildStackTrace(state.context(), builder, includeException);
     return builder.finalize();
 }
 
