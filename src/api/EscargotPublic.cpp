@@ -4600,6 +4600,22 @@ void ArrayBufferObjectRef::allocateBuffer(ExecutionStateRef* state, size_t bytel
     toImpl(this)->allocateBuffer(*toImpl(state), bytelength);
 }
 
+void ArrayBufferObjectRef::allocateResizableBuffer(ExecutionStateRef* state, size_t byteLength, size_t maxByteLength)
+{
+    toImpl(this)->allocateResizableBuffer(*toImpl(state), byteLength, maxByteLength);
+}
+
+bool ArrayBufferObjectRef::isResizable()
+{
+    return toImpl(this)->isResizableArrayBuffer();
+}
+
+size_t ArrayBufferObjectRef::maxByteLength()
+{
+    auto* buffer = toImpl(this);
+    return !buffer->isDetachedBuffer() && buffer->isResizableArrayBuffer() ? buffer->maxByteLength() : buffer->byteLength();
+}
+
 void ArrayBufferObjectRef::attachBuffer(BackingStoreRef* backingStore)
 {
     toImpl(this)->attachBuffer(toImpl(backingStore));
@@ -4649,6 +4665,22 @@ void ArrayBufferViewRef::setBuffer(ArrayBufferRef* bo, size_t byteOffset, size_t
 void ArrayBufferViewRef::setBuffer(ArrayBufferRef* bo, size_t byteOffset, size_t byteLength)
 {
     toImpl(this)->setBuffer(toImpl(bo), byteOffset, byteLength, 0);
+}
+
+void ArrayBufferViewRef::setLengthTrackingBuffer(ArrayBufferRef* bo, size_t byteOffset, size_t byteLength, size_t arrayLength)
+{
+    toImpl(this)->setBuffer(toImpl(bo), byteOffset, byteLength, arrayLength, true);
+}
+
+bool ArrayBufferViewRef::isLengthTracking()
+{
+    return toImpl(this)->isAuto();
+}
+
+bool ArrayBufferViewRef::isOutOfBounds()
+{
+    auto* view = toImpl(this);
+    return view->buffer()->isDetachedBuffer() || view->wasResetByInvalidByteLength();
 }
 
 uint8_t* ArrayBufferViewRef::rawBuffer()
