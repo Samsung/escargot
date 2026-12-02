@@ -1137,6 +1137,7 @@ public:
     // we never throw exception in this function but returns "Error while converting to string, but do not throw an exception" string
     StringRef* toStringWithoutException(ContextRef* ctx);
     ObjectRef* toObject(ExecutionStateRef* state);
+    ValueRef* getV(ExecutionStateRef* state, ValueRef* propertyName);
 
     enum : uint64_t { InvalidIndexValue = std::numeric_limits<uint64_t>::max() };
     typedef uint64_t ValueIndex;
