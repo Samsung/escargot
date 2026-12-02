@@ -2006,6 +2006,9 @@ class ESCARGOT_EXPORT ArrayBufferObjectRef : public ArrayBufferRef {
 public:
     static ArrayBufferObjectRef* create(ExecutionStateRef* state);
     void allocateBuffer(ExecutionStateRef* state, size_t bytelength);
+    void allocateResizableBuffer(ExecutionStateRef* state, size_t byteLength, size_t maxByteLength);
+    bool isResizable();
+    size_t maxByteLength();
     void attachBuffer(BackingStoreRef* backingStore);
     void detachArrayBuffer();
     bool isDetachedBuffer();
@@ -2021,6 +2024,9 @@ class ESCARGOT_EXPORT ArrayBufferViewRef : public ObjectRef {
 public:
     ArrayBufferRef* buffer();
     void setBuffer(ArrayBufferRef* bo, size_t byteOffset, size_t byteLength, size_t arrayLength);
+    void setLengthTrackingBuffer(ArrayBufferRef* bo, size_t byteOffset, size_t byteLength, size_t arrayLength);
+    bool isLengthTracking();
+    bool isOutOfBounds();
     void setBuffer(ArrayBufferRef* bo, size_t byteOffset, size_t byteLength);
     uint8_t* rawBuffer();
     size_t byteLength();
