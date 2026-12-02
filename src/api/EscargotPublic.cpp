@@ -4168,6 +4168,12 @@ ObjectRef* ValueRef::toObject(ExecutionStateRef* es)
     return toRef(toImpl(this).toObject(*toImpl(es)));
 }
 
+ValueRef* ValueRef::getV(ExecutionStateRef* es, ValueRef* propertyName)
+{
+    ExecutionState& state = *toImpl(es);
+    return toRef(Object::getV(state, toImpl(this), ObjectPropertyName(state, toImpl(propertyName))));
+}
+
 ValueRef::ValueIndex ValueRef::toIndex(ExecutionStateRef* state)
 {
     return toImpl(this).toIndex(*toImpl(state));
