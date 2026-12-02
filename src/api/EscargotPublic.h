@@ -1782,6 +1782,7 @@ public:
         SuppressedError,
     };
     static ErrorObjectRef* create(ExecutionStateRef* state, ErrorObjectRef::Code code, StringRef* errorMessage);
+    StringRef* stackString(ExecutionStateRef* state);
     void updateStackTraceData(ExecutionStateRef* state); // update stacktrace data
 };
 

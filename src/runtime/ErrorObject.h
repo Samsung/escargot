@@ -189,6 +189,8 @@ public:
         return true;
     }
 
+    String* stackString(ExecutionState& state, bool includeException = true);
+
     Optional<StackTraceData*> stackTraceData()
     {
         return m_stackTraceData;
