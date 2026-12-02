@@ -3385,6 +3385,11 @@ GlobalObjectProxyObjectRef* GlobalObjectProxyObjectRef::create(ExecutionStateRef
     return toRef(new GlobalObjectProxyObject(*toImpl(state), toImpl(target), callback));
 }
 
+GlobalObjectProxyObjectRef* GlobalObjectProxyObjectRef::createWithSecurityCheckResult(ExecutionStateRef* state, GlobalObjectRef* target, SecurityCheckWithResult callback)
+{
+    return toRef(new GlobalObjectProxyObject(*toImpl(state), toImpl(target), callback));
+}
+
 GlobalObjectRef* GlobalObjectProxyObjectRef::target()
 {
     return toRef(toImpl(this)->target());
