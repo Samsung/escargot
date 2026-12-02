@@ -434,6 +434,34 @@ int main(int argc, char* argv[])
     return testResult;
 }
 
+TEST(GlobalObject, SecurityCallbackSuppliesNamedChildProxy)
+{
+    auto context = createEscargotContext(g_instance.get());
+    auto childContext = createEscargotContext(g_instance.get());
+    eval(context.get(), StringRef::createFromASCII("Object.defineProperty(globalThis, 'child', { get() { throw new Error('target getter called'); } });"));
+
+    auto result = Evaluator::execute(context.get(), [](ExecutionStateRef* state, ContextRef* childContext) -> ValueRef* {
+        using Proxy = GlobalObjectProxyObjectRef;
+        auto* child = Proxy::create(state, childContext->globalObject(), [](ExecutionStateRef*, Proxy*, GlobalObjectRef*, Proxy::AccessOperationType, OptionalRef<AtomicStringRef>) {});
+        auto* proxy = Proxy::createWithSecurityCheckResult(state, state->context()->globalObject(), [](ExecutionStateRef*, Proxy* proxy, GlobalObjectRef*, Proxy::AccessOperationType op, OptionalRef<AtomicStringRef> name) -> OptionalRef<Proxy> {
+            if (op == Proxy::Read && name && (name->string()->equalsWithASCIIString("child", 5) || name->string()->equalsWithASCIIString("virtualChild", 12))) {
+                return static_cast<Proxy*>(proxy->extraData());
+            }
+            return {};
+        });
+        proxy->setExtraData(child);
+        auto key = [state](const char* name) { return AtomicStringRef::create(state->context(), name, strlen(name))->string(); };
+        EXPECT_EQ(proxy->get(state, key("child")), child);
+        EXPECT_EQ(proxy->getOwnProperty(state, key("child")), child);
+        EXPECT_FALSE(proxy->target()->has(state, key("virtualChild")));
+        EXPECT_TRUE(proxy->has(state, key("virtualChild")));
+        EXPECT_TRUE(proxy->set(state, key("ordinary"), ValueRef::create(42)));
+        EXPECT_TRUE(proxy->get(state, key("ordinary"))->equalsTo(state, ValueRef::create(42)));
+        EXPECT_FALSE(proxy->has(state, key("absent")));
+        return ValueRef::createUndefined(); }, childContext.get());
+    EXPECT_TRUE(result.isSuccessful());
+}
+
 TEST(GlobalObject, PrototypePolicy)
 {
     for (bool useProxy : { false, true }) {
@@ -640,6 +668,26 @@ TEST(ScriptParser, ChainedTaggedTemplates)
     }
     source += "; return calls; })()";
     EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source.c_str(), source.length()), StringRef::createFromASCII("chained-tagged-templates.js"), false), "128");
+}
+
+TEST(ValueRef, GetVPreservesPrimitiveReceiver)
+{
+    auto context = createEscargotContext(g_instance.get());
+    eval(context.get(), StringRef::createFromASCII("Object.defineProperty(Number.prototype, 'receiver', { get() { 'use strict'; return this; } });"));
+    auto result = Evaluator::execute(context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        auto* value = ValueRef::create(42);
+        EXPECT_TRUE(value->getV(state, StringRef::createFromASCII("receiver"))->equalsTo(state, value));
+        EXPECT_TRUE(value->getV(state, StringRef::createFromASCII("absent"))->isUndefined());
+        return ValueRef::createUndefined();
+    });
+    EXPECT_TRUE(result.isSuccessful());
+
+    for (auto* value : { ValueRef::createNull(), ValueRef::createUndefined() }) {
+        auto failed = Evaluator::execute(context.get(), [](ExecutionStateRef* state, ValueRef* value) -> ValueRef* { return value->getV(state, StringRef::createFromASCII("receiver")); }, value);
+        ASSERT_TRUE(failed.error.hasValue());
+        EXPECT_TRUE(failed.error->isErrorObject());
+        EXPECT_EQ(failed.resultOrErrorToString(context.get())->toStdUTF8String().find("TypeError:"), 0u);
+    }
 }
 
 TEST(ValueRef, Basic1)
@@ -2697,6 +2745,49 @@ TEST(FunctionTemplate, Basic6)
     });
 }
 
+TEST(ArrayBufferView, BoundsFollowResizeAndDetach)
+{
+    auto result = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        auto* buffer = ArrayBufferObjectRef::create(state);
+        buffer->allocateBuffer(state, 8);
+        EXPECT_FALSE(buffer->isResizable());
+        EXPECT_EQ(buffer->maxByteLength(), 8u);
+
+        buffer->allocateResizableBuffer(state, 8, 16);
+        EXPECT_TRUE(buffer->isResizable());
+        EXPECT_EQ(buffer->byteLength(), 8u);
+        EXPECT_EQ(buffer->maxByteLength(), 16u);
+        auto* fixed = Uint16ArrayObjectRef::create(state);
+        auto* tracking = Uint16ArrayObjectRef::create(state);
+        fixed->setBuffer(buffer, 2, 4, 2);
+        tracking->setLengthTrackingBuffer(buffer, 2, 6, 3);
+        EXPECT_FALSE(fixed->isLengthTracking());
+        EXPECT_TRUE(tracking->isLengthTracking());
+        auto* resize = buffer->get(state, StringRef::createFromASCII("resize"))->asFunctionObject();
+        auto resizeTo = [&](int length) {
+            auto* arg = ValueRef::create(length);
+            resize->call(state, buffer, 1, &arg);
+        };
+        resizeTo(2);
+        EXPECT_TRUE(fixed->isOutOfBounds());
+        EXPECT_FALSE(tracking->isOutOfBounds());
+        EXPECT_EQ(tracking->arrayLength(), 0u);
+        resizeTo(0);
+        EXPECT_TRUE(tracking->isOutOfBounds());
+        resizeTo(12);
+        EXPECT_FALSE(fixed->isOutOfBounds());
+        EXPECT_FALSE(tracking->isOutOfBounds());
+        EXPECT_EQ(fixed->arrayLength(), 2u);
+        EXPECT_EQ(tracking->arrayLength(), 5u);
+        buffer->detachArrayBuffer();
+        EXPECT_EQ(buffer->maxByteLength(), 0u);
+        EXPECT_TRUE(fixed->isOutOfBounds());
+        EXPECT_TRUE(tracking->isOutOfBounds());
+        return ValueRef::createUndefined();
+    });
+    EXPECT_TRUE(result.isSuccessful());
+}
+
 TEST(BackingStore, Basic1)
 {
     Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {
@@ -2980,6 +3071,27 @@ TEST(EnumerateObjectOwnProperties, TransitionGrowth)
         }
         return ValueRef::createUndefined();
     });
+}
+
+TEST(ErrorObject, NativeStackSkipsScriptAccessors)
+{
+    auto context = createEscargotContext(g_instance.get());
+    const char source[] = R"JS(
+        const captured = new Error("original");
+        let getterCalls = 0;
+        for (const key of ["stack", "name", "message"]) {
+            Object.defineProperty(captured, key, { get() { ++getterCalls; return "script getter"; } });
+        }
+        void 0;
+    )JS";
+    ASSERT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("native-stack.js"), false), "undefined");
+    auto* error = eval(context.get(), StringRef::createFromASCII("captured"));
+    ASSERT_TRUE(error->isErrorObject());
+    auto stack = Evaluator::execute(context.get(), [](ExecutionStateRef* state, ErrorObjectRef* error) -> ValueRef* { return error->stackString(state); }, error->asErrorObject());
+    ASSERT_TRUE(stack.isSuccessful());
+    auto text = stack.result->asString()->toStdUTF8String();
+    EXPECT_NE(text.find("at native-stack.js:"), std::string::npos);
+    EXPECT_EQ(eval(context.get(), StringRef::createFromASCII("getterCalls"))->asInt32(), 0);
 }
 
 TEST(ErrorCallback, Basic1)
