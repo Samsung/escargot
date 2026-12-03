@@ -120,6 +120,11 @@ public:
     VMInstance(const char* locale = nullptr, const char* timezone = nullptr, const char* baseCacheDir = nullptr);
     ~VMInstance();
 
+    ObjectStructure* proxyObjectStructure()
+    {
+        return m_proxyObjectStructure;
+    }
+
     ControlFlowRecordPool& controlFlowRecordPool()
     {
         return m_controlFlowRecordPool;
@@ -562,6 +567,7 @@ private:
     size_t m_arrayBufferBytesSinceGC{ 0 };
 
     ObjectStructure* m_defaultStructureForObject;
+    ObjectStructure* m_proxyObjectStructure;
     ObjectStructure* m_defaultStructureForFunctionObject;
     ObjectStructure* m_defaultStructureForNotConstructorFunctionObject;
     ObjectStructure* m_defaultStructureForBuiltinFunctionObject;
