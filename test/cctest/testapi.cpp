@@ -4173,6 +4173,32 @@ TEST(Object, DeepProxyTargetStackOverflow)
               "true");
 }
 
+TEST(Object, CachedMissingPropertyWithProxyReceiver)
+{
+    const char source[] = R"JS(
+(() => {
+    const plain = {};
+    const forwarding = new Proxy({ value: 1 }, {});
+    const trapping = new Proxy({}, {
+        get(target, key) {
+            return key === "value" ? 2 : Reflect.get(target, key);
+        }
+    });
+    const receivers = [plain, forwarding, plain, trapping];
+    const expected = [undefined, 1, undefined, 2];
+    for (let i = 0; i < 20; ++i) {
+        const index = i % receivers.length;
+        if (receivers[index].value !== expected[index])
+            return false;
+    }
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("proxy-property-cache.js"), false),
+              "true");
+}
+
 TEST(AsyncGenerator, StackOverflowDuringCompletion)
 {
     const char source[] = R"JS(

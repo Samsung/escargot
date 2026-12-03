@@ -23,6 +23,7 @@
 #include "Context.h"
 #include "runtime/ArrayObject.h"
 #include "runtime/Context.h"
+#include "runtime/VMInstance.h"
 #include "interpreter/ByteCodeInterpreter.h"
 
 namespace Escargot {
@@ -34,6 +35,7 @@ ProxyObject::ProxyObject(ExecutionState& state)
     , m_target(nullptr)
     , m_handler(nullptr)
 {
+    m_structure = state.context()->vmInstance()->proxyObjectStructure();
 }
 
 void* ProxyObject::operator new(size_t size)

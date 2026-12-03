@@ -170,6 +170,7 @@ void* VMInstance::operator new(size_t size)
         }
 
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForObject));
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_proxyObjectStructure));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForFunctionObject));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForNotConstructorFunctionObject));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForBuiltinFunctionObject));
@@ -576,6 +577,9 @@ VMInstance::VMInstance(const char* locale, const char* timezone, const char* bas
     ExecutionState stateForInit;
 
     m_defaultStructureForObject = new ObjectStructureWithTransition(ObjectStructureItemTightVector(), false, false, false, false);
+    // A Proxy can resolve a property through its target or a trap.
+    // Give it a distinct shape so it cannot hit ordinary property caches.
+    m_proxyObjectStructure = new ObjectStructureWithTransition(ObjectStructureItemTightVector(), false, false, false, false);
 
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
     // Transition descriptors store cage offsets; static native accessor data
