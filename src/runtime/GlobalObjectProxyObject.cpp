@@ -43,7 +43,7 @@ Optional<GlobalObjectProxyObject*> GlobalObjectProxyObject::checkPropertyRead(Ex
     if (!property.isUIntType() && property.objectStructurePropertyName().hasAtomicString()) {
         return checkSecurity(state, GlobalObjectProxyObjectRef::Read, property.objectStructurePropertyName().asAtomicString());
     }
-    return checkSecurity(state, GlobalObjectProxyObjectRef::Read, Optional<AtomicString>());
+    return checkSecurity(state, property.isUIntType() ? GlobalObjectProxyObjectRef::ReadIndex : GlobalObjectProxyObjectRef::Read, Optional<AtomicString>());
 }
 
 ObjectGetResult GlobalObjectProxyObject::get(ExecutionState& state, const ObjectPropertyName& P, const Value& receiver)

@@ -462,6 +462,38 @@ TEST(GlobalObject, SecurityCallbackSuppliesNamedChildProxy)
     EXPECT_TRUE(result.isSuccessful());
 }
 
+static int g_proxyIndexReads;
+static int g_proxyUnnamedReads;
+
+TEST(GlobalObject, SecurityCallbackSeesIndexReads)
+{
+    auto context = createEscargotContext(g_instance.get());
+    g_proxyIndexReads = g_proxyUnnamedReads = 0;
+
+    auto result = Evaluator::execute(context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        using Proxy = GlobalObjectProxyObjectRef;
+        auto* proxy = Proxy::create(state, state->context()->globalObject(), [](ExecutionStateRef*, Proxy*, GlobalObjectRef*, Proxy::AccessOperationType op, OptionalRef<AtomicStringRef> name) {
+            if (op == Proxy::ReadIndex) {
+                EXPECT_FALSE(name.hasValue());
+                g_proxyIndexReads++;
+            } else if (op == Proxy::Read && !name) {
+                g_proxyUnnamedReads++;
+            }
+        });
+        proxy->get(state, ValueRef::create(0));
+        proxy->getOwnProperty(state, ValueRef::create(1));
+        proxy->has(state, ValueRef::create(2));
+        EXPECT_EQ(g_proxyIndexReads, 3);
+        EXPECT_EQ(g_proxyUnnamedReads, 0);
+
+        // A symbol key is not an index.
+        proxy->get(state, state->context()->vmInstance()->toStringTagSymbol());
+        EXPECT_EQ(g_proxyIndexReads, 3);
+        EXPECT_EQ(g_proxyUnnamedReads, 1);
+        return ValueRef::createUndefined(); });
+    EXPECT_TRUE(result.isSuccessful());
+}
+
 TEST(GlobalObject, PrototypePolicy)
 {
     for (bool useProxy : { false, true }) {
