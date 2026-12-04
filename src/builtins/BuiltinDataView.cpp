@@ -209,7 +209,7 @@ void GlobalObject::installDataView(ExecutionState& state)
     m_dataView = new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().DataView, builtinDataViewConstructor, 1), NativeFunctionObject::__ForBuiltinConstructor__);
     m_dataView->setGlobalIntrinsicObject(state);
 
-    m_dataViewPrototype = new DataViewObject(state, m_objectPrototype);
+    m_dataViewPrototype = new PrototypeObject(state, m_objectPrototype);
     m_dataViewPrototype->setGlobalIntrinsicObject(state, true);
     m_dataView->setFunctionPrototype(state, m_dataViewPrototype);
 
