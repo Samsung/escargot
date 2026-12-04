@@ -6698,3 +6698,34 @@ TEST(Evaluator, MapPrototypeHasNoMapData)
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1841.js"), false), "true");
 }
+
+TEST(Evaluator, DataViewPrototypeHasNoViewInternals)
+{
+    const char source[] = R"JS(
+        (() => {
+            const prototype = DataView.prototype;
+            const buffer = new ArrayBuffer(8);
+            const view = new DataView(buffer, 2, 4);
+            if (ArrayBuffer.isView(prototype) || !ArrayBuffer.isView(view)) return false;
+            if (Object.getPrototypeOf(prototype) !== Object.prototype
+                || Object.getPrototypeOf(view) !== prototype
+                || Object.prototype.toString.call(prototype) !== "[object DataView]") return false;
+            if (view.buffer !== buffer || view.byteOffset !== 2 || view.byteLength !== 4) return false;
+
+            for (const read of [
+                () => prototype.buffer,
+                () => prototype.byteOffset,
+                () => prototype.byteLength,
+                () => prototype.getInt8(0)
+            ]) {
+                try { read(); } catch (error) {
+                    if (error instanceof TypeError) continue;
+                }
+                return false;
+            }
+            return true;
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1822.js"), false), "true");
+}
