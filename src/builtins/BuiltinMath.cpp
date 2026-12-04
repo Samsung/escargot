@@ -239,17 +239,6 @@ static Value builtinMathSqrt(ExecutionState& state, Value thisValue, size_t argc
     return Value(Value::DoubleToIntConvertibleTestNeeds, sqrt(x.toNumber(state)));
 }
 
-// y_int below is only meaningful where it exactly reconstructs y (every
-// use guards with "y == y_int" first); when y is Infinity or out of int
-// range, the hardware truncation sentinel it produces on x86 is never
-// equal to y, so those comparisons harmlessly reject it. That makes the
-// cast safe by construction, just not expressible in standard C++.
-ATTRIBUTE_NO_SANITIZE_FLOAT_CAST_OVERFLOW
-static int doubleToIntForPowExponent(double y)
-{
-    return static_cast<int>(y);
-}
-
 static Value builtinMathPow(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     double x = argv[0].toNumber(state);
@@ -259,9 +248,8 @@ static Value builtinMathPow(ExecutionState& state, Value thisValue, size_t argc,
     if (UNLIKELY(std::abs(x) == 1 && std::isinf(y)))
         return Value(Value::NanInit);
 
-    int y_int = doubleToIntForPowExponent(y);
-
-    if (y == y_int) {
+    if (y >= std::numeric_limits<int>::min() && y <= std::numeric_limits<int>::max()
+        && y == static_cast<int>(y)) {
         unsigned n = (y < 0) ? -y : y;
         double m = x;
         double p = 1;
@@ -287,36 +275,8 @@ static Value builtinMathPow(ExecutionState& state, Value thisValue, size_t argc,
         }
     }
 
-    if (std::isinf(x)) {
-        if (x > 0) {
-            if (y > 0) {
-                return Value(Value::PostiveInfinityInit);
-            } else {
-                return Value(0);
-            }
-        } else {
-            if (y > 0) {
-                if (y == y_int && y_int % 2) { // odd
-                    return Value(Value::NegativeInfinityInit);
-                } else {
-                    return Value(Value::PostiveInfinityInit);
-                }
-            } else {
-                if (y == y_int && y_int % 2) {
-                    return Value(UnconvertibleDoubleToInt32(-0.0));
-                } else {
-                    return Value(0);
-                }
-            }
-        }
-    }
-    if (x == 0 && std::signbit(x)) {
-        // y cannot be an odd integer because the case is filtered by "if (y_int == y)" above
-        if (y > 0) {
-            return Value(0);
-        } else if (y < 0) {
-            return Value(Value::PostiveInfinityInit);
-        }
+    if (x == 0 || std::isinf(x)) {
+        return Value(Value::DoubleToIntConvertibleTestNeeds, pow(x, y));
     }
 
     if (y == 0.5) {
