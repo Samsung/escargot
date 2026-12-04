@@ -6760,3 +6760,27 @@ TEST(Evaluator, TrackingTypedArraysCountOnlyWholeElements)
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1825.js"), false), "true");
 }
+
+TEST(Evaluator, JSONParsePreservesSurrogateCodeUnits)
+{
+    const char source[] = R"JS(
+        (() => {
+            const parseWithReviver = source => JSON.parse(source, (key, value) => value);
+            for (const parse of [JSON.parse, parseWithReviver]) {
+                if (parse('"\\ud800"') !== "\ud800"
+                    || parse('"\\udc00"') !== "\udc00"
+                    || parse('"\\ud800\\u0041\\udfff"') !== "\ud800A\udfff"
+                    || parse('"\\ud83d\\ude00"') !== "\ud83d\ude00"
+                    || parse('"\u0100\\ud800\\n"') !== "\u0100\ud800\n"
+                    || parse('{"\\ud800":"\\udc00"}')["\ud800"] !== "\udc00") return false;
+                try { parse('"\\ud800\\u00xz"'); } catch (error) {
+                    if (error instanceof SyntaxError) continue;
+                }
+                return false;
+            }
+            return true;
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1826.js"), false), "true");
+}
