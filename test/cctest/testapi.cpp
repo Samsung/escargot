@@ -6663,3 +6663,38 @@ TEST(Evaluator, StrictAssignmentErrorsSkipObservableLookups)
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1840.js"), false), "true");
 }
+
+TEST(Evaluator, MapPrototypeHasNoMapData)
+{
+    const char source[] = R"JS(
+        (() => {
+            const prototype = Map.prototype;
+            const sizeGetter = Object.getOwnPropertyDescriptor(prototype, "size").get;
+            const map = new Map([["key", 1]]);
+            class DerivedMap extends Map {}
+            const derived = new DerivedMap();
+            derived.set("derived", 2);
+
+            for (const usePrototype of [
+                () => prototype.size,
+                () => sizeGetter.call(prototype),
+                () => prototype.get("key"),
+                () => prototype.has("key"),
+                () => prototype.set("key", 1),
+                () => prototype.entries()
+            ]) {
+                try { usePrototype(); } catch (error) {
+                    if (error instanceof TypeError) continue;
+                }
+                return false;
+            }
+
+            return Object.getPrototypeOf(prototype) === Object.prototype
+                && Object.getPrototypeOf(map) === prototype
+                && sizeGetter.call(map) === 1 && map.get("key") === 1
+                && derived.size === 1 && derived.get("derived") === 2;
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1841.js"), false), "true");
+}
