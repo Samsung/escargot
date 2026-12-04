@@ -127,7 +127,7 @@ void StringObject::enumeration(ExecutionState& state, bool (*callback)(Execution
 
 ObjectGetResult StringObject::getIndexedProperty(ExecutionState& state, const Value& property, const Value& receiver)
 {
-    size_t idx = property.tryToUseAsIndexProperty(state);
+    size_t idx = property.isObject() ? Value::InvalidIndexPropertyValue : property.tryToUseAsIndexProperty(state);
     if (idx != Value::InvalidIndexPropertyValue) {
         size_t strLen = m_primitiveValue->length();
         if (LIKELY(idx < strLen)) {

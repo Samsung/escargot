@@ -6412,6 +6412,60 @@ TEST(Evaluator, TypeOfLazyGlobal)
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("typeof-temporal.js"), false), "true");
 }
 
+TEST(Evaluator, StringComputedPropertyConvertsObjectKeyOnce)
+{
+    const char source[] = R"JS(
+        (() => {
+            const text = "abcd";
+            const marker = Symbol();
+            Object.defineProperty(String.prototype, marker, {
+                get() { "use strict"; return this; }
+            });
+
+            for (const receiver of [text, new String(text)]) {
+                let calls = 0;
+                const lengthKey = { toString() { return ++calls === 1 ? "length" : "0"; } };
+                if (receiver[lengthKey] !== 4 || calls !== 1) return false;
+
+                calls = 0;
+                const missingKey = { toString() { return ++calls === 1 ? "99" : "0"; } };
+                if (receiver[missingKey] !== undefined || calls !== 1) return false;
+
+                calls = 0;
+                const symbolKey = { [Symbol.toPrimitive](hint) {
+                    if (hint !== "string") throw new Error(hint);
+                    ++calls;
+                    return marker;
+                } };
+                if (receiver[symbolKey] !== receiver || calls !== 1) return false;
+            }
+
+            const reentrantKey = { toString() {
+                const innerKey = 0;
+                if ("x"[innerKey] !== "x") throw new Error("inner read");
+                return "0";
+            } };
+            if (text[reentrantKey] !== "a") return false;
+
+            let conversions = 0;
+            const indexKey = { toString() { ++conversions; return "0"; } };
+            if ([42][indexKey] !== 42 || conversions !== 1) return false;
+
+            for (const receiver of [null, undefined]) {
+                try {
+                    void receiver[indexKey];
+                    return false;
+                } catch (error) {
+                    if (!(error instanceof TypeError) || conversions !== 1) return false;
+                }
+            }
+            return true;
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1837.js"), false), "true");
+}
+
 TEST(Evaluator, MathPowNegativeSubnormalBase)
 {
     const char source[] = R"JS(
