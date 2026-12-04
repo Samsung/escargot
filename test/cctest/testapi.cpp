@@ -6487,3 +6487,19 @@ TEST(Evaluator, BigIntConvertsNumbersAtInt64Limits)
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1831.js"), false), "true");
 }
+
+TEST(Evaluator, MathPowPreservesSignsForLargeExponents)
+{
+    const char source[] = R"JS(
+        Math.pow(-0, -2147483649) === -Infinity
+            && Object.is(Math.pow(-0, 2147483649), -0)
+            && Math.pow(-Infinity, 2147483649) === -Infinity
+            && Object.is(Math.pow(-Infinity, -2147483649), -0)
+            && Math.pow(-0, -2147483648) === Infinity
+            && Math.pow(-0, -2147483650) === Infinity
+            && Math.pow(-0, -9007199254740991) === -Infinity
+            && Object.is(Math.pow(-0, 9007199254740992), 0)
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1836.js"), false), "true");
+}
