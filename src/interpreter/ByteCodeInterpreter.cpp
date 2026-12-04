@@ -7223,13 +7223,15 @@ NEVER_INLINE void InterpreterSlowPath::getObjectOpcodeSlowCase(ExecutionState& s
     publishProgramCounter(state, code);
     const Value& willBeObject = registerFile[code->m_objectRegisterIndex];
     const Value& property = registerFile[code->m_propertyRegisterIndex];
+    // Key conversion can run JavaScript, so do it before reusing a primitive wrapper.
+    Value key = UNLIKELY(property.isObject() && !willBeObject.isUndefinedOrNull()) ? property.toPropertyKey(state) : property;
     Object* obj;
     if (LIKELY(willBeObject.isObject())) {
         obj = willBeObject.asObject();
     } else {
         obj = fastToObject(state, willBeObject, reinterpret_cast<size_t>(code));
     }
-    registerFile[code->m_storeRegisterIndex] = obj->getIndexedPropertyValue(state, property, willBeObject);
+    registerFile[code->m_storeRegisterIndex] = obj->getIndexedPropertyValue(state, key, willBeObject);
 }
 
 NEVER_INLINE void InterpreterSlowPath::setObjectOpcodeSlowCase(ExecutionState& state, SetObjectOperation* code, Value* registerFile)
