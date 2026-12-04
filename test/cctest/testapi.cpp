@@ -6423,3 +6423,20 @@ TEST(Evaluator, MathPowNegativeSubnormalBase)
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1821.js"), false), "true");
 }
+
+TEST(Evaluator, BigIntComparisonTrimsStrings)
+{
+    const char source[] = R"JS(
+        " 5 " == 5n && 5n == "\t5\n"
+            && " 16 " > 0n && 0n < "\u00a016\u2029"
+            && " 16 " >= 16n && 16n <= " 16 "
+            && "" == 0n && "\t\uFEFF " == 0n && "0x10 " == 16n
+            && !(" 1 6 " >= 0n) && !(" 1\u00a06 " == 16n)
+            && !(" inf " > 0n) && !("-inf " < 0n)
+            && BigInt("\t 16\n") === 16n
+            && BigInt("\u00a00x10\u2029") === 16n
+            && BigInt("\t\uFEFF ") === 0n
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1823.js"), false), "true");
+}

@@ -172,9 +172,8 @@ BigInt* Value::toBigInt(ExecutionState& state) const
         // Let n be ! StringToBigInt(prim).
         // If n is NaN, throw a SyntaxError exception.
         // Return n.
-        auto b = BigInt::parseString(prim.asString()->trim());
+        auto b = BigInt::parseString(prim.asString());
         if (!b) {
-            b = BigInt::parseString(prim.asString()->trim());
             ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, "Cannot parse String as BigInt");
         }
         return b.value();

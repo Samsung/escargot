@@ -21,6 +21,7 @@
 #include "BigInt.h"
 #include "ThreadLocal.h"
 #include "ErrorObject.h"
+#include "parser/Lexer.h"
 
 namespace Escargot {
 
@@ -85,25 +86,38 @@ BigIntData::BigIntData(const Int128& d)
 
 BigIntData::BigIntData(String* src, int radix)
 {
-    const auto& bd = src->bufferAccessData();
-    char* buffer;
-
-    if (bd.has8BitContent) {
-        buffer = (char*)bd.bufferAs8Bit;
-    } else {
-        if (!isAllASCII(bd.bufferAs16Bit, bd.length)) {
-            bf_init(ThreadLocal::bfContext(), &m_data);
-            bf_set_nan(&m_data);
-            return;
-        }
-        buffer = ALLOCA_ATOMIC(bd.length, char);
-
-        for (size_t i = 0; i < bd.length; i++) {
-            buffer[i] = bd.uncheckedCharAtFor16Bit(i);
-        }
+    const auto bd = src->bufferAccessData();
+    size_t start = 0;
+    size_t end = bd.length;
+    while (start < end && EscargotLexer::isWhiteSpaceOrLineTerminator(bd.charAt(start))) {
+        ++start;
+    }
+    while (start < end && EscargotLexer::isWhiteSpaceOrLineTerminator(bd.charAt(end - 1))) {
+        --end;
     }
 
-    init(buffer, bd.length, radix);
+    size_t length = end - start;
+    if (!length) {
+        init("", 0, radix);
+        return;
+    }
+    if (bd.has8BitContent) {
+        init(bd.bufferAs8Bit + start, length, radix);
+        return;
+    }
+
+    const char16_t* trimmed = bd.bufferAs16Bit + start;
+    if (!isAllASCII(trimmed, length)) {
+        bf_init(ThreadLocal::bfContext(), &m_data);
+        bf_set_nan(&m_data);
+        return;
+    }
+
+    char* buffer = ALLOCA_ATOMIC(length, char);
+    for (size_t i = 0; i < length; ++i) {
+        buffer[i] = static_cast<char>(trimmed[i]);
+    }
+    init(buffer, length, radix);
 }
 
 BigIntData::BigIntData(const char* buf, size_t length, int radix)
@@ -139,7 +153,7 @@ void BigIntData::init(const char* buf, size_t length, int radix)
     memcpy(newBuf, buf, length);
     newBuf[length] = 0;
     const char* testEnd = nullptr;
-    int ret = bf_atof(&m_data, newBuf, &testEnd, radix == 10 ? 0 : radix, BF_PREC_INF, BF_RNDZ | BF_ATOF_BIN_OCT);
+    int ret = bf_atof(&m_data, newBuf, &testEnd, radix == 10 ? 0 : radix, BF_PREC_INF, BF_RNDZ | BF_ATOF_BIN_OCT | BF_ATOF_NO_NAN_INF);
     if (ret) {
         bf_set_nan(&m_data);
     }
@@ -379,23 +393,11 @@ Optional<BigInt*> BigInt::parseString(const char* buf, size_t length, int radix)
 
 Optional<BigInt*> BigInt::parseString(String* str, int radix)
 {
-    const auto& bd = str->bufferAccessData();
-    char* buffer;
-
-    if (bd.has8BitContent) {
-        buffer = (char*)bd.bufferAs8Bit;
-    } else {
-        if (!isAllASCII(bd.bufferAs16Bit, bd.length)) {
-            return nullptr;
-        }
-        buffer = ALLOCA_ATOMIC(bd.length, char);
-
-        for (size_t i = 0; i < bd.length; i++) {
-            buffer[i] = bd.uncheckedCharAtFor16Bit(i);
-        }
+    BigIntData data(str, radix);
+    if (data.isNaN()) {
+        return nullptr;
     }
-
-    return parseString(buffer, bd.length, radix);
+    return new BigInt(std::move(data));
 }
 
 void BigInt::throwBFException(ExecutionState& state, int status)
