@@ -200,9 +200,14 @@ public:
 
                 size_t valueIndex = generateInitValueByteCode(codeBlock, context, p, dstRegister);
                 if (p->kind() == PropertyNode::Kind::Init) {
-                    bool hasFunctionOnRightSide = p->value()->type() == ASTNodeType::FunctionExpression || p->value()->type() == ASTNodeType::ArrowFunctionExpression;
-                    bool hasClassOnRightSide = p->value()->type() == ASTNodeType::ClassExpression && !p->value()->asClassExpression()->classNode().classBody()->hasStaticMemberName(codeBlock->m_codeBlock->context()->staticStrings().name);
-                    codeBlock->pushCode(CreateObjectPrepare(ByteCodeLOC(m_loc.index), hasKeyName, objectCreationDataIndex, propertyIndex, valueIndex, !p->isProtoSetter() && !hasKeyName && (hasFunctionOnRightSide | hasClassOnRightSide), p->isProtoSetter()), context, this->m_loc.index);
+                    Node* value = p->value();
+                    bool needsFunctionName = value->type() == ASTNodeType::ArrowFunctionExpression
+                        || (value->type() == ASTNodeType::FunctionExpression && !value->asFunctionExpression()->functionName().string()->length());
+                    if (value->type() == ASTNodeType::ClassExpression) {
+                        const auto& classNode = value->asClassExpression()->classNode();
+                        needsFunctionName = !classNode.id() && !classNode.classBody()->hasStaticMemberName(codeBlock->m_codeBlock->context()->staticStrings().name);
+                    }
+                    codeBlock->pushCode(CreateObjectPrepare(ByteCodeLOC(m_loc.index), hasKeyName, objectCreationDataIndex, propertyIndex, valueIndex, !p->isProtoSetter() && !hasKeyName && needsFunctionName, p->isProtoSetter()), context, this->m_loc.index);
                 } else {
                     ASSERT(p->kind() == PropertyNode::Kind::Get || p->kind() == PropertyNode::Kind::Set);
                     codeBlock->pushCode(CreateObjectPrepare(ByteCodeLOC(m_loc.index), hasKeyName, p->kind() == PropertyNode::Kind::Get, objectCreationDataIndex, propertyIndex, valueIndex), context, this->m_loc.index);
