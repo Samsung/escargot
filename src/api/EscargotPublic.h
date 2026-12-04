@@ -1668,7 +1668,8 @@ public:
     // if there is security error, you can throw error in this callback
     enum AccessOperationType {
         Read, // [[Get]], [[GetOwnProperty]]..
-        Write // [[Set]], [[DefineOwnProperty]]..
+        Write, // [[Set]], [[DefineOwnProperty]]..
+        ReadIndex // [[Get]], [[GetOwnProperty]], [[HasProperty]] with an integer index key
     };
     typedef void (*SecurityCheckCallback)(ExecutionStateRef* state, GlobalObjectProxyObjectRef* proxy, GlobalObjectRef* targetGlobalObject, AccessOperationType operationType, OptionalRef<AtomicStringRef> nonIndexedStringPropertyNameIfExists);
 
