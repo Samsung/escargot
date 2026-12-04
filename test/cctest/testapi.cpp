@@ -6729,3 +6729,34 @@ TEST(Evaluator, DataViewPrototypeHasNoViewInternals)
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1822.js"), false), "true");
 }
+
+TEST(Evaluator, TrackingTypedArraysCountOnlyWholeElements)
+{
+    const char source[] = R"JS(
+        (() => {
+            const buffer = new ArrayBuffer(30, { maxByteLength: 69 });
+            const existing = new Int16Array(buffer);
+            buffer.resize(19);
+
+            const tracking = new Int16Array(buffer);
+            const offset = new Int32Array(buffer, 4);
+            const fixed = new Int16Array(buffer, 2, 3);
+            if (existing.length !== 9 || existing.byteLength !== 18
+                || tracking.length !== 9 || tracking.byteLength !== 18
+                || offset.length !== 3 || offset.byteLength !== 12
+                || offset.byteOffset !== 4) return false;
+
+            buffer.resize(7);
+            if (tracking.length !== 3 || tracking.byteLength !== 6
+                || offset.length !== 0 || offset.byteLength !== 0
+                || fixed.byteLength !== 0) return false;
+
+            buffer.resize(21);
+            return tracking.length === 10 && tracking.byteLength === 20
+                && offset.length === 4 && offset.byteLength === 16
+                && fixed.length === 3 && fixed.byteLength === 6;
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1825.js"), false), "true");
+}

@@ -324,7 +324,8 @@ static void initializeTypedArrayFromArrayBuffer(ExecutionState& state, TypedArra
         if ((bufferByteLength % elementSize != 0 && !buffer->isResizableArrayBuffer()) || (bufferByteLength < offset)) {
             ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().TypedArray.string(), false, String::emptyString(), ErrorObject::Messages::GlobalObject_InvalidArrayBufferOffset);
         }
-        newByteLength = bufferByteLength - offset;
+        newLength = (bufferByteLength - offset) / elementSize;
+        newByteLength = newLength * elementSize;
     } else {
         newByteLength = newLength * elementSize;
 
@@ -333,7 +334,7 @@ static void initializeTypedArrayFromArrayBuffer(ExecutionState& state, TypedArra
         }
     }
 
-    obj->setBuffer(buffer, offset, newByteLength, newByteLength / elementSize, length.isUndefined());
+    obj->setBuffer(buffer, offset, newByteLength, newLength, length.isUndefined());
 }
 
 static void initializeTypedArrayFromList(ExecutionState& state, TypedArrayObject* obj, const ValueVectorWithInlineStorage& values)
