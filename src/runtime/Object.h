@@ -1019,9 +1019,8 @@ public:
         return Optional<Value>();
     }
 
-    String* constructorName(ExecutionState& state);
-    // Builds V8-style object tag used in error messages, e.g. "#<Object>"/"#<MyObject>",
-    // from constructorName(state).
+    String* constructorName(ExecutionState& state, bool allowSideEffects = true);
+    // Builds a V8-style object tag for errors from stored properties.
     String* classTag(ExecutionState& state);
 
     // internal [[prototype]]
@@ -1326,10 +1325,7 @@ public:
     // Object.defineProperty/TypedArray-index failures (those keep DefineProperty_NotWritable).
     static void throwCannotWriteError(ExecutionState& state, Object* object, const ObjectStructurePropertyName& P, bool isGetterOnlyAccessor = false);
     static void throwCannotDeleteError(ExecutionState& state, const ObjectStructurePropertyName& P);
-    // Walks `object`'s prototype chain looking for the first found descriptor of P, and reports
-    // whether it is an accessor (as opposed to a non-writable data property or "not found"/
-    // extensibility failure) - used to pick the right wording above after a plain Object::set()
-    // failure, where the caller no longer has the resolved descriptor at hand.
+    // Checks stored descriptors for an accessor without invoking internal methods on proxies.
     static bool isGetterOnlyAccessorProperty(ExecutionState& state, Object* object, const ObjectPropertyName& P);
     static ArrayObject* createArrayFromList(ExecutionState& state, const uint64_t& size, const Value* buffer);
     static ArrayObject* createArrayFromList(ExecutionState& state, const ValueVector& elements);

@@ -662,15 +662,23 @@ void Object::setGlobalIntrinsicObject(ExecutionState& state, bool isPrototype)
     }
 }
 
-String* Object::constructorName(ExecutionState& state)
+String* Object::constructorName(ExecutionState& state, bool allowSideEffects)
 {
+    auto ownPropertyValue = [&](Object* object, const ObjectPropertyName& name) -> Value {
+        if (allowSideEffects) {
+            return object->getOwnProperty(state, name).value(state, object);
+        }
+        ObjectGetResult property = object->Object::getOwnProperty(state, name);
+        return property.hasValue() && !property.isDataAccessorProperty() ? property.value(state, object) : Value();
+    };
+
     Optional<FunctionObject*> ctor;
     if (hasExtendedExtraData() && extendedExtraData()->m_meaningfulConstructor) {
         ctor = extendedExtraData()->m_meaningfulConstructor;
-    } else {
-        Optional<Object*> object = getPrototypeObject(state);
+    } else if (allowSideEffects || (!isProxyObject() && !isGlobalObjectProxyObject())) {
+        Optional<Object*> object = allowSideEffects ? getPrototypeObject(state) : rawInternalPrototypeObject();
         if (object) {
-            Value c = object->getOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().constructor)).value(state, object.value());
+            Value c = ownPropertyValue(object.value(), ObjectPropertyName(state.context()->staticStrings().constructor));
             if (c.isFunctionObject()) {
                 ctor = c.asFunctionObject();
             }
@@ -680,7 +688,7 @@ String* Object::constructorName(ExecutionState& state)
     Value name;
     if (ctor) {
         if (ctor->isScriptClassConstructorFunctionObject()) {
-            name = ctor->getOwnProperty(state, state.context()->staticStrings().name).value(state, ctor.value());
+            name = ownPropertyValue(ctor.value(), ObjectPropertyName(state.context()->staticStrings().name));
         } else {
             name = ctor->codeBlock()->functionName().string();
         }
@@ -697,7 +705,7 @@ String* Object::classTag(ExecutionState& state)
 {
     StringBuilder builder;
     builder.appendString("#<", &state);
-    builder.appendString(constructorName(state), &state);
+    builder.appendString(constructorName(state, false), &state);
     builder.appendChar('>', &state);
     return builder.finalize(&state);
 }
@@ -1816,28 +1824,17 @@ void Object::setThrowsExceptionWhenStrictMode(ExecutionState& state, const Objec
     if (UNLIKELY(!set(state, P, v, receiver)) && state.inStrictMode()) {
         Object* tagObject = receiver.isObject() ? receiver.asObject() : this;
         bool isGetterOnlyAccessor = Object::isGetterOnlyAccessorProperty(state, this, P);
-        String* tag = tagObject->classTag(state);
-        if (isGetterOnlyAccessor) {
-            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::Assign_ToGetterOnlyProperty, P.toExceptionString(), tag);
-        } else {
-            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::Assign_ToReadOnlyProperty, P.toExceptionString(), tag);
-        }
+        throwCannotWriteError(state, tagObject, P.toObjectStructurePropertyName(state), isGetterOnlyAccessor);
     }
 }
 
 bool Object::isGetterOnlyAccessorProperty(ExecutionState& state, Object* object, const ObjectPropertyName& P)
 {
-    Object* o = object;
-    while (o) {
-        ObjectGetResult desc = o->getOwnProperty(state, P);
+    for (Object* o = object; o && !o->isProxyObject() && !o->isGlobalObjectProxyObject(); o = o->rawInternalPrototypeObject().unwrap()) {
+        ObjectGetResult desc = o->Object::getOwnProperty(state, P);
         if (desc.hasValue()) {
             return !desc.isDataProperty();
         }
-        Value proto = o->getPrototype(state);
-        if (!proto.isObject()) {
-            break;
-        }
-        o = proto.asObject();
     }
     return false;
 }
