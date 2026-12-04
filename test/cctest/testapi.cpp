@@ -6440,3 +6440,38 @@ TEST(Evaluator, BigIntComparisonTrimsStrings)
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1823.js"), false), "true");
 }
+
+TEST(Evaluator, ArrayJoinReadsIndicesInOrder)
+{
+    const char source[] = R"JS(
+        (() => {
+            let reads = 0;
+            const array = [undefined];
+            Object.defineProperty(array, 1, { get() { return "v" + ++reads; } });
+            if (array.join("-") !== "-v1" || reads !== 1) return false;
+
+            const order = [];
+            const prototype = {
+                get 1() { order.push(1); this[3] = "end"; },
+                get 2() { order.push(2); return "middle"; }
+            };
+            const arrayLike = Object.create(prototype);
+            arrayLike.length = 4;
+            if (Array.prototype.join.call(arrayLike, "/") !== "//middle/end"
+                || order.join() !== "1,2") return false;
+
+            const proxyReads = [];
+            const proxy = new Proxy({ length: 3, 2: "last" }, {
+                get(target, key) {
+                    proxyReads.push(key);
+                    return target[key];
+                }
+            });
+            return Array.prototype.join.call(proxy, "-") === "--last"
+                && proxyReads.join() === "length,0,1,2"
+                && Array.prototype.join.call({ length: 100000, 99999: "last" }, "") === "last";
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1829.js"), false), "true");
+}
