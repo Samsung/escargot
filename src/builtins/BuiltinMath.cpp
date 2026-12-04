@@ -310,8 +310,7 @@ static Value builtinMathPow(ExecutionState& state, Value thisValue, size_t argc,
             }
         }
     }
-    // x == -0
-    if (1 / x == -std::numeric_limits<double>::infinity()) {
+    if (x == 0 && std::signbit(x)) {
         // y cannot be an odd integer because the case is filtered by "if (y_int == y)" above
         if (y > 0) {
             return Value(0);

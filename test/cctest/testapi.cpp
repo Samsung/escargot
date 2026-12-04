@@ -6411,3 +6411,15 @@ TEST(Evaluator, TypeOfLazyGlobal)
                           "typeof Temporal === typeof globalThis.Temporal;";
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("typeof-temporal.js"), false), "true");
 }
+
+TEST(Evaluator, MathPowNegativeSubnormalBase)
+{
+    const char source[] = R"JS(
+        Number.isNaN(Math.pow(-4e-309, 0.5))
+            && Number.isNaN(Math.pow(-Number.MIN_VALUE, -0.5))
+            && Object.is(Math.pow(-0, 0.5), 0)
+            && Math.pow(-0, -0.5) === Infinity
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1821.js"), false), "true");
+}
