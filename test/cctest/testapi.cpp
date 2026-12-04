@@ -6475,3 +6475,15 @@ TEST(Evaluator, ArrayJoinReadsIndicesInOrder)
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1829.js"), false), "true");
 }
+
+TEST(Evaluator, BigIntConvertsNumbersAtInt64Limits)
+{
+    const char source[] = R"JS(
+        BigInt(2 ** 63) === 9223372036854775808n
+            && BigInt(2 ** 63 - 1024) === 9223372036854774784n
+            && BigInt(-(2 ** 63)) === -9223372036854775808n
+            && BigInt(-(2 ** 63) - 2048) === -9223372036854777856n
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1831.js"), false), "true");
+}

@@ -353,14 +353,11 @@ static void setBigInt(bf_t* bf, uint64_t num)
 BigInt::BigInt(int64_t num)
     : BigInt()
 {
-    int sign = num < 0;
-    if (sign) {
-        num = -num;
-    }
-    setBigInt(&m_bf, num);
-    if (sign) {
-        m_bf.sign = 1;
-    }
+    bool isNegative = num < 0;
+    uint64_t magnitude = static_cast<uint64_t>(num);
+    // Unsigned subtraction also gives the magnitude of INT64_MIN.
+    setBigInt(&m_bf, isNegative ? uint64_t{ 0 } - magnitude : magnitude);
+    m_bf.sign = isNegative;
 }
 
 BigInt::BigInt(uint64_t num)

@@ -47,7 +47,8 @@ static Value builtinBigIntConstructor(ExecutionState& state, Value thisValue, si
             ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "The value you input to BigInt constructor is not integer");
         }
         double numValue = prim.asNumber();
-        if ((numValue > (double)std::numeric_limits<int64_t>::max()) || (numValue < (double)std::numeric_limits<int64_t>::min())) {
+        constexpr double int64Limit = 0x1p63;
+        if (numValue >= int64Limit || numValue < -int64Limit) {
             // handle overflowed integer number
             bf_t r;
             bf_init(ThreadLocal::bfContext(), &r);
