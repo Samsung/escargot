@@ -866,47 +866,39 @@ static Value builtinArrayJoin(ExecutionState& state, Value thisValue, size_t arg
             }
             builder.appendString(sep, &state);
         }
-        Value elem = thisBinded->getIndexedPropertyValue(state, Value(curIndex), thisBinded);
+        auto property = thisBinded->getIndexedProperty(state, Value(curIndex), thisBinded);
+        Value elem = property.value(state, thisBinded);
 
         if (!elem.isUndefinedOrNull()) {
             builder.appendString(elem.toString(state), &state);
         }
         prevIndex = curIndex;
-        if (elem.isUndefined()) {
-            struct Data {
-                bool exists;
-                Value::ValueIndex cur;
-                Value::ValueIndex ret;
-            } data;
-            data.exists = false;
-            data.cur = curIndex;
-            data.ret = len;
+        curIndex++;
+        if (!property.hasValue() && curIndex < len
+            && !(thisBinded->isArrayObject() && thisBinded->asArrayObject()->isFastModeArray())) {
+            struct Search {
+                Value::ValueIndex first;
+                Value::ValueIndex next;
+            } search{ static_cast<Value::ValueIndex>(curIndex), static_cast<Value::ValueIndex>(len) };
 
-            Value ptr = thisBinded;
-            while (ptr.isObject()) {
-                if (!ptr.asObject()->isOrdinary()) {
-                    curIndex++;
+            auto visitIndex = [](ExecutionState& state, Object*, const ObjectPropertyName& name, const ObjectStructurePropertyDescriptor&, void* data) {
+                auto& search = *static_cast<Search*>(data);
+                Value::ValueIndex index = name.toPlainValue().tryToUseAsIndex(state);
+                if (index >= search.first && index < search.next) {
+                    search.next = index;
+                }
+                return search.next != search.first;
+            };
+
+            // Skip holes only when inspecting the prototype chain cannot run user code.
+            for (Object* object = thisBinded; object && search.next != search.first; object = object->getPrototypeObject(state)) {
+                if (!object->isOrdinary() || object->isGlobalObjectProxyObject() || object->isModuleNamespaceObject() || object->isGlobalObject()) {
+                    search.next = search.first;
                     break;
                 }
-                ptr.asObject()->enumeration(state, [](ExecutionState& state, Object* self, const ObjectPropertyName& name, const ObjectStructurePropertyDescriptor& desc, void* data) {
-                    Data* e = (Data*)data;
-                    Value::ValueIndex* ret = &e->ret;
-                    Value key = name.toPlainValue();
-                    Value::ValueIndex index = key.tryToUseAsIndex(state);
-                    if (index != Value::InvalidIndexValue) {
-                        if (self->get(state, name).value(state, self).isUndefined()) {
-                            return true;
-                        }
-                        if (index > e->cur && e->ret > index) {
-                            e->ret = std::min(index, e->ret);
-                        }
-                    }
-                    return true; }, &data);
-                ptr = ptr.asObject()->getPrototype(state);
+                object->enumeration(state, visitIndex, &search);
             }
-            curIndex = data.ret;
-        } else {
-            curIndex++;
+            curIndex = search.next;
         }
     }
     if (sep->length() > 0) {
