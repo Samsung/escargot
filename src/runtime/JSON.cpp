@@ -45,6 +45,8 @@
 
 namespace Escargot {
 
+static constexpr unsigned JSONParseFlags = rapidjson::kParseDefaultFlags | rapidjson::kParseInsituFlag | rapidjson::kParseUnicodeEscapeAsCodeUnitFlag;
+
 #if !defined(ESCARGOT_SMALL_CONFIG)
 // JavaScript one-byte strings contain Latin1, not UTF-8. Keep both raw
 // characters and Latin1 escapes in a one-byte RapidJSON reader and DOM.
@@ -429,6 +431,14 @@ static Value parseJSONWorker(ExecutionState& state, const rapidjson::GenericValu
     }
 }
 
+template <typename SourceCharType>
+inline bool EncodeJSONCodePoint(rapidjson::UTF16<char16_t>, JSONStringStream<SourceCharType>& output, unsigned codepoint)
+{
+    ASSERT(codepoint <= 0xFFFF);
+    output.Put(static_cast<char16_t>(codepoint));
+    return true;
+}
+
 template <typename CharType, typename JSONCharType>
 static bool parseJSONDocument(ExecutionState& state, const CharType* data, size_t length, typename JSONCharType::Ch* output, JSONDocument<JSONCharType>& jsonDocument)
 {
@@ -436,7 +446,7 @@ static bool parseJSONDocument(ExecutionState& state, const CharType* data, size_
 
     using Stream = JSONStringStream<CharType, typename JSONCharType::Ch>;
     Stream stringStream(data, length, output);
-    jsonDocument.template ParseStream<rapidjson::kParseDefaultFlags | rapidjson::kParseInsituFlag, JSONCharType, Stream, JSONDocument<JSONCharType>>(stringStream);
+    jsonDocument.template ParseStream<JSONParseFlags, JSONCharType, Stream, JSONDocument<JSONCharType>>(stringStream);
     if (jsonDocument.HasParseError()) {
 #if !defined(ESCARGOT_SMALL_CONFIG)
         // Our DOM handler accepts every event. Only an unrepresentable Unicode
@@ -1066,7 +1076,7 @@ static Value parseJSONSAX(ExecutionState& state, const CharType* input, size_t l
     JSONSAXHandler<CharType> handler(state, stream);
     JSONReaderAllocator allocator;
     rapidjson::GenericReader<Encoding, Encoding, JSONReaderAllocator> reader(&allocator, 256);
-    auto result = reader.template Parse<rapidjson::kParseDefaultFlags | rapidjson::kParseInsituFlag>(stream, handler);
+    auto result = reader.template Parse<JSONParseFlags>(stream, handler);
     if (!result) {
         auto& strings = state.context()->staticStrings();
         ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, strings.JSON.string(), true, strings.parse.string(), rapidjson::GetParseError_En(result.Code()));
