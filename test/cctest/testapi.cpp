@@ -6587,3 +6587,47 @@ TEST(Evaluator, ObjectPropertyNameInferencePreservesExplicitNames)
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1838.js"), false), "true");
 }
+
+TEST(Evaluator, StrictAssignmentErrorsSkipObservableLookups)
+{
+    const char source[] = R"JS(
+        (() => {
+            "use strict";
+            let sets = 0;
+            const unexpected = () => { throw new Error("unexpected lookup"); };
+            const traps = {
+                set() { ++sets; return false; },
+                getPrototypeOf: unexpected,
+                getOwnPropertyDescriptor: unexpected
+            };
+            const proxy = new Proxy({}, traps);
+            const inherited = Object.create(proxy);
+            Object.defineProperty(inherited, "x", { value: 1 });
+
+            const accessor = Object.create({ get constructor() { return unexpected(); } });
+            Object.defineProperty(accessor, "x", { get() { return 1; } });
+
+            class Named {}
+            Object.defineProperty(Named, "name", { get: unexpected });
+            const instance = new Named();
+            Object.defineProperty(instance, "x", { value: 1 });
+
+            const child = { __proto__: proxy, write() { super.x = 2; } };
+            const key = "x";
+            function throwsTypeError(write) {
+                try { write(); } catch (error) { return error instanceof TypeError; }
+                return false;
+            }
+
+            return throwsTypeError(() => { proxy.x = 2; })
+                && throwsTypeError(() => { proxy[key] = 2; })
+                && throwsTypeError(() => { inherited.x = 2; })
+                && throwsTypeError(() => { accessor.x = 2; })
+                && throwsTypeError(() => { instance.x = 2; })
+                && throwsTypeError(() => child.write())
+                && sets === 3;
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1840.js"), false), "true");
+}
