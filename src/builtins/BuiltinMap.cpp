@@ -252,7 +252,7 @@ void GlobalObject::installMap(ExecutionState& state)
     // Map.groupBy
     m_map->defineBuiltinFunction(state, state.context()->staticStrings().groupBy, builtinMapGroupBy, 2);
 
-    m_mapPrototype = new MapObject(state, m_objectPrototype);
+    m_mapPrototype = new PrototypeObject(state, m_objectPrototype);
     m_mapPrototype->setGlobalIntrinsicObject(state, true);
     m_mapPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().constructor), ObjectPropertyDescriptor(m_map, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
