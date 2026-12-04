@@ -6557,3 +6557,33 @@ TEST(Evaluator, MathPowPreservesSignsForLargeExponents)
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1836.js"), false), "true");
 }
+
+TEST(Evaluator, ObjectPropertyNameInferencePreservesExplicitNames)
+{
+    const char source[] = R"JS(
+        (() => {
+            const symbol = Symbol("symbol");
+            const computed = "method";
+            const obj = {
+                ["a"]: function named() {},
+                ["b"]: function* generator() {},
+                ["c"]: async function asyncName() {},
+                ["d"]: async function* asyncGenerator() {},
+                ["e"]: class NamedClass {},
+                "quoted": function explicit() {},
+                [symbol]: () => {},
+                [computed]() {},
+                ["anonymousFunction"]: function() {},
+                ["anonymousClass"]: class {}
+            };
+            return obj.a.name === "named" && obj.b.name === "generator"
+                && obj.c.name === "asyncName" && obj.d.name === "asyncGenerator"
+                && obj.e.name === "NamedClass" && obj.quoted.name === "explicit"
+                && obj[symbol].name === "[symbol]" && obj.method.name === "method"
+                && obj.anonymousFunction.name === "anonymousFunction"
+                && obj.anonymousClass.name === "anonymousClass";
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1838.js"), false), "true");
+}
