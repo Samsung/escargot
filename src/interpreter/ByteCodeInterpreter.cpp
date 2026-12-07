@@ -626,7 +626,7 @@ public:
     static TailCallPreparation prepareTailCallOptimization(ExecutionState* state, TailCall* code, ScriptFunctionObject* callee, ByteCodeBlock* callerByteBlock, size_t programCounter, const Value* registerFile);
     static Value tailCallSlowCase(ExecutionState& state, TailCall* code, const Value& callee, Value* registerFile);
 #if defined(ENABLE_TCO_DEBUG)
-    static ExecutionState* createExecutionStateForTailCall(ExecutionState* state, ScriptFunctionObject* callee, ByteCodeBlock* callerByteBlock);
+    static ExecutionState* createExecutionStateForTailCall(ExecutionState* state, ScriptFunctionObject* callee);
 #endif
 #endif
 
@@ -913,6 +913,12 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
     CageBaseRegisterScope cageBaseRegisterScope;
 #endif
     InterpreterProgramCounter programCounter(entryProgramCounter);
+#if defined(ENABLE_TCO)
+    // stack space for environment structures of tail call targets (see TailCall)
+    // it is allocated on the first use and reused after that
+    void* tailCallRecordSpace = nullptr;
+    void* tailCallLexEnvSpace = nullptr;
+#endif
 // See InterpreterSlowPath::publishProgramCounter: used only in front of the inline operations
 // below that can throw or call out; the out-of-line slow paths publish on their own entry.
 #define PUBLISH_PROGRAM_COUNTER() InterpreterSlowPath::publishProgramCounter(*state, programCounter.code())
@@ -3030,7 +3036,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
 
             if (UNLIKELY(!state->inTCO())) {
 #if defined(ENABLE_TCO_DEBUG)
-                ExecutionState* newState = InterpreterSlowPath::createExecutionStateForTailCall(state, callee.asPointerValue()->asScriptFunctionObject(), byteCodeBlock);
+                ExecutionState* newState = InterpreterSlowPath::createExecutionStateForTailCall(state, callee.asPointerValue()->asScriptFunctionObject());
                 // the caller's frame stays in the chain for debugging, so record where it was
                 PUBLISH_PROGRAM_COUNTER();
                 state = newState;
@@ -3093,12 +3099,18 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
 
                     if (UNLIKELY(!state->lexicalEnvironment())) {
                         // should allocate environment stuctures on the stack
+                        // tail calls do not leave this function, so its stack would grow with each allocation
+                        // allocate the space only once and reuse it: the function that used it has finished
+                        if (!tailCallRecordSpace) {
+                            tailCallRecordSpace = alloca(sizeof(FunctionEnvironmentRecordOnStack<false, false>));
+                            tailCallLexEnvSpace = alloca(sizeof(LexicalEnvironment));
+                        }
                         ScriptFunctionObject* callee = calleeValue.asObject()->asScriptFunctionObject();
-                        FunctionEnvironmentRecord* record = new (alloca(sizeof(FunctionEnvironmentRecordOnStack<false, false>))) FunctionEnvironmentRecordOnStack<false, false>(callee);
-                        LexicalEnvironment* lexEnv = new (alloca(sizeof(LexicalEnvironment))) LexicalEnvironment(record, InterpreterSlowPath::outerEnvironment(callee).unwrap()
+                        FunctionEnvironmentRecord* record = new (tailCallRecordSpace) FunctionEnvironmentRecordOnStack<false, false>(callee);
+                        LexicalEnvironment* lexEnv = new (tailCallLexEnvSpace) LexicalEnvironment(record, InterpreterSlowPath::outerEnvironment(callee).unwrap()
 #ifndef NDEBUG
-                                                                                                                             ,
-                                                                                                                 false
+                                                                                                              ,
+                                                                                                  false
 #endif
                         );
                         state->m_lexicalEnvironment = lexEnv;
@@ -7625,7 +7637,7 @@ NEVER_INLINE InterpreterSlowPath::TailCallPreparation InterpreterSlowPath::prepa
 
 #if defined(ENABLE_TCO_DEBUG)
         // allocate a new ExecutionState for debugging purpose
-        ExecutionState* newState = createExecutionStateForTailCall(state, callee, callerByteBlock);
+        ExecutionState* newState = createExecutionStateForTailCall(state, callee);
 
         // the caller's frame stays in the chain for debugging; its program counter is already published
         state = newState;
@@ -7714,7 +7726,7 @@ NEVER_INLINE Value InterpreterSlowPath::tailCallSlowCase(ExecutionState& state, 
 }
 
 #if defined(ENABLE_TCO_DEBUG)
-ExecutionState* InterpreterSlowPath::createExecutionStateForTailCall(ExecutionState* state, ScriptFunctionObject* callee, ByteCodeBlock* callerByteBlock)
+ExecutionState* InterpreterSlowPath::createExecutionStateForTailCall(ExecutionState* state, ScriptFunctionObject* callee)
 {
     ASSERT(!callee->isScriptArrowFunctionObject());
 
@@ -7725,8 +7737,9 @@ ExecutionState* InterpreterSlowPath::createExecutionStateForTailCall(ExecutionSt
         ASSERT(!callee->isScriptSimpleFunctionObject());
         record = FunctionObjectProcessCallGenerator::createFunctionEnvironmentRecord<ScriptFunctionObject, false, false>(*state, callee, calleeBlock);
         lexEnv = new LexicalEnvironment(record, InterpreterSlowPath::outerEnvironment(callee).unwrap());
-    } else if (callerByteBlock->codeBlock()->canAllocateEnvironmentOnStack()) {
-        ASSERT(state->lexicalEnvironment()->record()->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord()->isFunctionEnvironmentRecordOnStack());
+    } else {
+        // each state in the chain keeps its own environment structures
+        // so allocate them on the heap, also when the caller has none on the stack
         record = new FunctionEnvironmentRecordOnStack<false, false>(callee);
         lexEnv = new LexicalEnvironment(record, InterpreterSlowPath::outerEnvironment(callee).unwrap(), false);
     }
