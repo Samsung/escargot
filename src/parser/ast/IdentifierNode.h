@@ -108,7 +108,14 @@ public:
         }
 
         if (context->m_inParameterInitialization && codeBlock->m_codeBlock->isParameterName(m_name)) {
-            context->addInitializedParameterNames(m_name);
+            if (!context->m_inParameterExpression) {
+                context->addInitializedParameterNames(m_name);
+            } else if (!isLexicallyDeclaredBindingInitialization) {
+                // an assignment in a default value or a computed key does not initialize the parameter
+                // and may not run at all, so the parameter should be initialized already.
+                // a class expression initializes a binding of its own for its name there
+                addParameterReferenceErrorIfNeeds(codeBlock, context);
+            }
         }
 
         if (isPointsArgumentsObject(context)) {

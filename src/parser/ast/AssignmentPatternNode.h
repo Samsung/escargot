@@ -75,17 +75,6 @@ public:
 
         // not undefined case, set srcRegister
 
-        // for the case of function (x = x) {...}
-        // set m_inParameterInitialization to false at first m_left->generateStoreByteCode, so addInitializedParameterNames is called by second m_left->generateStoreByteCode.
-        // Only do this when m_left is a plain identifier (the self-reference case). For a
-        // destructuring pattern left (e.g. function ({ [e.b]: e } = {}) {}) the computed
-        // property keys are expressions that may reference not-yet-initialized parameters, so
-        // the reference-before-initialization check must stay enabled while the pattern is stored.
-        bool oldInParameterInitialization = context->m_inParameterInitialization;
-        if (m_left->isIdentifier()) {
-            context->m_inParameterInitialization = false;
-        }
-
         // Snapshot the initialized parameter names: the "value provided" branch below and the
         // "default value" branch are mutually exclusive at runtime, so the default branch (and
         // the default expression m_right, which per spec is evaluated before the pattern is
@@ -102,8 +91,6 @@ public:
 
         m_left->generateResolveAddressByteCode(codeBlock, context);
         m_left->generateStoreByteCode(codeBlock, context, srcRegister, false);
-
-        context->m_inParameterInitialization = oldInParameterInitialization;
 
         codeBlock->pushCode<Jump>(Jump(ByteCodeLOC(m_loc.index)), context, this->m_loc.index);
         size_t pos2 = codeBlock->lastCodePosition<Jump>();
@@ -123,7 +110,11 @@ public:
 
         size_t rightIndex = m_right->getRegister(codeBlock, context);
         m_left->generateResolveAddressByteCode(codeBlock, context);
+        // a store in the default value is an assignment, not the initialization of a parameter
+        bool oldInParameterExpression = context->m_inParameterExpression;
+        context->m_inParameterExpression = true;
         m_right->generateExpressionByteCode(codeBlock, context, rightIndex);
+        context->m_inParameterExpression = oldInParameterExpression;
 
         // set m_isLexicallyDeclaredBindingInitialization for second m_left generateStoreByteCode
         context->m_isLexicallyDeclaredBindingInitialization = isLexicallyDeclaredBindingInitialization;
