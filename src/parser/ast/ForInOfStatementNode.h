@@ -62,10 +62,12 @@ public:
         size_t iterationLexicalBlockIndexBefore = newContext.m_lexicalBlockIndex;
         ByteCodeBlock::ByteCodeLexicalBlockContext iterationBlockContext;
         uint8_t tmpIdentifierNode[sizeof(IdentifierNode)];
+        // nameRegisters[0..size-1] carry the binding values into the iteration
+        // block before the body and out of it after the body
+        std::vector<size_t> nameRegisters;
 
         if (m_iterationLexicalBlockIndex != LEXICAL_BLOCK_INDEX_MAX) {
             InterpretedCodeBlock::BlockInfo* bi = codeBlock->m_codeBlock->blockInfo(m_iterationLexicalBlockIndex);
-            std::vector<size_t> nameRegisters;
             for (size_t i = 0; i < bi->identifiers().size(); i++) {
                 nameRegisters.push_back(newContext.getRegister());
             }
@@ -120,19 +122,27 @@ public:
 
         if (m_iterationLexicalBlockIndex != LEXICAL_BLOCK_INDEX_MAX) {
             InterpretedCodeBlock::BlockInfo* bi = codeBlock->m_codeBlock->blockInfo(m_iterationLexicalBlockIndex);
-            std::vector<size_t> nameRegisters;
-            for (size_t i = 0; i < bi->identifiers().size(); i++) {
-                nameRegisters.push_back(newContext.getRegister());
-            }
 
+            // Read this iteration's binding values into the "before body"
+            // temporaries. They are still reserved, and they sit underneath
+            // the using-disposal accumulator register on the register stack, so
+            // finalizeLexicalBlock() below does not release them.
             for (size_t i = 0; i < bi->identifiers().size(); i++) {
                 IdentifierNode* id = new (tmpIdentifierNode) IdentifierNode(bi->identifiers()[i].m_name);
                 id->m_loc = m_loc;
                 id->generateExpressionByteCode(codeBlock, &newContext, nameRegisters[i]);
             }
 
+            codeBlock->finalizeLexicalBlock(&newContext, iterationBlockContext);
             newContext.m_lexicalBlockIndex = iterationLexicalBlockIndexBefore;
 
+            // Copy the values to the head bindings only after the iteration
+            // block is closed. These stores are resolved against the head block;
+            // inside the iteration block they would apply a head binding's heap
+            // index to the iteration environment, which can have fewer slots.
+            // Releasing the temporaries here is safe as well: the using-disposal
+            // accumulator register (if any) that used to sit above them has just
+            // been released by finalizeLexicalBlock().
             size_t reverse = bi->identifiers().size() - 1;
             for (size_t i = 0; i < bi->identifiers().size(); i++, reverse--) {
                 IdentifierNode* id = new (tmpIdentifierNode) IdentifierNode(bi->identifiers()[reverse].m_name);
@@ -140,21 +150,6 @@ public:
                 newContext.m_isLexicallyDeclaredBindingInitialization = m_hasLexicalDeclarationOnInit;
                 id->generateStoreByteCode(codeBlock, &newContext, nameRegisters[reverse], true);
                 ASSERT(!newContext.m_isLexicallyDeclaredBindingInitialization);
-                newContext.giveUpRegister();
-            }
-
-            // These temporaries (above) must be fully released (LIFO) before
-            // finalizeLexicalBlock() runs, since it releases the using-disposal
-            // accumulator register allocated in pushLexicalBlock() -- that
-            // register sits directly underneath them on the register stack, and
-            // giveUpRegister() only ever frees the current top entry.
-            codeBlock->finalizeLexicalBlock(&newContext, iterationBlockContext);
-
-            // Only now is it safe to release the "before body" temporaries kept
-            // reserved at the top of generateBodyByteCode: the using-disposal
-            // accumulator register (if any) that used to sit above them on the
-            // register stack has just been released by finalizeLexicalBlock().
-            for (size_t i = 0; i < bi->identifiers().size(); i++) {
                 newContext.giveUpRegister();
             }
         }
