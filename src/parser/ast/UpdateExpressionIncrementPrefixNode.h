@@ -55,6 +55,7 @@ public:
         if (m_argument->isIdentifier()) {
             auto r = m_argument->asIdentifier()->isAllocatedOnStack(context);
             if (std::get<0>(r)) {
+                m_argument->asIdentifier()->addLexicalVariableErrorsIfNeeds(codeBlock, context, std::get<2>(r), false, true);
                 codeBlock->pushCode(Increment(ByteCodeLOC(m_loc.index), std::get<1>(r), std::get<1>(r)), context, this->m_loc.index);
                 return;
             }
