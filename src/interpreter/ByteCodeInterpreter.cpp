@@ -505,7 +505,7 @@ public:
     static void instanceOfOperation(ExecutionState& state, BinaryInstanceOfOperation* code, Value* registerFile, ByteCodeBlock* block);
     static bool tryInstanceOfInlineCache(ExecutionState& state, BinaryInstanceOfOperation* code, Object* C, const Value& lhs, bool& result);
     static void deleteOperation(ExecutionState& state, LexicalEnvironment* env, UnaryDelete* code, Value* registerFile, ByteCodeBlock* byteCodeBlock);
-    static void templateOperation(ExecutionState& state, LexicalEnvironment* env, TemplateOperation* code, Value* registerFile);
+    static void templateOperation(ExecutionState& state, TemplateOperation* code, Value* registerFile);
     static Value bitwiseOperationSlowCase(ExecutionState& state, const Value& a, const Value& b, Interpreter::BitwiseOperationKind kind, size_t programCounter);
     static Value bitwiseNotOperationSlowCase(ExecutionState& state, const Value& a, size_t programCounter);
     static Value shiftOperationSlowCase(ExecutionState& state, const Value& a, const Value& b, Interpreter::ShiftOperationKind kind, size_t programCounter);
@@ -2567,16 +2567,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             :
         {
             TemplateOperation* code = (TemplateOperation*)programCounter;
-            if (code->m_stage == TemplateOperation::PrepareSubstitution) {
-                // Primitive values other than symbols can be formatted by the builder.
-                Value& substitution = registerFile[code->m_substitutionIndex];
-                if (UNLIKELY(substitution.isObject() || substitution.isSymbol())) {
-                    PUBLISH_PROGRAM_COUNTER();
-                    substitution = substitution.toString(*state);
-                }
-            } else {
-                InterpreterSlowPath::templateOperation(*state, state->lexicalEnvironment(), code, registerFile);
-            }
+            InterpreterSlowPath::templateOperation(*state, code, registerFile);
             ADVANCE_AND_DISPATCH(TemplateOperation);
         }
 
@@ -3661,8 +3652,18 @@ static void appendValueToTemplateBuilder(StringBuilder& builder, const Value& va
     builder.appendString(val.toString(state));
 }
 
-NEVER_INLINE void InterpreterSlowPath::templateOperation(ExecutionState& state, LexicalEnvironment* env, TemplateOperation* code, Value* registerFile)
+NEVER_INLINE void InterpreterSlowPath::templateOperation(ExecutionState& state, TemplateOperation* code, Value* registerFile)
 {
+    if (code->m_stage == TemplateOperation::PrepareSubstitution) {
+        // Primitive values other than symbols can be formatted by the builder.
+        Value& substitution = registerFile[code->m_substitutionIndex];
+        if (UNLIKELY(substitution.isObject() || substitution.isSymbol())) {
+            publishProgramCounter(state, code);
+            substitution = substitution.toString(state);
+        }
+        return;
+    }
+
     publishProgramCounter(state, code);
     if (code->m_stage == TemplateOperation::LegacyConcat) {
         const Value& s1 = registerFile[code->m_src0Index];
