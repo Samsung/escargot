@@ -32,7 +32,6 @@ from subprocess import Popen, PIPE, DEVNULL
 
 PROJECT_SOURCE_DIR = dirname(dirname(abspath(__file__)))
 DEFAULT_ESCARGOT = join(PROJECT_SOURCE_DIR, 'escargot')
-IN_TREE_REGRESSION_DIR = join(PROJECT_SOURCE_DIR, 'test', 'regression-tests')
 
 
 COLOR_RED = '\033[31m'
@@ -484,7 +483,6 @@ def run_regression_tests(engine, arch, extra_arg):
 
     print('Running regression tests:')
     xpass = glob(join(REGRESSION_DIR, 'issue-*.js')) + glob(join(REGRESSION_DIR, 'issue-*.mjs'))
-    xpass += glob(join(IN_TREE_REGRESSION_DIR, 'issue-*.js'))
     xpass_result = _run_regression_tests(engine, REGRESSION_ASSERT_JS, xpass, False)
 
     print('Running regression tests expected to fail:')
@@ -800,7 +798,7 @@ def run_escargot_test_dump(engine, arch, extra_arg):
     REGRESSION_DIR = join(PROJECT_SOURCE_DIR, 'test', 'vendortest', 'Escargot', 'regression-tests')
     REGRESSION_XFAIL_DIR = join(REGRESSION_DIR, 'xfail')
     REGRESSION_ASSERT_JS = join(REGRESSION_DIR, 'assert.js')
-    xpass = glob(join(REGRESSION_DIR, 'issue-*.js')) + glob(join(IN_TREE_REGRESSION_DIR, 'issue-*.js'))
+    xpass = glob(join(REGRESSION_DIR, 'issue-*.js'))
     xfail = glob(join(REGRESSION_XFAIL_DIR, 'issue-*.js'))
 
     INTL_DIR = join(PROJECT_SOURCE_DIR, 'test', 'vendortest', 'Escargot', 'intl')
