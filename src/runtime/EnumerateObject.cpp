@@ -214,22 +214,24 @@ void EnumerateObjectWithDestruction::executeEnumeration(ExecutionState& state, E
     }
 
     struct Properties {
-        std::multiset<Value::ValueIndex, std::less<Value::ValueIndex>> indexes;
+        std::multiset<uint32_t> indexes;
         VectorWithInlineStorage<32, EncodedValue, GCUtil::gc_malloc_allocator<EncodedValue>> strings;
         VectorWithInlineStorage<4, Value, GCUtil::gc_malloc_allocator<Value>> symbols;
     } properties;
 
     m_object->enumeration(state, [](ExecutionState& state, Object* self, const ObjectPropertyName& name, const ObjectStructurePropertyDescriptor& desc, void* data) -> bool {
         auto properties = (Properties*)data;
-        auto value = name.toPlainValue();
         if (desc.isEnumerable()) {
-            Value::ValueIndex nameAsIndexValue;
-            if (value.isSymbol()) {
-                properties->symbols.push_back(value);
-            } else if (name.isIndexString() && (nameAsIndexValue = value.toIndex(state)) != Value::InvalidIndexValue) {
-                properties->indexes.insert(nameAsIndexValue);
+            uint32_t index = name.tryToUseAsIndexProperty();
+            if (index != Value::InvalidIndexPropertyValue) {
+                properties->indexes.insert(index);
             } else {
-                properties->strings.push_back(value);
+                Value value = name.toPlainValue();
+                if (value.isSymbol()) {
+                    properties->symbols.push_back(value);
+                } else {
+                    properties->strings.push_back(value);
+                }
             }
         }
         return true; }, &properties, false);
@@ -354,19 +356,18 @@ void EnumerateObjectWithIteration::executeEnumeration(ExecutionState& state, Enc
     } else {
         if (m_object->hasOwnEnumeration()) {
             struct Properties {
-                std::multiset<Value::ValueIndex, std::less<Value::ValueIndex>> indexes;
+                std::multiset<uint32_t> indexes;
                 VectorWithInlineStorage<32, EncodedValue, GCUtil::gc_malloc_allocator<EncodedValue>> strings;
             } properties;
 
             m_object->enumeration(state, [](ExecutionState& state, Object* self, const ObjectPropertyName& name, const ObjectStructurePropertyDescriptor& desc, void* data) -> bool {
                 auto properties = (Properties*)data;
-                auto value = name.toPlainValue();
                 if (desc.isEnumerable()) {
-                    Value::ValueIndex nameAsIndexValue;
-                    if (name.isIndexString() && (nameAsIndexValue = value.toIndex(state)) != Value::InvalidIndexValue) {
-                        properties->indexes.insert(nameAsIndexValue);
+                    uint32_t index = name.tryToUseAsIndexProperty();
+                    if (index != Value::InvalidIndexPropertyValue) {
+                        properties->indexes.insert(index);
                     } else {
-                        properties->strings.push_back(value);
+                        properties->strings.push_back(name.toPlainValue());
                     }
                 }
                 return true; }, &properties);
