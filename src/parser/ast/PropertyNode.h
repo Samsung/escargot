@@ -112,7 +112,11 @@ public:
         } else {
             size_t valueIndex = context->getRegister();
             size_t propertyIndex = m_key->getRegister(codeBlock, context);
+            // a store in the computed key is an assignment, not the initialization of a parameter
+            bool oldInParameterExpression = context->m_inParameterExpression;
+            context->m_inParameterExpression = true;
             m_key->generateExpressionByteCode(codeBlock, context, propertyIndex);
+            context->m_inParameterExpression = oldInParameterExpression;
             size_t toPropertyKeyIndex = context->getRegister();
             codeBlock->pushCode(ToPropertyKey(ByteCodeLOC(m_loc.index), propertyIndex, toPropertyKeyIndex), context, this->m_loc.index);
             m_value->generateResolveAddressByteCode(codeBlock, context);

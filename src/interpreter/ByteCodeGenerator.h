@@ -90,6 +90,7 @@ struct ByteCodeGenerateContext {
         , m_keepNumberalLiteralsInRegisterFile(contextBefore.m_keepNumberalLiteralsInRegisterFile)
         , m_inCallingExpressionScope(contextBefore.m_inCallingExpressionScope)
         , m_inParameterInitialization(contextBefore.m_inParameterInitialization)
+        , m_inParameterExpression(contextBefore.m_inParameterExpression)
         , m_isHeadOfMemberExpression(false)
         , m_forInOfVarBinding(contextBefore.m_forInOfVarBinding)
         , m_isLeftBindingAffectedByRightExpression(contextBefore.m_isLeftBindingAffectedByRightExpression)
@@ -385,6 +386,7 @@ struct ByteCodeGenerateContext {
     bool m_keepNumberalLiteralsInRegisterFile : 1;
     bool m_inCallingExpressionScope : 1;
     bool m_inParameterInitialization : 1;
+    bool m_inParameterExpression : 1; // in a default value or a computed key, where a store to a parameter is an assignment
     bool m_isHeadOfMemberExpression : 1;
     bool m_forInOfVarBinding : 1;
     bool m_isLeftBindingAffectedByRightExpression : 1; // x = delete x; or x = eval("var x"), 1;
