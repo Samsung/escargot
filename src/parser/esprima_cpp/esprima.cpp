@@ -1761,11 +1761,13 @@ public:
 
         const bool previousAllowArguments = this->context->allowArguments;
         const bool previousAllowSuperProperty = this->context->allowSuperProperty;
+        const bool previousAllowNewTarget = this->context->allowNewTarget;
         const bool previousAllowYield = this->context->allowYield;
         const bool previousAwait = this->context->await;
 
         this->context->allowArguments = false;
         this->context->allowSuperProperty = true;
+        this->context->allowNewTarget = true;
         this->context->allowYield = false;
         this->context->await = false;
 
@@ -1776,6 +1778,7 @@ public:
 
         this->context->allowArguments = previousAllowArguments;
         this->context->allowSuperProperty = previousAllowSuperProperty;
+        this->context->allowNewTarget = previousAllowNewTarget;
         this->context->allowYield = previousAllowYield;
         this->context->await = previousAwait;
 

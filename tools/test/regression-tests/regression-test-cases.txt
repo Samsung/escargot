@@ -175,6 +175,7 @@ issue-1926-class-field-await.js
 issue-1926-class-field-await.mjs
 issue-1926-nested-function-await.js
 issue-1928-class-name-in-static-elements.js
+issue-1929-new-target-in-field-initializer.js
 issue-225.js
 issue-235.js
 issue-236.js
