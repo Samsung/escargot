@@ -23,15 +23,18 @@
 #include "ErrorObject.h"
 #include "Context.h"
 #include "VMInstance.h"
+#include "heap/Heap.h"
 
 namespace Escargot {
 
+#if !defined(ESCARGOT_USE_32BIT_IN_64BIT)
 ObjectPropertyValue ArrayObject::DummyArrayElement;
+#endif
 
 ArrayObject::ArrayObject(ExecutionState& state, ForSpreadArray)
     : DerivedObject(state, state.context()->globalObject()->arrayPrototype(), ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER)
     , m_arrayLength(0)
-#if defined(ESCARGOT_64) && defined(ESCARGOT_USE_32BIT_IN_64BIT)
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
     , m_fastModeData()
 #else
     , m_fastModeData(nullptr)
@@ -50,15 +53,19 @@ ArrayObject::ArrayObject(ExecutionState& state)
 ArrayObject::ArrayObject(ExecutionState& state, Object* proto)
     : DerivedObject(state, proto, ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER)
     , m_arrayLength(0)
-#if defined(ESCARGOT_64) && defined(ESCARGOT_USE_32BIT_IN_64BIT)
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
     , m_fastModeData()
 #else
     , m_fastModeData(nullptr)
 #endif
 {
-    if (UNLIKELY(state.context()->vmInstance()->didSomePrototypeObjectDefineIndexedProperty())) {
-#if defined(ESCARGOT_64) && defined(ESCARGOT_USE_32BIT_IN_64BIT)
-        m_fastModeData.reset(&ArrayObject::DummyArrayElement);
+    // fast mode requires that nothing in this array's prototype chain can
+    // answer an array index; the VM-wide bit only short-circuits the walk while
+    // no object in the heap is dirty at all
+    if (UNLIKELY(state.context()->vmInstance()->didSomePrototypeObjectDefineIndexedProperty()
+                 && Object::prototypeChainMayHaveIndexedProperty(proto))) {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        m_fastModeData.setNonFastMode();
 #else
         m_fastModeData = &ArrayObject::DummyArrayElement;
 #endif
@@ -74,11 +81,11 @@ ArrayObject::ArrayObject(ExecutionState& state, Object* proto, const uint64_t& s
     : ArrayObject(state, proto)
 {
     if (UNLIKELY(size > ((1LL << 32LL) - 1LL))) {
-        if (UNLIKELY(state.context()->vmInstance()->didSomePrototypeObjectDefineIndexedProperty())) {
+        if (UNLIKELY(!isFastModeArray())) {
             // m_fastModeData has the initial value `DummyArrayElement`
             // this could trigger an error while destructing of m_fastModeData when an exception thrown right after here
-#if defined(ESCARGOT_64) && defined(ESCARGOT_USE_32BIT_IN_64BIT)
-            m_fastModeData.reset();
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+            m_fastModeData.setFastMode();
 #else
             m_fastModeData = nullptr;
 #endif
@@ -116,6 +123,26 @@ ArrayObject::ArrayObject(ExecutionState& state, Object* proto, const Value* src,
     }
 }
 
+ArrayObject* ArrayObject::createDenseCopy(ExecutionState& state, ArrayObject* src)
+{
+    ASSERT(src->isFastModeArray());
+    const uint32_t len = src->m_arrayLength;
+    ArrayObject* dst = new ArrayObject(state, static_cast<uint64_t>(len), false);
+    // no allocation happens below, so src->m_fastModeData stays valid
+    if (LIKELY(dst->isFastModeArray())) {
+        for (uint32_t i = 0; i < len; i++) {
+            Value v = src->m_fastModeData[i];
+            dst->m_fastModeData[i] = UNLIKELY(v.isEmpty()) ? Value() : v;
+        }
+    } else {
+        for (uint32_t i = 0; i < len; i++) {
+            Value v = src->m_fastModeData[i];
+            dst->defineOwnProperty(state, ObjectPropertyName(state, i), ObjectPropertyDescriptor(UNLIKELY(v.isEmpty()) ? Value() : v, ObjectPropertyDescriptor::AllPresent));
+        }
+    }
+    return dst;
+}
+
 ArrayObject* ArrayObject::createSpreadArray(ExecutionState& state)
 {
     // SpreadArray is a Fixed Array which has no __proto__ property
@@ -127,6 +154,56 @@ ArrayObject* ArrayObject::createSpreadArray(ExecutionState& state)
     return spreadArray;
 }
 
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+ArrayObject::ArrayObject(ExecutionState& state, Object* proto, ObjectStructure* structure, uint32_t length)
+    : DerivedObject(state, proto, structure->propertyCount())
+    , m_arrayLength(0)
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    , m_fastModeData()
+#else
+    , m_fastModeData(nullptr)
+#endif
+{
+    m_structure = structure;
+    // same fast-mode condition as ArrayObject(ExecutionState&, Object*)
+    if (UNLIKELY(state.context()->vmInstance()->didSomePrototypeObjectDefineIndexedProperty()
+                 && Object::prototypeChainMayHaveIndexedProperty(proto))) {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        m_fastModeData.setNonFastMode();
+#else
+        m_fastModeData = &ArrayObject::DummyArrayElement;
+#endif
+        setArrayLength(state, length, true, false);
+        return;
+    }
+    if (length) {
+        // the fitted-storage allocation of setArrayLength() for a fresh array,
+        // without its writable-length and hole checks
+        m_arrayLength = length;
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        m_fastModeData.resizeWithRealloc(length);
+        memset(static_cast<void*>(m_fastModeData.data()), 0, sizeof(ObjectPropertyValue) * length);
+#else
+        m_fastModeData = (EncodedValue*)GC_REALLOC(m_fastModeData, sizeof(EncodedValue) * length);
+        memset(static_cast<void*>(m_fastModeData), 0, sizeof(ObjectPropertyValue) * length);
+#endif
+    }
+}
+
+ArrayObject* ArrayObject::createRegExpResult(ExecutionState& state, uint64_t size, unsigned index, String* input, bool hasIndices)
+{
+    ASSERT(size <= std::numeric_limits<uint32_t>::max());
+    ObjectStructure* structure = state.context()->vmInstance()->regExpResultStructure(hasIndices);
+    ArrayObject* result = new ArrayObject(state, state.context()->globalObject()->arrayPrototype(), structure, static_cast<uint32_t>(size));
+    result->m_values[0] = Value(index);
+    result->m_values[1] = Value(input);
+    for (size_t i = 2; i < structure->propertyCount(); ++i) {
+        result->m_values[i] = Value();
+    }
+    return result;
+}
+
+#endif
 ObjectHasPropertyResult ArrayObject::hasProperty(ExecutionState& state, const ObjectPropertyName& P)
 {
     ObjectGetResult v = getVirtualValue(state, P);
@@ -181,12 +258,33 @@ bool ArrayObject::defineOwnProperty(ExecutionState& state, const ObjectPropertyN
             return false;
         }
 
-        if (desc.isWritablePresent() && !desc.isWritable()) {
-            ensureRareData()->m_isArrayObjectLengthWritable = false;
+        if (desc.isValuePresent() && m_arrayLength != newLen) {
+            if (newLen > m_arrayLength) {
+                // growing: per ArraySetLength step 6, this is a plain atomic
+                // OrdinaryDefineOwnProperty over the whole descriptor -- grow
+                // the length first (while [[Writable]] is still true, since
+                // the non-writable case was already rejected above), and only
+                // afterward flip [[Writable]] to false. Doing it in the other
+                // order would make setArrayLength's own non-writable growth
+                // guard reject this same call for the flag it is itself in
+                // the middle of setting.
+                if (!setArrayLength(state, newLen)) {
+                    return false;
+                }
+            } else {
+                // shrinking: per ArraySetLength steps 9/12.b.ii, [[Writable]]
+                // must already read false by the time a non-configurable
+                // element blocks full truncation, even though the overall
+                // call still fails -- apply it before attempting the shrink.
+                if (desc.isWritablePresent() && !desc.isWritable()) {
+                    ensureRareData()->m_isArrayObjectLengthWritable = false;
+                }
+                return setArrayLength(state, newLen);
+            }
         }
 
-        if (desc.isValuePresent() && m_arrayLength != newLen) {
-            return setArrayLength(state, newLen);
+        if (desc.isWritablePresent() && !desc.isWritable()) {
+            ensureRareData()->m_isArrayObjectLengthWritable = false;
         }
 
         return true;
@@ -310,19 +408,19 @@ void ArrayObject::sort(ExecutionState& state, uint64_t length, const std::functi
                 return true;
             });
 
-            if (UNLIKELY(arrayLength(state) != length)) {
-                // array length could be changed due to the compare function executed in the previous merge sort
-                setArrayLength(state, length);
-            }
-
-            if (LIKELY(isFastModeArray())) {
+            // The comparator may resize the array or change its descriptors.
+            // Only write directly while fast storage covers the sorted range.
+            if (LIKELY(isFastModeArray() && arrayLength(state) >= length)) {
                 for (uint64_t i = 0; i < length; i++) {
                     m_fastModeData[i] = tempBuffer[i];
                 }
             } else {
-                // fast-mode could be changed due to the compare function executed in the previous merge sort
                 for (uint64_t i = 0; i < length; i++) {
-                    setIndexedPropertyThrowsException(state, Value(i), tempBuffer[i]);
+                    if (tempBuffer[i].isEmpty()) {
+                        deleteOwnPropertyThrowsException(state, ObjectPropertyName(state, Value(i)));
+                    } else {
+                        setIndexedPropertyThrowsException(state, Value(i), tempBuffer[i]);
+                    }
                 }
             }
 
@@ -401,9 +499,10 @@ void ArrayObject::convertIntoNonFastMode(ExecutionState& state)
 
     // convert to non-fast mode first because it could affect Object::defineOwnProperty
     // hold a temporal array until the end of non-fast mode conversion
-#if defined(ESCARGOT_64) && defined(ESCARGOT_USE_32BIT_IN_64BIT)
-    TightVectorWithNoSize<ObjectPropertyValue, CustomAllocator<ObjectPropertyValue>> tempFastModeData(std::move(m_fastModeData));
-    m_fastModeData.reset(&ArrayObject::DummyArrayElement);
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    ObjectPropertyValueVector tempFastModeData;
+    tempFastModeData.reset(m_fastModeData.takeBuffer());
+    m_fastModeData.setNonFastMode();
 #else
     ObjectPropertyValue* tempFastModeData = m_fastModeData;
     m_fastModeData = &ArrayObject::DummyArrayElement;
@@ -417,15 +516,57 @@ void ArrayObject::convertIntoNonFastMode(ExecutionState& state)
     }
 
     // deallocate fast mode data
-#if defined(ESCARGOT_64) && defined(ESCARGOT_USE_32BIT_IN_64BIT)
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
     tempFastModeData.resizeWithUninitializedValues(length, 0);
 #else
     GC_FREE(tempFastModeData);
 #endif
 }
 
+bool ArrayObject::copyFastModeElementsFrom(ExecutionState& state, ArrayObject* src, uint32_t srcStart, uint32_t dstStart, uint32_t count)
+{
+    ASSERT(isFastModeArray() && src->isFastModeArray());
+    ASSERT(srcStart + count <= src->m_arrayLength);
+    if (m_arrayLength < dstStart + count) {
+        setArrayLength(state, dstStart + count, true, false);
+        if (UNLIKELY(!isFastModeArray())) {
+            return false;
+        }
+    }
+
+    for (uint32_t i = 0; i < count; i++) {
+        Value v = src->m_fastModeData[srcStart + i];
+        if (LIKELY(!v.isEmpty())) {
+            m_fastModeData[dstStart + i] = v;
+        }
+    }
+    return true;
+}
+
+bool ArrayObject::pushIntoFastModeElements(ExecutionState& state, Value* values, size_t count)
+{
+    ASSERT(isFastModeArray());
+    uint32_t oldLength = m_arrayLength;
+    // useFitStorage=false: this is append growth, so let setArrayLength keep
+    // tracking spare capacity (see its append-growth fast path) instead of
+    // reallocating to the exact new size every push() call
+    if (UNLIKELY(!setArrayLength(state, oldLength + (uint32_t)count, false, true, false)) || UNLIKELY(!isFastModeArray())) {
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        m_fastModeData[oldLength + i] = values[i];
+    }
+    return true;
+}
+
 bool ArrayObject::setArrayLength(ExecutionState& state, const Value& newLength)
 {
+    // Assignment to an already non-writable length fails before converting
+    // the value, even if it equals the current length.
+    if (UNLIKELY(!isLengthPropertyWritable())) {
+        return false;
+    }
+
     bool isPrimitiveValue;
     if (LIKELY(newLength.isPrimitive())) {
         isPrimitiveValue = true;
@@ -441,16 +582,32 @@ bool ArrayObject::setArrayLength(ExecutionState& state, const Value& newLength)
 
     bool ret;
     if (UNLIKELY(!isPrimitiveValue && !isLengthPropertyWritable())) {
-        ret = false;
+        // Conversion may have made length non-writable. The assignment had
+        // already passed its writable check, so defining the same length succeeds.
+        ret = m_arrayLength == newLen;
     } else {
         ret = setArrayLength(state, newLen, true);
     }
     return ret;
 }
 
-bool ArrayObject::setArrayLength(ExecutionState& state, const uint32_t newLength, bool useFitStorage, bool considerHole)
+bool ArrayObject::setArrayLength(ExecutionState& state, const uint32_t newLength, bool useFitStorage, bool considerHole, bool clearNewSlots)
 {
     bool isFastMode = isFastModeArray();
+
+    // growing while the length property is already non-writable must fail
+    // outright, before touching length or the backing store -- this is what
+    // an index write at/past the current length (push, arr[arr.length]=v,
+    // defineProperty) hits per the Array exotic [[DefineOwnProperty]]
+    // algorithm. Checked here, before any mutation, unlike the post-hoc
+    // isLengthPropertyWritable() check below (which covers the shrink /
+    // no-growth-needed case, e.g. `Object.defineProperty(arr, "length",
+    // {value: smaller, writable: false})`, where the resize itself is this
+    // call's own doing and must still go through).
+    if (UNLIKELY(isFastMode && newLength > arrayLength(state) && !isLengthPropertyWritable())) {
+        return false;
+    }
+
     if (UNLIKELY(isFastMode && (newLength > ESCARGOT_ARRAY_NON_FASTMODE_MIN_SIZE) && considerHole)) {
         uint32_t orgLength = arrayLength(state);
         constexpr uint32_t maxSize = std::numeric_limits<uint32_t>::max() / 2;
@@ -464,10 +621,10 @@ bool ArrayObject::setArrayLength(ExecutionState& state, const uint32_t newLength
         auto oldLength = arrayLength(state);
         if (LIKELY(oldLength != newLength)) {
             m_arrayLength = newLength;
-            if (useFitStorage || oldLength == 0 || newLength <= 128) {
+            if (useFitStorage || oldLength == 0 || newLength <= ESCARGOT_ARRAY_FASTMODE_EXACT_ALLOC_MAX_LENGTH) {
                 bool hasRD = hasRareData();
-#if defined(ESCARGOT_64) && defined(ESCARGOT_USE_32BIT_IN_64BIT)
-                m_fastModeData.resizeWithUninitializedValues(oldLength, newLength);
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+                m_fastModeData.resizeWithRealloc(newLength);
 
                 if (oldLength < newLength) {
                     memset(static_cast<void*>(m_fastModeData.data() + oldLength), 0, sizeof(ObjectPropertyValue) * (newLength - oldLength));
@@ -497,24 +654,34 @@ bool ArrayObject::setArrayLength(ExecutionState& state, const uint32_t newLength
                     rareData()->m_arrayObjectFastModeBufferCapacity = 0;
                 }
             } else {
-                ASSERT(newLength > 128);
+                ASSERT(newLength > ESCARGOT_ARRAY_FASTMODE_EXACT_ALLOC_MAX_LENGTH);
 
                 const size_t minExpandCountForUsingLog2Function = 3;
                 bool hasRD = hasRareData();
-                size_t oldCapacity = hasRD ? (size_t)rareData()->m_arrayObjectFastModeBufferCapacity : oldLength;
+                size_t oldCapacity = hasRD ? (size_t)rareData()->m_arrayObjectFastModeBufferCapacity : 0;
+                // Zero means the backing store was fitted to the array length.
+                if (!oldCapacity) {
+                    oldCapacity = oldLength;
+                }
+                // push()/arr[arr.length]=v/defineProperty-at-end all funnel through here as
+                // a +1 length bump. That pattern means more growth is likely coming, so skip
+                // the conservative %130-for-a-few-times ramp (meant for one-off length jumps,
+                // e.g. `arr.length = N`) and go straight to power-of-two doubling, same as a
+                // typical std::vector push_back.
+                bool isAppendGrowth = (newLength == oldLength + 1);
 
-#if defined(ESCARGOT_64) && defined(ESCARGOT_USE_32BIT_IN_64BIT)
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
                 auto rd = ensureRareData();
                 if (newLength > oldCapacity) {
                     size_t newCapacity;
-                    if (rd->m_arrayObjectFastModeBufferExpandCount >= minExpandCountForUsingLog2Function) {
+                    if (isAppendGrowth || rd->m_arrayObjectFastModeBufferExpandCount >= minExpandCountForUsingLog2Function) {
                         ComputeReservedCapacityFunctionWithLog2<> f;
                         newCapacity = f(newLength);
                     } else {
                         ComputeReservedCapacityFunctionWithPercent<130> f;
                         newCapacity = f(newLength);
                     }
-                    m_fastModeData.resizeWithUninitializedValues(oldLength, newCapacity);
+                    m_fastModeData.resizeWithRealloc(newCapacity);
 
 
                     if (oldLength < newLength) {
@@ -536,7 +703,7 @@ bool ArrayObject::setArrayLength(ExecutionState& state, const uint32_t newLength
                 auto rd = ensureRareData();
                 if (newLength > oldCapacity) {
                     size_t newCapacity;
-                    if (rd->m_arrayObjectFastModeBufferExpandCount >= minExpandCountForUsingLog2Function) {
+                    if (isAppendGrowth || rd->m_arrayObjectFastModeBufferExpandCount >= minExpandCountForUsingLog2Function) {
                         ComputeReservedCapacityFunctionWithLog2<> f;
                         newCapacity = f(newLength);
                     } else {
@@ -548,7 +715,7 @@ bool ArrayObject::setArrayLength(ExecutionState& state, const uint32_t newLength
                     GC_FREE(m_fastModeData);
                     m_fastModeData = newFastModeData;
 
-                    if (oldLength < newLength) {
+                    if (clearNewSlots && oldLength < newLength) {
                         memset(static_cast<void*>(m_fastModeData + oldLength), 0, sizeof(ObjectPropertyValue) * (newLength - oldLength));
                     }
 
@@ -557,7 +724,7 @@ bool ArrayObject::setArrayLength(ExecutionState& state, const uint32_t newLength
                         rd->m_arrayObjectFastModeBufferExpandCount++;
                     }
                 } else {
-                    if (oldLength < newLength) {
+                    if (clearNewSlots && oldLength < newLength) {
                         memset(static_cast<void*>(m_fastModeData + oldLength), 0, sizeof(ObjectPropertyValue) * (newLength - oldLength));
                     }
                     rd->m_arrayObjectFastModeBufferCapacity = oldCapacity;
@@ -622,13 +789,21 @@ ObjectGetResult ArrayObject::getVirtualValue(ExecutionState& state, const Object
 ObjectHasPropertyResult ArrayObject::hasIndexedProperty(ExecutionState& state, const Value& propertyName)
 {
     if (LIKELY(isFastModeArray())) {
-        uint32_t idx = propertyName.tryToUseAsIndexProperty(state);
+        // Fast path: only handle UInt32 and String to avoid toString()/valueOf() side effects
+        // Object property keys can trigger toString()/valueOf() which may convert array to non-fast mode
+        uint32_t idx = Value::InvalidIndexPropertyValue;
+        if (LIKELY(propertyName.isUInt32())) {
+            idx = propertyName.asUInt32();
+        } else if (propertyName.isString()) {
+            idx = propertyName.asString()->tryToUseAsIndex32();
+        }
         if (LIKELY(idx != Value::InvalidIndexPropertyValue) && LIKELY(idx < arrayLength(state))) {
             Value v = m_fastModeData[idx];
             if (LIKELY(!v.isEmpty())) {
                 return ObjectHasPropertyResult(ObjectGetResult(v, true, true, true));
             }
         }
+        // For Object or other types, fall through to standard property lookup to avoid side effects
     }
     return hasProperty(state, ObjectPropertyName(state, propertyName));
 }
@@ -636,13 +811,21 @@ ObjectHasPropertyResult ArrayObject::hasIndexedProperty(ExecutionState& state, c
 ObjectGetResult ArrayObject::getIndexedProperty(ExecutionState& state, const Value& property, const Value& receiver)
 {
     if (LIKELY(isFastModeArray())) {
-        uint32_t idx = property.tryToUseAsIndexProperty(state);
+        // Fast path: only handle UInt32 and String to avoid toString()/valueOf() side effects
+        // Object property keys can trigger toString()/valueOf() which may convert array to non-fast mode
+        uint32_t idx = Value::InvalidIndexPropertyValue;
+        if (LIKELY(property.isUInt32())) {
+            idx = property.asUInt32();
+        } else if (property.isString()) {
+            idx = property.asString()->tryToUseAsIndex32();
+        }
         if (LIKELY(idx != Value::InvalidIndexPropertyValue) && LIKELY(idx < arrayLength(state))) {
             Value v = m_fastModeData[idx];
             if (LIKELY(!v.isEmpty())) {
                 return ObjectGetResult(v, true, true, true);
             }
         }
+        // For Object or other types, fall through to standard property lookup to avoid side effects
     }
     return get(state, ObjectPropertyName(state, property), receiver);
 }
@@ -704,6 +887,15 @@ ArrayIteratorObject::ArrayIteratorObject(ExecutionState& state, Object* a, Type 
 
 void* ArrayIteratorObject::operator new(size_t size)
 {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::ArrayIteratorObject))) {
+        GC_word bitmap[(sizeof(ArrayIteratorObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(ArrayIteratorObject, m_array) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::ArrayIteratorObject, size, bitmap, sizeof(ArrayIteratorObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::ArrayIteratorObject, size);
+#else
     static MAY_THREAD_LOCAL bool typeInited = false;
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
@@ -714,6 +906,7 @@ void* ArrayIteratorObject::operator new(size_t size)
         typeInited = true;
     }
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+#endif
 }
 
 std::pair<Value, bool> ArrayIteratorObject::advance(ExecutionState& state)
@@ -730,11 +923,14 @@ std::pair<Value, bool> ArrayIteratorObject::advance(ExecutionState& state)
     Type itemKind = m_type;
 
     size_t len;
+    // a fast-mode array answers both the length read and the element read from
+    // its internal storage, so the generic property lookups can be skipped
+    Optional<ArrayObject*> fastArray;
     // If a has a [[TypedArrayName]] internal slot, then
     if (a->isTypedArrayObject()) {
         // If IsDetachedBuffer(a.[[ViewedArrayBuffer]]) is true, throw a TypeError exception.
         if (a->asArrayBufferView()->buffer()->isDetachedBuffer()) {
-            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().ArrayIterator.string(), true, state.context()->staticStrings().next.string(), ErrorObject::Messages::GlobalObject_DetachedBuffer);
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyArrayIterator().string(), true, state.context()->staticStrings().next.string(), ErrorObject::Messages::GlobalObject_DetachedBuffer);
             return std::make_pair(Value(), false);
         }
         // https://tc39.es/ecma262/#sec-istypedarrayoutofbounds
@@ -749,11 +945,14 @@ std::pair<Value, bool> ArrayIteratorObject::advance(ExecutionState& state)
         auto byteOffsetStart = a->asTypedArrayObject()->byteOffset();
         auto byteOffsetEnd = byteOffsetStart + a->asTypedArrayObject()->byteLength();
         if (byteOffsetStart > bufferByteLength || byteOffsetEnd > bufferByteLength || a->asTypedArrayObject()->wasResetByInvalidByteLength()) {
-            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().ArrayIterator.string(), true, state.context()->staticStrings().next.string(), ErrorObject::Messages::GlobalObject_DetachedBuffer);
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyArrayIterator().string(), true, state.context()->staticStrings().next.string(), ErrorObject::Messages::GlobalObject_DetachedBuffer);
             return std::make_pair(Value(), false);
         }
         // Let len be a.[[ArrayLength]].
         len = a->asArrayBufferView()->arrayLength();
+    } else if (LIKELY(a->isArrayObject() && a->asArrayObject()->isFastModeArray())) {
+        fastArray = a->asArrayObject();
+        len = fastArray.value()->arrayLength(state);
     } else {
         // Let len be ? ToLength(? Get(a, "length")).
         len = a->length(state);
@@ -774,7 +973,16 @@ std::pair<Value, bool> ArrayIteratorObject::advance(ExecutionState& state)
     if (itemKind == Type::TypeKey) {
         return std::make_pair(Value(index), false);
     } else {
-        Value elementValue = a->getIndexedProperty(state, Value(index)).value(state, a);
+        Value elementValue;
+        if (LIKELY(fastArray)) {
+            elementValue = fastArray.value()->m_fastModeData[index];
+            // a hole must still be resolved through the prototype chain
+            if (UNLIKELY(elementValue.isEmpty())) {
+                elementValue = a->getIndexedProperty(state, Value(index)).value(state, a);
+            }
+        } else {
+            elementValue = a->getIndexedProperty(state, Value(index)).value(state, a);
+        }
         if (itemKind == Type::TypeValue) {
             return std::make_pair(elementValue, false);
         } else {
@@ -786,6 +994,15 @@ std::pair<Value, bool> ArrayIteratorObject::advance(ExecutionState& state)
     }
 }
 
+const ObjectPropertyValue* ArrayObject::storage() const
+{
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    return m_fastModeData.data();
+#else
+    return m_fastModeData;
+#endif
+}
+
 ArrayPrototypeObject::ArrayPrototypeObject(ExecutionState& state)
     : ArrayObject(state, state.context()->globalObject()->objectPrototype())
 {
@@ -794,8 +1011,13 @@ ArrayPrototypeObject::ArrayPrototypeObject(ExecutionState& state)
 
 void ArrayPrototypeObject::markAsPrototypeObject(ExecutionState& state)
 {
-    if (UNLIKELY(!state.context()->vmInstance()->didSomePrototypeObjectDefineIndexedProperty() && (structure()->hasIndexPropertyName() || isProxyObject()))) {
-        state.context()->vmInstance()->somePrototypeObjectDefineIndexedProperty(state);
+    // as in PrototypeObject::markAsPrototypeObject: an ArrayPrototypeObject
+    // keeps its elements in its ObjectStructure -- it is non-fast mode from
+    // construction -- so the virtual query cannot be true and re-marking on
+    // every `new` must not pay for an indirect call
+    ASSERT(!hasIndexedPropertyOutsideStructure());
+    if (UNLIKELY(structure()->hasIndexPropertyName() && !isIndexedPropertyDirtyAsPrototype())) {
+        state.context()->vmInstance()->somePrototypeObjectDefineIndexedProperty(state, this, true);
     }
 }
 

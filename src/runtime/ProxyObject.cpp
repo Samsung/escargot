@@ -19,9 +19,11 @@
 
 #include "Escargot.h"
 #include "ProxyObject.h"
+#include "heap/Heap.h"
 #include "Context.h"
 #include "runtime/ArrayObject.h"
 #include "runtime/Context.h"
+#include "runtime/VMInstance.h"
 #include "interpreter/ByteCodeInterpreter.h"
 
 namespace Escargot {
@@ -33,10 +35,21 @@ ProxyObject::ProxyObject(ExecutionState& state)
     , m_target(nullptr)
     , m_handler(nullptr)
 {
+    m_structure = state.context()->vmInstance()->proxyObjectStructure();
 }
 
 void* ProxyObject::operator new(size_t size)
 {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::ProxyObject))) {
+        GC_word bitmap[(sizeof(ProxyObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(ProxyObject, m_target) / 4);
+        GC_set_bit(bitmap, offsetof(ProxyObject, m_handler) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::ProxyObject, size, bitmap, sizeof(ProxyObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::ProxyObject, size);
+#else
     static MAY_THREAD_LOCAL bool typeInited = false;
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
@@ -48,6 +61,7 @@ void* ProxyObject::operator new(size_t size)
         typeInited = true;
     }
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+#endif
 }
 
 Context* ProxyObject::getFunctionRealm(ExecutionState& state)
@@ -103,6 +117,8 @@ ProxyObject* ProxyObject::createProxy(ExecutionState& state, const Value& target
 
 bool ProxyObject::defineOwnProperty(ExecutionState& state, const ObjectPropertyName& P, const ObjectPropertyDescriptor& desc)
 {
+    CHECK_STACK_OVERFLOW(state);
+
     auto strings = &state.context()->staticStrings();
     // 3. If handler is null, throw a TypeError exception.
     if (this->handler() == nullptr) {
@@ -134,7 +150,7 @@ bool ProxyObject::defineOwnProperty(ExecutionState& state, const ObjectPropertyN
     // 10. Let booleanTrapResult be ToBoolean(Call(trap, handler, «target, P, descObj»)).
     // 11. ReturnIfAbrupt(booleanTrapResult).
     bool booleanTrapResult;
-    Value arguments[] = { target, P.toPropertyKeyValue(), Value(ObjectPropertyDescriptor::fromObjectPropertyDescriptor(state, desc)) };
+    Value arguments[] = { target, P.toPropertyKeyValue(state), Value(ObjectPropertyDescriptor::fromObjectPropertyDescriptor(state, desc)) };
     booleanTrapResult = Object::call(state, trap, handler, 3, arguments).toBoolean();
 
     // 12. If booleanTrapResult is false, return false.
@@ -185,6 +201,8 @@ bool ProxyObject::defineOwnProperty(ExecutionState& state, const ObjectPropertyN
 
 bool ProxyObject::deleteOwnProperty(ExecutionState& state, const ObjectPropertyName& P)
 {
+    CHECK_STACK_OVERFLOW(state);
+
     auto strings = &state.context()->staticStrings();
     // 3. If handler is null, throw a TypeError exception.
     if (this->handler() == nullptr) {
@@ -215,7 +233,7 @@ bool ProxyObject::deleteOwnProperty(ExecutionState& state, const ObjectPropertyN
     // 9. Let booleanTrapResult be ToBoolean(Call(trap, handler, «target, P»)).
     // 10. ReturnIfAbrupt(booleanTrapResult).
     bool booleanTrapResult;
-    Value arguments[] = { target, P.toPropertyKeyValue() };
+    Value arguments[] = { target, P.toPropertyKeyValue(state) };
     booleanTrapResult = Object::call(state, trap, handler, 2, arguments).toBoolean();
 
     // 11. If booleanTrapResult is false, return false.
@@ -245,6 +263,8 @@ bool ProxyObject::deleteOwnProperty(ExecutionState& state, const ObjectPropertyN
 
 ObjectGetResult ProxyObject::getOwnProperty(ExecutionState& state, const ObjectPropertyName& P)
 {
+    CHECK_STACK_OVERFLOW(state);
+
     auto strings = &state.context()->staticStrings();
     // 3. If handler is null, throw a TypeError exception.
     if (this->handler() == nullptr) {
@@ -275,7 +295,7 @@ ObjectGetResult ProxyObject::getOwnProperty(ExecutionState& state, const ObjectP
     // 9. Let trapResultObj be Call(trap, handler, «target, P»).
     // 10. ReturnIfAbrupt(trapResultObj).
     Value trapResultObj;
-    Value arguments[] = { target, P.toPropertyKeyValue() };
+    Value arguments[] = { target, P.toPropertyKeyValue(state) };
     trapResultObj = Object::call(state, trap, handler, 2, arguments);
 
     // 11. If Type(trapResultObj) is neither Object nor Undefined, throw a TypeError exception.
@@ -343,6 +363,8 @@ ObjectGetResult ProxyObject::getOwnProperty(ExecutionState& state, const ObjectP
 
 bool ProxyObject::preventExtensions(ExecutionState& state)
 {
+    CHECK_STACK_OVERFLOW(state);
+
     auto strings = &state.context()->staticStrings();
     // 2. If handler is null, throw a TypeError exception.
     if (this->handler() == nullptr) {
@@ -435,7 +457,7 @@ ObjectHasPropertyResult ProxyObject::hasProperty(ExecutionState& state, const Ob
     // 9. Let booleanTrapResult be ToBoolean(Call(trap, handler, «target, P»)).
     // 10. ReturnIfAbrupt(booleanTrapResult).
     bool booleanTrapResult;
-    Value arguments[] = { target, propertyName.toPropertyKeyValue() };
+    Value arguments[] = { target, propertyName.toPropertyKeyValue(state) };
     booleanTrapResult = Object::call(state, trap, handler, 2, arguments).toBoolean();
 
     // 11. If booleanTrapResult is false, then
@@ -472,6 +494,8 @@ ObjectHasPropertyResult ProxyObject::hasProperty(ExecutionState& state, const Ob
 
 Object::OwnPropertyKeyVector ProxyObject::ownPropertyKeys(ExecutionState& state)
 {
+    CHECK_STACK_OVERFLOW(state);
+
     // https://www.ecma-international.org/ecma-262/6.0/#sec-proxy-object-internal-methods-and-internal-slots-ownpropertykeys
     auto strings = &state.context()->staticStrings();
 
@@ -736,6 +760,8 @@ bool ProxyObject::setPrototype(ExecutionState& state, const Value& value)
 
 Object* ProxyObject::getPrototypeObject(ExecutionState& state)
 {
+    CHECK_STACK_OVERFLOW(state);
+
     if (!this->target()) {
         return nullptr;
     }
@@ -751,6 +777,8 @@ Object* ProxyObject::getPrototypeObject(ExecutionState& state)
 // https://www.ecma-international.org/ecma-262/6.0/index.html#sec-proxy-object-internal-methods-and-internal-slots-getprototypeof
 Value ProxyObject::getPrototype(ExecutionState& state)
 {
+    CHECK_STACK_OVERFLOW(state);
+
     auto strings = &state.context()->staticStrings();
     // 2. If handler is null, throw a TypeError exception.
     if (this->handler() == nullptr) {
@@ -846,7 +874,7 @@ ObjectGetResult ProxyObject::get(ExecutionState& state, const ObjectPropertyName
     // 9. Let trapResult be Call(trap, handler, «target, P, Receiver»).
     // 10. ReturnIfAbrupt(trapResult).
     Value trapResult;
-    Value arguments[] = { target, propertyName.toPropertyKeyValue(), Value(this) };
+    Value arguments[] = { target, propertyName.toPropertyKeyValue(state), receiver };
     trapResult = Object::call(state, trap, handler, 3, arguments);
 
     // 11. Let targetDesc be target.[[GetOwnProperty]](P).
@@ -911,7 +939,7 @@ bool ProxyObject::set(ExecutionState& state, const ObjectPropertyName& propertyN
     // 9. Let booleanTrapResult be ToBoolean(Call(trap, handler, «target, P, V, Receiver»)).
     // 10. ReturnIfAbrupt(booleanTrapResult).
     bool booleanTrapResult;
-    Value arguments[] = { target, propertyName.toPropertyKeyValue(), v, receiver };
+    Value arguments[] = { target, propertyName.toPropertyKeyValue(state), v, receiver };
     booleanTrapResult = Object::call(state, trap, handler, 4, arguments).toBoolean();
 
     // 11. If booleanTrapResult is false, return false.

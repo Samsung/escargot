@@ -22,7 +22,10 @@
 
 #include "runtime/Object.h"
 
+struct GC_ms_entry;
 namespace Escargot {
+
+struct KeyedCollectionHashIndex;
 
 class WeakMapObject : public DerivedObject {
 public:
@@ -46,14 +49,30 @@ public:
     bool deleteOperation(ExecutionState& state, PointerValue* key);
     Value get(ExecutionState& state, PointerValue* key);
     Value getOrInsert(ExecutionState& state, PointerValue* key, const Value& value);
+    Value getOrInsertComputed(ExecutionState& state, PointerValue* key, const Value& callback);
     bool has(ExecutionState& state, PointerValue* key);
     void set(ExecutionState& state, PointerValue* key, const Value& value);
 
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
 
+    const WeakMapObjectData& storage() const
+    {
+        return m_storage.vector();
+    }
+
 private:
-    WeakMapObjectData m_storage;
+    // returns index into m_storage or SIZE_MAX; builds the hash index once the
+    // storage outgrows KeyedCollectionHashIndex::buildThreshold
+    size_t findKeyIndex(PointerValue* key);
+    WeakMapObjectDataItem* insertNew(PointerValue* key, const Value& value);
+    void addToHashIndex(size_t storageIndex);
+    void buildOrRebuildHashIndex();
+    static GC_ms_entry* markEphemerons(GC_ms_entry* markStackTop, GC_ms_entry* markStackLimit, void* data);
+    static void removeEphemeronListener(PointerValue* self, void* data);
+
+    CompressibleHeapVectorOwner<WeakMapObjectData, WeakMapObjectDataItem*> m_storage;
+    CompressibleHeapPointer<KeyedCollectionHashIndex> m_hashIndex;
 };
 } // namespace Escargot
 

@@ -87,6 +87,8 @@ def BuildOptions():
   result.add_option("--list-includes", default=False, action="store_true",
                     help="List includes required by tests")
   result.add_option("--skip", default=[], action="append", help="skip testcase pattern")
+  result.add_option("--tmpdir", default=None,
+                    help="Directory for per-test temporary files (use /dev/shm on Linux for RAM-backed files)")
   return result
 
 
@@ -95,6 +97,11 @@ def ValidateOptions(options):
     ReportError("A --command must be specified.")
   if not path.exists(options.tests):
     ReportError("Couldn't find test path '%s'" % options.tests)
+  if options.tmpdir:
+    if not path.isdir(options.tmpdir):
+      ReportError("Temporary directory '%s' is not a directory" % options.tmpdir)
+    if not os.access(options.tmpdir, os.W_OK | os.X_OK):
+      ReportError("Temporary directory '%s' is not writable" % options.tmpdir)
 
 
 placeHolderPattern = re.compile(r"\{\{(\w+)\}\}")
@@ -105,12 +112,28 @@ def IsWindows():
   return (p == 'Windows') or (p == 'Microsoft')
 
 
+def DefaultTempDir():
+  # /dev/shm is tmpfs on normal Linux systems, but it can be very small in a
+  # container. Fall back to tempfile's platform default unless enough space is
+  # available. Windows deliberately keeps its normal tempfile behavior.
+  ramdisk = '/dev/shm'
+  if sys.platform.startswith('linux') and path.isdir(ramdisk) and \
+      os.access(ramdisk, os.W_OK | os.X_OK):
+    try:
+      if shutil.disk_usage(ramdisk).free >= 128 * 1024 * 1024:
+        return ramdisk
+    except OSError:
+      pass
+  return None
+
+
 class TempFile(object):
 
-  def __init__(self, suffix="", prefix="tmp", text=False):
+  def __init__(self, suffix="", prefix="tmp", text=False, directory=None):
     self.suffix = suffix
     self.prefix = prefix
     self.text = text
+    self.directory = directory
     self.fd = None
     self.name = None
     self.is_closed = False
@@ -120,7 +143,8 @@ class TempFile(object):
     (self.fd, self.name) = tempfile.mkstemp(
         suffix = self.suffix,
         prefix = self.prefix,
-        text = self.text)
+        text = self.text,
+        dir = self.directory)
 
   def Write(self, str):
     os.write(self.fd, str.encode("utf-8"))
@@ -232,9 +256,22 @@ class TestResult(object):
     return self.exit_code != 0
 
   def AsyncHasFailed(self):
-    return 'Test262:AsyncTestComplete' not in self.stdout
+    if "function $DONE" in self.case.source:
+        # some tc has own $DONE function
+        return self.exit_code != 0
+    else:
+        # Check for AsyncTestFailure marker first
+        if 'Test262:AsyncTestFailure' in self.stdout:
+            return True
+        # If no AsyncTestComplete marker, the test didn't complete properly
+        return 'Test262:AsyncTestComplete' not in self.stdout
 
   def HasUnexpectedOutcome(self):
+    # Crashes and sanitizer diagnostics cannot satisfy an expected JS error.
+    if self.exit_code < 0:
+       return True
+    if 'AddressSanitizer:' in self.stderr or 'LeakSanitizer:' in self.stderr:
+       return True
     if self.case.IsNegative():
        return not (self.HasFailed() and self.case.NegativeMatch(self.GetErrorOutput()))
     elif self.case.IsAsyncTest():
@@ -305,7 +342,7 @@ class TestCase(object):
     return 'raw' in self.testRecord
 
   def IsAsyncTest(self):
-    return '$DONE' in self.test
+    return '$DONE(' in self.test or '$DONE,' in self.test or '$DONE)' in self.test or 'asyncTest(' in self.test
 
   def GetIncludeList(self):
     if self.testRecord.get('includes'):
@@ -371,13 +408,13 @@ class TestCase(object):
       return params.get(key, match.group(0))
     return placeHolderPattern.sub(GetParameter, template)
 
-  def Execute(self, command):
+  def Execute(self, command, attempt, retry_count):
     if IsWindows():
       args = '%s' % command
     else:
       args = command.split(" ")
-    stdout = TempFile(prefix="test262-out-")
-    stderr = TempFile(prefix="test262-err-")
+    stdout = TempFile(prefix="test262-out-", directory=self.suite.tmpdir)
+    stderr = TempFile(prefix="test262-err-", directory=self.suite.tmpdir)
     try:
       logging.info("exec: %s", str(args))
 
@@ -393,13 +430,32 @@ class TestCase(object):
       )
 
       is_timeout_expired = False
-      try:
-        code = process.wait(60 * 5)
-      except subprocess.TimeoutExpired:
-        is_timeout_expired = True
-        process.kill()
-        process.wait()
-        code = -1
+      started = time.monotonic()
+      slow_reported = False
+      while True:
+        elapsed = time.monotonic() - started
+        remaining = 60 * 5 - elapsed
+        if remaining <= 0:
+          code = process.poll()
+          if code is None:
+            is_timeout_expired = True
+            process.kill()
+            process.wait()
+            code = -1
+          break
+        try:
+          code = process.wait(min(10 if not slow_reported else 30, remaining))
+          break
+        except subprocess.TimeoutExpired:
+          slow_reported = True
+          print("test262 slow: %s in %s, attempt %d/%d, %.0fs elapsed (pid %d)" %
+                (self.GetName(), self.GetMode(), attempt, retry_count,
+                 time.monotonic() - started, process.pid), file=sys.stderr, flush=True)
+
+      if slow_reported:
+        print("test262 slow finished: %s in %s, attempt %d/%d, %.1fs elapsed, exit %d" %
+              (self.GetName(), self.GetMode(), attempt, retry_count,
+               time.monotonic() - started, code), file=sys.stderr, flush=True)
 
       out = stdout.Read()
       err = stderr.Read()
@@ -455,7 +511,7 @@ class TestCase(object):
       retry_count = 10
 
     while count < retry_count:
-      (code, out, err) = self.Execute(command)
+      (code, out, err) = self.Execute(command, count + 1, retry_count)
       result = TestResult(code, out, err, self)
       if not result.HasUnexpectedOutcome():
         break
@@ -475,8 +531,12 @@ class TestCase(object):
     return TestResult(code, out, err, self)
 
   def Run(self, command_template):
-    driver_tmp = TempFile(suffix=".js", prefix=("test262-" + str(self.index) + "-"), text=True)
-    tmp = TempFile(suffix=".js", prefix=("test262-" + str(self.index) + "-"), text=True)
+    # Preserve the source's exact line terminators. Windows text descriptors
+    # translate LF to CRLF, including LF that is already preceded by CR.
+    driver_tmp = TempFile(suffix=".js", prefix=("test262-" + str(self.index) + "-"),
+                          directory=self.suite.tmpdir)
+    tmp = TempFile(suffix=".js", prefix=("test262-" + str(self.index) + "-"),
+                   directory=self.suite.tmpdir)
     try:
       result = self.RunTestIn(command_template, driver_tmp, tmp)
     finally:
@@ -534,13 +594,31 @@ def PercentFormat(partial, total):
                                  ((100.0 * partial)/total,))
 
 def CaseRunner(case):
-  #print(case.GetName())
+  # Do not return TestResult itself: it references TestCase, which in turn
+  # references TestSuite and its (potentially large) include cache.  Sending
+  # that object for every test makes IPC/pickling dominate short test runs.
   result = case.Run(case.command_template)
-  return [case.index, result]
+  return (case.index, result.exit_code, result.stdout, result.stderr,
+          getattr(case, 'escargot_data', None))
+
+
+WORKER_CASES = None
+
+
+def InitializeWorker(cases):
+  # Windows uses the "spawn" start method, so worker processes do not inherit
+  # the parent's case list. Transfer it once during initialization rather
+  # than serializing a full TestCase for every queued job.
+  global WORKER_CASES
+  WORKER_CASES = cases
+
+
+def IndexedCaseRunner(index):
+  return CaseRunner(WORKER_CASES[index])
 
 class TestSuite(object):
 
-  def __init__(self, root, strict_only, non_strict_only, unmarked_default, print_handle, skip_patterns):
+  def __init__(self, root, strict_only, non_strict_only, unmarked_default, print_handle, skip_patterns, tmpdir):
     # TODO: derive from packagerConfig.py
     self.test_root = path.join(root, 'test')
     if len(ESCARGOT_DUMP262DATA):
@@ -555,6 +633,9 @@ class TestSuite(object):
     self.include_cache = { }
     self.total_test_number = 0
     self.skip_patterns = skip_patterns
+    self.tmpdir = tmpdir if tmpdir else DefaultTempDir()
+    if self.tmpdir:
+      logging.info("Using temporary directory: %s", self.tmpdir)
 
   def Validate(self):
     if not path.exists(self.test_root):
@@ -736,19 +817,24 @@ class TestSuite(object):
     if len(cases) == 0:
       ReportError("No tests to run")
     progress = ProgressIndicator(len(cases))
-    if logname:
-      self.logf = open(logname, "w", encoding="utf-8")
+    
+    # Initialize file handles to None - will be opened after multiprocessing
+    self.logf = None
+    self.outfile = None
+    
+    # Prepare JUnit XML structure before multiprocessing (but don't open file yet)
+    TestSuitesElement = None
+    TestSuiteElement = None
     if junitfile:
-      self.outfile = open(junitfile, "w", encoding="utf-8")
       TestSuitesElement = xmlj.Element("testsuites")
       TestSuiteElement = xmlj.Element("testsuite")
       TestSuitesElement.append(TestSuiteElement)
-      TestSuiteElement.attrib["name "] = "test262"
+      TestSuiteElement.attrib["name"] = "test262"
       for x in range(len(EXCLUDE_LIST)):
-        if self.ShouldRun (str(EXCLUDE_LIST[x].encode('utf-8','ignore')), tests):
+        if self.ShouldRun(EXCLUDE_LIST[x], tests):
           SkipCaseElement = xmlj.Element("testcase")
-          SkipCaseElement.attrib["classname"] = str(EXCLUDE_LIST[x]).encode('utf-8','ignore')
-          SkipCaseElement.attrib["name"] = str(EXCLUDE_LIST[x]).encode('utf-8','ignore')
+          SkipCaseElement.attrib["classname"] = EXCLUDE_LIST[x]
+          SkipCaseElement.attrib["name"] = EXCLUDE_LIST[x]
           SkipElement = xmlj.Element("skipped")
           SkipElement.attrib["message"] = str(EXCLUDE_REASON[x].firstChild.nodeValue)
           SkipCaseElement.append(SkipElement)
@@ -756,24 +842,49 @@ class TestSuite(object):
 
     from multiprocessing import Pool
     import multiprocessing
-    pool = Pool(processes=multiprocessing.cpu_count())
+    for index, case in enumerate(cases):
+      case.command_template = command_template
+      case.index = index
 
-    casesV = []
-    for case in cases:
-        case.command_template = command_template
-        case.index = cases.index(case)
-        casesV.append(case)
+    # Fork lets workers share this immutable list copy-on-write. Spawn-based
+    # platforms (notably Windows) initialize each worker with it once. In both
+    # cases, jobs and results remain small, which matters for short Test262
+    # cases.
+    global WORKER_CASES
+    WORKER_CASES = cases
+    pool_args = {"processes": multiprocessing.cpu_count()}
+    if multiprocessing.get_start_method() != 'fork':
+      pool_args.update(initializer=InitializeWorker, initargs=(cases,))
+    pool = Pool(**pool_args)
 
-    casesResult = pool.imap_unordered(CaseRunner, casesV)
+    # Batch enough jobs to reduce queue synchronization while retaining
+    # scheduling granularity for the occasional slow test.
+    casesResult = pool.imap_unordered(IndexedCaseRunner, range(len(cases)),
+                                     chunksize=16)
 
     resultTemp = [None] * len(cases)
 
-    for cr in casesResult:
-      resultTemp[cr[0]] = cr[1]
+    for completed, (index, exit_code, stdout, stderr, escargot_data) in enumerate(casesResult, 1):
+      case = cases[index]
+      if escargot_data is not None:
+        case.escargot_data = escargot_data
+      resultTemp[index] = TestResult(exit_code, stdout, stderr, case)
+      if completed % 1000 == 0:
+        print("test262 progress: %d/%d cases completed" % (completed, len(cases)),
+              file=sys.stderr, flush=True)
 
-    for case in cases:
+    pool.close()
+    pool.join()
+    
+    # Open log/junit files AFTER multiprocessing is complete to avoid pickle errors
+    if logname:
+      self.logf = open(logname, "w", encoding="utf-8")
+    if junitfile:
+      self.outfile = open(junitfile, "wb")  # Binary mode for XML write
+
+    for index, case in enumerate(cases):
       #result = case.Run(command_template)
-      result = resultTemp[cases.index(case)]
+      result = resultTemp[index]
       if len(ESCARGOT_DUMP262DATA):
         ESCARGOT_TEST_FILE.write(str(result.case.escargot_data["can_block_is_false"]) + "\n")
         ESCARGOT_TEST_FILE.write(str(result.case.escargot_data["is_module"]) + "\n")
@@ -786,19 +897,26 @@ class TestSuite(object):
       if junitfile:
         TestCaseElement = result.XmlAssemble(result)
         TestSuiteElement.append(TestCaseElement)
-        if case == cases[len(cases)-1]:
-             xmlj.ElementTree(TestSuitesElement).write(junitfile, "UTF-8")
       if logname:
         self.WriteLog(result)
       progress.HasRun(result, print_full)
 
-    pool.close()
-    pool.join()
+    # Write JUnit XML file after all tests are done
+    if junitfile:
+      xmlj.ElementTree(TestSuitesElement).write(self.outfile, "UTF-8")
+      self.outfile.close()
 
     if print_summary:
       self.PrintSummary(progress, logname)
     elif print_full:
       self.PrintFull(progress, logname)
+
+    if progress.failed:
+      self.PrintFailureOutput(progress, logname)
+    
+    # Close log file AFTER PrintSummary/PrintFull
+    if logname:
+      self.logf.close()
     '''
       if full_summary:
         self.PrintFailureOutput(progress, logname)
@@ -851,7 +969,8 @@ def Main():
                          options.non_strict_only,
                          options.unmarked_default,
                          options.print_handle,
-                         options.skip)
+                         options.skip,
+                         options.tmpdir)
   test_suite.Validate()
   if options.loglevel == 'debug':
     logging.basicConfig(level=logging.DEBUG)

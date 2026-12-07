@@ -53,6 +53,8 @@ class ImportDefaultSpecifierNode;
 class ImportNamespaceSpecifierNode;
 class ExportSpecifierNode;
 class ArrowParameterPlaceHolderNode;
+class VariableDeclarationNode;
+class RestElementNode;
 
 class Node {
 protected:
@@ -161,6 +163,17 @@ public:
     {
         ASSERT(isObjectExpression());
         return (ObjectExpressionNode*)this;
+    }
+
+    bool isRestElement()
+    {
+        return type() == ASTNodeType::RestElement;
+    }
+
+    ALWAYS_INLINE RestElementNode* asRestElement()
+    {
+        ASSERT(isRestElement());
+        return (RestElementNode*)this;
     }
 
     bool isProperty()
@@ -275,6 +288,12 @@ public:
         return (ArrowParameterPlaceHolderNode*)this;
     }
 
+    ALWAYS_INLINE VariableDeclarationNode* asVariableDeclaration()
+    {
+        ASSERT(type() == VariableDeclaration);
+        return (VariableDeclarationNode*)this;
+    }
+
     bool isLiteral()
     {
         return type() == ASTNodeType::Literal;
@@ -307,12 +326,12 @@ public:
 
     virtual void generateStatementByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     virtual void generateExpressionByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex dstRegister)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
 #if defined(ENABLE_TCO)
@@ -336,6 +355,16 @@ public:
 
     virtual void generateResultNotRequiredExpressionByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context);
 
+    // Whether generateExpressionByteCode may store into dstRegister before
+    // the expression has finished evaluating, so that an exception thrown later
+    // leaves a partial result there. A simple assignment compiles its
+    // right-hand side straight into a stack variable's register only when this
+    // is false; otherwise the variable would change although PutValue never ran.
+    virtual bool mayWriteDestinationBeforeCompletion()
+    {
+        return false;
+    }
+
     virtual ByteCodeRegisterIndex getRegister(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context);
 
     virtual void iterateChildrenIdentifier(const std::function<void(AtomicString name, bool isAssignment)>& fn)
@@ -353,7 +382,7 @@ public:
 
     virtual void setStartOfOptionalChaining()
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     NodeLOC m_loc;

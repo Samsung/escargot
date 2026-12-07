@@ -59,12 +59,12 @@ static Value builtinMapConstructor(ExecutionState& state, Value thisValue, size_
     // Let iteratorRecord be ? GetIterator(iterable).
     auto iteratorRecord = IteratorObject::getIterator(state, iterable);
     while (true) {
-        auto next = IteratorObject::iteratorStep(state, iteratorRecord);
+        auto next = IteratorObject::iteratorStepValue(state, iteratorRecord);
         if (!next.hasValue()) {
             return map;
         }
 
-        Value nextItem = IteratorObject::iteratorValue(state, next.value());
+        Value nextItem = next.value();
         if (!nextItem.isObject()) {
             ErrorObject* errorobj = ErrorObject::createError(state, ErrorCode::TypeError,
                                                              new ASCIIStringFromExternalMemory("Invalid iterator value"));
@@ -122,6 +122,12 @@ static Value builtinMapGetOrInsert(ExecutionState& state, Value thisValue, size_
 {
     RESOLVE_THIS_BINDING_TO_MAP(M, Map, getOrInsert);
     return M->getOrInsert(state, argv[0], argv[1]);
+}
+
+static Value builtinMapGetOrInsertComputed(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    RESOLVE_THIS_BINDING_TO_MAP(M, Map, getOrInsertComputed);
+    return M->getOrInsertComputed(state, argv[0], argv[1]);
 }
 
 static Value builtinMapHas(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
@@ -190,13 +196,13 @@ static Value builtinMapEntries(ExecutionState& state, Value thisValue, size_t ar
 static Value builtinMapSizeGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     RESOLVE_THIS_BINDING_TO_MAP(M, Map, size);
-    return Value(M->size(state));
+    return Value(M->size());
 }
 
 static Value builtinMapIteratorNext(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     if (!thisValue.isObject() || !thisValue.asObject()->isMapIteratorObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().MapIterator.string(), true, state.context()->staticStrings().next.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyMapIterator().string(), true, state.context()->staticStrings().next.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
     }
     MapIteratorObject* iter = thisValue.asObject()->asIteratorObject()->asMapIteratorObject();
     return iter->next(state);
@@ -244,39 +250,31 @@ void GlobalObject::installMap(ExecutionState& state)
     }
 
     // Map.groupBy
-    m_map->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().groupBy),
-                                   ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().groupBy, builtinMapGroupBy, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_map->defineBuiltinFunction(state, state.context()->staticStrings().groupBy, builtinMapGroupBy, 2);
 
-    m_mapPrototype = new MapObject(state, m_objectPrototype);
+    m_mapPrototype = new PrototypeObject(state, m_objectPrototype);
     m_mapPrototype->setGlobalIntrinsicObject(state, true);
     m_mapPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().constructor), ObjectPropertyDescriptor(m_map, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
-    m_mapPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().clear),
-                                            ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().clear, builtinMapClear, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_mapPrototype->defineBuiltinFunction(state, state.context()->staticStrings().clear, builtinMapClear, 0);
 
-    m_mapPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().stringDelete),
-                                            ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().stringDelete, builtinMapDelete, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_mapPrototype->defineBuiltinFunction(state, state.context()->staticStrings().stringDelete, builtinMapDelete, 1);
 
-    m_mapPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().get),
-                                            ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().get, builtinMapGet, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_mapPrototype->defineBuiltinFunction(state, state.context()->staticStrings().get, builtinMapGet, 1);
 
-    m_mapPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().getOrInsert),
-                                            ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().getOrInsert, builtinMapGetOrInsert, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_mapPrototype->defineBuiltinFunction(state, state.context()->staticStrings().getOrInsert, builtinMapGetOrInsert, 2);
 
-    m_mapPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().has),
-                                            ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().has, builtinMapHas, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_mapPrototype->defineBuiltinFunction(state, state.context()->staticStrings().getOrInsertComputed, builtinMapGetOrInsertComputed, 2);
 
-    m_mapPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().set),
-                                            ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().set, builtinMapSet, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_mapPrototype->defineBuiltinFunction(state, state.context()->staticStrings().has, builtinMapHas, 1);
 
-    m_mapPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().forEach),
-                                            ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().forEach, builtinMapForEach, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_mapPrototype->defineBuiltinFunction(state, state.context()->staticStrings().set, builtinMapSet, 2);
 
-    m_mapPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().keys),
-                                            ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().keys, builtinMapKeys, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_mapPrototype->defineBuiltinFunction(state, state.context()->staticStrings().forEach, builtinMapForEach, 1);
 
-    m_mapPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().values),
-                                            ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().values, builtinMapValues, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_mapPrototype->defineBuiltinFunction(state, state.context()->staticStrings().keys, builtinMapKeys, 0);
+
+    m_mapPrototype->defineBuiltinFunction(state, state.context()->staticStrings().values, builtinMapValues, 0);
 
     auto entFn = new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().entries, builtinMapEntries, 0, NativeFunctionInfo::Strict));
     m_mapPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().entries),
@@ -289,7 +287,7 @@ void GlobalObject::installMap(ExecutionState& state)
                                             ObjectPropertyDescriptor(Value(state.context()->staticStrings().Map.string()), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
 
     JSGetterSetter gs(
-        new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().getSize, builtinMapSizeGetter, 0, NativeFunctionInfo::Strict)),
+        new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "get size"), builtinMapSizeGetter, 0, NativeFunctionInfo::Strict)),
         Value(Value::EmptyValue));
     ObjectPropertyDescriptor desc(gs, ObjectPropertyDescriptor::ConfigurablePresent);
     m_mapPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().size), desc);
@@ -297,8 +295,7 @@ void GlobalObject::installMap(ExecutionState& state)
     m_mapIteratorPrototype = new PrototypeObject(state, m_iteratorPrototype);
     m_mapIteratorPrototype->setGlobalIntrinsicObject(state, true);
 
-    m_mapIteratorPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().next),
-                                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().next, builtinMapIteratorNext, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_mapIteratorPrototypeNext = m_mapIteratorPrototype->defineBuiltinFunction(state, state.context()->staticStrings().next, builtinMapIteratorNext, 0);
 
     m_mapIteratorPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().toStringTag),
                                                     ObjectPropertyDescriptor(Value(String::fromASCII("Map Iterator")), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));

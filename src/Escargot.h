@@ -33,11 +33,9 @@
 #include <functional>
 #include <limits>
 #include <list>
-#include <locale>
 #include <map>
 #include <memory>
 #include <set>
-#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -148,6 +146,8 @@
 #ifndef PREFETCH_READ
 #if defined(COMPILER_GCC) || defined(COMPILER_CLANG)
 #define PREFETCH_READ(x) __builtin_prefetch((x), 0, 0)
+#elif defined(COMPILER_MSVC)
+#define PREFETCH_READ(x) _mm_prefetch((const char*)(x), _MM_HINT_T0)
 #else
 #define PREFETCH_READ(x)
 #endif
@@ -157,6 +157,22 @@
 #ifndef FAST_LOG2_UINT
 #if defined(COMPILER_GCC) || defined(COMPILER_CLANG)
 #define FAST_LOG2_UINT(x) ((unsigned)(8 * sizeof(unsigned long long) - __builtin_clzll((x)) - 1))
+#elif defined(COMPILER_MSVC)
+#include <intrin.h>
+namespace Escargot {
+static ALWAYS_INLINE unsigned fastLog2Uint(unsigned long long value)
+{
+    assert(value);
+    unsigned long index;
+    if (value >> 32) {
+        _BitScanReverse(&index, static_cast<unsigned long>(value >> 32));
+        return static_cast<unsigned>(index + 32);
+    }
+    _BitScanReverse(&index, static_cast<unsigned long>(value));
+    return static_cast<unsigned>(index);
+}
+} // namespace Escargot
+#define FAST_LOG2_UINT(x) Escargot::fastLog2Uint(x)
 #else
 #define FAST_LOG2_UINT(x) log2l(x)
 #endif
@@ -170,6 +186,22 @@
 #endif
 #endif
 
+// double -> int32_t truncation of an out-of-range value (NaN/Inf/too-large
+// magnitude) is UB per the standard, but every target this engine supports
+// truncates it in hardware to some fixed-per-target garbage value that the
+// caller already re-validates (compares the truncated int back against the
+// original double) -- so the actual behavior is safe and deliberate, just
+// not expressible in standard C++. Silencing this specific check keeps the
+// cast a single hardware truncate instruction instead of adding a range
+// check to a very hot path (see Value::isInt32ConvertibleDouble).
+#ifndef ATTRIBUTE_NO_SANITIZE_FLOAT_CAST_OVERFLOW
+#if defined(COMPILER_GCC) || defined(COMPILER_CLANG)
+#define ATTRIBUTE_NO_SANITIZE_FLOAT_CAST_OVERFLOW __attribute__((no_sanitize("float-cast-overflow")))
+#else
+#define ATTRIBUTE_NO_SANITIZE_FLOAT_CAST_OVERFLOW
+#endif
+#endif
+
 #ifndef ATTRIBUTE_NO_OPTIMIZE
 #if defined(COMPILER_GCC)
 #define ATTRIBUTE_NO_OPTIMIZE __attribute__((optimize("O0")))
@@ -180,12 +212,39 @@
 #endif
 #endif
 
+#ifndef ATTRIBUTE_NO_JUMP_TABLES
+#if defined(COMPILER_GCC)
+#define ATTRIBUTE_NO_JUMP_TABLES __attribute__((optimize("no-jump-tables")))
+#elif defined(COMPILER_CLANG)
+// LLVM's no-jump-tables IR attribute is normally set by a compiler flag.
+// Use a source attribute only if this Clang provides one.
+#if __has_attribute(no_jump_tables)
+#define ATTRIBUTE_NO_JUMP_TABLES __attribute__((no_jump_tables))
+#else
+#define ATTRIBUTE_NO_JUMP_TABLES
+#endif
+#else
+#define ATTRIBUTE_NO_JUMP_TABLES
+#endif
+#endif
+
 // #define OS(NAME) (defined OS_##NAME && OS_##NAME)
 
 #ifdef _WIN32
 #define OS_WINDOWS 1
 #elif _WIN64
 #define OS_WINDOWS 1
+#elif defined(OS_BAREMETAL)
+/* bare-metal / RTOS target — no POSIX. Checked BEFORE the generic
+ * Apple/Linux/Unix/_POSIX_VERSION heuristics below: some bare-metal
+ * targets' libc has a partial POSIX compatibility layer (e.g. NuttX) that
+ * itself defines _POSIX_VERSION (or is detected as __unix__) even though
+ * there is no real POSIX environment underneath. -DOS_BAREMETAL=1 is an
+ * explicit, deliberate flag the embedder passes for exactly this target
+ * class (see docs/porting/RTOS_PORTING_GUIDE.md) and must take priority
+ * over those incidental heuristics, not lose to them by being last in
+ * this #elif chain.
+ */
 #elif __APPLE__
 #define OS_DARWIN 1
 #include "TargetConditionals.h"
@@ -246,7 +305,7 @@ if (f.type == Type::B) { puts("failed in msvc."); }
 #elif defined(__arm__) || defined(__thumb__) || defined(_ARM) || defined(_M_ARM) || defined(_M_ARMT) || defined(__arm) || defined(__arm)
 #define CPU_ARM32
 
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
 #define CPU_ARM64
 
 #elif defined(__riscv) && defined(__riscv_xlen) && __riscv_xlen == 32
@@ -262,6 +321,69 @@ if (f.type == Type::B) { puts("failed in msvc."); }
 // FIXME arm devices raise SIGBUS when using unaligned address to __atomic_* functions
 #if (defined(COMPILER_GCC) || defined(COMPILER_CLANG)) && !defined(CPU_ARM32) && !defined(CPU_ARM64)
 #define HAVE_BUILTIN_ATOMIC_FUNCTIONS
+#endif
+
+#ifndef CLEARSTACK_SIZE
+#if defined(CPU_X86_64)
+// x64: 16 general-purpose registers, register-based calling (amd64).
+// Pointer size is 8 bytes. To match the optimal 8-pointer protection depth discovered on ARM32,
+// we require a 64-byte clear (8 * 8 bytes).
+// Modern x64 CPUs can zero-out 64 bytes in 1-2 cycles using SIMD/AVX instructions,
+// achieving near-zero overhead while offering perfect long-running active-frame safety.
+#define CLEARSTACK_SIZE 64
+
+#elif defined(CPU_ARM64)
+// AArch64: 31 general-purpose registers, very register-rich (ARM64).
+// Pointer size is 8 bytes. To match the optimal 8-pointer protection depth discovered on ARM32,
+// we use a 64-byte clear (8 * 8 bytes).
+// Efficiently zeroed in just 4 'stp' (Store Pair) instructions using the zero register (xzr).
+#define CLEARSTACK_SIZE 64
+
+#elif defined(CPU_ARM32)
+// ARM32: 16 general-purpose registers, AAPCS calling convention.
+// Verified Baseline: CS=32 is the absolute sweet spot (~1.8% average overhead),
+// clearing 8 pointers (8 * 4 bytes) to safely secure the immediate active stack frame.
+#define CLEARSTACK_SIZE 32
+
+#elif defined(CPU_X86)
+// x86 (32-bit): Only 8 general-purpose registers, cdecl stack-based calling convention.
+// Extremely register-starved and stack-heavy due to argument-passing via stack.
+// Spilled active frame is deep. To accommodate this spilling, we clear 128 bytes (32 pointers),
+// reducing the historical 512-byte overhead by 75% while keeping ample safety buffer.
+#define CLEARSTACK_SIZE 128
+
+#elif defined(CPU_RISCV32) || defined(CPU_RISCV64)
+// RISC-V: Adjust based on 32-bit or 64-bit architectures.
+// RV32I/RV64I both feature 32 general-purpose registers.
+#if defined(CPU_RISCV32)
+#define CLEARSTACK_SIZE 32 // Minimal 32-bit stack defense (similar to ARM32)
+#else
+#define CLEARSTACK_SIZE 64 // Optimal 64-bit stack defense (similar to ARM64/x64)
+#endif
+
+#else
+// Default: Conservative clearStack for unknown/untested architectures.
+#define CLEARSTACK_SIZE 128
+#endif
+#endif
+
+// Helper macro: Only call clearStack if size > 0
+#if CLEARSTACK_SIZE > 0
+#define CLEARSTACK_IF_NEEDED() clearStack<CLEARSTACK_SIZE>()
+#else
+#define CLEARSTACK_IF_NEEDED() \
+    do {                       \
+    } while (0)
+#endif
+
+#if defined(COMPILER_CLANG)
+#if __has_feature(address_sanitizer)
+#define ASAN_ENABLED
+#endif
+#elif defined(COMPILER_GCC)
+#if defined(__SANITIZE_ADDRESS__)
+#define ASAN_ENABLED
+#endif
 #endif
 
 #if defined(COMPILER_MSVC)
@@ -288,10 +410,18 @@ extern "C" {
 #include "RuntimeICUBinder.h"
 #include "ICUPolyfill.h"
 #else
-
-#if defined(OS_WINDOWS)
+#define U_SHOW_CPLUSPLUS_API 0
+#define U_SHOW_CPLUSPLUS_HEADER_API 0
+// The OS-provided Windows ICU only exposes the single SDK-style <icu.h>
+// umbrella header, not the standard per-component unicode/*.h layout --
+// but a vendored (vcpkg) Windows ICU ships that standard layout, same as
+// every other host below, so it needs the same #include list, not <icu.h>
+// (which would silently resolve to the OS SDK's *older* icu.h instead and
+// mismatch against the newer vcpkg .lib actually being linked).
+#if defined(OS_WINDOWS) && !defined(ENABLE_ICU_VENDORED)
 #include <icu.h>
 #else
+#include <unicode/utypes.h>
 #include <unicode/locid.h>
 #include <unicode/uchar.h>
 #include <unicode/ustring.h>
@@ -306,13 +436,16 @@ extern "C" {
 #include <unicode/unum.h> // for Intl
 #include <unicode/upluralrules.h> // for Intl
 #include <unicode/unumberformatter.h> // for Intl
+#include <unicode/unumberrangeformatter.h> // for Intl
 #include <unicode/ureldatefmt.h> // for Intl
 #include <unicode/uformattedvalue.h> // for Intl
 #include <unicode/ucurr.h> // for Intl
 #include <unicode/uloc.h> // for Intl
 #include <unicode/uldnames.h> // for Intl
 #include <unicode/ulistformatter.h> // for Intl
-
+#include <unicode/ures.h> // for Intl
+#include <unicode/udateintervalformat.h> // for Intl
+#include <unicode/ubrk.h> // for Intl
 // FIXME replace these vzone decl into include
 // I declare vzone api because there is no header file in include folder
 extern "C" {
@@ -324,6 +457,11 @@ UBool vzone_getTZURL(VZone* zone, UChar*& url, int32_t& urlLength);
 void vzone_getOffset3(VZone* zone, UDate date, UBool local, int32_t& rawOffset,
                       int32_t& dstOffset, UErrorCode& ec);
 int32_t vzone_getRawOffset(VZone* zone);
+
+// uresimp.h
+U_CAPI UResourceBundle* U_EXPORT2
+ures_findResource(const char* pathToResource,
+                  UResourceBundle* fillIn, UErrorCode* status);
 }
 #endif // !defined(OS_WINDOWS_UWP)
 
@@ -379,8 +517,16 @@ void customEscargotErrorLogger(const char* format, ...);
 #define ESCARGOT_LOG_ERROR(...) ::Escargot::customEscargotErrorLogger(__VA_ARGS__);
 #else
 // use default logging
-#define ESCARGOT_LOG_INFO(...) fprintf(stdout, __VA_ARGS__);
-#define ESCARGOT_LOG_ERROR(...) fprintf(stderr, __VA_ARGS__);
+#define ESCARGOT_LOG_INFO(...)        \
+    do {                              \
+        fprintf(stdout, __VA_ARGS__); \
+        fprintf(stdout, "\n");        \
+    } while (0)
+#define ESCARGOT_LOG_ERROR(...)       \
+    do {                              \
+        fprintf(stderr, __VA_ARGS__); \
+        fprintf(stderr, "\n");        \
+    } while (0)
 
 #if defined(ESCARGOT_ANDROID)
 #include <android/log.h>
@@ -421,18 +567,53 @@ void customEscargotErrorLogger(const char* format, ...);
 #define COMPILE_ASSERT(exp, name) static_assert((exp), #name)
 #endif
 
-#define RELEASE_ASSERT(assertion)                                                  \
-    do {                                                                           \
-        if (!(assertion)) {                                                        \
-            ESCARGOT_LOG_ERROR("RELEASE_ASSERT at %s (%d)\n", __FILE__, __LINE__); \
-            abort();                                                               \
-        }                                                                          \
-    } while (0);
-#define RELEASE_ASSERT_NOT_REACHED()                                                       \
-    do {                                                                                   \
-        ESCARGOT_LOG_ERROR("RELEASE_ASSERT_NOT_REACHED at %s (%d)\n", __FILE__, __LINE__); \
-        abort();                                                                           \
+#if defined(COMPILER_GCC) || defined(COMPILER_CLANG)
+#define ESCARGOT_UNREACHABLE() __builtin_unreachable()
+#elif defined(COMPILER_MSVC)
+#define ESCARGOT_UNREACHABLE() __assume(0)
+#else
+#define ESCARGOT_UNREACHABLE() \
+    do {                       \
+        abort();               \
     } while (0)
+#endif
+
+// Use for paths excluded by an internal invariant: check in debug builds and
+// tell the optimizer that execution cannot continue there in release builds.
+#define ASSERT_UNREACHABLE()    \
+    do {                        \
+        ASSERT_NOT_REACHED();   \
+        ESCARGOT_UNREACHABLE(); \
+    } while (0)
+
+#if defined(ESCARGOT_SMALL_CONFIG)
+#define RELEASE_ASSERT(assertion)     \
+    do {                              \
+        if (UNLIKELY(!(assertion))) { \
+            abort();                  \
+        }                             \
+    } while (0);
+#define RELEASE_ASSERT_NOT_REACHED() \
+    do {                             \
+        abort();                     \
+        ESCARGOT_UNREACHABLE();      \
+    } while (0)
+#else
+extern "C" NO_RETURN NEVER_INLINE void reportReleaseAssertFailureAndAbort(const char* file, int line);
+extern "C" NO_RETURN NEVER_INLINE void reportReleaseAssertNotReachedAndAbort(const char* file, int line);
+
+#define RELEASE_ASSERT(assertion)                                   \
+    do {                                                            \
+        if (UNLIKELY(!(assertion))) {                               \
+            reportReleaseAssertFailureAndAbort(__FILE__, __LINE__); \
+        }                                                           \
+    } while (0);
+#define RELEASE_ASSERT_NOT_REACHED()                               \
+    do {                                                           \
+        reportReleaseAssertNotReachedAndAbort(__FILE__, __LINE__); \
+        ESCARGOT_UNREACHABLE();                                    \
+    } while (0)
+#endif
 
 #if !defined(WARN_UNUSED_RETURN) && (defined(COMPILER_GCC) || defined(COMPILER_CLANG))
 #define WARN_UNUSED_RETURN __attribute__((__warn_unused_result__))
@@ -470,7 +651,7 @@ void customEscargotErrorLogger(const char* format, ...);
 #define FALLTHROUGH
 #endif
 
-#if (defined(__BYTE_ORDER__) && __BYTE_ORDER == __LITTLE_ENDIAN) || defined(__LITTLE_ENDIAN__) || defined(__i386) || defined(_M_IX86) || defined(__ia64) || defined(__ia64__) || defined(_M_IA64) || defined(_M_IX86) || defined(_M_X64) || defined(__ARMEL__) || defined(__THUMBEL__) || defined(__AARCH64EL__) || defined(_MIPSEL) || defined(__MIPSEL) || defined(__MIPSEL__) || defined(ANDROID)
+#if (defined(__BYTE_ORDER__) && __BYTE_ORDER == __LITTLE_ENDIAN) || defined(__LITTLE_ENDIAN__) || defined(__i386) || defined(_M_IX86) || defined(__ia64) || defined(__ia64__) || defined(_M_IA64) || defined(_M_IX86) || defined(_M_X64) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__ARMEL__) || defined(__THUMBEL__) || defined(__AARCH64EL__) || defined(_MIPSEL) || defined(__MIPSEL) || defined(__MIPSEL__) || defined(ANDROID)
 #define ESCARGOT_LITTLE_ENDIAN
 // #pragma message "little endian"
 #elif (defined(__BYTE_ORDER__) && __BYTE_ORDER == __BIG_ENDIAN) || defined(__BIG_ENDIAN__) || defined(__ARMEB__) || defined(__THUMBEB__) || defined(__AARCH64EB__) || defined(_MIBSEB) || defined(__MIBSEB) || defined(__MIBSEB__)
@@ -492,8 +673,9 @@ void customEscargotErrorLogger(const char* format, ...);
 
 #if defined(COMPILER_GCC) || defined(COMPILER_CLANG)
 #define ESCARGOT_COMPUTED_GOTO_INTERPRETER
-// some devices cannot support getting label address from outside well
-#if (defined(CPU_ARM64) || (defined(CPU_ARM32) && defined(COMPILER_CLANG))) || defined(OS_DARWIN) || defined(OS_ANDROID) || defined(OS_WINDOWS)
+// The opcode table bootstrap needs ELF directives and a printable label
+// operand. Clang 9 (Android NDK r21) rejects %l0 for a label address.
+#if !defined(__ELF__) || (defined(COMPILER_CLANG) && __clang_major__ <= 9)
 #define ESCARGOT_COMPUTED_GOTO_INTERPRETER_INIT_WITH_NULL
 #endif
 #endif
@@ -504,7 +686,9 @@ void customEscargotErrorLogger(const char* format, ...);
     static void operator delete(void*) = delete;  \
     static void operator delete[](void*) = delete;
 
-#define ALLOCA(bytes, typenameWithoutPointer) (typenameWithoutPointer*)(LIKELY(bytes < 512) ? alloca(bytes) : GC_MALLOC(bytes))
+#define ALLOCA_STACK_LIMIT 512
+#define ALLOCA(bytes, typenameWithoutPointer) (typenameWithoutPointer*)(LIKELY(bytes < ALLOCA_STACK_LIMIT) ? alloca(bytes) : GC_MALLOC(bytes))
+#define ALLOCA_ATOMIC(bytes, typenameWithoutPointer) (typenameWithoutPointer*)(LIKELY(bytes < ALLOCA_STACK_LIMIT) ? alloca(bytes) : GC_MALLOC_ATOMIC(bytes))
 
 typedef uint16_t ByteCodeRegisterIndex;
 #define REGISTER_INDEX_IN_BIT 16
@@ -553,10 +737,6 @@ typedef uint16_t LexicalBlockIndex;
 #define STRING_MAXIMUM_LENGTH 1024 * 1024 * 512 // 512MB
 #endif
 
-#ifndef STRING_SUB_STRING_MIN_VIEW_LENGTH
-#define STRING_SUB_STRING_MIN_VIEW_LENGTH 32
-#endif
-
 #ifndef STRING_BUILDER_INLINE_STORAGE_DEFAULT
 #define STRING_BUILDER_INLINE_STORAGE_DEFAULT 24
 #endif
@@ -565,8 +745,19 @@ typedef uint16_t LexicalBlockIndex;
 #define SCRIPT_FUNCTION_OBJECT_BYTECODE_SIZE_MAX 1024 * 256
 #endif
 
+#ifndef SCRIPT_FUNCTION_OBJECT_BYTECODE_PRUNING_AGE
+#define SCRIPT_FUNCTION_OBJECT_BYTECODE_PRUNING_AGE 3
+#endif
+
+// Soft high-water mark: once RegExpCacheMap exceeds this many entries, GC mark start
+// triggers a CLOCK sweep (RegExpCacheMap::pruneUnused()) that drops only entries unused
+// since the previous sweep, so steady-state usage converges on the real working set
+// rather than being capped here. Raised from the old hard-cap value of 64 -- since the
+// sweep, not this number, is what reclaims unused entries, a higher mark just means a
+// larger transient working set can survive a single GC before being judged, not that
+// more garbage accumulates. See YARR.md.
 #ifndef REGEXP_CACHE_SIZE_MAX
-#define REGEXP_CACHE_SIZE_MAX 64
+#define REGEXP_CACHE_SIZE_MAX 512
 #endif
 
 // maximum number of tail call arguments allowed
@@ -615,6 +806,7 @@ using HashMap = tsl::robin_map<Key, T, Hash, KeyEqual, Allocator, StoreHash, Gro
 #include "heap/Heap.h"
 #include "util/Util.h"
 #include "util/Optional.h"
+#include "util/Variant.h"
 #include "runtime/ThreadLocal.h"
 
 #endif

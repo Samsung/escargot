@@ -71,32 +71,32 @@ public:
 
     virtual void createBinding(ExecutionState& state, const AtomicString& name, bool canDelete = false, bool isMutable = true, bool isVarDeclaration = true, Optional<InterpretedCodeBlock*> relatedCodeBlock = nullptr)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     virtual void initializeBinding(ExecutionState& state, const AtomicString& name, const Value& V)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     virtual void setMutableBinding(ExecutionState& state, const AtomicString& name, const Value& V)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     virtual void setMutableBindingByBindingSlot(ExecutionState& state, const BindingSlot& slot, const AtomicString& name, const Value& v)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     virtual void setMutableBindingByIndex(ExecutionState& state, const size_t idx, const Value& v)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     virtual void initializeBindingByIndex(ExecutionState& state, const size_t idx, const Value& v)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     struct GetBindingValueResult {
@@ -127,17 +127,17 @@ public:
 
     virtual bool deleteBinding(ExecutionState& state, const AtomicString& name)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     virtual Value getSuperBase(ExecutionState& state)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     virtual Value getThisBinding(ExecutionState& state)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
         return Value();
     }
 
@@ -294,7 +294,8 @@ private:
 // http://www.ecma-international.org/ecma-262/6.0/index.html#sec-global-environment-records
 class GlobalEnvironmentRecord : public EnvironmentRecord {
 #ifdef ESCARGOT_DEBUGGER
-    friend class DebuggerRemote;
+    friend class DebuggerEscargot;
+    friend class DebuggerDevtools;
     friend class DebuggerAPI;
 #endif /* ESCARGOT_DEBUGGER */
 public:
@@ -395,18 +396,21 @@ public:
 
     virtual void setHeapValueByIndex(ExecutionState& state, const size_t idx, const Value& v)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     virtual Value getHeapValueByIndex(ExecutionState& state, const size_t idx)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 };
 
-class DeclarativeEnvironmentRecordIndexed : public DeclarativeEnvironmentRecord {
+template <const bool onHeap>
+class DeclarativeEnvironmentRecordIndexedImpl : public DeclarativeEnvironmentRecord {
+    friend class DebuggerDevtools;
+
 public:
-    DeclarativeEnvironmentRecordIndexed(ExecutionState& state, InterpretedCodeBlock::BlockInfo* blockInfo)
+    DeclarativeEnvironmentRecordIndexedImpl(ExecutionState& state, InterpretedCodeBlock::BlockInfo* blockInfo)
         : DeclarativeEnvironmentRecord()
         , m_blockInfo(blockInfo)
         , m_heapStorage()
@@ -423,8 +427,13 @@ public:
         m_heapStorage.resize(cnt, EncodedValueVectorElement(EncodedValueVectorElement::EmptyValue));
     }
 
-    ~DeclarativeEnvironmentRecordIndexed()
+    ~DeclarativeEnvironmentRecordIndexedImpl()
     {
+    }
+
+    virtual bool isAllocatedOnHeap() override
+    {
+        return onHeap;
     }
 
     virtual bool isDeclarativeEnvironmentRecordIndexed() override
@@ -451,7 +460,7 @@ public:
 
         for (size_t i = 0; i < v.size(); i++) {
             if (v[i].m_name == name) {
-                return GetBindingValueResult(DeclarativeEnvironmentRecordIndexed::getHeapValueByIndex(state, v[i].m_indexForIndexedStorage));
+                return GetBindingValueResult(DeclarativeEnvironmentRecordIndexedImpl::getHeapValueByIndex(state, v[i].m_indexForIndexedStorage));
             }
         }
         return GetBindingValueResult();
@@ -519,11 +528,11 @@ public:
 
         for (size_t i = 0; i < v.size(); i++) {
             if (v[i].m_name == name) {
-                DeclarativeEnvironmentRecordIndexed::setMutableBindingByIndex(state, v[i].m_indexForIndexedStorage, V);
+                DeclarativeEnvironmentRecordIndexedImpl::setMutableBindingByIndex(state, v[i].m_indexForIndexedStorage, V);
                 return;
             }
         }
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     virtual void initializeBinding(ExecutionState& state, const AtomicString& name, const Value& V) override
@@ -536,7 +545,7 @@ public:
                 return;
             }
         }
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     void* operator new(size_t size)
@@ -544,10 +553,10 @@ public:
         static MAY_THREAD_LOCAL bool typeInited = false;
         static MAY_THREAD_LOCAL GC_descr descr;
         if (!typeInited) {
-            GC_word objBitmap[GC_BITMAP_SIZE(DeclarativeEnvironmentRecordIndexed)] = { 0 };
-            GC_set_bit(objBitmap, GC_WORD_OFFSET(DeclarativeEnvironmentRecordIndexed, m_blockInfo));
-            GC_set_bit(objBitmap, GC_WORD_OFFSET(DeclarativeEnvironmentRecordIndexed, m_heapStorage));
-            descr = GC_make_descriptor(objBitmap, GC_WORD_LEN(DeclarativeEnvironmentRecordIndexed));
+            GC_word objBitmap[GC_BITMAP_SIZE(DeclarativeEnvironmentRecordIndexedImpl)] = { 0 };
+            GC_set_bit(objBitmap, GC_WORD_OFFSET(DeclarativeEnvironmentRecordIndexedImpl, m_blockInfo));
+            GC_set_bit(objBitmap, GC_WORD_OFFSET(DeclarativeEnvironmentRecordIndexedImpl, m_heapStorage));
+            descr = GC_make_descriptor(objBitmap, GC_WORD_LEN(DeclarativeEnvironmentRecordIndexedImpl));
             typeInited = true;
         }
         return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
@@ -558,11 +567,31 @@ private:
     EncodedValueVector m_heapStorage;
 };
 
+class DeclarativeEnvironmentRecordIndexed : public DeclarativeEnvironmentRecordIndexedImpl<true> {
+public:
+    DeclarativeEnvironmentRecordIndexed(ExecutionState& state, InterpretedCodeBlock::BlockInfo* blockInfo)
+        : DeclarativeEnvironmentRecordIndexedImpl(state, blockInfo)
+    {
+    }
+};
+class DeclarativeEnvironmentRecordIndexedOnStack : public DeclarativeEnvironmentRecordIndexedImpl<false> {
+public:
+    DeclarativeEnvironmentRecordIndexedOnStack(ExecutionState& state, InterpretedCodeBlock::BlockInfo* blockInfo)
+        : DeclarativeEnvironmentRecordIndexedImpl(state, blockInfo)
+    {
+    }
+    void* operator new(size_t size, void* ptr)
+    {
+        return ptr;
+    }
+};
+
 // NOTE
 // DeclarativeEnvironmentRecordNotIndexed record does not create binding self likes FunctionEnvironmentRecord
 class DeclarativeEnvironmentRecordNotIndexed : public DeclarativeEnvironmentRecord {
 #ifdef ESCARGOT_DEBUGGER
-    friend class DebuggerRemote;
+    friend class DebuggerEscargot;
+    friend class DebuggerDevtools;
     friend class DebuggerAPI;
 #endif /* ESCARGOT_DEBUGGER */
 public:
@@ -615,6 +644,11 @@ public:
 
     virtual void initializeBinding(ExecutionState& state, const AtomicString& name, const Value& V) override;
 
+    IdentifierRecordVector getIdentifierRecordVector()
+    {
+        return m_recordVector;
+    }
+
     void* operator new(size_t size)
     {
         static MAY_THREAD_LOCAL bool typeInited = false;
@@ -644,12 +678,12 @@ struct FunctionEnvironmentRecordPiece<false, false> {
     FunctionEnvironmentRecordPiece() {}
     void bindThisValue(ExecutionState& state, const Value& thisValue)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     Value getThisBinding(ExecutionState& state)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
         return Value();
     }
 
@@ -660,7 +694,7 @@ struct FunctionEnvironmentRecordPiece<false, false> {
 
     void setNewTarget(Object* newTarget)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 };
 
@@ -697,7 +731,7 @@ struct FunctionEnvironmentRecordPiece<true, false> {
 
     void setNewTarget(Object* newTarget)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 };
 
@@ -712,12 +746,12 @@ struct FunctionEnvironmentRecordPiece<false, true> {
 
     void bindThisValue(ExecutionState& state, const Value& thisValue)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     Value getThisBinding(ExecutionState& state)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
         return Value();
     }
 
@@ -773,6 +807,7 @@ struct FunctionEnvironmentRecordPiece<true, true> {
 
 class FunctionEnvironmentRecord : public DeclarativeEnvironmentRecord {
     friend class ScriptFunctionObject;
+    friend GC_ms_entry* markFunctionEnvironmentRecord(GC_word*, GC_ms_entry*, GC_ms_entry*, GC_word);
 
 public:
     FunctionEnvironmentRecord(ScriptFunctionObject* function)
@@ -780,6 +815,32 @@ public:
         , m_functionObject(function)
     {
     }
+
+    // Non-virtual access to the indexed binding storage of FunctionEnvironmentRecordOnHeap.
+    static constexpr size_t indexedHeapStorageOffset()
+    {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        // Keep the binding count in the allocation, rather than consulting
+        // the function object from a GC mark procedure. Unreachable records
+        // can still be scanned after their function has been reclaimed.
+        return sizeof(FunctionEnvironmentRecord) + sizeof(uint32_t);
+#else
+        return sizeof(FunctionEnvironmentRecord);
+#endif
+    }
+
+    ALWAYS_INLINE EncodedValueVectorElement* heapStorageData()
+    {
+        ASSERT(isFunctionEnvironmentRecordOnHeap());
+        return reinterpret_cast<EncodedValueVectorElement*>(reinterpret_cast<uintptr_t>(this) + indexedHeapStorageOffset());
+    }
+
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    size_t indexedHeapStorageCount() const
+    {
+        return *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(this) + sizeof(FunctionEnvironmentRecord));
+    }
+#endif
 
     ScriptFunctionObject::ThisMode thisMode()
     {
@@ -857,18 +918,18 @@ public:
 
     virtual void bindThisValue(ExecutionState& state, const Value& thisValue)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     virtual Object* newTarget()
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
         return nullptr;
     }
 
     virtual void setNewTarget(Object* newTarget)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
 #ifdef ESCARGOT_DEBUGGER
@@ -940,12 +1001,27 @@ public:
     }
 };
 
+// The binding storage is a tail array, followed by the this/new.target piece.
+// Compressed builds use a custom GC kind to trace the inline 32-bit payloads.
+// LoadByHeapIndex reads a binding without touching the vtable.
 template <bool canBindThisValue, bool hasNewTarget>
-class FunctionEnvironmentRecordOnHeap : public FunctionEnvironmentRecordWithExtraData<canBindThisValue, hasNewTarget> {
+class FunctionEnvironmentRecordOnHeap : public FunctionEnvironmentRecord {
     friend class LexicalEnvironment;
 
 public:
-    FunctionEnvironmentRecordOnHeap(ScriptFunctionObject* function);
+    typedef FunctionEnvironmentRecordPiece<canBindThisValue, hasNewTarget> Piece;
+
+    static FunctionEnvironmentRecordOnHeap* create(ScriptFunctionObject* function);
+
+    static constexpr size_t heapStorageOffset()
+    {
+        return FunctionEnvironmentRecord::indexedHeapStorageOffset();
+    }
+
+    ALWAYS_INLINE EncodedValueVectorElement* heapStorage()
+    {
+        return FunctionEnvironmentRecord::heapStorageData();
+    }
 
     virtual bool isFunctionEnvironmentRecordOnHeap() override
     {
@@ -954,21 +1030,37 @@ public:
 
     virtual void setHeapValueByIndex(ExecutionState& state, const size_t idx, const Value& v) override
     {
-        m_heapStorage[idx] = v;
+        heapStorage()[idx] = v;
     }
 
     virtual Value getHeapValueByIndex(ExecutionState& state, const size_t idx) override
     {
-        return m_heapStorage[idx];
+        return heapStorage()[idx];
+    }
+
+    // Eval code can make a function use the arguments object only after the layout
+    // of that function's record was already fixed, and captureArguments() then
+    // registers `arguments` without an indexed slot to keep it in. The record holds
+    // the materialized object itself, so that is where such a binding lives.
+    // (ArgumentsObject.cpp handles the same SIZE_MAX index for its own accesses.)
+    EnvironmentRecord::GetBindingValueResult slotlessArgumentsBinding()
+    {
+        if (auto args = argumentsObject()) {
+            return EnvironmentRecord::GetBindingValueResult(args.value());
+        }
+        return EnvironmentRecord::GetBindingValueResult();
     }
 
     virtual EnvironmentRecord::GetBindingValueResult getBindingValue(ExecutionState& state, const AtomicString& name) override
     {
-        const auto& v = FunctionEnvironmentRecordWithExtraData<canBindThisValue, hasNewTarget>::functionObject()->interpretedCodeBlock()->identifierInfos();
+        const auto& v = functionObject()->interpretedCodeBlock()->identifierInfos();
 
         for (size_t i = 0; i < v.size(); i++) {
             if (v[i].m_name == name) {
-                return EnvironmentRecord::GetBindingValueResult(m_heapStorage[v[i].m_indexForIndexedStorage]);
+                if (UNLIKELY(v[i].m_indexForIndexedStorage == SIZE_MAX)) {
+                    return slotlessArgumentsBinding();
+                }
+                return EnvironmentRecord::GetBindingValueResult(heapStorage()[v[i].m_indexForIndexedStorage]);
             }
         }
         return EnvironmentRecord::GetBindingValueResult();
@@ -976,7 +1068,7 @@ public:
 
     virtual EnvironmentRecord::BindingSlot hasBinding(ExecutionState& state, const AtomicString& name) override
     {
-        const auto& v = FunctionEnvironmentRecordWithExtraData<canBindThisValue, hasNewTarget>::functionObject()->interpretedCodeBlock()->identifierInfos();
+        const auto& v = functionObject()->interpretedCodeBlock()->identifierInfos();
 
         for (size_t i = 0; i < v.size(); i++) {
             if (v[i].m_name == name) {
@@ -994,103 +1086,77 @@ public:
     virtual void setMutableBindingByBindingSlot(ExecutionState& state, const EnvironmentRecord::BindingSlot& slot, const AtomicString& name, const Value& v) override;
     virtual void setMutableBindingByIndex(ExecutionState& state, const size_t idx, const Value& v) override
     {
-        m_heapStorage[idx] = v;
+        heapStorage()[idx] = v;
     }
 
     virtual void initializeBindingByIndex(ExecutionState& state, const size_t idx, const Value& v) override
     {
-        m_heapStorage[idx] = v;
+        heapStorage()[idx] = v;
     }
 
     virtual void setMutableBinding(ExecutionState& state, const AtomicString& name, const Value& V) override
     {
-        const auto& v = FunctionEnvironmentRecordWithExtraData<canBindThisValue, hasNewTarget>::functionObject()->interpretedCodeBlock()->identifierInfos();
+        const auto& v = functionObject()->interpretedCodeBlock()->identifierInfos();
 
         for (size_t i = 0; i < v.size(); i++) {
             if (v[i].m_name == name) {
-                m_heapStorage[v[i].m_indexForIndexedStorage] = V;
+                if (UNLIKELY(v[i].m_indexForIndexedStorage == SIZE_MAX)) {
+                    // see slotlessArgumentsBinding(): this binding is kept in the
+                    // record itself, which can hold nothing but the arguments
+                    // object, so an assignment to it has nowhere to go.
+                    return;
+                }
+                heapStorage()[v[i].m_indexForIndexedStorage] = V;
                 return;
             }
         }
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
+    }
+
+    void bindThisValue(ExecutionState& state, const Value& thisValue) override
+    {
+        piece()->bindThisValue(state, thisValue);
+    }
+
+    Value getThisBinding(ExecutionState& state) override
+    {
+        return piece()->getThisBinding(state);
+    }
+
+    Object* newTarget() override
+    {
+        return piece()->newTarget();
+    }
+
+    void setNewTarget(Object* newTarget) override
+    {
+        piece()->setNewTarget(newTarget);
     }
 
 private:
-    EncodedValueTightVector m_heapStorage;
-};
-
-template <bool canBindThisValue, bool hasNewTarget, size_t inlineStorageSize>
-class FunctionEnvironmentRecordOnHeapWithInlineStorage : public FunctionEnvironmentRecordWithExtraData<canBindThisValue, hasNewTarget> {
-    friend class LexicalEnvironment;
-
-public:
-    FunctionEnvironmentRecordOnHeapWithInlineStorage(ScriptFunctionObject* function);
-
-    virtual void setHeapValueByIndex(ExecutionState& state, const size_t idx, const Value& v) override
+    explicit FunctionEnvironmentRecordOnHeap(ScriptFunctionObject* function, size_t heapStorageCount)
+        : FunctionEnvironmentRecord(function)
     {
-        m_inlineStorage[idx] = v;
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        *reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(this) + sizeof(FunctionEnvironmentRecord)) = static_cast<uint32_t>(heapStorageCount);
+#endif
     }
 
-    virtual Value getHeapValueByIndex(ExecutionState& state, const size_t idx) override
+    // size of the whole record including the tail storage and the tail piece
+    static size_t allocationSize(size_t heapStorageCount)
     {
-        return m_inlineStorage[idx];
+        return pieceOffset(heapStorageCount) + (std::is_empty<Piece>::value ? 0 : sizeof(Piece));
     }
 
-    virtual EnvironmentRecord::GetBindingValueResult getBindingValue(ExecutionState& state, const AtomicString& name) override
+    static size_t pieceOffset(size_t heapStorageCount)
     {
-        const auto& v = FunctionEnvironmentRecordWithExtraData<canBindThisValue, hasNewTarget>::functionObject()->interpretedCodeBlock()->identifierInfos();
-
-        for (size_t i = 0; i < v.size(); i++) {
-            if (v[i].m_name == name) {
-                return EnvironmentRecord::GetBindingValueResult(m_inlineStorage[v[i].m_indexForIndexedStorage]);
-            }
-        }
-        return EnvironmentRecord::GetBindingValueResult();
+        size_t offset = heapStorageOffset();
+        offset += heapStorageCount * sizeof(EncodedValueVectorElement);
+        return (offset + alignof(Piece) - 1) & ~(alignof(Piece) - 1);
     }
 
-    virtual EnvironmentRecord::BindingSlot hasBinding(ExecutionState& state, const AtomicString& name) override
-    {
-        const auto& v = FunctionEnvironmentRecordWithExtraData<canBindThisValue, hasNewTarget>::functionObject()->interpretedCodeBlock()->identifierInfos();
-
-        for (size_t i = 0; i < v.size(); i++) {
-            if (v[i].m_name == name) {
-                return EnvironmentRecord::BindingSlot(this, v[i].m_indexForIndexedStorage, false);
-            }
-        }
-        return EnvironmentRecord::BindingSlot(this, SIZE_MAX, false);
-    }
-
-    virtual bool deleteBinding(ExecutionState& state, const AtomicString& name) override
-    {
-        return false;
-    }
-
-    virtual void setMutableBindingByBindingSlot(ExecutionState& state, const EnvironmentRecord::BindingSlot& slot, const AtomicString& name, const Value& v) override;
-    virtual void setMutableBindingByIndex(ExecutionState& state, const size_t idx, const Value& v) override
-    {
-        m_inlineStorage[idx] = v;
-    }
-
-    virtual void initializeBindingByIndex(ExecutionState& state, const size_t idx, const Value& v) override
-    {
-        m_inlineStorage[idx] = v;
-    }
-
-    virtual void setMutableBinding(ExecutionState& state, const AtomicString& name, const Value& V) override
-    {
-        const auto& v = FunctionEnvironmentRecordWithExtraData<canBindThisValue, hasNewTarget>::functionObject()->interpretedCodeBlock()->identifierInfos();
-
-        for (size_t i = 0; i < v.size(); i++) {
-            if (v[i].m_name == name) {
-                m_inlineStorage[v[i].m_indexForIndexedStorage] = V;
-                return;
-            }
-        }
-        RELEASE_ASSERT_NOT_REACHED();
-    }
-
-private:
-    EncodedValue m_inlineStorage[inlineStorageSize];
+    // rarely used compared to the storage, so paying an indirection to find the codeBlock is fine
+    Piece* piece();
 };
 
 template <bool canBindThisValue, bool hasNewTarget>
@@ -1148,7 +1214,7 @@ public:
     }
 
 #ifdef ESCARGOT_DEBUGGER
-    virtual IdentifierRecordVector* getRecordVector()
+    virtual IdentifierRecordVector* getRecordVector() override
     {
         return &m_recordVector;
     }
@@ -1177,8 +1243,10 @@ public:
 
 class ModuleEnvironmentRecord : public DeclarativeEnvironmentRecord {
 #ifdef ESCARGOT_DEBUGGER
-    friend class DebuggerRemote;
+    friend class DebuggerEscargot;
+    friend class DebuggerDevtools;
     friend class DebuggerAPI;
+    friend class HeapSnapshot;
 #endif /* ESCARGOT_DEBUGGER */
 public:
     struct ModuleBindingRecord {

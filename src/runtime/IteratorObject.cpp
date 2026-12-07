@@ -24,9 +24,45 @@
 #include "runtime/Object.h"
 #include "runtime/ErrorObject.h"
 #include "runtime/AsyncFromSyncIteratorObject.h"
+#include "runtime/ArrayObject.h"
+#include "runtime/SetObject.h"
 #include "runtime/ScriptAsyncFunctionObject.h"
+#include "runtime/StringObject.h"
+#include "runtime/ArrayBuffer.h"
+#include "heap/Heap.h"
 
 namespace Escargot {
+
+void* WrapForValidIteratorObject::operator new(size_t size)
+{
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::WrapForValidIteratorObject))) {
+        GC_word bitmap[(sizeof(WrapForValidIteratorObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        Object::fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(WrapForValidIteratorObject, m_iterated) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::WrapForValidIteratorObject, size, bitmap, sizeof(WrapForValidIteratorObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::WrapForValidIteratorObject, size);
+#else
+    return GC_MALLOC(size);
+#endif
+}
+
+void* IteratorRecord::operator new(size_t size)
+{
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::IteratorRecord))) {
+        GC_word bitmap[(sizeof(IteratorRecord) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        GC_set_bit(bitmap, offsetof(IteratorRecord, m_iteratorSlot) / 4);
+        GC_set_bit(bitmap, offsetof(IteratorRecord, m_nextMethod) / 4);
+        GC_set_bit(bitmap, offsetof(IteratorRecord, m_directArray) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::IteratorRecord, size, bitmap, sizeof(IteratorRecord) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::IteratorRecord, size);
+#else
+    return GC_MALLOC(size);
+#endif
+}
 
 IteratorObject::IteratorObject(ExecutionState& state)
     : IteratorObject(state, state.context()->globalObject()->objectPrototype())
@@ -48,6 +84,86 @@ Value IteratorObject::next(ExecutionState& state)
     return r;
 }
 
+IteratorRecord* IteratorRecord::create(ExecutionState& state, Object* iterator, EncodedValue nextMethod, bool done)
+{
+    Optional<IteratorRecord*> pooled = state.context()->vmInstance()->takePooledIteratorRecord();
+    if (LIKELY(pooled.hasValue())) {
+        // run the real constructor over the recycled storage so a field added
+        // later cannot be left holding the previous iteration's value
+        return new (pooled.value()) IteratorRecord(iterator, nextMethod, done);
+    }
+    return new IteratorRecord(iterator, nextMethod, done);
+}
+
+IteratorRecord* IteratorRecord::createForDirectArray(ExecutionState& state, ArrayObject* directArray, EncodedValue nextMethod)
+{
+    Optional<IteratorRecord*> pooled = state.context()->vmInstance()->takePooledIteratorRecord();
+    if (LIKELY(pooled.hasValue())) {
+        return new (pooled.value()) IteratorRecord(directArray, nextMethod);
+    }
+    return new IteratorRecord(directArray, nextMethod);
+}
+
+void IteratorRecord::recycle(ExecutionState& state)
+{
+    // drop the references first so a pooled record never keeps an array or an
+    // iterator object alive while it waits to be handed out again
+    m_iteratorSlot = nullptr;
+    m_directArray = nullptr;
+    m_nextMethod = EncodedValue(Value());
+    state.context()->vmInstance()->returnPooledIteratorRecord(this);
+}
+
+Object* IteratorRecord::iterator(ExecutionState& state)
+{
+    if (UNLIKELY(!m_iteratorSlot)) {
+        ASSERT(m_directArray.hasValue());
+        // hand out the builtin ArrayIterator this record has been standing in
+        // for, positioned exactly where the direct iteration got to
+        ArrayIteratorObject* it = new ArrayIteratorObject(state, m_directArray.value(), ArrayIteratorObject::TypeValue);
+        if (m_directArrayDone) {
+            it->m_array = nullptr;
+        }
+        it->m_iteratorNextIndex = m_directArrayIndex;
+        m_iteratorSlot = it;
+        m_directArray = nullptr;
+    }
+    return m_iteratorSlot.value();
+}
+
+std::pair<Value, bool> IteratorRecord::advanceDirectArray(ExecutionState& state)
+{
+    ASSERT(m_directArray.hasValue());
+    if (UNLIKELY(m_directArrayDone)) {
+        return std::make_pair(Value(), true);
+    }
+    // mirrors ArrayIteratorObject::advance for a value iteration over an array;
+    // the array can leave fast mode or shrink between steps, so both are
+    // re-checked every time
+    ArrayObject* a = m_directArray.value();
+    const bool fast = a->isFastModeArray();
+    // an array length never exceeds 2^32-1, so the index fits in uint32_t
+    uint64_t len = fast ? (uint64_t)a->arrayLength(state) : a->length(state);
+    uint32_t index = m_directArrayIndex;
+    if (index >= len) {
+        m_directArrayDone = true;
+        return std::make_pair(Value(), true);
+    }
+    m_directArrayIndex = index + 1;
+
+    Value elementValue;
+    if (LIKELY(fast)) {
+        elementValue = a->m_fastModeData[index];
+        // a hole must still be resolved through the prototype chain
+        if (UNLIKELY(elementValue.isEmpty())) {
+            elementValue = a->getIndexedProperty(state, Value(index), a).value(state, a);
+        }
+    } else {
+        elementValue = a->getIndexedProperty(state, Value(index), a).value(state, a);
+    }
+    return std::make_pair(elementValue, false);
+}
+
 // https://www.ecma-international.org/ecma-262/10.0/#sec-getiterator
 IteratorRecord* IteratorObject::getIterator(ExecutionState& state, const Value& obj, const bool sync, const Value& func)
 {
@@ -55,6 +171,17 @@ IteratorRecord* IteratorObject::getIterator(ExecutionState& state, const Value& 
     Value method = func;
     // If method is not present, then
     if (method.isEmpty()) {
+        if (LIKELY(sync)) {
+            // a pristine fast-mode array is iterated by the builtin ArrayIterator.
+            // stepping the array directly is observably identical here and skips the
+            // @@iterator lookup, its call frame, the "next" lookup and the iterator
+            // object itself
+            Optional<ArrayObject*> fastArray = tryFastArrayIterationSource(state, obj);
+            if (LIKELY(fastArray)) {
+                GlobalObject* g = state.context()->globalObject();
+                return IteratorRecord::createForDirectArray(state, fastArray.value(), Value(g->arrayIteratorPrototypeNext()));
+            }
+        }
         // If hint is async, then
         if (!sync) {
             // Set method to ? GetMethod(obj, @@asyncIterator).
@@ -87,7 +214,112 @@ IteratorRecord* IteratorObject::getIterator(ExecutionState& state, const Value& 
 
     // Let iteratorRecord be Record { [[Iterator]]: iterator, [[NextMethod]]: nextMethod, [[Done]]: false }.
     // Return iteratorRecord
-    return new IteratorRecord(iterator.asObject(), nextMethod, false);
+    IteratorRecord* record = IteratorRecord::create(state, iterator.asObject(), nextMethod, false);
+    tryMarkFastBuiltinIterator(state, record);
+    return record;
+}
+
+void IteratorObject::tryMarkFastBuiltinIterator(ExecutionState& state, IteratorRecord* record)
+{
+    if (!record->m_iteratorSlot.value()->isIteratorObject()) {
+        return;
+    }
+    Value nextMethod = record->nextMethod();
+    if (!nextMethod.isObject()) {
+        return;
+    }
+    Object* nm = nextMethod.asObject();
+    IteratorObject* io = record->m_iteratorSlot.value()->asIteratorObject();
+    GlobalObject* g = state.context()->globalObject();
+    bool fast = false;
+    if (io->isArrayIteratorObject()) {
+        fast = (nm == g->arrayIteratorPrototypeNext());
+    } else if (io->isMapIteratorObject()) {
+        fast = (nm == g->mapIteratorPrototypeNext());
+    } else if (io->isSetIteratorObject()) {
+        fast = (nm == g->setIteratorPrototypeNext());
+    } else if (io->isStringIteratorObject()) {
+        fast = (nm == g->stringIteratorPrototypeNext());
+    }
+    record->m_isFastBuiltinIterator = fast;
+}
+
+Optional<ArrayObject*> IteratorObject::tryFastArrayIterationSource(ExecutionState& state, const Value& value)
+{
+    if (!value.isObject() || !value.asObject()->isArrayObject()) {
+        return NullOption;
+    }
+    ArrayObject* arr = value.asObject()->asArrayObject();
+    if (!arr->isFastModeArray()) {
+        return NullOption;
+    }
+    // being in fast mode already means no prototype in the chain can answer an
+    // array index, so a hole reads as undefined
+    GlobalObject* g = state.context()->globalObject();
+    if (arr->getPrototypeObject(state) != g->arrayPrototype()) {
+        return NullOption;
+    }
+    // the array itself must not shadow @@iterator
+    if (UNLIKELY(arr->getOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().iterator)).hasValue())) {
+        return NullOption;
+    }
+    // Array.prototype[@@iterator] must still be the builtin values function
+    auto iterProp = g->arrayPrototype()->getOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().iterator));
+    if (!iterProp.hasValue() || !iterProp.isDataProperty()) {
+        return NullOption;
+    }
+    Value iterFn = iterProp.value(state, g->arrayPrototype());
+    if (!iterFn.isObject() || iterFn.asObject() != g->arrayPrototypeValues()) {
+        return NullOption;
+    }
+    // %ArrayIteratorPrototype%.next must still be the builtin
+    auto nextProp = g->arrayIteratorPrototype()->getOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().next));
+    if (!nextProp.hasValue() || !nextProp.isDataProperty()) {
+        return NullOption;
+    }
+    Value nextFn = nextProp.value(state, g->arrayIteratorPrototype());
+    if (!nextFn.isObject() || nextFn.asObject() != g->arrayIteratorPrototypeNext()) {
+        return NullOption;
+    }
+    return arr;
+}
+
+Optional<SetObject*> IteratorObject::tryFastSetIterationSource(ExecutionState& state, const Value& value)
+{
+    if (!value.isObject() || !value.asObject()->isSetObject()) {
+        return NullOption;
+    }
+    SetObject* set = value.asObject()->asSetObject();
+    GlobalObject* g = state.context()->globalObject();
+    // unlike an array, a Set's storage is an opaque internal slot rather than
+    // indexed properties, so there is no "prototype defined an indexed
+    // property" protector to check here
+    if (set->getPrototypeObject(state) != g->setPrototypeObject()) {
+        return NullOption;
+    }
+    // the set itself must not shadow @@iterator
+    if (UNLIKELY(set->getOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().iterator)).hasValue())) {
+        return NullOption;
+    }
+    // Set.prototype[@@iterator] (== .values) must still be the builtin values function
+    auto iterProp = g->setPrototypeObject()->getOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().iterator));
+    if (!iterProp.hasValue() || !iterProp.isDataProperty()) {
+        return NullOption;
+    }
+    Value iterFn = iterProp.value(state, g->setPrototypeObject());
+    if (!iterFn.isObject() || iterFn.asObject() != g->setPrototypeValues()) {
+        return NullOption;
+    }
+    // %SetIteratorPrototype%.next must still be the builtin
+    auto nextProp = g->setIteratorPrototype()->getOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().next));
+    if (!nextProp.hasValue() || !nextProp.isDataProperty()) {
+        return NullOption;
+    }
+    Value nextFn = nextProp.value(state, g->setIteratorPrototype());
+    if (!nextFn.isObject() || nextFn.asObject() != g->setIteratorPrototypeNext()) {
+        return NullOption;
+    }
+    return set;
 }
 
 // https://www.ecma-international.org/ecma-262/10.0/#sec-iteratornext
@@ -97,8 +329,8 @@ Object* IteratorObject::iteratorNext(ExecutionState& state, IteratorRecord* iter
 
     IteratorRecord* record = iteratorRecord;
     Value result;
-    Value nextMethod = record->m_nextMethod;
-    Value iterator = record->m_iterator;
+    Value nextMethod = record->nextMethod();
+    Value iterator = record->iterator(state);
     if (value.isEmpty()) {
         result = Object::call(state, nextMethod, iterator, 0, nullptr);
     } else {
@@ -129,6 +361,13 @@ Value IteratorObject::iteratorValue(ExecutionState& state, Object* iterResult)
 // https://www.ecma-international.org/ecma-262/10.0/#sec-iteratorstep
 Optional<Object*> IteratorObject::iteratorStep(ExecutionState& state, IteratorRecord* iteratorRecord)
 {
+    if (LIKELY(iteratorRecord->m_isFastBuiltinIterator)) {
+        auto res = iteratorRecord->fastAdvance(state);
+        if (res.second) {
+            return nullptr;
+        }
+        return createIterResultObject(state, res.first, false);
+    }
     Object* result = IteratorObject::iteratorNext(state, iteratorRecord);
     bool done = IteratorObject::iteratorComplete(state, result);
 
@@ -138,6 +377,13 @@ Optional<Object*> IteratorObject::iteratorStep(ExecutionState& state, IteratorRe
 // https://tc39.es/ecma262/#sec-iteratorstepvalue
 Optional<Value> IteratorObject::iteratorStepValue(ExecutionState& state, IteratorRecord* iteratorRecord)
 {
+    if (LIKELY(iteratorRecord->m_isFastBuiltinIterator)) {
+        auto res = iteratorRecord->fastAdvance(state);
+        if (res.second) {
+            return NullOption;
+        }
+        return Optional<Value>(res.first);
+    }
     // Let result be ? IteratorStep(iteratorRecord).
     auto result = iteratorStep(state, iteratorRecord);
     // If result is done, then
@@ -154,10 +400,37 @@ Optional<Value> IteratorObject::iteratorStepValue(ExecutionState& state, Iterato
         // If value is a throw completion, then
         // Set iteratorRecord.[[Done]] to true.
         iteratorRecord->m_done = true;
-        throw e;
+        throw;
     }
     // Return ? value.
     return value;
+}
+
+// answers whether closing a builtin ArrayIterator would find a "return" method.
+// the lookup runs on %ArrayIteratorPrototype% rather than on an instance, which
+// is equivalent only while the chain is made of ordinary objects, so anything
+// exotic in it is reported as "has return" and takes the generic path
+bool IteratorObject::arrayIteratorPrototypeChainHasReturn(ExecutionState& state)
+{
+    const ObjectPropertyName stringReturn(state.context()->staticStrings().stringReturn);
+    Optional<Object*> p = state.context()->globalObject()->arrayIteratorPrototype();
+    while (p) {
+        Object* o = p.value();
+        // only ordinary objects answer [[Get]] with a plain own-property walk
+        if (UNLIKELY(o->isProxyObject() || o->isModuleNamespaceObject() || o->hasOwnEnumeration())) {
+            return true;
+        }
+        if (UNLIKELY(o->getOwnProperty(state, stringReturn).hasValue())) {
+            return true;
+        }
+        p = o->rawInternalPrototypeObject();
+    }
+    return false;
+}
+
+bool IteratorObject::directArrayIterationClosesWithoutReturn(ExecutionState& state, IteratorRecord* record)
+{
+    return record->isDirectArrayIteration() && !arrayIteratorPrototypeChainHasReturn(state);
 }
 
 // https://www.ecma-international.org/ecma-262/10.0/#sec-iteratorclose
@@ -166,8 +439,28 @@ Value IteratorObject::iteratorClose(ExecutionState& state, IteratorRecord* itera
     auto strings = &state.context()->staticStrings();
 
     IteratorRecord* record = iteratorRecord;
-    Value iterator = record->m_iterator;
-    Value returnFunction = Object::getMethod(state, iterator, ObjectPropertyName(strings->stringReturn));
+    // a record iterating an array directly stands in for a freshly built
+    // ArrayIterator, which has no own properties: GetMethod on it would read
+    // "return" off %ArrayIteratorPrototype%'s chain. when nothing on that chain
+    // defines "return" the close is a no-op, so the iterator object that only
+    // this lookup would have needed does not have to be built at all
+    if (LIKELY(directArrayIterationClosesWithoutReturn(state, record))) {
+        if (hasThrowOnCompletionType) {
+            state.throwException(completionValue);
+        }
+        return completionValue;
+    }
+
+    Value iterator = record->iterator(state);
+    Value returnFunction;
+    try {
+        returnFunction = Object::getMethod(state, iterator, ObjectPropertyName(strings->stringReturn));
+    } catch (const Value&) {
+        if (hasThrowOnCompletionType) {
+            state.throwException(completionValue);
+        }
+        throw;
+    }
     if (returnFunction.isUndefined()) {
         if (hasThrowOnCompletionType) {
             state.throwException(completionValue);
@@ -219,13 +512,17 @@ ValueVectorWithInlineStorage IteratorObject::iterableToList(ExecutionState& stat
         iteratorRecord = IteratorObject::getIterator(state, items, true);
     }
     ValueVectorWithInlineStorage values;
-    Optional<Object*> next;
+    Optional<Value> next;
 
     while (true) {
-        next = IteratorObject::iteratorStep(state, iteratorRecord);
+        next = IteratorObject::iteratorStepValue(state, iteratorRecord);
         if (next.hasValue()) {
-            Value nextValue = IteratorObject::iteratorValue(state, next.value());
-            values.pushBack(nextValue);
+            values.pushBack(next.value());
+            // Check if the size exceeds the maximum allowed size for TypedArray construction
+            // This prevents memory exhaustion when iterating over very large sparse arrays
+            if (values.size() >= ArrayBuffer::maxArrayBufferSize) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().TypedArray.string(), false, String::emptyString(), ErrorObject::Messages::GlobalObject_InvalidArrayLength);
+            }
         } else {
             break;
         }
@@ -358,6 +655,7 @@ IteratorRecord* IteratorObject::getIteratorDirect(ExecutionState& state, Object*
     Value nextMethod = obj->get(state, ObjectPropertyName(state.context()->staticStrings().next)).value(state, obj);
     // Let iteratorRecord be Record { [[Iterator]]: obj, [[NextMethod]]: nextMethod, [[Done]]: false }.
     IteratorRecord* record = new IteratorRecord(obj, nextMethod, false);
+    tryMarkFastBuiltinIterator(state, record);
     // Return iteratorRecord.
     return record;
 }
@@ -375,53 +673,108 @@ IteratorRecord* IteratorObject::getIteratorFromMethod(ExecutionState& state, con
     return getIteratorDirect(state, iterator.asObject());
 }
 
+// https://tc39.es/ecma262/#sec-getiteratorflattenable
+IteratorRecord* IteratorObject::getIteratorFlattenable(ExecutionState& state, const Value& obj, PrimitiveHandling primitiveHandling)
+{
+    // If obj is not an Object, then
+    if (!obj.isObject()) {
+        // If primitiveHandling is reject-primitives, throw a TypeError exception.
+        if (primitiveHandling == PrimitiveHandling::RejectPrimitives) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "GetIteratorFlattenable called on non-object with reject-primitives");
+        }
+        // Assert: primitiveHandling is iterate-string-primitives.
+        ASSERT(primitiveHandling == PrimitiveHandling::IterateStringPrimitives);
+        // If obj is not a String, throw a TypeError exception.
+        if (!obj.isString()) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "GetIteratorFlattenable called on non-string primitive with iterate-string-primitives");
+        }
+    }
+
+    // Let method be ? GetMethod(obj, %Symbol.iterator%).
+    Value method = Object::getMethod(state, obj, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().iterator));
+    Value iterator;
+
+    // If method is undefined, then
+    if (method.isUndefined()) {
+        // Let iterator be obj.
+        iterator = obj;
+    } else {
+        // Let iterator be ? Call(method, obj).
+        iterator = Object::call(state, method, obj, 0, nullptr);
+    }
+
+    // If iterator is not an Object, throw a TypeError exception.
+    if (!iterator.isObject()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "GetIteratorFlattenable: iterator is not an object");
+    }
+
+    // Return ? GetIteratorDirect(iterator).
+    return getIteratorDirect(state, iterator.asObject());
+}
+
 IteratorHelperObject::IteratorHelperObject(ExecutionState& state, IteratorHelperObjectCallback callback,
-                                           IteratorRecord* underlyingIterator, void* data)
+                                           Optional<IteratorRecord*> underlyingIterator, void* data)
     : IteratorObject(state, state.context()->globalObject()->iteratorHelperPrototype())
+    , m_isDone(false)
     , m_isRunning(false)
+    , m_hasStarted(false)
     , m_callback(callback)
-    , m_underlyingIterator(underlyingIterator)
+    , m_underlyingIterators()
     , m_data(data)
 {
+    if (underlyingIterator) {
+        m_underlyingIterators.pushBack(underlyingIterator.value());
+    }
 }
 
 void* IteratorHelperObject::operator new(size_t size)
 {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::IteratorHelperObject))) {
+        GC_word bitmap[(sizeof(IteratorHelperObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(IteratorHelperObject, m_underlyingIterators) / 4);
+        GC_set_bit(bitmap, offsetof(IteratorHelperObject, m_data) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::IteratorHelperObject, size, bitmap, sizeof(IteratorHelperObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::IteratorHelperObject, size);
+#else
     static MAY_THREAD_LOCAL bool typeInited = false;
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
         GC_word obj_bitmap[GC_BITMAP_SIZE(IteratorHelperObject)] = { 0 };
         IteratorObject::fillGCDescriptor(obj_bitmap);
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(IteratorHelperObject, m_data));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(IteratorHelperObject, m_underlyingIterator));
+        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(IteratorHelperObject, m_underlyingIterators));
         descr = GC_make_descriptor(obj_bitmap, GC_WORD_LEN(IteratorHelperObject));
         typeInited = true;
     }
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+#endif
 }
 
 std::pair<Value, bool> IteratorHelperObject::advance(ExecutionState& state)
 {
-    struct IteratorHelperObjectRunningStateChanger {
-        IteratorHelperObject& obj;
-        IteratorHelperObjectRunningStateChanger(IteratorHelperObject& obj)
-            : obj(obj)
-        {
-            ASSERT(!obj.m_isRunning);
-            obj.m_isRunning = true;
-        }
-        ~IteratorHelperObjectRunningStateChanger()
-        {
-            obj.m_isRunning = false;
-        }
-    };
-
     if (m_isRunning) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "You cannot call Iterator helper advance function recursively");
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "You cannot call Iterator helper function recursively");
+    }
+
+    if (m_isDone) {
+        return std::make_pair(Value(), true);
     }
 
     IteratorHelperObjectRunningStateChanger changeRunningState(*this);
-    return m_callback(state, this, m_data);
+    m_hasStarted = true;
+    try {
+        auto result = m_callback(state, this, m_data);
+        if (result.second) {
+            markIteratorIsDone();
+        }
+        return result;
+    } catch (const Value&) {
+        markIteratorIsDone();
+        throw;
+    }
 }
 
 } // namespace Escargot

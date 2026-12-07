@@ -33,13 +33,20 @@ public:
     }
 
     virtual ASTNodeType type() override { return ASTNodeType::UpdateExpressionDecrementPostfix; }
+
+    virtual bool mayWriteDestinationBeforeCompletion() override
+    {
+        // PutValue can throw after the result is written to dstRegister.
+        return true;
+    }
+
     virtual void generateExpressionByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex dstRegister) override
     {
         m_argument->generateResolveAddressByteCode(codeBlock, context);
         m_argument->generateReferenceResolvedAddressByteCode(codeBlock, context);
         size_t srcIndex = context->getLastRegisterIndex();
         size_t storeIndex = m_argument->getRegister(codeBlock, context);
-        codeBlock->pushCode(ToNumericDecrement(ByteCodeLOC(m_loc.index), srcIndex, storeIndex, dstRegister), context, this->m_loc.index);
+        codeBlock->pushCode(Decrement(ByteCodeLOC(m_loc.index), srcIndex, storeIndex, dstRegister), context, this->m_loc.index);
         context->giveUpRegister();
         context->giveUpRegister();
         m_argument->generateStoreByteCode(codeBlock, context, storeIndex, false);

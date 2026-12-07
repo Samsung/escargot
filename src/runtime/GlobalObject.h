@@ -27,14 +27,16 @@
 namespace Escargot {
 
 class FunctionObject;
+enum class TypedArrayType : unsigned;
 
 #define GLOBALOBJECT_BUILTIN_ARRAYBUFFER(F, objName) \
     F(arrayBuffer, FunctionObject, objName)          \
     F(arrayBufferPrototype, Object, objName)
-#define GLOBALOBJECT_BUILTIN_ARRAY(F, objName) \
-    F(array, FunctionObject, objName)          \
-    F(arrayPrototype, Object, objName)         \
-    F(arrayIteratorPrototype, Object, objName) \
+#define GLOBALOBJECT_BUILTIN_ARRAY(F, objName)             \
+    F(array, FunctionObject, objName)                      \
+    F(arrayPrototype, Object, objName)                     \
+    F(arrayIteratorPrototype, Object, objName)             \
+    F(arrayIteratorPrototypeNext, FunctionObject, objName) \
     F(arrayPrototypeValues, FunctionObject, objName)
 #define GLOBALOBJECT_BUILTIN_ASYNCFROMSYNCITERATOR(F, objName) \
     F(asyncFromSyncIteratorPrototype, Object, objName)
@@ -55,24 +57,26 @@ class FunctionObject;
 #define GLOBALOBJECT_BUILTIN_DATE(F, objName) \
     F(date, FunctionObject, objName)          \
     F(datePrototype, Object, objName)
-#define GLOBALOBJECT_BUILTIN_ERROR(F, objName)  \
-    F(error, FunctionObject, objName)           \
-    F(errorPrototype, Object, objName)          \
-    F(referenceError, FunctionObject, objName)  \
-    F(referenceErrorPrototype, Object, objName) \
-    F(typeError, FunctionObject, objName)       \
-    F(typeErrorPrototype, Object, objName)      \
-    F(rangeError, FunctionObject, objName)      \
-    F(rangeErrorPrototype, Object, objName)     \
-    F(syntaxError, FunctionObject, objName)     \
-    F(syntaxErrorPrototype, Object, objName)    \
-    F(uriError, FunctionObject, objName)        \
-    F(uriErrorPrototype, Object, objName)       \
-    F(evalError, FunctionObject, objName)       \
-    F(evalErrorPrototype, Object, objName)      \
-    F(aggregateError, FunctionObject, objName)  \
-    F(aggregateErrorPrototype, Object, objName) \
-    F(throwTypeError, FunctionObject, objName)  \
+#define GLOBALOBJECT_BUILTIN_ERROR(F, objName)   \
+    F(error, FunctionObject, objName)            \
+    F(errorPrototype, Object, objName)           \
+    F(referenceError, FunctionObject, objName)   \
+    F(referenceErrorPrototype, Object, objName)  \
+    F(typeError, FunctionObject, objName)        \
+    F(typeErrorPrototype, Object, objName)       \
+    F(rangeError, FunctionObject, objName)       \
+    F(rangeErrorPrototype, Object, objName)      \
+    F(syntaxError, FunctionObject, objName)      \
+    F(syntaxErrorPrototype, Object, objName)     \
+    F(uriError, FunctionObject, objName)         \
+    F(uriErrorPrototype, Object, objName)        \
+    F(evalError, FunctionObject, objName)        \
+    F(evalErrorPrototype, Object, objName)       \
+    F(aggregateError, FunctionObject, objName)   \
+    F(aggregateErrorPrototype, Object, objName)  \
+    F(suppressedError, FunctionObject, objName)  \
+    F(suppressedErrorPrototype, Object, objName) \
+    F(throwTypeError, FunctionObject, objName)   \
     F(throwerGetterSetterData, JSGetterSetter, objName)
 #define GLOBALOBJECT_BUILTIN_FUNCTION(F, objName) \
     F(function, FunctionObject, objName)          \
@@ -120,7 +124,22 @@ class FunctionObject;
 #else
 #define GLOBALOBJECT_BUILTIN_INTL_LISTFORMAT(F, objName)
 #endif
-
+#if defined(ENABLE_INTL_DURATIONFORMAT)
+#define GLOBALOBJECT_BUILTIN_INTL_DURATIONFORMAT(F, objName) \
+    F(intlDurationFormat, FunctionObject, objName)           \
+    F(intlDurationFormatPrototype, Object, objName)
+#else
+#define GLOBALOBJECT_BUILTIN_INTL_DURATIONFORMAT(F, objName)
+#endif
+#if defined(ENABLE_INTL_SEGMENTER)
+#define GLOBALOBJECT_BUILTIN_INTL_SEGMENTER(F, objName) \
+    F(intlSegmenter, FunctionObject, objName)           \
+    F(intlSegmenterPrototype, Object, objName)          \
+    F(intlSegmentsPrototype, Object, objName)           \
+    F(intlSegmentsIteratorPrototype, Object, objName)
+#else
+#define GLOBALOBJECT_BUILTIN_INTL_SEGMENTER(F, objName)
+#endif
 #define GLOBALOBJECT_BUILTIN_INTL(F, objName)                \
     F(intl, Object, objName)                                 \
     F(intlCollator, FunctionObject, objName)                 \
@@ -132,7 +151,9 @@ class FunctionObject;
     GLOBALOBJECT_BUILTIN_INTL_NUMBERFORMAT(F, objName)       \
     GLOBALOBJECT_BUILTIN_INTL_PLURALRULES(F, objName)        \
     GLOBALOBJECT_BUILTIN_INTL_RELATIVETIMEFORMAT(F, objName) \
-    GLOBALOBJECT_BUILTIN_INTL_LISTFORMAT(F, objName)
+    GLOBALOBJECT_BUILTIN_INTL_LISTFORMAT(F, objName)         \
+    GLOBALOBJECT_BUILTIN_INTL_DURATIONFORMAT(F, objName)     \
+    GLOBALOBJECT_BUILTIN_INTL_SEGMENTER(F, objName)
 #else
 #define GLOBALOBJECT_BUILTIN_INTL(F, objName)
 #endif
@@ -143,7 +164,8 @@ class FunctionObject;
 #define GLOBALOBJECT_BUILTIN_MAP(F, objName) \
     F(map, FunctionObject, objName)          \
     F(mapPrototype, Object, objName)         \
-    F(mapIteratorPrototype, Object, objName)
+    F(mapIteratorPrototype, Object, objName) \
+    F(mapIteratorPrototypeNext, FunctionObject, objName)
 #define GLOBALOBJECT_BUILTIN_MATH(F, objName) \
     F(math, Object, objName)
 #define GLOBALOBJECT_BUILTIN_NUMBER(F, objName) \
@@ -156,14 +178,18 @@ class FunctionObject;
     F(objectFreeze, FunctionObject, objName)    \
     F(objectPrototype, Object, objName)         \
     F(objectPrototypeToString, FunctionObject, objName)
-#define GLOBALOBJECT_BUILTIN_OTHERS(F, objName) \
-    F(eval, FunctionObject, objName)            \
-    F(parseInt, FunctionObject, objName)        \
-    F(parseFloat, FunctionObject, objName)      \
-    F(arrayToString, FunctionObject, objName)   \
-    F(asyncIteratorPrototype, Object, objName)  \
-    F(iteratorPrototype, Object, objName)       \
-    F(genericIteratorPrototype, Object, objName)
+#define GLOBALOBJECT_BUILTIN_OTHERS(F, objName)      \
+    F(eval, FunctionObject, objName)                 \
+    F(parseInt, FunctionObject, objName)             \
+    F(parseFloat, FunctionObject, objName)           \
+    F(arrayToString, FunctionObject, objName)        \
+    F(asyncIteratorPrototype, Object, objName)       \
+    F(iteratorPrototype, Object, objName)            \
+    F(genericIteratorPrototype, Object, objName)     \
+    F(disposableStack, FunctionObject, objName)      \
+    F(disposableStackPrototype, Object, objName)     \
+    F(asyncDisposableStack, FunctionObject, objName) \
+    F(asyncDisposableStackPrototype, Object, objName)
 
 #define GLOBALOBJECT_BUILTIN_PROMISE(F, objName)  \
     F(promise, FunctionObject, objName)           \
@@ -183,17 +209,32 @@ class FunctionObject;
     F(regexp, FunctionObject, objName)                \
     F(regexpExecMethod, FunctionObject, objName)      \
     F(regexpPrototype, Object, objName)               \
+    F(regexpMatchMethod, FunctionObject, objName)     \
+    F(regexpMatchAllMethod, FunctionObject, objName)  \
     F(regexpReplaceMethod, FunctionObject, objName)   \
+    F(regexpSearchMethod, FunctionObject, objName)    \
     F(regexpStringIteratorPrototype, Object, objName) \
     F(regexpSplitMethod, FunctionObject, objName)
-#define GLOBALOBJECT_BUILTIN_SET(F, objName) \
-    F(set, FunctionObject, objName)          \
-    F(setPrototypeObject, Object, objName)   \
-    F(setIteratorPrototype, Object, objName)
-#define GLOBALOBJECT_BUILTIN_STRING(F, objName) \
-    F(string, FunctionObject, objName)          \
-    F(stringPrototype, Object, objName)         \
-    F(stringIteratorPrototype, Object, objName) \
+#define GLOBALOBJECT_BUILTIN_SET(F, objName)       \
+    F(set, FunctionObject, objName)                \
+    F(setPrototypeObject, Object, objName)         \
+    F(setPrototypeValues, FunctionObject, objName) \
+    F(setIteratorPrototype, Object, objName)       \
+    F(setIteratorPrototypeNext, FunctionObject, objName)
+
+#if defined(ENABLE_SHADOWREALM)
+#define GLOBALOBJECT_BUILTIN_SHADOWREALM(F, objName) \
+    F(shadowRealm, FunctionObject, objName)          \
+    F(shadowRealmPrototype, Object, objName)
+#else
+#define GLOBALOBJECT_BUILTIN_SHADOWREALM(F, objName)
+#endif
+
+#define GLOBALOBJECT_BUILTIN_STRING(F, objName)             \
+    F(string, FunctionObject, objName)                      \
+    F(stringPrototype, Object, objName)                     \
+    F(stringIteratorPrototype, Object, objName)             \
+    F(stringIteratorPrototypeNext, FunctionObject, objName) \
     F(stringProxyObject, StringObject, objName)
 #define GLOBALOBJECT_BUILTIN_SYMBOL(F, objName) \
     F(symbol, FunctionObject, objName)          \
@@ -244,10 +285,25 @@ class FunctionObject;
     F(finalizationRegistryPrototype, Object, objName)
 
 #if defined(ENABLE_TEMPORAL)
-#define GLOBALOBJECT_BUILTIN_TEMPORAL(F, objName) \
-    F(temporal, Object, objName)                  \
-    F(temporalPlainDate, FunctionObject, objName) \
-    F(temporalPlainDatePrototype, Object, objName)
+#define GLOBALOBJECT_BUILTIN_TEMPORAL(F, objName)       \
+    F(temporal, Object, objName)                        \
+    F(temporalNow, Object, objName)                     \
+    F(temporalDuration, FunctionObject, objName)        \
+    F(temporalDurationPrototype, Object, objName)       \
+    F(temporalInstant, FunctionObject, objName)         \
+    F(temporalInstantPrototype, Object, objName)        \
+    F(temporalPlainTime, FunctionObject, objName)       \
+    F(temporalPlainTimePrototype, Object, objName)      \
+    F(temporalPlainDate, FunctionObject, objName)       \
+    F(temporalPlainDatePrototype, Object, objName)      \
+    F(temporalPlainDateTime, FunctionObject, objName)   \
+    F(temporalPlainDateTimePrototype, Object, objName)  \
+    F(temporalPlainMonthDay, FunctionObject, objName)   \
+    F(temporalPlainMonthDayPrototype, Object, objName)  \
+    F(temporalPlainYearMonth, FunctionObject, objName)  \
+    F(temporalPlainYearMonthPrototype, Object, objName) \
+    F(temporalZonedDateTime, FunctionObject, objName)   \
+    F(temporalZonedDateTimePrototype, Object, objName)
 #else
 #define GLOBALOBJECT_BUILTIN_TEMPORAL(F, objName)
 #endif
@@ -276,6 +332,7 @@ class FunctionObject;
     F(wasmInstancePrototype, Object, objName)     \
     F(wasmMemoryPrototype, Object, objName)       \
     F(wasmTablePrototype, Object, objName)        \
+    F(wasmTagPrototype, Object, objName)          \
     F(wasmGlobalPrototype, Object, objName)       \
     F(wasmCompileErrorPrototype, Object, objName) \
     F(wasmLinkErrorPrototype, Object, objName)    \
@@ -312,6 +369,7 @@ class FunctionObject;
     F(REFLECT, Reflect, ARG)                             \
     F(REGEXP, RegExp, ARG)                               \
     F(SET, Set, ARG)                                     \
+    F(SHADOWREALM, ShadowRealm, ARG)                     \
     F(SHAREDARRAYBUFFER, SharedArrayBuffer, ARG)         \
     F(STRING, String, ARG)                               \
     F(SYMBOL, Symbol, ARG)                               \
@@ -323,7 +381,6 @@ class FunctionObject;
     F(WEAKREF, WeakRef, ARG)                             \
     F(WASM, WebAssembly, ARG)
 
-
 #define DECLARE_BUILTIN_ALL_LIST(OBJNAME, objName, ARG) \
     GLOBALOBJECT_BUILTIN_##OBJNAME(ARG, objName)
 
@@ -333,8 +390,11 @@ class FunctionObject;
 
 Value builtinSpeciesGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget);
 
-#if defined(ENABLE_EXTENDED_API)
-// for certain third-party cases, GlobalObject's prototype can be modified
+class IntlDateTimeFormatObject;
+class Symbol;
+
+#if defined(ENABLE_MUTABLE_GLOBAL_PROTOTYPE)
+// Embedders can explicitly allow changes to the global object's prototype.
 class GlobalObject : public PrototypeObject {
 #else
 class GlobalObject : public ImmutablePrototypeObject {
@@ -357,6 +417,25 @@ public:
     virtual ObjectHasPropertyResult hasProperty(ExecutionState& state, const ObjectPropertyName& P) override;
     virtual ObjectGetResult getOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override;
 
+#if defined(ENABLE_TEMPORAL) && defined(ENABLE_RUNTIME_ICU_BINDER)
+    virtual bool defineOwnProperty(ExecutionState& state, const ObjectPropertyName& P, const ObjectPropertyDescriptor& desc) override;
+    virtual bool deleteOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override;
+    virtual bool hasOwnEnumeration() const override
+    {
+        return m_temporalAvailability == TemporalAvailability::Pending;
+    }
+    virtual void enumeration(ExecutionState& state, bool (*callback)(ExecutionState& state, Object* self, const ObjectPropertyName&, const ObjectStructurePropertyDescriptor& desc, void* data), void* data, bool shouldSkipSymbolKey = true) override;
+#endif
+
+    // deliberately no hasIndexedPropertyOutsideStructure() override here: every
+    // own property of the global object lives in its ObjectStructure. the one
+    // other source it answers from is the embedder's virtual identifier
+    // callback, which by contract is asked about *identifiers* only - the three
+    // callers that are not this class pass a bytecode AtomicString, and an
+    // identifier can never be an array index. an override returning true would
+    // be ruinous: `Object.create(globalThis)` is ordinary code (Octane's
+    // pdfjs.js does it at load time) and would cost every array its fast mode
+
     /*
        Global builtin property getter method
        If builtin property is not yet installed (m_##builtin is null), call install#objName method to install it
@@ -376,23 +455,96 @@ public:
     GLOBALOBJECT_BUILTIN_ALL_LIST(DECLARE_BUILTIN_GETTER_FUNC)
 #undef DECLARE_BUILTIN_GETTER_FUNC
 
+#if defined(ENABLE_ICU) && defined(ENABLE_INTL)
+    Symbol* intlLegacyConstructedSymbol();
+    Object* defaultCollator(ExecutionState& state);
+
+    // cache for argument-less Date.prototype.toLocale{,Date,Time}String():
+    // building an Intl formatter per call dominates those calls otherwise
+    enum DefaultDateTimeFormatKind : uint8_t {
+        DefaultDateTimeFormatAny = 0,
+        DefaultDateTimeFormatDate = 1,
+        DefaultDateTimeFormatTime = 2
+    };
+    Optional<IntlDateTimeFormatObject*> defaultDateTimeFormat(DefaultDateTimeFormatKind kind)
+    {
+        return m_defaultDateTimeFormat[kind];
+    }
+    void setDefaultDateTimeFormat(DefaultDateTimeFormatKind kind, IntlDateTimeFormatObject* format)
+    {
+        m_defaultDateTimeFormat[kind] = format;
+    }
+#endif
+#if defined(ENABLE_ICU) && defined(ENABLE_INTL_NUMBERFORMAT)
+    // same, for argument-less Number.prototype.toLocaleString()
+    Optional<Object*> defaultNumberFormat()
+    {
+        return m_defaultNumberFormat;
+    }
+    void setDefaultNumberFormat(Object* format)
+    {
+        m_defaultNumberFormat = format;
+    }
+#endif
+
     void initializeBuiltins(ExecutionState& state);
 
     Value eval(ExecutionState& state, const Value& arg);
     // we get isInWithOperation as parameter because this affects bytecode
-    Value evalLocal(ExecutionState& state, const Value& arg, Value thisValue, InterpretedCodeBlock* parentCodeBlock, bool inWithOperation);
+    Value evalLocal(ExecutionState& state, const Value& arg, Value thisValue, InterpretedCodeBlock* parentCodeBlock, bool inWithOperation, bool isInParameterScope = false);
 
-    void* operator new(size_t size)
-    {
-        return GC_MALLOC(size);
-    }
+    void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
 
+    // Slot indexes of the builtin methods inside %RegExp.prototype%'s structure
+    // as installed. Valid while the prototype still has that exact structure;
+    // see RegExpObject::hasPristineBuiltinMethod().
+    struct RegExpPrototypeMethodSlots {
+        uint32_t exec;
+        uint32_t match;
+        uint32_t matchAll;
+        uint32_t replace;
+        uint32_t search;
+        uint32_t split;
+    };
+    // The structure %RegExp.prototype% had right after installation. Only
+    // compared by identity: every property addition, removal or attribute
+    // change gives the object a different structure.
+    ObjectStructure* regexpPrototypePristineStructure()
+    {
+        ASSERT(!!m_regexpPrototype);
+        return m_regexpPrototypePristineStructure;
+    }
+    const RegExpPrototypeMethodSlots& regexpPrototypeMethodSlots() const
+    {
+        ASSERT(!!m_regexpPrototype);
+        return m_regexpPrototypeMethodSlots;
+    }
+
 private:
-    Context* m_context;
+    CompressibleHeapPointer<ObjectStructure> m_regexpPrototypePristineStructure;
+    RegExpPrototypeMethodSlots m_regexpPrototypeMethodSlots{};
+#if defined(ENABLE_TEMPORAL) && defined(ENABLE_RUNTIME_ICU_BINDER)
+    enum class TemporalAvailability : uint8_t { Pending,
+                                                Supported,
+                                                Unsupported };
+    TemporalAvailability m_temporalAvailability{ TemporalAvailability::Supported };
+    bool ensureTemporalAvailability(ExecutionState& state);
+#endif
+    CompressibleHeapPointer<Context> m_context;
+
+#if defined(ENABLE_ICU) && defined(ENABLE_INTL)
+    CompressibleHeapPointer<Symbol> m_intlLegacyConstructedSymbol;
+    CompressibleHeapPointer<IntlDateTimeFormatObject> m_defaultDateTimeFormat[3];
+
+#endif
+#if defined(ENABLE_ICU) && defined(ENABLE_INTL_NUMBERFORMAT)
+    CompressibleHeapPointer<Object> m_defaultNumberFormat;
+
+#endif
 
 #define DECLARE_BUILTIN_MEMBER_VALUE(builtin, TYPE, objName) \
-    TYPE* m_##builtin;
+    CompressibleHeapPointer<TYPE> m_##builtin;
 
     GLOBALOBJECT_BUILTIN_ALL_LIST(DECLARE_BUILTIN_MEMBER_VALUE)
 #undef DECLARE_BUILTIN_MEMBER_VALUE
@@ -404,8 +556,12 @@ private:
     GLOBALOBJECT_BUILTIN_OBJECT_LIST(DECLARE_BUILTIN_MEMBER_FUNC, )
 #undef DECLARE_BUILTIN_MEMBER_FUNC
 
-    template <typename TA, int elementSize>
-    FunctionObject* installTypedArray(ExecutionState& state, AtomicString taName, Object** proto, FunctionObject* typedArrayFunction);
+#if defined(ENABLE_ICU) && defined(ENABLE_INTL)
+    CompressibleHeapPointer<Object> m_defaultCollator;
+#endif
+
+    template <TypedArrayType type, int elementSize>
+    FunctionObject* installTypedArray(ExecutionState& state, AtomicString taName, CompressibleHeapPointer<Object>* proto, FunctionObject* typedArrayFunction);
 };
 } // namespace Escargot
 

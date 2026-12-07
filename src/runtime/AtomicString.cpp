@@ -20,9 +20,15 @@
 #include "Escargot.h"
 #include "AtomicString.h"
 #include "Context.h"
+#include "VMInstance.h"
 #include "parser/ParserStringView.h"
 
 namespace Escargot {
+
+AtomicString AtomicString::fromLiteralImpl(ExecutionState& ec, const char* src, size_t len)
+{
+    return AtomicString(ec.context()->atomicStringMap(), src, len, FromExternalMemory);
+}
 
 AtomicString::AtomicString(ExecutionState& ec, const char16_t* src, size_t len)
 {
@@ -69,6 +75,11 @@ AtomicString::AtomicString(AtomicStringMap* map, const char16_t* src, size_t len
     init(map, src, len);
 }
 
+AtomicString::AtomicString(AtomicStringMap* map, String* str)
+{
+    init(map, str);
+}
+
 class ASCIIStringOnStack : public String {
 public:
     ASCIIStringOnStack(const char* str, size_t len)
@@ -84,27 +95,22 @@ public:
         return m_bufferData.uncheckedCharAtFor8Bit(idx);
     }
 
-    virtual const LChar* characters8() const
-    {
-        return (const LChar*)m_bufferData.buffer;
-    }
-
     // unused
     virtual UTF16StringData toUTF16StringData() const
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     // unused
     virtual UTF8StringData toUTF8StringData() const
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     // unused
     virtual UTF8StringDataNonGCStd toNonGCUTF8StringData(int options = StringWriteOption::NoOptions) const
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     void* operator new(size_t size) = delete;
@@ -126,9 +132,9 @@ void AtomicString::init(AtomicStringMap* map, const char* src, size_t len, bool 
         }
         map->insert(newStr);
         m_string = newStr;
-        newStr->m_typeTag = (size_t)POINTER_VALUE_STRING_TAG_IN_DATA | (size_t)m_string;
+        newStr->setAtomicStringSource(m_string);
     } else {
-        m_string = iter.operator*();
+        m_string = iter->string();
     }
 }
 
@@ -151,27 +157,22 @@ public:
         return m_bufferData.uncheckedCharAtFor8Bit(idx);
     }
 
-    virtual const LChar* characters8() const
-    {
-        return (const LChar*)m_bufferData.buffer;
-    }
-
     // unused
     virtual UTF8StringData toUTF8StringData() const
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     // unused
     virtual UTF16StringData toUTF16StringData() const
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     // unused
     virtual UTF8StringDataNonGCStd toNonGCUTF8StringData(int options = StringWriteOption::NoOptions) const
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 };
 
@@ -184,9 +185,21 @@ void AtomicString::init(AtomicStringMap* map, const LChar* src, size_t len)
         Latin1String* newStr = new Latin1String(src, len);
         map->insert(newStr);
         m_string = newStr;
-        newStr->m_typeTag = (size_t)POINTER_VALUE_STRING_TAG_IN_DATA | (size_t)m_string;
+        newStr->setAtomicStringSource(m_string);
     } else {
-        m_string = iter.operator*();
+        m_string = iter->string();
+    }
+}
+
+Optional<AtomicString> AtomicString::has(AtomicStringMap* map, const LChar* src, size_t len)
+{
+    Latin1StringOnStack stringForSearch(src, len);
+
+    auto iter = map->find(&stringForSearch);
+    if (map->end() != iter) {
+        return AtomicString(iter->string());
+    } else {
+        return Optional<AtomicString>();
     }
 }
 
@@ -205,27 +218,22 @@ public:
         return m_bufferData.uncheckedCharAtFor16Bit(idx);
     }
 
-    virtual const char16_t* characters16() const
-    {
-        return (const char16_t*)m_bufferData.buffer;
-    }
-
     // unused
     virtual UTF16StringData toUTF16StringData() const
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     // unused
     virtual UTF8StringData toUTF8StringData() const
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     // unused
     virtual UTF8StringDataNonGCStd toNonGCUTF8StringData(int options = StringWriteOption::NoOptions) const
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     void* operator new(size_t size) = delete;
@@ -240,16 +248,16 @@ void AtomicString::init(AtomicStringMap* map, const char16_t* src, size_t len)
     auto iter = map->find(&stringForSearch);
     if (map->end() == iter) {
         String* newStr;
-        if (isAllASCII(src, len)) {
+        if (isAllLatin1(src, len)) {
             newStr = String::fromLatin1(src, len);
         } else {
             newStr = new UTF16String(src, len);
         }
         map->insert(newStr);
         m_string = newStr;
-        newStr->m_typeTag = (size_t)POINTER_VALUE_STRING_TAG_IN_DATA | (size_t)m_string;
+        newStr->setAtomicStringSource(m_string);
     } else {
-        m_string = iter.operator*();
+        m_string = iter->string();
     }
 }
 
@@ -257,6 +265,9 @@ AtomicString::AtomicString(Context* c, const StringView& sv)
 {
     size_t v = sv.getTypeTag();
     if (v > POINTER_VALUE_STRING_TAG_IN_DATA) {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        v |= reinterpret_cast<uintptr_t>(sv.underlyingString()) & ~uintptr_t(UINT32_MAX);
+#endif
         m_string = (String*)(v & ~POINTER_VALUE_STRING_TAG_IN_DATA);
         return;
     }
@@ -274,10 +285,10 @@ AtomicString::AtomicString(Context* c, const StringView& sv)
         ec->insert(newString);
         ASSERT(ec->find(newString) != ec->end());
         m_string = newString;
-        const_cast<StringView&>(sv).m_typeTag = (size_t)POINTER_VALUE_STRING_TAG_IN_DATA | (size_t)m_string;
+        const_cast<StringView&>(sv).setAtomicStringSource(m_string);
     } else {
-        m_string = iter.operator*();
-        const_cast<StringView&>(sv).m_typeTag = (size_t)POINTER_VALUE_STRING_TAG_IN_DATA | (size_t)m_string;
+        m_string = iter->string();
+        const_cast<StringView&>(sv).setAtomicStringSource(m_string);
     }
 }
 
@@ -297,7 +308,7 @@ AtomicString::AtomicString(Context* c, const ParserStringView& sv)
         ASSERT(ec->find(newString) != ec->end());
         m_string = newString;
     } else {
-        m_string = iter.operator*();
+        m_string = iter->string();
     }
 }
 
@@ -306,12 +317,16 @@ void AtomicString::initStaticString(AtomicStringMap* ec, String* name)
     ASSERT(ec->find(name) == ec->end());
     ec->insert(name);
     m_string = name;
-    name->m_typeTag = (size_t)POINTER_VALUE_STRING_TAG_IN_DATA | (size_t)m_string;
+    name->setAtomicStringSource(m_string);
 }
 
-void AtomicString::init(Context* c, String* name)
+void AtomicString::init(AtomicStringMap* ec, String* name)
 {
-    AtomicStringMap* ec = c->atomicStringMap();
+    if (name->isAtomicStringSource()) {
+        m_string = name->canonicalAtomicString();
+        return;
+    }
+
     auto iter = ec->find(name);
     if (ec->end() == iter) {
         if (name->isStringView() || name->isCompressibleString() || name->isReloadableString()) {
@@ -328,10 +343,28 @@ void AtomicString::init(Context* c, String* name)
         ec->insert(name);
         ASSERT(ec->find(name) != ec->end());
         m_string = name;
-        name->m_typeTag = (size_t)POINTER_VALUE_STRING_TAG_IN_DATA | (size_t)m_string;
+        name->setAtomicStringSource(m_string);
     } else {
-        m_string = iter.operator*();
-        name->m_typeTag = (size_t)POINTER_VALUE_STRING_TAG_IN_DATA | (size_t)m_string;
+        m_string = iter->string();
+        name->setAtomicStringSource(m_string);
     }
+}
+
+void AtomicString::init(Context* c, String* name)
+{
+    VMInstance* vm = c->vmInstance();
+    auto bad = name->bufferAccessData();
+    if (bad.has8BitContent && bad.length <= 16) {
+        const LChar* buf = (const LChar*)bad.buffer;
+        auto hit = vm->lookupAtomicStringCache(buf, bad.length);
+        if (hit) {
+            m_string = hit.value();
+            return;
+        }
+        init(c->atomicStringMap(), name);
+        vm->insertAtomicStringCache(buf, bad.length, m_string);
+        return;
+    }
+    init(c->atomicStringMap(), name);
 }
 } // namespace Escargot

@@ -317,8 +317,46 @@ public:
         }
     }
 
+#ifndef ESCARGOT_DEBUGGER
+    void checkUsedParameters(ASTScopeContext* scopeCtx)
+    {
+        AtomicStringTightVector& parameters = this->currentScopeContext->m_parameters;
+
+        for (size_t i = 0; i < parameters.size(); i++) {
+            AtomicString& name = parameters[i];
+            for (size_t j = 0; j < scopeCtx->m_childBlockScopes.size(); j++) {
+                ASTBlockContext& blockCtx = *scopeCtx->m_childBlockScopes[j];
+                if (VectorUtil::findInVector(blockCtx.m_usingNames, name) != VectorUtil::invalidIndex) {
+                    this->currentScopeContext->m_parameterUsed |= (1 << i);
+                    break;
+                } else if (UNLIKELY(scopeCtx->m_parameterUsed == DISABLE_PARAM_CHECK)) {
+                    this->currentScopeContext->m_parameterUsed = DISABLE_PARAM_CHECK;
+                    return;
+                }
+            }
+        }
+
+        // check nested functions
+        size_t childCount = scopeCtx->childCount();
+        if (childCount > 0) {
+            ASTScopeContext* child = scopeCtx->firstChild();
+            for (size_t i = 0; i < childCount; i++) {
+                checkUsedParameters(child);
+                child = child->nextSibling();
+            }
+        }
+    }
+#endif
+
     ASTScopeContext* popScopeContext(ASTScopeContext* lastPushedScopeContext)
     {
+#ifndef ESCARGOT_DEBUGGER
+        if (UNLIKELY(this->currentScopeContext->m_hasEval || this->currentScopeContext->m_hasStringArguments || this->currentScopeContext->m_parameters.size() > 16)) {
+            this->currentScopeContext->m_parameterUsed = DISABLE_PARAM_CHECK;
+        } else {
+            checkUsedParameters(this->currentScopeContext);
+        }
+#endif
         auto ret = this->currentScopeContext;
         this->lastUsingName = AtomicString();
         this->lastPoppedScopeContext = ret;
@@ -467,7 +505,7 @@ public:
                 hasParameterOtherThanIdentifier = true;
                 break;
             default: {
-                RELEASE_ASSERT_NOT_REACHED();
+                ASSERT_UNREACHABLE();
             }
             }
         }
@@ -488,7 +526,9 @@ public:
             ASSERT(paramNames[i].length() > 0);
             AtomicString as(this->escargotContext, paramNames[i]);
             this->currentScopeContext->m_parameters[i] = as;
-            this->currentScopeContext->insertVarName(as, functionBodyBlockIndex, true, true, true);
+            // With parameter expressions, track body var redeclarations
+            // separately from the original parameter bindings.
+            this->currentScopeContext->insertVarName(as, functionBodyBlockIndex, true, functionBodyBlockIndex == 0, true);
         }
 
         // Check if any identifier names are duplicated.
@@ -616,7 +656,7 @@ public:
                 msg = checkTokenIdentifier(token.type);
 
                 if (token.type == Token::KeywordToken) {
-                    if (this->scanner->isFutureReservedWord(token.relatedSource(this->scanner->source))) {
+                    if (this->scanner->isFutureReservedWord(token.relatedSource(this->scanner))) {
                         msg = Messages::UnexpectedReserved;
                     } else if (this->context->strict && token.isStrictModeReservedWord()) {
                         msg = Messages::StrictReservedWord;
@@ -625,7 +665,7 @@ public:
             } else if (token.type == Token::EOFToken) {
                 msg = Messages::UnexpectedEOS;
             }
-            value = new StringView(this->scanner->sourceAsNormalView, token.start, token.end);
+            value = this->scanner->sourceSliceAsString(token.start, token.end);
         } else {
             value = new ASCIIStringFromExternalMemory("ILLEGAL");
         }
@@ -651,6 +691,30 @@ public:
             const size_t column = index - this->lastMarker.lineStart + 1;
             ErrorHandler::throwError(index, line, column, new UTF16String(msgData.data(), msgData.length()), ErrorCode::SyntaxError);
         }
+    }
+
+    bool canUseUsingAsDeclaration()
+    {
+        return this->context->inFunctionBody || this->sourceType == SourceType::Module || this->lexicalBlockIndex != 0;
+    }
+
+    bool isUsingOfForHead()
+    {
+        ASSERT(this->matchKeyword(UsingKeyword));
+        ScanState state = this->scanner->saveState();
+        this->collectComments();
+        ALLOC_TOKEN(next);
+        this->scanner->lex(next);
+        this->collectComments();
+        ALLOC_TOKEN(afterNext);
+        this->scanner->lex(afterNext);
+        this->scanner->restoreState(state);
+        // The `using of` lookahead restriction applies only to a for-of head.
+        // In a classic for statement, `of` is a valid binding identifier, e.g.
+        // `for (using of = null;;)`. The restriction is needed for the
+        // ambiguous `for (using of of iterable)` form instead.
+        return next->type == Token::IdentifierToken && next->equalsToKeywordNoEscape(OfKeyword)
+            && afterNext->type == Token::IdentifierToken && afterNext->equalsToKeywordNoEscape(OfKeyword);
     }
 
     ALWAYS_INLINE void collectComments()
@@ -1035,6 +1099,12 @@ public:
             }
         }
 
+#ifndef ESCARGOT_DEBUGGER
+        if (UNLIKELY(ret->asIdentifier()->name() == this->stringArguments)) {
+            this->currentScopeContext->m_hasStringArguments = true;
+        }
+#endif
+
         if (this->trackUsingNames) {
             this->insertUsingName(ret->asIdentifier()->name());
         }
@@ -1047,7 +1117,7 @@ public:
     {
         ParserStringView s;
         if (token->type == Token::KeywordToken) {
-            s = ParserStringView(this->scannerInstance.source, token->start, token->end);
+            s = this->scannerInstance.sourceSlice(token->start, token->end);
         } else {
             if (token->hasAllocatedString) {
                 if (!token->valueStringLiteralData.m_stringIfNewlyAllocated) {
@@ -1058,7 +1128,7 @@ public:
                 sb.appendString(token->valueStringLiteralData.m_stringIfNewlyAllocated);
                 s = ParserStringView(sb.finalize());
             } else {
-                s = ParserStringView(this->scannerInstance.source, token->start - 1, token->end);
+                s = this->scannerInstance.sourceSlice(token->start - 1, token->end);
             }
         }
 
@@ -1211,6 +1281,8 @@ public:
                 return this->parseIdentifierName(builder);
             } else if (!this->context->strict && this->matchKeyword(LetKeyword)) {
                 return this->parseIdentifierName(builder);
+            } else if (this->matchKeyword(UsingKeyword)) {
+                return this->parseIdentifierName(builder);
             } else {
                 this->context->isAssignmentTarget = false;
                 this->context->isBindingElement = false;
@@ -1300,10 +1372,15 @@ public:
     }
 
     template <class ASTBuilder>
-    ASTNode parseBindingRestElement(ASTBuilder& builder, SmallScannerResultVector& params, KeywordKind kind = KeywordKindEnd, bool isExplicitVariableDeclaration = false)
+    ASTNode parseBindingRestElement(ASTBuilder& builder, SmallScannerResultVector& params, KeywordKind kind = KeywordKindEnd, bool isExplicitVariableDeclaration = false, bool restrictToIdentifier = false)
     {
         MetaNode node = this->createNode();
         this->nextToken();
+        // BindingRestProperty (object binding pattern rest) only accepts a BindingIdentifier,
+        // unlike BindingRestElement (array binding pattern rest) which also accepts a BindingPattern.
+        if (restrictToIdentifier && (this->match(LeftBrace) || this->match(LeftSquareBracket))) {
+            this->throwError(Messages::RestElementMustBeFollowedByIdentifier);
+        }
         ASTNode arg = this->parsePattern(builder, params, kind, isExplicitVariableDeclaration);
         return this->finalize(node, builder.createRestElementNode(arg));
     }
@@ -1360,7 +1437,7 @@ public:
                 if (this->context->inParameterParsing) {
                     this->currentScopeContext->m_functionBodyBlockIndex = 1;
                 }
-                if (kind == KeywordKind::VarKeyword || kind == KeywordKind::LetKeyword || kind == KeywordKind::ConstKeyword) {
+                if (kind == KeywordKind::VarKeyword || kind == KeywordKind::LetKeyword || kind == KeywordKind::ConstKeyword || kind == KeywordKind::UsingKeyword) {
                     addDeclaredNameIntoContext(name, this->lexicalBlockIndex, kind, isExplicitVariableDeclaration);
                 }
                 shorthand = true;
@@ -1372,7 +1449,7 @@ public:
                 valueNode = this->finalize(this->startNode(keyToken), builder.createAssignmentPatternNode(keyNode, expr));
             } else if (!this->match(Colon)) {
                 params.push_back(*keyToken);
-                if (kind == KeywordKind::VarKeyword || kind == KeywordKind::LetKeyword || kind == KeywordKind::ConstKeyword) {
+                if (kind == KeywordKind::VarKeyword || kind == KeywordKind::LetKeyword || kind == KeywordKind::ConstKeyword || kind == KeywordKind::UsingKeyword) {
                     addDeclaredNameIntoContext(name, this->lexicalBlockIndex, kind, isExplicitVariableDeclaration);
                 }
                 shorthand = true;
@@ -1408,7 +1485,7 @@ public:
         while (!this->match(RightBrace)) {
             if (this->match(PeriodPeriodPeriod)) {
                 hasRestElement = true;
-                properties.append(this->allocator, this->parseBindingRestElement(builder, params, kind, isExplicitVariableDeclaration));
+                properties.append(this->allocator, this->parseBindingRestElement(builder, params, kind, isExplicitVariableDeclaration, true));
                 break;
             } else {
                 properties.append(this->allocator, this->parsePropertyPattern(builder, params, kind, isExplicitVariableDeclaration));
@@ -1485,7 +1562,7 @@ public:
             param = this->parsePatternWithDefault(builder, params);
         }
         for (size_t i = 0; i < params.size(); i++) {
-            this->validateParam(options, params[i], params[i].relatedSource(this->scanner->source));
+            this->validateParam(options, params[i], params[i].relatedSource(this->scanner));
         }
         options.params.push_back(builder.convertToParameterSyntaxNode(param));
 
@@ -1532,6 +1609,35 @@ public:
         this->context->inParameterParsing = oldInParameterParsing;
         this->context->inParameterNameParsing = oldInParameterNameParsing;
         this->context->isAssignmentTarget = oldIsAssignmentTarget;
+    }
+
+    bool matchAwaitUsingWithSameLine()
+    {
+        ASSERT(this->matchContextualKeyword(AwaitKeyword));
+        ScanState state = this->scanner->saveState();
+        this->collectComments();
+        ALLOC_TOKEN(next);
+        this->scanner->lex(next);
+        this->collectComments();
+        ALLOC_TOKEN(nextOfNext);
+        this->scanner->lex(nextOfNext);
+        this->scanner->restoreState(state);
+
+        if (nextOfNext->type == Token::IdentifierToken && nextOfNext->lineNumber == next->lineNumber) {
+            return (state.lineNumber == next->lineNumber) && (next->type == Token::KeywordToken) && (next->valueKeywordKind == KeywordKind::UsingKeyword);
+        }
+
+        return false;
+    }
+
+    bool matchAwaitUsing()
+    {
+        if ((this->sourceType == Module && inGlobalSourceCodeParsing()) || this->context->await) {
+            if (this->canUseUsingAsDeclaration() && this->matchContextualKeyword(AwaitKeyword)) {
+                return matchAwaitUsingWithSameLine();
+            }
+        }
+        return false;
     }
 
     bool matchAsyncFunction()
@@ -1636,7 +1742,7 @@ public:
     }
 
     template <class ASTBuilder>
-    ASTNode parseClassStaticFieldInitializer(ASTBuilder& builder, const AtomicString& className, size_t debuggerLineStart)
+    ASTNode parseClassFieldInitializer(ASTBuilder& builder, const AtomicString& className, const AtomicString& fieldName, size_t debuggerLineStart)
     {
         ASSERT(this->match(Substitution));
 
@@ -1648,8 +1754,7 @@ public:
         this->context->allowArguments = false;
         this->context->allowSuperProperty = true;
 
-        MetaNode node = this->createNode();
-        ASTNode expr = this->parseAssignmentExpressionAndWrapIntoArrowFunction(builder, className, debuggerLineStart);
+        ASTNode expr = this->parseAssignmentExpressionAndWrapIntoArrowFunction(builder, className, fieldName, debuggerLineStart);
         this->consumeSemicolon();
 
         this->context->allowArguments = previousAllowArguments;
@@ -1744,28 +1849,6 @@ public:
         }
 
         return result;
-    }
-
-    template <class ASTBuilder>
-    ASTNode parseClassFieldInitializer(ASTBuilder& builder, size_t debuggerLineStart)
-    {
-        ASSERT(this->match(Substitution));
-
-        this->nextToken();
-
-        const bool previousAllowArguments = this->context->allowArguments;
-        const bool previousAllowSuperProperty = this->context->allowSuperProperty;
-
-        this->context->allowArguments = false;
-        this->context->allowSuperProperty = true;
-
-        ASTNode expr = this->parseAssignmentExpressionAndWrapIntoArrowFunction(builder, AtomicString(), debuggerLineStart);
-        this->consumeSemicolon();
-
-        this->context->allowArguments = previousAllowArguments;
-        this->context->allowSuperProperty = previousAllowSuperProperty;
-
-        return expr;
     }
 
     template <class ASTBuilder>
@@ -1875,9 +1958,18 @@ public:
                             v = token->valueStringLiteralToValue(this->scanner);
                         }
                     }
+#if defined(ESCARGOT_SMALL_CONFIG)
+                    else if (token->type == Token::StringLiteralToken && token->valueStringLiteral(this->scanner).equals("__proto__")) {
+                        // SMALL_CONFIG uses NodeGenerator for syntax-only parsing.
+                        // Keep this key available for duplicate prototype checks.
+                        v = Value(escargotContext->staticStrings().__proto__.string());
+                    }
+#endif
                 } else {
                     if (token->type == Token::StringLiteralToken) {
                         builder.setValueStringLiteral(token->valueStringLiteral(this->scanner));
+                    } else {
+                        builder.setValueStringLiteral(ParserStringView());
                     }
                 }
                 key = this->finalize(node, builder.createLiteralNode(v));
@@ -1996,9 +2088,8 @@ public:
             }
             kind = PropertyNode::Kind::Init;
             if (this->match(PunctuatorKind::Colon) && !isAsync) {
-                // FIXME check !this->isParsingSingleFunction
-                isProto = !this->isParsingSingleFunction && builder.isPropertyKey(keyNode, "__proto__");
-                if (!computed && isProto) {
+                isProto = !computed && builder.isPropertyKey(keyNode, "__proto__");
+                if (isProto) {
                     propertyNameIs__proto__ = true;
                 }
                 this->nextToken();
@@ -2069,7 +2160,7 @@ public:
             this->lastPoppedScopeContext->m_isObjectMethod = true;
         }
 
-        return this->finalize(node, builder.createPropertyNode(keyNode, valueNode, kind, computed, shorthand));
+        return this->finalize(node, builder.createPropertyNode(keyNode, valueNode, kind, computed, shorthand, isProto));
     }
 
     template <class ASTBuilder>
@@ -2350,7 +2441,7 @@ public:
 
         if (UNLIKELY(this->match(Period))) {
             this->nextToken();
-            if (this->lookahead.type == Token::IdentifierToken && this->context->allowNewTarget && this->lookahead.relatedSource(this->scanner->source) == "target") {
+            if (this->lookahead.type == Token::IdentifierToken && this->context->allowNewTarget && this->lookahead.relatedSource(this->scanner) == "target") {
                 this->nextToken();
                 this->currentScopeContext->m_hasSuperOrNewTarget = true;
                 MetaNode node = this->createNode();
@@ -2489,6 +2580,16 @@ public:
 
         bool hasOptional = false;
         while (true) {
+            // If the just-parsed base carries a pending CoverInitializedName (e.g. `{ a = 0 }`)
+            // and we are about to apply a member access / call / computed access / tagged
+            // template, the base is being used as a real value and can no longer be refined
+            // into a destructuring pattern. This is an early error (e.g. `({ a = 0 }.b = 1)`).
+            if (UNLIKELY(static_cast<bool>(this->context->firstCoverInitializedNameError))) {
+                if (this->match(GuessDot) || this->match(LeftParenthesis) || this->match(LeftSquareBracket) || this->match(Period)
+                    || (this->lookahead.type == Token::TemplateToken && this->lookahead.valueTemplate->head)) {
+                    this->throwUnexpectedToken(this->context->firstCoverInitializedNameError);
+                }
+            }
             bool optional = false;
             if (this->match(GuessDot)) {
                 Marker startMarker = this->startMarker;
@@ -2526,6 +2627,9 @@ public:
                 // check callee of CallExpressionNode
                 if (exprNode->isIdentifier() && exprNode->asIdentifier()->name() == escargotContext->staticStrings().eval) {
                     this->currentScopeContext->m_hasEval = true;
+                    if (this->context->inParameterParsing) {
+                        this->currentScopeContext->m_hasEvalInParameter = true;
+                    }
                 }
                 exprNode = this->finalize(this->startNode(startToken), builder.createCallExpressionNode(exprNode, args, optional));
                 if (asyncArrow && this->match(Arrow)) {
@@ -2661,6 +2765,16 @@ public:
                 this->throwUnexpectedToken(this->lookahead);
             }
 
+            // A pending CoverInitializedName (e.g. `{ a = 0 }`) cannot be the base of a
+            // member access / computed access / tagged template: the base is used as a
+            // real value, so the CoverInitializedName is an early error here.
+            if (UNLIKELY(static_cast<bool>(this->context->firstCoverInitializedNameError))) {
+                if (this->match(LeftSquareBracket) || this->match(Period)
+                    || (this->lookahead.type == Token::TemplateToken && this->lookahead.valueTemplate->head)) {
+                    this->throwUnexpectedToken(this->context->firstCoverInitializedNameError);
+                }
+            }
+
             if (this->match(LeftSquareBracket)) {
                 this->context->isBindingElement = false;
                 this->context->isAssignmentTarget = false;
@@ -2710,7 +2824,7 @@ public:
                 this->throwError(Messages::StrictLHSPrefix);
             }
 
-            if (UNLIKELY((!this->context->isAssignmentTarget && (exprNode->type() != ASTNodeType::CallExpression || this->context->strict)) || (exprNode->type() == ObjectExpression))) {
+            if (UNLIKELY((!this->context->isAssignmentTarget && (exprNode->type() != ASTNodeType::CallExpression || this->context->strict)) || (exprNode->type() == ObjectExpression) || (exprNode->type() == YieldExpression) || (exprNode->type() == MetaProperty))) {
                 this->throwError(Messages::InvalidLHSInAssignment);
             }
 
@@ -2731,7 +2845,7 @@ public:
                     this->throwError(Messages::StrictLHSPostfix);
                 }
 
-                if (UNLIKELY((!this->context->isAssignmentTarget && (exprNode->type() != ASTNodeType::CallExpression || this->context->strict)) || (exprNode->type() == ObjectExpression))) {
+                if (UNLIKELY((!this->context->isAssignmentTarget && (exprNode->type() != ASTNodeType::CallExpression || this->context->strict)) || (exprNode->type() == ObjectExpression) || (exprNode->type() == YieldExpression) || (exprNode->type() == MetaProperty))) {
                     this->throwError(Messages::InvalidLHSInAssignment);
                 }
 
@@ -2789,7 +2903,7 @@ public:
                     return this->finalize(node, builder.createUnaryExpressionLogicalNotNode(subExpr));
                 }
                 default: {
-                    RELEASE_ASSERT_NOT_REACHED();
+                    ASSERT_UNREACHABLE();
                     return exprNode;
                 }
                 }
@@ -2800,6 +2914,9 @@ public:
                 *idToken = this->lookahead;
                 ASTNode property = this->parseClassPrivateIdentifierName(builder);
                 if (!this->isParsingSingleFunction) {
+                    // a brand check (`#x in o`) resolves the private member
+                    // context the same way `o.#x` does
+                    this->currentScopeContext->m_hasClassPrivateNameExpression = true;
                     if (!this->currentClassInfo) {
                         this->throwError(Messages::PrivateFieldMustBeDeclared, property->asIdentifier()->name().string());
                     }
@@ -2850,7 +2967,7 @@ public:
                     return this->finalize(node, builder.createUnaryExpressionTypeOfNode(subExpr));
                 }
                 default: {
-                    RELEASE_ASSERT_NOT_REACHED();
+                    ASSERT_UNREACHABLE();
                     return exprNode;
                 }
                 }
@@ -3117,7 +3234,7 @@ public:
             case NullishCoalescing:
                 return builder.createBinaryExpressionNullishCoalescingNode(left, right);
             default:
-                RELEASE_ASSERT_NOT_REACHED();
+                ASSERT_UNREACHABLE();
             }
         } else {
             ASSERT(token->type == Token::KeywordToken);
@@ -3127,7 +3244,7 @@ public:
             case KeywordKind::InstanceofKeyword:
                 return builder.createBinaryExpressionInstanceOfNode(left, right);
             default:
-                RELEASE_ASSERT_NOT_REACHED();
+                ASSERT_UNREACHABLE();
             }
         }
     }
@@ -3185,7 +3302,7 @@ public:
             bool isAsync = false;
             exprNode = this->parseConditionalExpression(builder);
 
-            if (token->type == Token::IdentifierToken && (token->lineNumber == this->lookahead.lineNumber) && token->equalsToKeywordNoEscape(AsyncKeyword)) {
+            if (exprNode->type() == Identifier && token->type == Token::IdentifierToken && (token->lineNumber == this->lookahead.lineNumber) && token->equalsToKeywordNoEscape(AsyncKeyword)) {
                 if (this->lookahead.type == Token::IdentifierToken || this->matchKeyword(YieldKeyword)) {
                     ASTNode arg = this->parsePrimaryExpression(builder);
                     arg = builder.reinterpretExpressionAsPattern(arg);
@@ -3299,12 +3416,18 @@ public:
                 if (this->match(LeftBrace)) {
                     this->parseFunctionSourceElements(newBuilder);
                 } else {
+                    // names declared while parsing the arrow body belong to
+                    // the arrow's scope; they must not reach an outer
+                    // collector (e.g. `export const a = () => ...` collecting
+                    // exported names)
                     auto oldNameCallback = this->nameDeclaredCallback;
+                    this->nameDeclaredCallback = nullptr;
 #if defined(ESCARGOT_SMALL_CONFIG)
                     this->isolateCoverGrammar(newBuilder, &Parser::parseAssignmentExpression<ASTBuilder, false>);
 #else
                     this->isolateCoverGrammar(newBuilder, &Parser::parseAssignmentExpression<SyntaxChecker, false>);
 #endif
+                    this->nameDeclaredCallback = oldNameCallback;
 
                     this->currentScopeContext->m_bodyEndLOC.index = this->lastMarker.index;
 #if !(defined NDEBUG) || defined ESCARGOT_DEBUGGER
@@ -3458,16 +3581,25 @@ public:
                         exprResult = builder.createAssignmentExpressionExponentiationNode(exprNode, rightNode);
                         break;
                     case LogicalAndEqual:
+                        if (type == ASTNodeType::Identifier && startToken->type == Token::IdentifierToken) {
+                            this->addImplicitName(rightNode, exprNode->asIdentifier()->name());
+                        }
                         exprResult = builder.createAssignmentExpressionLogicalAndNode(exprNode, rightNode);
                         break;
                     case LogicalOrEqual:
+                        if (type == ASTNodeType::Identifier && startToken->type == Token::IdentifierToken) {
+                            this->addImplicitName(rightNode, exprNode->asIdentifier()->name());
+                        }
                         exprResult = builder.createAssignmentExpressionLogicalOrNode(exprNode, rightNode);
                         break;
                     case LogicalNullishEqual:
+                        if (type == ASTNodeType::Identifier && startToken->type == Token::IdentifierToken) {
+                            this->addImplicitName(rightNode, exprNode->asIdentifier()->name());
+                        }
                         exprResult = builder.createAssignmentExpressionLogicalNullishNode(exprNode, rightNode);
                         break;
                     default:
-                        RELEASE_ASSERT_NOT_REACHED();
+                        ASSERT_UNREACHABLE();
                     }
 
 #undef CHECK_LOGICAL_ASSIGNMENT
@@ -3482,7 +3614,7 @@ public:
     }
 
     template <class ASTBuilder>
-    ASTNode parseAssignmentExpressionAndWrapIntoArrowFunction(ASTBuilder& builder, const AtomicString& paramName, size_t debuggerLineStart)
+    ASTNode parseAssignmentExpressionAndWrapIntoArrowFunction(ASTBuilder& builder, const AtomicString& paramName, const AtomicString& fieldName, size_t debuggerLineStart)
     {
         UNUSED_VARIABLE(debuggerLineStart);
 
@@ -3511,8 +3643,15 @@ public:
             this->currentScopeContext->m_debuggerLineStart = debuggerLineStart;
 #endif /* ESCARGOT_DEBUGGER */
 
-            this->isolateCoverGrammar(builder, &Parser::parseAssignmentExpression<ASTBuilder, false>);
-            auto lastContext = this->lastPoppedScopeContext;
+            ASTNode initializer = this->isolateCoverGrammar(builder, &Parser::parseAssignmentExpression<ASTBuilder, false>);
+            if (fieldName != AtomicString()) {
+                if (initializer->type() == ASTNodeType::ClassExpression) {
+                    // The class AST is rebuilt when the initializer is compiled.
+                    this->currentScopeContext->m_functionName = fieldName;
+                } else {
+                    this->addImplicitName(initializer, fieldName);
+                }
+            }
 
             this->currentScopeContext->m_isArrowFunctionExpression = true;
             this->currentScopeContext->m_isOneExpressionOnlyVirtualArrowFunctionExpression = true;
@@ -3524,8 +3663,6 @@ public:
             this->currentScopeContext->m_bodyEndLOC.column = this->lastMarker.index - this->lastMarker.lineStart;
 #endif
             END_FUNCTION_SCANNING();
-
-            this->lastPoppedScopeContext = lastContext;
 
             // wrap right expression with arrow function
             result = this->finalize(startNode, builder.createArrowFunctionExpressionNode(subCodeBlockIndex));
@@ -3607,6 +3744,23 @@ public:
             case ConstKeyword:
                 statement = this->parseVariableStatement(builder, KeywordKind::ConstKeyword);
                 break;
+            case UsingKeyword: {
+                if (this->canUseUsingAsDeclaration()) {
+                    ScanState state = this->scanner->saveState();
+                    this->collectComments();
+                    ALLOC_TOKEN(next);
+                    this->scanner->lex(next);
+                    this->scanner->restoreState(state);
+                    if (next->type == Token::IdentifierToken && next->lineNumber == this->lookahead.lineNumber) {
+                        statement = this->parseVariableStatement(builder, KeywordKind::UsingKeyword);
+                    } else {
+                        statement = this->parseStatement(builder);
+                    }
+                } else {
+                    statement = this->parseStatement(builder);
+                }
+                break;
+            }
             case LetKeyword:
                 // The `let` contextual keyword must not contain Unicode escape sequences
                 statement = (this->isLexicalDeclaration() && (this->lookahead.end - this->lookahead.start == 3)) ? this->parseLexicalDeclaration(builder, false) : this->parseStatement(builder);
@@ -3847,7 +4001,9 @@ public:
                 this->throwUnexpectedToken(*token);
             }
         } else if (token->type != Token::IdentifierToken) {
-            if (this->context->strict && token->type == Token::KeywordToken && token->isStrictModeReservedWord()) {
+            if (token->valueKeywordKind == KeywordKind::UsingKeyword) {
+                // always allow using keyword
+            } else if (this->context->strict && token->type == Token::KeywordToken && token->isStrictModeReservedWord()) {
                 this->throwUnexpectedToken(*token, Messages::StrictReservedWord);
             } else if (this->context->strict || token->type != Token::KeywordToken || !token->equalsToKeywordNoEscape(LetKeyword) || kind != VarKeyword) {
                 this->throwUnexpectedToken(*token);
@@ -3860,7 +4016,7 @@ public:
         }
 
         ASTNode id;
-        if (kind == KeywordKind::VarKeyword || kind == KeywordKind::LetKeyword || kind == KeywordKind::ConstKeyword) {
+        if (kind == KeywordKind::VarKeyword || kind == KeywordKind::LetKeyword || kind == KeywordKind::ConstKeyword || kind == KeywordKind::UsingKeyword) {
             TrackUsingNameBlocker blocker(this);
             id = finishIdentifier(builder, token);
 
@@ -3882,7 +4038,14 @@ public:
 
     void addDeclaredNameIntoContext(AtomicString name, LexicalBlockIndex blockIndex, KeywordKind kind, bool isExplicitVariableDeclaration = false)
     {
-        ASSERT(kind == VarKeyword || kind == LetKeyword || kind == ConstKeyword);
+        ASSERT(kind == VarKeyword || kind == LetKeyword || kind == ConstKeyword || kind == UsingKeyword);
+
+        if (kind == VarKeyword && name == stringArguments) {
+            this->currentScopeContext->m_hasExplicitArgumentsDeclaration = true;
+            if (this->context->inFunctionBody) {
+                this->currentScopeContext->m_hasBodyArgumentsVarDeclaration = true;
+            }
+        }
 
         if (!this->isParsingSingleFunction) {
             /*
@@ -3907,7 +4070,8 @@ public:
             if (kind == VarKeyword) {
                 this->currentScopeContext->insertVarName(name, blockIndex, true, true);
             } else {
-                this->currentScopeContext->insertNameAtBlock(name, blockIndex, kind == ConstKeyword);
+                this->currentScopeContext->insertNameAtBlock(name, blockIndex,
+                                                             (kind == ConstKeyword) || (kind == UsingKeyword), kind == UsingKeyword);
             }
         }
 
@@ -3928,6 +4092,9 @@ public:
         idNode = this->parsePattern(builder, params, options.kind, true);
         leftSideType = idNode->type();
         isIdentifier = (leftSideType == Identifier);
+        if (options.kind == UsingKeyword && !isIdentifier) {
+            this->throwError("Using declarations require binding identifiers");
+        }
         if (isIdentifier) {
             name = idNode->asIdentifier()->name();
         }
@@ -3959,6 +4126,9 @@ public:
             if (!initNode) {
                 this->throwError("Missing initializer in const identifier '%s' declaration", name.string());
             }
+        }
+        if (options.kind == UsingKeyword && !options.inFor && !initNode) {
+            this->throwError("Missing initializer in using declaration");
         }
 
         return this->finalize(node, builder.createVariableDeclaratorNode(options.kind, idNode, initNode));
@@ -4156,10 +4326,22 @@ public:
             }
         }
 
+        // A top-level `for await` suspends module evaluation exactly like a
+        // plain `await` does, so the module scope must be marked asynchronous.
+        // Without this, the module executes on the synchronous path and the
+        // loop's first implicit await walks a pauser-less parent chain (null
+        // dereference in ExecutionState::executionPauser). Mirrors the
+        // plain-`await` handling in parsePrimaryExpression.
+        if (seenAwait && this->sourceType == Module && inGlobalSourceCodeParsing()) {
+            this->currentScopeContext->m_isAsync = true;
+        }
+
         this->expect(LeftParenthesis);
 
         ParserBlockContext headBlockContext;
         openBlock(headBlockContext);
+
+        bool matchAwaitUsing = false;
 
         if (this->match(SemiColon)) {
             this->nextToken();
@@ -4198,8 +4380,14 @@ public:
                     init = this->finalize(this->createNode(), builder.createVariableDeclarationNode(declarationList, VarKeyword));
                     this->expect(SemiColon);
                 }
-            } else if (this->matchKeyword(ConstKeyword) || this->matchKeyword(LetKeyword)) {
+            } else if (this->matchKeyword(ConstKeyword) || this->matchKeyword(LetKeyword) || (this->matchKeyword(UsingKeyword) && !this->isUsingOfForHead()) || (matchAwaitUsing = this->matchAwaitUsing())) {
                 Marker letContstMarker = this->lastMarker;
+                if (matchAwaitUsing) {
+                    this->nextToken();
+                    if (this->sourceType == Module && inGlobalSourceCodeParsing()) {
+                        this->currentScopeContext->m_isAsync = true;
+                    }
+                }
                 Scanner::ScannerResult keywordToken = this->lookahead;
                 KeywordKind kind = keywordToken.valueKeywordKind;
                 this->nextToken();
@@ -4232,11 +4420,11 @@ public:
                     this->context->allowLexicalDeclaration = true;
 
                     if (!this->context->strict && this->matchKeyword(InKeyword)) {
-                        if (seenAwait) {
+                        if (seenAwait || matchAwaitUsing) {
                             this->throwUnexpectedToken(this->lookahead);
                         }
                         this->nextToken();
-                        left = this->finalize(this->createNode(), builder.createIdentifierNode(AtomicString(this->escargotContext, keywordToken.relatedSource(this->scanner->source))));
+                        left = this->finalize(this->createNode(), builder.createIdentifierNode(AtomicString(this->escargotContext, keywordToken.relatedSource(this->scanner))));
                         init = nullptr;
                         type = statementTypeForIn;
                     } else {
@@ -4253,7 +4441,7 @@ public:
                         this->context->allowIn = previousAllowIn;
 
                         if (declarationList.size() == 1 && !std::get<0>(declarations) && this->matchKeyword(InKeyword)) {
-                            if (seenAwait) {
+                            if (seenAwait || matchAwaitUsing || kind == UsingKeyword) {
                                 this->throwUnexpectedToken(this->lookahead);
                             }
                             left = this->finalize(this->createNode(), builder.createVariableDeclarationNode(declarationList, kind));
@@ -4261,6 +4449,9 @@ public:
                             type = statementTypeForIn;
                         } else if (declarationList.size() == 1 && !std::get<0>(declarations) && this->lookahead.type == Token::IdentifierToken && this->lookahead.equalsToKeywordNoEscape(OfKeyword)) {
                             left = this->finalize(this->createNode(), builder.createVariableDeclarationNode(declarationList, kind));
+                            if (matchAwaitUsing) {
+                                left->asVariableDeclaration()->markAwaitUsing();
+                            }
                             this->nextToken();
                             type = statementTypeForOf;
                         } else {
@@ -4268,6 +4459,9 @@ public:
                                 this->throwUnexpectedToken(this->lookahead);
                             }
                             init = this->finalize(this->createNode(), builder.createVariableDeclarationNode(declarationList, kind));
+                            if (matchAwaitUsing) {
+                                init->asVariableDeclaration()->markAwaitUsing();
+                            }
                             this->expect(SemiColon);
                         }
                     }
@@ -4405,7 +4599,7 @@ public:
                 return;
             }
         }
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     bool hasLabel(AtomicString label)
@@ -4555,6 +4749,20 @@ public:
         while (true) {
             if (this->match(RightBrace) || this->matchKeyword(DefaultKeyword) || this->matchKeyword(CaseKeyword)) {
                 break;
+            }
+            // A UsingDeclaration is permitted in a nested block, but not directly
+            // in a CaseClause or DefaultClause StatementList.
+            bool isUsingDeclaration = this->matchAwaitUsing();
+            if (!isUsingDeclaration && this->matchKeyword(UsingKeyword) && this->canUseUsingAsDeclaration()) {
+                ScanState state = this->scanner->saveState();
+                this->collectComments();
+                ALLOC_TOKEN(next);
+                this->scanner->lex(next);
+                this->scanner->restoreState(state);
+                isUsingDeclaration = next->type == Token::IdentifierToken && next->lineNumber == this->lookahead.lineNumber;
+            }
+            if (isUsingDeclaration) {
+                this->throwUnexpectedToken(this->lookahead);
             }
             consequent->appendChild(this->parseStatementListItem(builder));
         }
@@ -4849,7 +5057,18 @@ public:
             break;
         }
         case Token::IdentifierToken:
-            statement = this->matchAsyncFunction() ? this->parseFunctionDeclaration(builder, shouldTopLevelDeclaration) : this->parseLabelledStatement(builder, allowFunctionDeclaration);
+            if (UNLIKELY(this->matchAsyncFunction())) {
+                statement = this->parseFunctionDeclaration(builder, shouldTopLevelDeclaration);
+            } else if (UNLIKELY(this->matchAwaitUsing())) {
+                this->nextToken();
+                statement = this->parseVariableStatement(builder, KeywordKind::UsingKeyword);
+                statement->asVariableDeclaration()->markAwaitUsing();
+                if (this->sourceType == Module && inGlobalSourceCodeParsing()) {
+                    this->currentScopeContext->m_isAsync = true;
+                }
+            } else {
+                statement = this->parseLabelledStatement(builder, allowFunctionDeclaration);
+            }
             break;
         case Token::KeywordToken:
             switch (this->lookahead.valueKeywordKind) {
@@ -4954,7 +5173,24 @@ public:
                 Node* param = this->parseFormalParameter(builder, options);
 
                 switch (param->type()) {
-                case Identifier:
+                case Identifier: {
+#ifndef ESCARGOT_DEBUGGER
+                    // m_parameterUsed is a 16-bit field; paramIndex >= 16 always
+                    // implies parameterUsed() == DISABLE_PARAM_CHECK already (see
+                    // popScopeContext), so gate the shift itself on paramIndex < 16
+                    // instead of computing "1 << paramIndex" unconditionally --
+                    // paramIndex can reach 32+ for functions with many parameters,
+                    // which is UB (shift exponent too large for a 32-bit int).
+                    if ((paramIndex < 16 && (this->codeBlock->parameterUsed() & (1 << paramIndex))) || this->codeBlock->parameterUsed() == DISABLE_PARAM_CHECK) {
+#endif
+                        Node* init = this->finalize(node, builder.createInitializeParameterExpressionNode(param, paramIndex));
+                        Node* statement = this->finalize(node, builder.createExpressionStatementNode(init));
+                        container->appendChild(statement);
+#ifndef ESCARGOT_DEBUGGER
+                    }
+#endif
+                    break;
+                }
                 case AssignmentPattern:
                 case ArrayPattern:
                 case ObjectPattern: {
@@ -4964,8 +5200,15 @@ public:
                     break;
                 }
                 case RestElement: {
-                    Node* statement = this->finalize(node, builder.createExpressionStatementNode(param));
-                    container->appendChild(statement);
+#ifndef ESCARGOT_DEBUGGER
+                    // See the comment on the identical guard above.
+                    if ((paramIndex < 16 && (this->codeBlock->parameterUsed() & (1 << paramIndex))) || this->codeBlock->parameterUsed() == DISABLE_PARAM_CHECK || param->asRestElement()->argument()->type() != Identifier) {
+#endif
+                        Node* statement = this->finalize(node, builder.createExpressionStatementNode(param));
+                        container->appendChild(statement);
+#ifndef ESCARGOT_DEBUGGER
+                    }
+#endif
                     break;
                 }
                 default: {
@@ -5035,6 +5278,11 @@ public:
 #endif /* ESCARGOT_DEBUGGER */
         }
 
+        if (this->currentScopeContext->m_hasEvalInParameter && this->context->inArrowFunction
+            && this->currentScopeContext->m_hasBodyArgumentsVarDeclaration) {
+            this->currentScopeContext->insertNameAtBlock(stringArguments, this->currentScopeContext->m_functionBodyBlockIndex, false, false);
+        }
+
         if (currentScopeContext->m_functionBodyBlockIndex) {
             closeBlock(blockContext);
         }
@@ -5057,6 +5305,11 @@ public:
 
         bool oldAllowLexicalDeclaration = this->context->allowLexicalDeclaration;
         auto oldNameCallback = this->nameDeclaredCallback;
+        // names declared inside a nested function body belong to that
+        // function; without this, `export const a = t => { const o = ...; }`
+        // reported the arrow-local `o` as an exported name ("duplicate
+        // export name" once a second arrow declared `o` too)
+        this->nameDeclaredCallback = nullptr;
         this->context->allowLexicalDeclaration = true;
 
         bool oldInCatchClause = this->context->inCatchClause;
@@ -5093,7 +5346,21 @@ public:
             this->parseStatementListItem(builder);
         }
 
+        if (this->currentScopeContext->m_hasEvalInParameter && this->context->inArrowFunction) {
+            if (this->currentScopeContext->m_hasBodyArgumentsVarDeclaration) {
+                this->currentScopeContext->insertNameAtBlock(stringArguments, this->currentScopeContext->m_functionBodyBlockIndex, false, false);
+            }
+        }
+
         if (this->currentScopeContext->m_functionBodyBlockIndex) {
+            // Body vars that redeclare parameters need independent bindings.
+            // Add them after declaration checks, so repeated var declarations
+            // are not mistaken for conflicts with lexical declarations.
+            for (const auto& name : this->currentScopeContext->m_varNames) {
+                if (name.isParameterName() && name.isVarDeclaration()) {
+                    this->currentScopeContext->insertNameAtBlock(name.name(), this->currentScopeContext->m_functionBodyBlockIndex, false, false);
+                }
+            }
             closeBlock(blockContext);
         }
 
@@ -5795,7 +6062,8 @@ public:
 
     template <class ASTBuilder>
     ASTNode parseClassElement(ASTBuilder& builder, ASTNode& constructor, bool hasSuperClass, const AtomicString& className,
-                              size_t& fieldCount, ParserClassPrivateNameVector& privateNames)
+                              size_t& instanceFieldInitSize, size_t& staticFieldInitSize,
+                              ParserClassPrivateNameVector& privateNames)
     {
         ALLOC_TOKEN(token);
         *token = this->lookahead;
@@ -5895,13 +6163,9 @@ public:
                 }
                 value = this->parsePropertyMethodFunction(builder, allowSuperCall, isGenerator, isAsync, mayMethodStartNode);
             } else if (this->match(Substitution)) {
-                if (isStatic) {
-                    kind = ClassElementNode::Kind::Field;
-                    value = this->parseClassStaticFieldInitializer(builder, className, debuggerLineStart);
-                } else {
-                    kind = ClassElementNode::Kind::Field;
-                    value = this->parseClassFieldInitializer(builder, debuggerLineStart);
-                }
+                kind = ClassElementNode::Kind::Field;
+                AtomicString fieldName = !computed && keyNode->isIdentifier() ? keyNode->asIdentifier()->name() : AtomicString();
+                value = this->parseClassFieldInitializer(builder, isStatic ? className : AtomicString(), fieldName, debuggerLineStart);
             } else if (this->match(SemiColon) || this->match(RightBrace)) {
                 auto metaNode = this->createNode();
                 if (this->match(SemiColon)) {
@@ -5937,9 +6201,16 @@ public:
         }
 
         if (kind == ClassElementNode::Kind::Field) {
-            fieldCount++;
             if (builder.isPropertyKeyStartsWith(keyNode, 0x200C) || builder.isPropertyKeyStartsWith(keyNode, 0x200D)) {
                 this->throwError(Messages::InvalidClassElementName);
+            }
+        }
+
+        if (kind == ClassElementNode::Kind::Field || isPrivate) {
+            if (isStatic) {
+                staticFieldInitSize++;
+            } else {
+                instanceFieldInitSize++;
             }
         }
 
@@ -6013,7 +6284,7 @@ public:
             }
         }
 
-        if (!computed && keyNode->isIdentifier()) {
+        if (kind != ClassElementNode::Kind::Field && !computed && keyNode->isIdentifier()) {
             ASSERT(!!value);
             this->addImplicitName(value, keyNode->asIdentifier()->name());
         }
@@ -6157,7 +6428,8 @@ public:
         ASTNodeList body;
         ASTNode constructor = nullptr;
 
-        size_t fieldCount = 0;
+        size_t instanceFieldInitSize = 0;
+        size_t staticFieldInitSize = 0;
         ParserClassPrivateNameVector privateNames;
 
         this->expect(LeftBrace);
@@ -6165,7 +6437,8 @@ public:
             if (this->match(SemiColon)) {
                 this->nextToken();
             } else {
-                ASTNode classElement = this->parseClassElement(builder, constructor, hasSuperClass, className, fieldCount, privateNames);
+                ASTNode classElement = this->parseClassElement(builder, constructor, hasSuperClass, className,
+                                                               instanceFieldInitSize, staticFieldInitSize, privateNames);
                 if (classElement) {
                     body.append(this->allocator, classElement);
                 }
@@ -6175,7 +6448,7 @@ public:
         endNode.index++; // advancing for '{'
         this->expect(RightBrace);
 
-        if (UNLIKELY(fieldCount > std::numeric_limits<uint16_t>::max())) {
+        if (UNLIKELY(instanceFieldInitSize > std::numeric_limits<uint16_t>::max() || staticFieldInitSize > std::numeric_limits<uint16_t>::max())) {
             this->throwError("too many fields in class", String::emptyString(), String::emptyString(), ErrorCode::RangeError);
         }
 
@@ -6225,6 +6498,16 @@ public:
             addDeclaredNameIntoContext(id, this->lexicalBlockIndex, KeywordKind::LetKeyword);
         }
 
+        ParserBlockContext classBlockContext;
+        openBlock(classBlockContext);
+        if (id.string()->length()) {
+            addDeclaredNameIntoContext(id, this->lexicalBlockIndex, KeywordKind::ConstKeyword);
+        }
+
+        // ClassDefinitionEvaluation creates the class-name lexical environment
+        // before evaluating a ClassHeritage. A named class expression's
+        // `extends` expression must therefore resolve this immutable binding,
+        // rather than a same-named outer binding.
         bool hasSuperClass = false;
         ASTNode superClass = nullptr;
         if (this->matchKeyword(ExtendsKeyword)) {
@@ -6233,19 +6516,16 @@ public:
             superClass = this->isolateCoverGrammar(builder, &Parser::parseLeftHandSideExpressionAllowCall<ASTBuilder>);
         }
 
-        ParserBlockContext classBlockContext;
-        openBlock(classBlockContext);
-        if (id.string()->length()) {
-            addDeclaredNameIntoContext(id, this->lexicalBlockIndex, KeywordKind::ConstKeyword);
-        }
-
         MetaNode endNode;
         ASTNode classBody = this->parseClassBody(builder, hasSuperClass, endNode, id);
 
         this->context->strict = previousStrict;
         closeBlock(classBlockContext);
 
-        return this->finalize(startNode, builder.template createClass<ClassType>(idNode, superClass, classBody, classBlockContext.childLexicalBlockIndex, StringView(this->scanner->sourceAsNormalView, startNode.index - this->baseMarker.index, endNode.index - this->baseMarker.index)));
+        // A raw UTF-8 source decodes only this class range. A flat source keeps
+        // the existing view, since its code block already retains that source.
+        ClassSourceText* classSrc = this->scanner->sourceSliceAsClassSourceText(startNode.index - this->baseMarker.index, endNode.index - this->baseMarker.index);
+        return this->finalize(startNode, builder.template createClass<ClassType>(idNode, superClass, classBody, classBlockContext.childLexicalBlockIndex, classSrc));
     }
 
     template <class ASTBuilder>
@@ -6296,14 +6576,14 @@ public:
     {
         // Parse: with { type: "json" }
 
-        if (this->hasLineTerminator || this->lookahead.relatedSource(this->scanner->source) != "with") {
+        if (this->hasLineTerminator || this->lookahead.relatedSource(this->scanner) != "with") {
             return Platform::ModuleES;
         }
 
         this->nextToken();
         expect(LeftBrace);
 
-        if (this->lookahead.relatedSource(this->scanner->source) != "type") {
+        if (this->lookahead.relatedSource(this->scanner) != "type") {
             this->throwError("Unsupported key in assertion");
         }
 
@@ -6611,9 +6891,11 @@ public:
             }
 
             this->nextToken();
-            if (this->matchKeyword(KeywordKind::FunctionKeyword)) {
+            if (this->matchKeyword(KeywordKind::FunctionKeyword) || this->matchAsyncFunction()) {
                 // export default function foo () {}
                 // export default function () {}
+                // export default async function foo () {}
+                // export default async function () {}
                 ASTNode declaration = this->parseFunctionDeclaration<ASTBuilder, true>(builder);
 
                 if (builder.willGenerateByteCode()) {
@@ -6621,7 +6903,6 @@ public:
                     entry.m_exportName = this->escargotContext->staticStrings().stringDefault;
                     AtomicString fnName = declaration->asFunctionDeclaration()->functionName();
                     entry.m_localName = fnName.string()->length() ? fnName : this->escargotContext->staticStrings().stringStarDefaultStar;
-                    // addDeclaredNameIntoContext(entry.m_localName.value(), this->lexicalBlockIndex, KeywordKind::LetKeyword);
                     checkDuplicateExportName(this->moduleData->m_localExportEntries, entry.m_exportName.value());
                     addExportDeclarationEntry(entry);
                     exportDeclaration = this->finalize(node, builder.createExportDefaultDeclarationNode(declaration, entry.m_exportName.value(), entry.m_localName.value()));
@@ -6642,9 +6923,6 @@ public:
 
                     exportDeclaration = this->finalize(node, builder.createExportDefaultDeclarationNode(classNode, entry.m_exportName.value(), entry.m_localName.value()));
                 }
-            } else if (this->matchContextualKeyword(AsyncKeyword)) {
-                // TODO
-                this->throwUnexpectedToken(this->lookahead, "async keyword in export is not supported yet");
             } else {
                 if (this->matchContextualKeyword(FromKeyword)) {
                     this->throwUnexpectedToken(this->lookahead);
@@ -6734,7 +7012,7 @@ public:
                 this->throwUnexpectedToken(this->lookahead);
             }
             this->consumeSemicolon();
-        } else if (this->lookahead.type == Token::KeywordToken) {
+        } else if (this->lookahead.type == Token::KeywordToken || this->matchAsyncFunction()) {
             // export var f = 1;
             auto oldNameCallback = this->nameDeclaredCallback;
             AtomicStringVector declaredNames;
@@ -6750,19 +7028,24 @@ public:
             }
             AtomicStringVector declaredName;
             ASTNode declaration = nullptr;
-            switch (this->lookahead.valueKeywordKind) {
-            case KeywordKind::LetKeyword:
-            case KeywordKind::ConstKeyword:
-                declaration = this->parseLexicalDeclaration(builder, false);
-                break;
-            case KeywordKind::VarKeyword:
-            case KeywordKind::ClassKeyword:
-            case KeywordKind::FunctionKeyword:
-                declaration = this->parseStatementListItem(builder);
-                break;
-            default:
-                this->throwUnexpectedToken(this->lookahead);
-                break;
+
+            if (this->lookahead.type == Token::KeywordToken) {
+                switch (this->lookahead.valueKeywordKind) {
+                case KeywordKind::LetKeyword:
+                case KeywordKind::ConstKeyword:
+                    declaration = this->parseLexicalDeclaration(builder, false);
+                    break;
+                case KeywordKind::VarKeyword:
+                case KeywordKind::ClassKeyword:
+                case KeywordKind::FunctionKeyword:
+                    declaration = this->parseStatementListItem(builder);
+                    break;
+                default:
+                    this->throwUnexpectedToken(this->lookahead);
+                    break;
+                }
+            } else {
+                declaration = this->parseFunctionDeclaration(builder);
             }
 
             for (size_t i = 0; i < declaredNames.size(); i++) {
@@ -6775,9 +7058,6 @@ public:
             }
             exportDeclaration = this->finalize(node, builder.createExportNamedDeclarationNode(declaration, ASTNodeList(), nullptr));
             this->nameDeclaredCallback = oldNameCallback;
-        } else if (this->matchAsyncFunction()) {
-            ASTNode declaration = this->parseFunctionDeclaration(builder);
-            exportDeclaration = this->finalize(node, builder.createExportNamedDeclarationNode(declaration, ASTNodeList(), nullptr));
         } else {
             ASTNodeList specifiers;
             ASTNode source = nullptr;
@@ -6943,6 +7223,9 @@ public:
             } else {
                 MetaNode nodeStart = this->createNode();
                 Node* expr = this->isolateCoverGrammar(builder, &Parser::parseAssignmentExpression<NodeGenerator, false>);
+                if (expr->type() == ASTNodeType::ClassExpression) {
+                    expr->asClassExpression()->tryToSetImplicitName(this->codeBlock->functionName());
+                }
 
                 StatementContainer* container = builder.createStatementContainer();
                 Node* node = this->finalize(nodeStart, builder.createReturnStatementNode(expr));
@@ -7061,12 +7344,17 @@ public:
 };
 
 ProgramNode* parseProgram(::Escargot::Context* ctx, StringView source, ASTClassInfo* outerClassInfo, bool isModule, bool strictFromOutside,
-                          bool inWith, bool allowSuperCallFromOutside, bool allowSuperPropertyFromOutside, bool allowNewTargetFromOutside, bool allowArgumentsFromOutside)
+                          bool inWith, bool allowSuperCallFromOutside, bool allowSuperPropertyFromOutside, bool allowNewTargetFromOutside, bool allowArgumentsFromOutside,
+                          Optional<SourceRange> streamingSource)
 {
     // GC should be disabled during the parsing process
     ASSERT(GC_is_disabled());
 
     Parser parser(ctx, source, outerClassInfo, isModule);
+    if (streamingSource) {
+        parser.scannerInstance.resetStreamingSource(streamingSource.value());
+        parser.setMarkers(ExtendedNodeLOC(1, 0, 0));
+    }
     NodeGenerator builder(ctx->astAllocator());
 
     parser.context->strict |= strictFromOutside;
@@ -7086,7 +7374,13 @@ FunctionNode* parseSingleFunction(::Escargot::Context* ctx, InterpretedCodeBlock
     ASSERT(GC_is_disabled());
     ASSERT(ctx->astAllocator().isInitialized());
 
-    Parser parser(ctx, codeBlock->src(), nullptr, codeBlock->script()->isModule(), codeBlock->functionStart());
+    SourceRange functionSource = codeBlock->src();
+    bool stream = !functionSource.source->hasFlatString();
+    Parser parser(ctx, stream ? StringView(String::emptyString()) : functionSource.toStringView(), nullptr, codeBlock->script()->isModule(), codeBlock->functionStart());
+    if (stream) {
+        parser.scannerInstance.resetStreamingSource(functionSource);
+        parser.setMarkers(codeBlock->functionStart());
+    }
     NodeGenerator builder(ctx->astAllocator());
 
     parser.trackUsingNames = false;

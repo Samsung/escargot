@@ -19,6 +19,7 @@
 
 #include "Escargot.h"
 #include "ScriptFunctionObject.h"
+#include "heap/Heap.h"
 #include "runtime/ArrayObject.h"
 #include "runtime/GeneratorObject.h"
 #include "runtime/Context.h"
@@ -37,6 +38,21 @@
 #include "FunctionObjectInlines.h"
 
 namespace Escargot {
+
+void* ScriptFunctionObject::operator new(size_t size)
+{
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    ASSERT(size == sizeof(ScriptFunctionObject));
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::ScriptFunctionObject))) {
+        GC_word bitmap[(sizeof(ScriptFunctionObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        fillCompressedGCDescriptor(bitmap);
+        Heap::initializeCompressedType(Heap::CompressedType::ScriptFunctionObject, size, bitmap, sizeof(ScriptFunctionObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::ScriptFunctionObject, size);
+#else
+    return GC_MALLOC(size);
+#endif
+}
 
 ScriptFunctionObject::ScriptFunctionObject(ExecutionState& state, Object* proto, InterpretedCodeBlock* codeBlock, LexicalEnvironment* outerEnv, bool isConstructor, bool isGenerator)
     : ScriptFunctionObject(state, proto, codeBlock, outerEnv,
@@ -67,9 +83,6 @@ NEVER_INLINE void ScriptFunctionObject::generateByteCodeBlock(ExecutionState& st
 
     state.context()->scriptParser().generateFunctionByteCode(state, interpretedCodeBlock());
 
-    auto& currentCodeSizeTotal = state.context()->vmInstance()->compiledByteCodeSize();
-    ASSERT(currentCodeSizeTotal < std::numeric_limits<size_t>::max());
-    currentCodeSizeTotal += interpretedCodeBlock()->byteCodeBlock()->memoryAllocatedSize();
     auto cb = m_codeBlock->asInterpretedCodeBlock();
 
     if (hasVTag(g_scriptFunctionObjectTag) && !cb->byteCodeBlock()->needsExtendedExecutionState()) {
@@ -174,7 +187,7 @@ void ScriptFunctionObject::callConstructor(ExecutionState& state, Object* receiv
     FunctionObjectProcessCallGenerator::processCall<ScriptFunctionObject, true, true, false, ScriptFunctionObjectObjectThisValueBinderWithConstruct, ScriptFunctionObjectNewTargetBinderWithConstruct, ScriptFunctionObjectReturnValueBinderWithConstruct>(state, this, receiver, argc, argv, newTarget);
 }
 
-void ScriptFunctionObject::generateArgumentsObject(ExecutionState& state, size_t argc, Value* argv, FunctionEnvironmentRecord* environmentRecordWillArgumentsObjectBeLocatedIn, Value* stackStorage, bool isMapped)
+void ScriptFunctionObject::generateArgumentsObject(ExecutionState& state, size_t argc, Value* argv, FunctionEnvironmentRecord* environmentRecordWillArgumentsObjectBeLocatedIn, Optional<Value*> stackStorage, bool isMapped)
 {
     // arrow function should not create an ArgumentsObject
     ASSERT(!isScriptArrowFunctionObject());
@@ -198,8 +211,17 @@ void ScriptFunctionObject::generateArgumentsObject(ExecutionState& state, size_t
         const InterpretedCodeBlock::IdentifierInfoVector& v = interpretedCodeBlock()->identifierInfos();
         for (size_t i = 0; i < v.size(); i++) {
             if (v[i].m_name == arguments) {
+                if (UNLIKELY(v[i].m_indexForIndexedStorage == SIZE_MAX)) {
+                    // eval code can make a function use the arguments object only
+                    // after the layout of that function's environment record was
+                    // fixed, and captureArguments() then registers `arguments`
+                    // without a slot to keep it in. The object is still reachable
+                    // through the record itself, so there is nothing to store.
+                    break;
+                }
                 if (v[i].m_needToAllocateOnStack) {
-                    stackStorage[v[i].m_indexForIndexedStorage] = newArgumentsObject;
+                    ASSERT(stackStorage.hasValue());
+                    stackStorage.value()[v[i].m_indexForIndexedStorage] = newArgumentsObject;
                 } else {
                     environmentRecordWillArgumentsObjectBeLocatedIn->setHeapValueByIndex(state, v[i].m_indexForIndexedStorage, newArgumentsObject);
                 }

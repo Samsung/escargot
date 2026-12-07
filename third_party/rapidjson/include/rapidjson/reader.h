@@ -22,6 +22,7 @@
 #include "internal/meta.h"
 #include "internal/stack.h"
 #include "internal/strtod.h"
+#include <limits>
 
 #if defined(RAPIDJSON_SIMD) && defined(_MSC_VER)
 #include <intrin.h>
@@ -125,6 +126,19 @@ void stackCheck();
 
 RAPIDJSON_NAMESPACE_BEGIN
 
+// Custom in-situ streams may scan unescaped string spans through ADL. Other
+// streams retain the ordinary per-code-unit reader path.
+template <typename InputStream, typename OutputStream>
+inline void ScanCopyUnescapedString(InputStream&, OutputStream&) {}
+
+// A custom encoding may reject an unrepresentable code point through ADL.
+// Ordinary encodings accept every code point supported by their Encode method.
+template <typename Encoding, typename OutputStream>
+inline bool EncodeJSONCodePoint(Encoding, OutputStream& output, unsigned codepoint) {
+    Encoding::Encode(output, codepoint);
+    return true;
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 // ParseFlag
 
@@ -148,6 +162,7 @@ enum ParseFlag {
     kParseIterativeFlag = 4, //!< Iterative(constant complexity in terms of function call stack size) parsing.
     kParseStopWhenDoneFlag = 8, //!< After parsing a complete JSON root from stream, stop further processing the rest of stream. When this flag is used, parser will not generate kParseErrorDocumentRootNotSingular error.
     kParseFullPrecisionFlag = 16, //!< Parse number in full precision (but slower).
+    kParseUnicodeEscapeAsCodeUnitFlag = 32, //!< Pass each Unicode escape to the output encoder as a UTF-16 code unit.
     kParseDefaultFlags = RAPIDJSON_PARSE_DEFAULT_FLAGS //!< Default parse flags. Can be customized by defining RAPIDJSON_PARSE_DEFAULT_FLAGS
 };
 
@@ -211,6 +226,12 @@ struct BaseReaderHandler {
 // StreamLocalCopy
 
 namespace internal {
+
+// Contiguous streams may defer numeric backups until full-precision conversion.
+template <typename InputStream, typename DefaultNumberStream>
+struct NumberStreamAdapter {
+    typedef DefaultNumberStream Type;
+};
 
 template <typename Stream, int = StreamTraits<Stream>::copyOptimization>
 class StreamLocalCopy;
@@ -728,6 +749,8 @@ private:
         is.Take(); // Skip '\"'
 
         for (;;) {
+            if ((parseFlags & kParseInsituFlag) && !(parseFlags & kParseValidateEncodingFlag))
+                ScanCopyUnescapedString(is, os);
             Ch c = is.Peek();
             if (c == '\\') { // Escape
                 is.Take();
@@ -737,7 +760,7 @@ private:
                 } else if (e == 'u') { // Unicode
                     unsigned codepoint = ParseHex4(is);
                     RAPIDJSON_PARSE_ERROR_EARLY_RETURN_VOID;
-                    if (codepoint >= 0xD800 && codepoint <= 0xDBFF) {
+                    if (!(parseFlags & kParseUnicodeEscapeAsCodeUnitFlag) && codepoint >= 0xD800 && codepoint <= 0xDBFF) {
                         // Handle UTF-16 surrogate pair
                         if (is.Take() != '\\' || is.Take() != 'u')
                             RAPIDJSON_PARSE_ERROR(kParseErrorStringUnicodeSurrogateInvalid, is.Tell() - 2);
@@ -747,7 +770,8 @@ private:
                             RAPIDJSON_PARSE_ERROR(kParseErrorStringUnicodeSurrogateInvalid, is.Tell() - 2);
                         codepoint = (((codepoint - 0xD800) << 10) | (codepoint2 - 0xDC00)) + 0x10000;
                     }
-                    TEncoding::Encode(os, codepoint);
+                    if (!EncodeJSONCodePoint(TEncoding(), os, codepoint))
+                        RAPIDJSON_PARSE_ERROR(kParseErrorTermination, is.Tell());
                 } else
                     RAPIDJSON_PARSE_ERROR(kParseErrorStringEscapeInvalid, is.Tell() - 1);
             } else if (c == '"') { // Closing double quote
@@ -771,6 +795,8 @@ private:
     template <typename InputStream>
     class NumberStream<InputStream, false> {
     public:
+        typedef GenericReader ReaderType;
+
         NumberStream(GenericReader& reader, InputStream& s)
             : is(s)
         {
@@ -783,7 +809,7 @@ private:
         RAPIDJSON_FORCEINLINE Ch Take() { return is.Take(); }
         size_t Tell() { return is.Tell(); }
         size_t Length() { return 0; }
-        const char* Pop() { return 0; }
+        const char* Pop(bool) { return 0; }
 
     protected:
         NumberStream& operator=(const NumberStream&);
@@ -811,7 +837,7 @@ private:
 
         size_t Length() { return stackStream.Length(); }
 
-        const char* Pop()
+        const char* Pop(bool)
         {
             stackStream.Put('\0');
             return stackStream.Pop();
@@ -825,7 +851,8 @@ private:
     void ParseNumber(InputStream& is, Handler& handler)
     {
         internal::StreamLocalCopy<InputStream> copy(is);
-        NumberStream<InputStream, (parseFlags & kParseFullPrecisionFlag) != 0> s(*this, copy.s);
+        typedef NumberStream<InputStream, (parseFlags & kParseFullPrecisionFlag) != 0> DefaultNumberStream;
+        typename internal::NumberStreamAdapter<InputStream, DefaultNumberStream>::Type s(*this, copy.s);
 
         // Parse minus
         bool minus = false;
@@ -882,6 +909,7 @@ private:
 
         // Parse 64bit int
         bool useDouble = false;
+        bool numberTooBig = false;
         double d = 0.0;
         if (use64bit) {
             if (minus)
@@ -912,7 +940,7 @@ private:
         if (useDouble) {
             while (s.Peek() >= '0' && s.Peek() <= '9') {
                 if (d >= 1.7976931348623157e307) // DBL_MAX / 10.0
-                    RAPIDJSON_PARSE_ERROR(kParseErrorNumberTooBig, s.Tell());
+                    numberTooBig = true;
                 d = d * 10 + (s.TakePush() - '0');
             }
         }
@@ -994,9 +1022,13 @@ private:
                 } else { // positive exp
                     int maxExp = 308 - expFrac;
                     while (s.Peek() >= '0' && s.Peek() <= '9') {
-                        exp = exp * 10 + (s.Take() - '0');
-                        if (exp > maxExp)
-                            RAPIDJSON_PARSE_ERROR(kParseErrorNumberTooBig, s.Tell());
+                        int digit = s.Take() - '0';
+                        if (exp > (maxExp - digit) / 10) {
+                            numberTooBig = true;
+                            exp = maxExp + 1;
+                        } else {
+                            exp = exp * 10 + digit;
+                        }
                     }
                 }
             } else
@@ -1009,14 +1041,27 @@ private:
         // Finish parsing, call event according to the type of number.
         bool cont = true;
         size_t length = s.Length();
-        const char* decimal = s.Pop(); // Pop stack no matter if it will be used or not.
+        bool useFast = false;
+        if (useDouble && (parseFlags & kParseFullPrecisionFlag) && !numberTooBig) {
+            double result;
+            if (internal::StrtodFast(d, exp + expFrac, &result)) {
+                d = result;
+                useFast = true;
+            }
+        }
+        const char* decimal = s.Pop(useDouble && (parseFlags & kParseFullPrecisionFlag) && !useFast && !numberTooBig);
 
         if (useDouble) {
-            int p = exp + expFrac;
-            if (parseFlags & kParseFullPrecisionFlag)
-                d = internal::StrtodFullPrecision(d, p, decimal, length, decimalPosition, exp);
-            else
-                d = internal::StrtodNormalPrecision(d, p);
+            if (numberTooBig)
+                // A zero significand stays zero even outside converter tables.
+                d = d == 0.0 ? 0.0 : std::numeric_limits<double>::infinity();
+            else if (!useFast) {
+                int p = exp + expFrac;
+                if (parseFlags & kParseFullPrecisionFlag)
+                    d = internal::StrtodFullPrecision(d, p, decimal, length, decimalPosition, exp, false);
+                else
+                    d = internal::StrtodNormalPrecision(d, p);
+            }
 
             cont = handler.Double(minus ? -d : d);
         } else {

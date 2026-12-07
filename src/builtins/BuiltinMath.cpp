@@ -33,6 +33,16 @@
 
 namespace Escargot {
 
+template <typename ResultTag>
+static ALWAYS_INLINE Value mathDoubleResult(ResultTag tag, double result)
+{
+#ifdef ESCARGOT_64
+    return Value(tag, result);
+#else
+    return Value(Value::DoubleToIntConvertibleTestNeeds, result);
+#endif
+}
+
 static Value builtinMathAbs(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     return Value(Value::DoubleToIntConvertibleTestNeeds, std::abs(argv[0].toNumber(state)));
@@ -82,10 +92,22 @@ static Value builtinMathMin(ExecutionState& state, Value thisValue, size_t argc,
     return Value(Value::DoubleToIntConvertibleTestNeeds, minValue);
 }
 
+// x is only known to be a number here, not yet known to be finite/in-range;
+// truncating a NaN/Infinity/huge-magnitude double to int64_t is UB in
+// standard C++, but the hardware truncation sentinel it produces on x86 is
+// never equal to x (NaN compares unequal to everything, and Infinity/huge
+// values are far outside int64_t's range), so the "== x" check right after
+// this call harmlessly rejects it. That makes the cast safe by construction.
+ATTRIBUTE_NO_SANITIZE_FLOAT_CAST_OVERFLOW
+static int64_t doubleToInt64ForRoundFastPath(double x)
+{
+    return static_cast<int64_t>(x);
+}
+
 static Value builtinMathRound(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     double x = argv[0].toNumber(state);
-    if (x == static_cast<int64_t>(x)) {
+    if (x == doubleToInt64ForRoundFastPath(x)) {
         return Value(Value::DoubleToIntConvertibleTestNeeds, x);
     }
     if (x == -0.5)
@@ -99,7 +121,7 @@ static Value builtinMathRound(ExecutionState& state, Value thisValue, size_t arg
 static Value builtinMathSin(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     Value x = argv[0];
-    return Value(Value::DoubleToIntConvertibleTestNeeds, ieee754::sin(x.toNumber(state)));
+    return mathDoubleResult(Value::DoubleInUnitRange, ieee754::sin(x.toNumber(state)));
 }
 
 static Value builtinMathSinh(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
@@ -110,8 +132,14 @@ static Value builtinMathSinh(ExecutionState& state, Value thisValue, size_t argc
 
 static Value builtinMathCos(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    Value x = argv[0];
-    return Value(Value::DoubleToIntConvertibleTestNeeds, ieee754::cos(x.toNumber(state)));
+    double x = argv[0].toNumber(state);
+#ifdef ESCARGOT_64
+    // Match __kernel_cos: |x| < 2^-27 returns exactly 1.
+    if (UNLIKELY((bitwise_cast<uint64_t>(x) << 1) < 0x7c80000000000000ull)) {
+        return Value(1);
+    }
+#endif
+    return mathDoubleResult(Value::DoubleInUnitRange, ieee754::cos(x));
 }
 
 static Value builtinMathCosh(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
@@ -123,7 +151,7 @@ static Value builtinMathCosh(ExecutionState& state, Value thisValue, size_t argc
 static Value builtinMathAcos(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     double x = argv[0].toNumber(state);
-    return Value(Value::DoubleToIntConvertibleTestNeeds, ieee754::acos(x));
+    return mathDoubleResult(Value::DoubleInSmallRange, ieee754::acos(x));
 }
 
 static Value builtinMathAcosh(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
@@ -135,7 +163,7 @@ static Value builtinMathAcosh(ExecutionState& state, Value thisValue, size_t arg
 static Value builtinMathAsin(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     double x = argv[0].toNumber(state);
-    return Value(Value::DoubleToIntConvertibleTestNeeds, ieee754::asin(x));
+    return mathDoubleResult(Value::DoubleInSmallRange, ieee754::asin(x));
 }
 
 static Value builtinMathAsinh(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
@@ -147,7 +175,7 @@ static Value builtinMathAsinh(ExecutionState& state, Value thisValue, size_t arg
 static Value builtinMathAtan(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     double x = argv[0].toNumber(state);
-    return Value(Value::DoubleToIntConvertibleTestNeeds, ieee754::atan(x));
+    return mathDoubleResult(Value::DoubleInSmallRange, ieee754::atan(x));
 }
 
 static Value builtinMathAtan2(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
@@ -166,13 +194,20 @@ static Value builtinMathAtanh(ExecutionState& state, Value thisValue, size_t arg
 static Value builtinMathTan(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     double x = argv[0].toNumber(state);
-    return Value(Value::DoubleToIntConvertibleTestNeeds, ieee754::tan(x));
+#ifdef ESCARGOT_64
+    // Match __kernel_tan with iy == 1: |x| < 2^-28 returns x.
+    uint64_t bits = bitwise_cast<uint64_t>(x);
+    if (UNLIKELY((bits << 1) < 0x7c60000000000000ull)) {
+        return bits ? Value(Value::EncodeAsDouble, x) : Value(0);
+    }
+#endif
+    return mathDoubleResult(Value::PreferDouble, ieee754::tan(x));
 }
 
 static Value builtinMathTanh(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     double x = argv[0].toNumber(state);
-    return Value(Value::DoubleToIntConvertibleTestNeeds, ieee754::tanh(x));
+    return mathDoubleResult(Value::DoubleInUnitRange, ieee754::tanh(x));
 }
 
 static Value builtinMathTrunc(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
@@ -213,9 +248,8 @@ static Value builtinMathPow(ExecutionState& state, Value thisValue, size_t argc,
     if (UNLIKELY(std::abs(x) == 1 && std::isinf(y)))
         return Value(Value::NanInit);
 
-    int y_int = static_cast<int>(y);
-
-    if (y == y_int) {
+    if (y >= std::numeric_limits<int>::min() && y <= std::numeric_limits<int>::max()
+        && y == static_cast<int>(y)) {
         unsigned n = (y < 0) ? -y : y;
         double m = x;
         double p = 1;
@@ -241,37 +275,8 @@ static Value builtinMathPow(ExecutionState& state, Value thisValue, size_t argc,
         }
     }
 
-    if (std::isinf(x)) {
-        if (x > 0) {
-            if (y > 0) {
-                return Value(Value::PostiveInfinityInit);
-            } else {
-                return Value(0);
-            }
-        } else {
-            if (y > 0) {
-                if (y == y_int && y_int % 2) { // odd
-                    return Value(Value::NegativeInfinityInit);
-                } else {
-                    return Value(Value::PostiveInfinityInit);
-                }
-            } else {
-                if (y == y_int && y_int % 2) {
-                    return Value(UnconvertibleDoubleToInt32(-0.0));
-                } else {
-                    return Value(0);
-                }
-            }
-        }
-    }
-    // x == -0
-    if (1 / x == -std::numeric_limits<double>::infinity()) {
-        // y cannot be an odd integer because the case is filtered by "if (y_int == y)" above
-        if (y > 0) {
-            return Value(0);
-        } else if (y < 0) {
-            return Value(Value::PostiveInfinityInit);
-        }
+    if (x == 0 || std::isinf(x)) {
+        return Value(Value::DoubleToIntConvertibleTestNeeds, pow(x, y));
     }
 
     if (y == 0.5) {
@@ -418,6 +423,26 @@ inline unsigned int float2half_impl(double value)
         return underflow(sign);
     return sign;
 }
+
+/// Convert half-precision to IEEE double-precision.
+/// \param value half-precision value to convert
+/// \return double-precision value
+inline double half2float_impl(unsigned int value)
+{
+    uint32 hi = static_cast<uint32>(value & 0x8000) << 16;
+    unsigned int abs = value & 0x7FFF;
+    if (abs) {
+        hi |= 0x3F000000 << static_cast<unsigned>(abs >= 0x7C00);
+        for (; abs < 0x400; abs <<= 1, hi -= 0x100000)
+            ;
+        hi += static_cast<uint32>(abs) << 10;
+    }
+    bits<double>::type dbits = static_cast<bits<double>::type>(hi) << 32;
+    double out;
+    std::memcpy(&out, &dbits, sizeof(double));
+    return out;
+}
+
 // End of the half library extraction.
 
 // \brief Conversion from float/double to half round number.
@@ -433,10 +458,10 @@ static auto builtinMathF16round(ExecutionState& state, Value thisValue, size_t a
     // 3. If n is one of +0𝔽, -0𝔽, +∞𝔽, or -∞𝔽, return n.
     // 4. Let n16 be the result of converting n to IEEE 754-2019 binary16 format using roundTiesToEven mode.
     auto f16 = float2half_impl(x);
-
+    x = half2float_impl(f16);
     // 5. Let n64 be the result of converting n16 to IEEE 754-2019 binary64 format.
     // 6. Return the ECMAScript Number value corresponding to n64.
-    return Value(Value::DoubleToIntConvertibleTestNeeds, static_cast<double>(f16));
+    return Value(Value::DoubleToIntConvertibleTestNeeds, x);
 }
 
 static Value builtinMathHypot(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
@@ -483,7 +508,10 @@ static Value builtinMathIMul(ExecutionState& state, Value thisValue, size_t argc
 {
     int32_t x = argv[0].toInt32(state);
     int32_t y = argv[1].toInt32(state);
-    return Value(x * y);
+    // Math.imul is spec'd to multiply as 32-bit values and let the result
+    // wrap; do the multiply in unsigned arithmetic so the wraparound is
+    // well-defined instead of relying on signed-overflow UB.
+    return Value(static_cast<int32_t>(static_cast<uint32_t>(x) * static_cast<uint32_t>(y)));
 }
 
 static Value builtinMathLog(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
@@ -512,8 +540,17 @@ static Value builtinMathLog2(ExecutionState& state, Value thisValue, size_t argc
 
 static Value builtinMathRandom(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    std::uniform_real_distribution<double> distribution;
-    return Value(Value::DoubleToIntConvertibleTestNeeds, distribution(ThreadLocal::randEngine()));
+    // Produce a 53-bit-precision double uniformly in [0, 1) directly from the
+    // mt19937 engine (Matsumoto's genrand_res53). This deliberately avoids
+    // std::uniform_real_distribution<double>, whose generate_canonical<> pulls
+    // in libstdc++'s long-double math machinery (math_stubs_long_double.o) and,
+    // transitively, a large block of otherwise-unused libm code (~12-13KB on
+    // the arm-none-eabi/newlib static link).
+    std::mt19937& engine = ThreadLocal::randEngine();
+    uint64_t a = static_cast<uint64_t>(engine()) >> 5; // 27 bits
+    uint64_t b = static_cast<uint64_t>(engine()) >> 6; // 26 bits
+    double r = (a * 67108864.0 + b) * (1.0 / 9007199254740992.0); // (a * 2^26 + b) / 2^53
+    return mathDoubleResult(Value::DoubleInUnitRange, r);
 }
 
 static Value builtinMathExp(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
@@ -668,131 +705,97 @@ void GlobalObject::installMath(ExecutionState& state)
                                     ObjectPropertyDescriptor(Value(state.context()->staticStrings().Math.string()), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
 
     // initialize math object: $20.2.1.6 Math.PI
-    const StaticStrings* strings = &state.context()->staticStrings();
-    m_math->directDefineOwnProperty(state, strings->PI, ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(3.1415926535897932)), ObjectPropertyDescriptor::ValuePresent));
-    m_math->directDefineOwnProperty(state, strings->E, ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(2.718281828459045)), ObjectPropertyDescriptor::ValuePresent));
+    m_math->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "PI"), ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(3.1415926535897932)), ObjectPropertyDescriptor::ValuePresent));
+    m_math->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "E"), ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(2.718281828459045)), ObjectPropertyDescriptor::ValuePresent));
     // http://www.ecma-international.org/ecma-262/5.1/#sec-15.8.1.3
-    m_math->directDefineOwnProperty(state, strings->LN2, ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(0.6931471805599453)), ObjectPropertyDescriptor::ValuePresent));
+    m_math->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "LN2"), ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(0.6931471805599453)), ObjectPropertyDescriptor::ValuePresent));
     // http://www.ecma-international.org/ecma-262/5.1/#sec-15.8.1.2
-    m_math->directDefineOwnProperty(state, strings->LN10, ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(2.302585092994046)), ObjectPropertyDescriptor::ValuePresent));
+    m_math->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "LN10"), ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(2.302585092994046)), ObjectPropertyDescriptor::ValuePresent));
     // http://www.ecma-international.org/ecma-262/5.1/#sec-15.8.1.4
-    m_math->directDefineOwnProperty(state, strings->LOG2E, ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(1.4426950408889634)), ObjectPropertyDescriptor::ValuePresent));
+    m_math->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "LOG2E"), ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(1.4426950408889634)), ObjectPropertyDescriptor::ValuePresent));
     // http://www.ecma-international.org/ecma-262/5.1/#sec-15.8.1.5
-    m_math->directDefineOwnProperty(state, strings->LOG10E, ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(0.4342944819032518)), ObjectPropertyDescriptor::ValuePresent));
+    m_math->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "LOG10E"), ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(0.4342944819032518)), ObjectPropertyDescriptor::ValuePresent));
     // http://www.ecma-international.org/ecma-262/5.1/#sec-15.8.1.7
-    m_math->directDefineOwnProperty(state, strings->SQRT1_2, ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(0.7071067811865476)), ObjectPropertyDescriptor::ValuePresent));
+    m_math->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "SQRT1_2"), ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(0.7071067811865476)), ObjectPropertyDescriptor::ValuePresent));
     // http://www.ecma-international.org/ecma-262/5.1/#sec-15.8.1.8
-    m_math->directDefineOwnProperty(state, strings->SQRT2, ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(1.4142135623730951)), ObjectPropertyDescriptor::ValuePresent));
+    m_math->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "SQRT2"), ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(1.4142135623730951)), ObjectPropertyDescriptor::ValuePresent));
 
     // initialize math object: $20.2.2.1 Math.abs()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().abs),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().abs, builtinMathAbs, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, state.context()->staticStrings().abs, builtinMathAbs, 1);
     // initialize math object: $20.2.2.2 Math.acos()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().acos),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().acos, builtinMathAcos, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "acos"), builtinMathAcos, 1);
     // initialize math object: $20.2.2.3 Math.acosh()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().acosh),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().acosh, builtinMathAcosh, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "acosh"), builtinMathAcosh, 1);
     // initialize math object: $20.2.2.4 Math.asin()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().asin),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().asin, builtinMathAsin, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "asin"), builtinMathAsin, 1);
     // initialize math object: $20.2.2.5 Math.asinh()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().asinh),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().asinh, builtinMathAsinh, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "asinh"), builtinMathAsinh, 1);
     // initialize math object: $20.2.2.6 Math.atan()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().atan),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().atan, builtinMathAtan, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "atan"), builtinMathAtan, 1);
     // initialize math object: $20.2.2.7 Math.atanh()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().atanh),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().atanh, builtinMathAtanh, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "atanh"), builtinMathAtanh, 1);
     // initialize math object: $20.2.2.8 Math.atan2()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().atan2),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().atan2, builtinMathAtan2, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "atan2"), builtinMathAtan2, 2);
     // initialize math object: $20.2.2.9 Math.cbrt()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().cbrt),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().cbrt, builtinMathCbrt, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "cbrt"), builtinMathCbrt, 1);
     // initialize math object: $20.2.2.10 Math.ceil()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().ceil),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().ceil, builtinMathCeil, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, state.context()->staticStrings().ceil, builtinMathCeil, 1);
     // initialize math object: $20.2.2.11 Math.clz32()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().clz32),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().clz32, builtinMathClz32, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "clz32"), builtinMathClz32, 1);
     // initialize math object: $20.2.2.12 Math.cos()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().cos),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().cos, builtinMathCos, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "cos"), builtinMathCos, 1);
     // initialize math object: $20.2.2.13 Math.cosh()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().cosh),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().cosh, builtinMathCosh, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "cosh"), builtinMathCosh, 1);
     // initialize math object: $20.2.2.14 Math.exp()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().exp),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().exp, builtinMathExp, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "exp"), builtinMathExp, 1);
     // initialize math object: $20.2.2.15 Math.expm1()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().expm1),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().expm1, builtinMathExpm1, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "expm1"), builtinMathExpm1, 1);
     // initialize math object: $20.2.2.16 Math.floor()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().floor),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().floor, builtinMathFloor, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, state.context()->staticStrings().floor, builtinMathFloor, 1);
     // initialize math object: $20.2.2.17 Math.fround()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().fround),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().fround, builtinMathFround, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "fround"), builtinMathFround, 1);
     // initialize math object: $20.2.2.18 Math.hypot()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().hypot),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().hypot, builtinMathHypot, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "hypot"), builtinMathHypot, 2);
     // initialize math object: $20.2.2.19 Math.imul()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().imul),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().imul, builtinMathIMul, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "imul"), builtinMathIMul, 2);
 
     // initialize math object: $20.2.2.20 Math.log()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().log),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().log, builtinMathLog, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "log"), builtinMathLog, 1);
     // initialize math object: $20.2.2.21 Math.log1p()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().log1p),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().log1p, builtinMathLog1p, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "log1p"), builtinMathLog1p, 1);
     // initialize math object: $20.2.2.22 Math.log10()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().log10),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().log10, builtinMathLog10, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "log10"), builtinMathLog10, 1);
     // initialize math object: $20.2.2.23 Math.log2()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().log2),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().log2, builtinMathLog2, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "log2"), builtinMathLog2, 1);
     // initialize math object: $20.2.2.24 Math.max()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().max),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().max, builtinMathMax, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "max"), builtinMathMax, 2);
     // initialize math object: $20.2.2.25 Math.min()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().min),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().min, builtinMathMin, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, state.context()->staticStrings().min, builtinMathMin, 2);
     // initialize math object: $20.2.2.26 Math.pow()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().pow),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().pow, builtinMathPow, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, state.context()->staticStrings().pow, builtinMathPow, 2);
     // initialize math object: $20.2.2.27 Math.random()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().random),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().random, builtinMathRandom, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "random"), builtinMathRandom, 0);
     // initialize math object: $20.2.2.28 Math.round()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().round),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().round, builtinMathRound, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, state.context()->staticStrings().round, builtinMathRound, 1);
     // initialize math object: $20.2.2.29 Math.sign()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().sign),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().sign, builtinMathSign, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, state.context()->staticStrings().sign, builtinMathSign, 1);
     // initialize math object: $20.2.2.30 Math.sin()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().sin),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().sin, builtinMathSin, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "sin"), builtinMathSin, 1);
     // initialize math object: $20.2.2.31 Math.sinh()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().sinh),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().sinh, builtinMathSinh, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "sinh"), builtinMathSinh, 1);
     // initialize math object: $20.2.2.32 Math.sqrt()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().sqrt),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().sqrt, builtinMathSqrt, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "sqrt"), builtinMathSqrt, 1);
     // initialize math object: $20.2.2.33 Math.tan()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().tan),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().tan, builtinMathTan, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "tan"), builtinMathTan, 1);
     // initialize math object: $20.2.2.34 Math.tanh()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().tanh),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().tanh, builtinMathTanh, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "tanh"), builtinMathTanh, 1);
     // initialize math object: $20.2.2.35 Math.trunc()
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().trunc),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().trunc, builtinMathTrunc, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, state.context()->staticStrings().trunc, builtinMathTrunc, 1);
 
-    m_math->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().sumPrecise),
-                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().sumPrecise, builtinMathSumPrecise, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "sumPrecise"), builtinMathSumPrecise, 1);
+
+    m_math->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "f16round"), builtinMathF16round, 1);
+
 
     redefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().Math),
                         ObjectPropertyDescriptor(m_math, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));

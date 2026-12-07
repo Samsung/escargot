@@ -33,6 +33,7 @@ class CodeBlock;
 class ByteCodeBlock;
 class Node;
 class InterpretedCodeBlock;
+class ClassSourceText;
 
 struct ClassContextInformation {
     ClassContextInformation()
@@ -40,7 +41,7 @@ struct ClassContextInformation {
         , m_prototypeIndex(SIZE_MAX)
         , m_superIndex(SIZE_MAX)
         , m_name()
-        , m_src(String::emptyString())
+        , m_src(nullptr)
     {
     }
 
@@ -48,7 +49,7 @@ struct ClassContextInformation {
     size_t m_prototypeIndex;
     size_t m_superIndex;
     Optional<AtomicString> m_name;
-    String* m_src;
+    Optional<ClassSourceText*> m_src;
 };
 
 #ifdef ESCARGOT_DEBUGGER
@@ -83,10 +84,11 @@ struct ByteCodeGenerateContext {
         , m_isFunctionDeclarationBindingInitialization(contextBefore.m_isFunctionDeclarationBindingInitialization)
         , m_isVarDeclaredBindingInitialization(contextBefore.m_isVarDeclaredBindingInitialization)
         , m_isLexicallyDeclaredBindingInitialization(contextBefore.m_isLexicallyDeclaredBindingInitialization)
+        , m_isUsingBindingInitialization(contextBefore.m_isUsingBindingInitialization)
+        , m_isAwaitUsingBindingInitialization(contextBefore.m_isAwaitUsingBindingInitialization)
         , m_canSkipCopyToRegister(contextBefore.m_canSkipCopyToRegister)
         , m_keepNumberalLiteralsInRegisterFile(contextBefore.m_keepNumberalLiteralsInRegisterFile)
         , m_inCallingExpressionScope(contextBefore.m_inCallingExpressionScope)
-        , m_inObjectDestruction(contextBefore.m_inObjectDestruction)
         , m_inParameterInitialization(contextBefore.m_inParameterInitialization)
         , m_isHeadOfMemberExpression(false)
         , m_forInOfVarBinding(contextBefore.m_forInOfVarBinding)
@@ -96,12 +98,14 @@ struct ByteCodeGenerateContext {
 #endif
         , m_needsExtendedExecutionState(contextBefore.m_needsExtendedExecutionState)
         , m_registerStack(contextBefore.m_registerStack)
+        , m_disposableRecordRegisterStack(contextBefore.m_disposableRecordRegisterStack)
         , m_lexicallyDeclaredNames(contextBefore.m_lexicallyDeclaredNames)
         , m_positionToContinue(contextBefore.m_positionToContinue)
         , m_recursiveStatementStack(contextBefore.m_recursiveStatementStack)
         , m_lexicalBlockIndex(contextBefore.m_lexicalBlockIndex)
         , m_classInfo(contextBefore.m_classInfo)
         , m_numeralLiteralData(contextBefore.m_numeralLiteralData) // should be NumeralLiteralVector
+        , m_currentLoopLabels(contextBefore.m_currentLoopLabels)
 #if defined(ENABLE_TCO)
         , m_returnRegister(contextBefore.m_returnRegister)
 #endif
@@ -179,26 +183,33 @@ struct ByteCodeGenerateContext {
     void registerJumpPositionsToComplexCase(size_t frontlimit)
     {
         ASSERT(tryCatchWithBlockStatementCount());
+        // `frontlimit` is the byte position of the first instruction of the block body
+        // (i.e. lexicalBlockStartPosition, set right after the BlockOperation opcode).
+        // A break/continue jump located at exactly that position is the very first
+        // statement of the block body and therefore IS inside the block, so it must be
+        // morphed into a JumpComplexCase to unwind the block's lexical environment.
+        // Using strictly greater-than (`>`) here would skip such a jump and leave the
+        // block environment un-popped (Issue #1571), so the comparison must be `>=`.
         for (unsigned i = 0; i < m_breakStatementPositions.size(); i++) {
-            if (m_breakStatementPositions[i] > (unsigned long)frontlimit && m_complexCaseStatementPositions.find(m_breakStatementPositions[i]) == m_complexCaseStatementPositions.end()) {
+            if (m_breakStatementPositions[i] >= (unsigned long)frontlimit && m_complexCaseStatementPositions.find(m_breakStatementPositions[i]) == m_complexCaseStatementPositions.end()) {
                 m_complexCaseStatementPositions.insert(std::make_pair(m_breakStatementPositions[i], tryCatchWithBlockStatementCount()));
             }
         }
 
         for (unsigned i = 0; i < m_continueStatementPositions.size(); i++) {
-            if (m_continueStatementPositions[i] > (unsigned long)frontlimit && m_complexCaseStatementPositions.find(m_continueStatementPositions[i]) == m_complexCaseStatementPositions.end()) {
+            if (m_continueStatementPositions[i] >= (unsigned long)frontlimit && m_complexCaseStatementPositions.find(m_continueStatementPositions[i]) == m_complexCaseStatementPositions.end()) {
                 m_complexCaseStatementPositions.insert(std::make_pair(m_continueStatementPositions[i], tryCatchWithBlockStatementCount()));
             }
         }
 
         for (unsigned i = 0; i < m_labelledBreakStatmentPositions.size(); i++) {
-            if (m_labelledBreakStatmentPositions[i].second > (unsigned long)frontlimit && m_complexCaseStatementPositions.find(m_labelledBreakStatmentPositions[i].second) == m_complexCaseStatementPositions.end()) {
+            if (m_labelledBreakStatmentPositions[i].second >= (unsigned long)frontlimit && m_complexCaseStatementPositions.find(m_labelledBreakStatmentPositions[i].second) == m_complexCaseStatementPositions.end()) {
                 m_complexCaseStatementPositions.insert(std::make_pair(m_labelledBreakStatmentPositions[i].second, tryCatchWithBlockStatementCount()));
             }
         }
 
         for (unsigned i = 0; i < m_labelledContinueStatmentPositions.size(); i++) {
-            if (m_labelledContinueStatmentPositions[i].second > (unsigned long)frontlimit && m_complexCaseStatementPositions.find(m_labelledContinueStatmentPositions[i].second) == m_complexCaseStatementPositions.end()) {
+            if (m_labelledContinueStatmentPositions[i].second >= (unsigned long)frontlimit && m_complexCaseStatementPositions.find(m_labelledContinueStatmentPositions[i].second) == m_complexCaseStatementPositions.end()) {
                 m_complexCaseStatementPositions.insert(std::make_pair(m_labelledContinueStatmentPositions[i].second, tryCatchWithBlockStatementCount()));
             }
         }
@@ -240,6 +251,29 @@ struct ByteCodeGenerateContext {
             m_baseRegisterCount--;
         }
         m_registerStack->pop_back();
+    }
+
+    // allocates `count` contiguous registers and returns the index of the first one.
+    // getRegister() always hands out the current m_baseRegisterCount and bumps it, so
+    // calling it back-to-back here guarantees the block is contiguous.
+    size_t getRegisters(size_t count)
+    {
+        ASSERT(count > 0);
+        size_t first = getRegister();
+        for (size_t i = 1; i < count; i++) {
+            getRegister();
+        }
+        return first;
+    }
+
+    // gives up `count` registers most recently handed out by getRegisters(count)
+    // (or an equivalent run of getRegister() calls); mirrors giveUpRegister() in reverse order
+    void giveUpRegisters(size_t count)
+    {
+        ASSERT(count > 0);
+        for (size_t i = 0; i < count; i++) {
+            giveUpRegister();
+        }
     }
 
     void consumeBreakPositions(ByteCodeBlock* cb, size_t position, int outerLimitCount);
@@ -314,7 +348,7 @@ struct ByteCodeGenerateContext {
     }
 #endif
 
-    ALWAYS_INLINE void checkStack()
+    static ALWAYS_INLINE void checkStack()
     {
 #ifdef STACK_GROWS_DOWN
         if (UNLIKELY(ThreadLocal::stackLimit() > (size_t)currentStackPointer())) {
@@ -345,10 +379,11 @@ struct ByteCodeGenerateContext {
     bool m_isFunctionDeclarationBindingInitialization : 1;
     bool m_isVarDeclaredBindingInitialization : 1;
     bool m_isLexicallyDeclaredBindingInitialization : 1;
+    bool m_isUsingBindingInitialization : 1;
+    bool m_isAwaitUsingBindingInitialization : 1;
     bool m_canSkipCopyToRegister : 1;
     bool m_keepNumberalLiteralsInRegisterFile : 1;
     bool m_inCallingExpressionScope : 1;
-    bool m_inObjectDestruction : 1;
     bool m_inParameterInitialization : 1;
     bool m_isHeadOfMemberExpression : 1;
     bool m_forInOfVarBinding : 1;
@@ -359,6 +394,7 @@ struct ByteCodeGenerateContext {
     bool m_needsExtendedExecutionState : 1;
 
     std::shared_ptr<std::vector<ByteCodeRegisterIndex>> m_registerStack;
+    std::shared_ptr<std::vector<ByteCodeRegisterIndex>> m_disposableRecordRegisterStack;
     std::shared_ptr<std::vector<std::pair<size_t, AtomicString>>> m_lexicallyDeclaredNames;
     std::vector<AtomicString> m_initializedParameterNames;
     std::vector<size_t> m_breakStatementPositions;
@@ -384,6 +420,10 @@ struct ByteCodeGenerateContext {
     ClassContextInformation m_classInfo;
     std::map<size_t, size_t> m_complexCaseStatementPositions;
     void* m_numeralLiteralData; // should be NumeralLiteralVector
+    // Labels directly targeting the loop that is about to be generated (a loop may
+    // carry more than one label, e.g. `L1: L2: for (...)`). A loop clears this list
+    // before generating its body so that nested loops do not inherit it. - Issue #1571/#1577
+    std::vector<String*> m_currentLoopLabels;
 
 #if defined(ENABLE_TCO)
     size_t m_returnRegister; // for tail call optimizaiton (TCO)

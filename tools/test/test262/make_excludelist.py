@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 
 # Copyright 2020-present Samsung Electronics Co., Ltd.
 #
@@ -21,6 +21,9 @@ import re
 import traceback
 import sys
 import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import quoteattr
 
 from argparse import ArgumentParser
 from os.path import abspath, dirname, join, isfile
@@ -63,7 +66,7 @@ def run_all_test262(engine, arch):
         if isfile(join(PROJECT_SOURCE_DIR, 'backtrace-hooking-64.so')):
             os.environ['ESCARGOT_LD_PRELOAD'] = join(PROJECT_SOURCE_DIR, 'backtrace-hooking-64.so')
         
-    proc = Popen(['pypy', join(PROJECT_SOURCE_DIR, 'tools', 'run-tests.py'), 
+    proc = Popen(['python3', join(PROJECT_SOURCE_DIR, 'tools', 'run-tests.py'), 
         '--arch=%s' % arch, '--engine', engine, 'test262'],
         stdout=PIPE, stderr=PIPE)
     out, _ = proc.communicate()
@@ -82,6 +85,88 @@ def front_template():
 def rear_template():
     return str('</excludeList>')
 
+def write_exclude_list(contents):
+    """Replace the canonical list without leaving a partial XML file."""
+    fd, temporary_name = tempfile.mkstemp(prefix='excludelist.', suffix='.xml',
+                                          dir=SCRIPT_SOURCE_DIR)
+    try:
+        with os.fdopen(fd, 'w') as exclude_file:
+            exclude_file.write(contents)
+        os.replace(temporary_name, DEFAULT_EXCLUDE_LIST)
+    except:
+        try:
+            os.unlink(temporary_name)
+        except OSError:
+            pass
+        raise
+
+def failed_test_ids(summary, heading, footer):
+    """Return IDs from one Test262 summary section."""
+    start = summary.find(heading)
+    if start < 0:
+        return set()
+    start += len(heading)
+    end = summary.find(footer, start)
+    if end < 0:
+        raise RuntimeError('incomplete Test262 summary: missing ' + footer)
+
+    # A negative test that "expected to fail but passed" is also an engine
+    # failure, so callers intentionally add it to the exclusion list.
+    return set(re.findall(r'^  ([^\n]+?) in (?:strict|non-strict) mode$',
+                          summary[start:end], re.MULTILINE))
+
+def test_ids(contents):
+    return {test.attrib['id'] for test in ET.fromstring(contents).findall('test')}
+
+
+def update_exclude_list(previous, template, failed):
+    """Keep existing XML text and edit only entries whose membership changes."""
+    template_ids = test_ids(template + rear_template())
+    wanted = set(failed) | template_ids
+    previous_ids = test_ids(previous)
+    # Match comments separately so examples inside comments remain untouched.
+    entries = re.compile(r'<!--.*?-->|(?:^[ \t]*)?<test\b[^>]*>.*?</test\s*>'
+                         r'(?:[ \t]*\r?\n)?', re.MULTILINE | re.DOTALL)
+
+    def keep_entry(match):
+        entry = match.group()
+        if entry.startswith('<!--'):
+            return entry
+        return entry if ET.fromstring(entry).attrib['id'] in wanted else ''
+
+    contents = entries.sub(keep_entry, previous)
+    additions = []
+    # Newly mandatory entries retain the reason supplied by the template.
+    for match in entries.finditer(template):
+        entry = match.group()
+        if entry.startswith('<!--'):
+            continue
+        if ET.fromstring(entry).attrib['id'] not in previous_ids:
+            additions.append(entry.rstrip('\r\n') + '\n')
+    for item in sorted(set(failed) - template_ids - previous_ids):
+        additions.append('    <test id=' + quoteattr(item)
+                         + '><reason>TODO</reason></test>\n')
+    if additions:
+        end = contents.rfind('</excludeList>')
+        prefix = contents[:end]
+        if prefix and not prefix.endswith('\n'):
+            prefix += '\n'
+        contents = prefix + ''.join(additions) + contents[end:]
+    if test_ids(contents) != wanted:
+        raise RuntimeError('generated exclude list does not match test IDs')
+    return contents
+
+
+def report_changes(previous, generated):
+    old, new = test_ids(previous), test_ids(generated)
+    for item in sorted(new - old):
+        print(COLOR_RED + '+ ' + item + COLOR_RESET)
+    for item in sorted(old - new):
+        print(COLOR_GREEN + '- ' + item + COLOR_RESET)
+    print(COLOR_RED + 'New exclusions: ' + str(len(new - old)) + COLOR_RESET)
+    print(COLOR_GREEN + 'Removed exclusions: ' + str(len(old - new)) + COLOR_RESET)
+
+
 def main():
     parser = ArgumentParser()
     parser.add_argument('--engine', metavar='PATH', default=DEFAULT_ESCARGOT,
@@ -90,56 +175,31 @@ def main():
                         help='architecture the engine was built for (%(choices)s; default: %(default)s)')
     args = parser.parse_args()
 
-    full = run_all_test262(args.engine, args.arch)
-    if full.find('- All tests succeeded') >= 0:
-        sys.exit(COLOR_RED + 'already passed all test262 tcs' + COLOR_RESET)
+    with open(DEFAULT_EXCLUDE_LIST, 'r') as exclude_file:
+        previous_list = exclude_file.read()
 
-    with open(DEFAULT_EXCLUDE_LIST, 'w') as out_file:
-        summary = full.split('=== Test262 Summary ===')[1]
+    try:
+        full = run_all_test262(args.engine, args.arch)
+        summary_marker = '=== Test262 Summary ==='
+        if summary_marker not in full:
+            raise RuntimeError('Test262 did not produce a summary; keeping the previous exclude list')
+        summary = full.split(summary_marker, 1)[1]
 
-        out_list = []
-        if summary.find('Test262 Failed Tests') > 0:
-            failed = summary.split('Test262 Failed Tests')[1]
-            failed = failed.split('Failed Tests End')[0]
-            failed = failed.replace(' in strict mode', '')
-            failed = failed.replace(' in non-strict mode', '')
-            failed = failed.split()
-            failed = sorted(set(failed))
+        failed = failed_test_ids(summary, 'Test262 Failed Tests', 'Failed Tests End')
+        failed.update(failed_test_ids(summary, 'Test262 Expected to fail but passed',
+                                      'Expected to fail End'))
+        if not failed and '- All tests succeeded' not in summary:
+            raise RuntimeError('Test262 summary has no failure IDs or success marker')
 
-            for item in failed:
-                list_item = '    <test id="' + item + '"><reason>TODO</reason></test>\n';
-                out_list.append(list_item)
+        generated_list = update_exclude_list(previous_list, front_template(), failed)
+        write_exclude_list(generated_list)
+    except:
+        # run_all_test262 temporarily installs a minimal list so it can find
+        # every failure. Never leave that temporary list behind on an error.
+        write_exclude_list(previous_list)
+        raise
 
-        if summary.find('Test262 Expected to fail but passed') > 0:
-            failed = summary.split('Test262 Expected to fail but passed')[1]
-            failed = failed.split('Expected to fail End')[0]
-            failed = failed.replace(' in strict mode', '')
-            failed = failed.replace(' in non-strict mode', '')
-            failed = failed.split()
-            failed = sorted(set(failed))
-
-            for item in failed:
-                list_item = '    <test id="' + item + '"><reason>TODO</reason></test>\n';
-                out_list.append(list_item)
-    
-        out_list = sorted(set(out_list))
-        out_file.write(front_template())
-        for item in out_list:
-            out_file.write(item)
-        out_file.write(rear_template())
-
-    numstat = subprocess.check_output(["git", "diff", "--numstat", DEFAULT_EXCLUDE_LIST]).decode('utf-8').split("\t")
-    lines = sorted(re.findall(r'^[+|-][^+|-].*', subprocess.check_output(["git", "diff", "--unified=0", DEFAULT_EXCLUDE_LIST]).decode('utf-8'), re.MULTILINE), key=lambda x:x[:1])
-
-    for i in lines:
-        if i[0] == "+":
-            print(COLOR_RED + i + COLOR_RESET)
-        else:
-            print(COLOR_GREEN + i + COLOR_RESET)
-
-    if len(numstat) > 2:
-        print(COLOR_RED + "Failed tests: " + numstat[0] + COLOR_RESET)
-        print(COLOR_GREEN + "New successful tests: " + numstat[1] + COLOR_RESET)
+    report_changes(previous_list, generated_list)
 
     print(COLOR_GREEN + 'success: new exclude list generated' + COLOR_RESET)
     sys.exit()

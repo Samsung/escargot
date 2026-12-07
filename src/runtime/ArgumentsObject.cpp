@@ -19,12 +19,31 @@
 
 #include "Escargot.h"
 #include "ArgumentsObject.h"
+#include "heap/Heap.h"
 #include "Context.h"
 #include "EnvironmentRecord.h"
 #include "Environment.h"
 #include "ScriptFunctionObject.h"
 
 namespace Escargot {
+
+void* ArgumentsObject::operator new(size_t size)
+{
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::ArgumentsObject))) {
+        GC_word bitmap[(sizeof(ArgumentsObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        Object::fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(ArgumentsObject, m_targetRecord) / 4);
+        GC_set_bit(bitmap, offsetof(ArgumentsObject, m_sourceFunctionObject) / 4);
+        GC_set_bit(bitmap, offsetof(ArgumentsObject, m_parameterMap) / 4);
+        GC_set_bit(bitmap, offsetof(ArgumentsObject, m_modifiedArguments) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::ArgumentsObject, size, bitmap, sizeof(ArgumentsObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::ArgumentsObject, size);
+#else
+    return GC_MALLOC(size);
+#endif
+}
 
 static Value ArgumentsObjectNativeGetter(ExecutionState& state, Object* self, FunctionEnvironmentRecord* targetRecord, InterpretedCodeBlock* codeBlock, AtomicString name)
 {
@@ -51,8 +70,9 @@ ArgumentsObject::ArgumentsObject(ExecutionState& state, Object* proto, ScriptFun
     : DerivedObject(state, proto, ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 3)
     , m_targetRecord(environmentRecordWillArgumentsObjectBeLocatedIn->isFunctionEnvironmentRecordOnStack() ? nullptr : environmentRecordWillArgumentsObjectBeLocatedIn)
     , m_sourceFunctionObject(sourceFunctionObject)
-    , m_argc((argc << 1) | 1)
+    , m_argc((static_cast<ModifiedArgumentsPointer::StorageType>(argc) << 1) | 1)
 {
+    ASSERT(argc <= (std::numeric_limits<ModifiedArgumentsPointer::StorageType>::max() >> 1));
     // Let len be the number of elements in argumentsList.
     int len = argc;
     m_parameterMap.resizeWithUninitializedValues(0, len);
@@ -105,10 +125,10 @@ ArgumentsObject::ArgumentsObject(ExecutionState& state, Object* proto, ScriptFun
             index--;
         }
 
-        // Perform DefinePropertyOrThrow(obj, @@iterator, PropertyDescriptor {[[Value]]:%ArrayProto_values%, [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: true}).
-        m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 1] = state.context()->globalObject()->arrayPrototypeValues();
         // Perform DefinePropertyOrThrow(obj, "callee", PropertyDescriptor {[[Value]]: func, [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: true}).
-        m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 2] = sourceFunctionObject;
+        m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 1] = sourceFunctionObject;
+        // Perform DefinePropertyOrThrow(obj, @@iterator, PropertyDescriptor {[[Value]]:%ArrayProto_values%, [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: true}).
+        m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 2] = state.context()->globalObject()->arrayPrototypeValues();
     } else {
         m_structure = state.context()->defaultStructureForUnmappedArgumentsObject();
 
@@ -128,11 +148,11 @@ ArgumentsObject::ArgumentsObject(ExecutionState& state, Object* proto, ScriptFun
             index++;
         }
 
-        // Perform DefinePropertyOrThrow(obj, @@iterator, PropertyDescriptor {[[Value]]:%ArrayProto_values%, [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: true}).
-        m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 1] = state.context()->globalObject()->arrayPrototypeValues();
         auto thrower = state.context()->globalObject()->throwerGetterSetterData();
         // Perform DefinePropertyOrThrow(obj, "callee", PropertyDescriptor {[[Get]]: %ThrowTypeError%, [[Set]]: %ThrowTypeError%, [[Enumerable]]: false, [[Configurable]]: false}).
-        m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 2] = Value(thrower);
+        m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 1] = Value(thrower);
+        // Perform DefinePropertyOrThrow(obj, @@iterator, PropertyDescriptor {[[Value]]:%ArrayProto_values%, [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: true}).
+        m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 2] = state.context()->globalObject()->arrayPrototypeValues();
     }
 }
 
@@ -239,48 +259,14 @@ void ArgumentsObject::enumeration(ExecutionState& state, bool (*callback)(Execut
     Object::enumeration(state, callback, data, shouldSkipSymbolKey);
 }
 
-ObjectGetResult ArgumentsObject::getIndexedProperty(ExecutionState& state, const Value& property, const Value& receiver)
-{
-    size_t index = property.tryToUseAsIndexProperty(state);
-    if (LIKELY(!isModifiedArgument(index) && isMatchedArgument(index))) {
-        return ObjectGetResult(getIndexedPropertyValueQuickly(state, index), true, true, true);
-    }
-
-    ObjectGetResult result = get(state, ObjectPropertyName(state, property), receiver);
-
-    if (isMatchedArgument(index)) {
-        ASSERT(result.hasValue());
-        return ObjectGetResult(getIndexedPropertyValueQuickly(state, index), result.isWritable(), result.isEnumerable(), result.isConfigurable());
-    }
-    return result;
-}
-
 Value ArgumentsObject::getIndexedPropertyValue(ExecutionState& state, const Value& property, const Value& receiver)
 {
-    size_t index = property.tryToUseAsIndexProperty(state);
-    if (LIKELY(!isModifiedArgument(index) && isMatchedArgument(index))) {
+    ObjectPropertyName name(state, property);
+    size_t index = name.tryToUseAsIndexProperty();
+    if (LIKELY(isMatchedArgument(index))) {
         return getIndexedPropertyValueQuickly(state, index);
     }
-
-    if (isMatchedArgument(index)) {
-        return getIndexedPropertyValueQuickly(state, index);
-    }
-    return get(state, ObjectPropertyName(state, property), receiver).value(state, property);
-}
-
-ObjectHasPropertyResult ArgumentsObject::hasIndexedProperty(ExecutionState& state, const Value& propertyName)
-{
-    size_t index = propertyName.tryToUseAsIndexProperty(state);
-    if (LIKELY(!isModifiedArgument(index) && isMatchedArgument(index))) {
-        return ObjectHasPropertyResult(ObjectGetResult(getIndexedPropertyValueQuickly(state, index), true, true, true));
-    }
-
-    if (isMatchedArgument(index)) {
-        ObjectGetResult result = Object::getOwnProperty(state, ObjectPropertyName(state, propertyName));
-        ASSERT(result.hasValue());
-        return ObjectHasPropertyResult(ObjectGetResult(getIndexedPropertyValueQuickly(state, index), result.isWritable(), result.isEnumerable(), result.isConfigurable()));
-    }
-    return hasProperty(state, ObjectPropertyName(state, propertyName));
+    return get(state, name, receiver).value(state, receiver);
 }
 
 bool ArgumentsObject::set(ExecutionState& state, const ObjectPropertyName& propertyName, const Value& v, const Value& receiver)
@@ -296,17 +282,6 @@ bool ArgumentsObject::set(ExecutionState& state, const ObjectPropertyName& prope
     }
 
     return Object::set(state, propertyName, v, receiver);
-}
-
-bool ArgumentsObject::setIndexedProperty(ExecutionState& state, const Value& property, const Value& value, const Value& receiver)
-{
-    size_t index = property.tryToUseAsIndexProperty(state);
-    if (LIKELY(isMatchedArgument(index))) {
-        setIndexedPropertyValueQuickly(state, index, value);
-        return true;
-    }
-
-    return Object::set(state, ObjectPropertyName(state, property), value, receiver);
 }
 
 Value ArgumentsObject::getIndexedPropertyValueQuickly(ExecutionState& state, size_t index)
@@ -353,9 +328,10 @@ bool ArgumentsObject::isModifiedArgument(size_t index)
 void ArgumentsObject::setModifiedArgument(size_t index)
 {
     if (LIKELY(index != Value::InvalidIndexPropertyValue)) {
-        if (modifiedArguments() == nullptr) {
+        if (!modifiedArguments()) {
             size_t c = argc();
-            m_modifiedArguments = new ModifiedArguments(c);
+            ModifiedArguments* modified = new ModifiedArguments(c);
+            new (&m_modifiedArguments) ModifiedArgumentsPointer(modified);
         }
         if (index < argc()) {
             m_modifiedArguments->m_modified[index] = true;

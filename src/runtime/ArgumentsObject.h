@@ -34,14 +34,17 @@ public:
     ArgumentsObject(ExecutionState& state, Object* proto, ScriptFunctionObject* sourceFunctionObject, size_t argc, Value* argv, FunctionEnvironmentRecord* environmentRecordWillArgumentsObjectBeLocatedIn, bool isMapped);
     virtual ObjectHasPropertyResult hasProperty(ExecutionState& state, const ObjectPropertyName& P) override;
     virtual ObjectGetResult getOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override;
+
+    virtual bool hasIndexedPropertyOutsideStructure() const override
+    {
+        return true;
+    }
+
     virtual bool defineOwnProperty(ExecutionState& state, const ObjectPropertyName& P, const ObjectPropertyDescriptor& desc) override;
     virtual bool deleteOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override;
     virtual void enumeration(ExecutionState& state, bool (*callback)(ExecutionState& state, Object* self, const ObjectPropertyName&, const ObjectStructurePropertyDescriptor& desc, void* data), void* data, bool shouldSkipSymbolKey = true) override;
-    virtual ObjectGetResult getIndexedProperty(ExecutionState& state, const Value& property, const Value& receiver) override;
     virtual Value getIndexedPropertyValue(ExecutionState& state, const Value& property, const Value& receiver) override;
-    virtual ObjectHasPropertyResult hasIndexedProperty(ExecutionState& state, const Value& propertyName) override;
     virtual bool set(ExecutionState& state, const ObjectPropertyName& propertyName, const Value& v, const Value& receiver) override;
-    virtual bool setIndexedProperty(ExecutionState& state, const Value& property, const Value& value, const Value& receiver) override;
 
     virtual bool isArgumentsObject() const override
     {
@@ -58,10 +61,13 @@ public:
         return m_sourceFunctionObject;
     }
 
+    void* operator new(size_t size);
+    void* operator new[](size_t size) = delete;
+
 private:
-    FunctionEnvironmentRecord* m_targetRecord;
-    ScriptFunctionObject* m_sourceFunctionObject;
-    TightVectorWithNoSize<std::pair<EncodedValue, AtomicString>, GCUtil::gc_malloc_allocator<std::pair<EncodedValue, AtomicString>>> m_parameterMap;
+    CompressibleHeapPointer<FunctionEnvironmentRecord> m_targetRecord;
+    CompressibleHeapPointer<ScriptFunctionObject> m_sourceFunctionObject;
+    CompressibleHeapTightVectorWithNoSize<std::pair<EncodedValue, AtomicString>, GCUtil::gc_malloc_allocator<std::pair<EncodedValue, AtomicString>>> m_parameterMap;
 
     struct ModifiedArguments : public gc {
         StorePositiveNumberAsOddNumber m_argc;
@@ -75,23 +81,34 @@ private:
             memset(m_modified, 0, s * sizeof(bool));
         }
     };
+    using ModifiedArgumentsPointer = CompressibleHeapPointer<ModifiedArguments>;
+    // An odd payload holds argc; an even payload holds the pointer.
+    // Odd counts are not compressed pointer candidates.
     union {
-        size_t m_argc;
-        ModifiedArguments* m_modifiedArguments;
+        ModifiedArgumentsPointer::StorageType m_argc;
+        ModifiedArgumentsPointer m_modifiedArguments;
     };
+
+    ModifiedArgumentsPointer::StorageType argumentStorage() const
+    {
+        ModifiedArgumentsPointer::StorageType storage;
+        memcpy(&storage, &m_argc, sizeof(storage));
+        return storage;
+    }
 
     size_t argc()
     {
-        if ((m_argc & 1) == 0) {
+        auto storage = argumentStorage();
+        if ((storage & 1) == 0) {
             return m_modifiedArguments->m_argc;
         }
-        return m_argc >> 1;
+        return storage >> 1;
     }
 
-    ModifiedArguments* modifiedArguments()
+    Optional<ModifiedArguments*> modifiedArguments()
     {
-        if ((m_argc & 1) == 0) {
-            return m_modifiedArguments;
+        if ((argumentStorage() & 1) == 0) {
+            return m_modifiedArguments.get();
         }
         return nullptr;
     }

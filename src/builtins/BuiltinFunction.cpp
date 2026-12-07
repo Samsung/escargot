@@ -76,12 +76,12 @@ static Value builtinFunctionToString(ExecutionState& state, Value thisValue, siz
             } else {
                 StringBuilder builder;
                 if (fn->isScriptFunctionObject()) {
-                    StringView src = fn->asScriptFunctionObject()->interpretedCodeBlock()->src();
+                    SourceRange src = fn->asScriptFunctionObject()->interpretedCodeBlock()->src();
                     size_t length = src.length();
-                    while (length > 0 && EscargotLexer::isWhiteSpaceOrLineTerminator(src[length - 1])) {
+                    while (length > 0 && EscargotLexer::isWhiteSpaceOrLineTerminator(src.charAt(length - 1))) {
                         length--;
                     }
-                    builder.appendString(new StringView(src, 0, length), &state);
+                    builder.appendString(src.subrange(0, length).toString(), &state);
                 } else {
                     ASSERT(fn->isNativeFunctionObject());
                     builder.appendString("function ");
@@ -155,7 +155,7 @@ static Value builtinFunctionBind(ExecutionState& state, Value thisValue, size_t 
     Value boundThis = argv[0];
     size_t boundArgc = (argc > 0) ? argc - 1 : 0;
     Value* boundArgv = (boundArgc > 0) ? argv + 1 : nullptr;
-    // BoundFunctionObject* F = new BoundFunctionObject(state, thisValue, boundThis, boundArgc, boundArgv);
+    Value proto = target->getPrototype(state);
 
     // Let targetHasLength be HasOwnProperty(Target, "length").
     bool targetHasLength = target->hasOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().length));
@@ -172,9 +172,6 @@ static Value builtinFunctionBind(ExecutionState& state, Value thisValue, size_t 
         }
     }
 
-    // F->defineOwnPropertyThrowsException(state, ObjectPropertyName(state.context()->staticStrings().length),
-    //                                    ObjectPropertyDescriptor(Value(length), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
-
     // Let targetName be Get(Target, "name").
     Value targetName = target->get(state, ObjectPropertyName(state.context()->staticStrings().name)).value(state, target);
     // If Type(targetName) is not String, let targetName be the empty string.
@@ -185,14 +182,8 @@ static Value builtinFunctionBind(ExecutionState& state, Value thisValue, size_t 
     StringBuilder builder;
     builder.appendString("bound ");
     builder.appendString(targetName.asString());
-    // F->defineOwnPropertyThrowsException(state, ObjectPropertyName(state.context()->staticStrings().name),
-    //                                     ObjectPropertyDescriptor(Value(builder.finalize(&state)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
 
-    // Let F be BoundFunctionCreate(Target, thisArg, args).
-    // Let status be DefinePropertyOrThrow(F, "length", PropertyDescriptor {[[Value]]: L, [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: true}).
-    // Perform SetFunctionName(F, targetName, "bound").
-    // Return F.
-    return new BoundFunctionObject(state, target, boundThis, boundArgc, boundArgv, Value(Value::DoubleToIntConvertibleTestNeeds, length), Value(builder.finalize(&state)));
+    return new BoundFunctionObject(state, proto, target, boundThis, boundArgc, boundArgv, Value(Value::DoubleToIntConvertibleTestNeeds, length), Value(builder.finalize(&state)));
 }
 
 static Value builtinFunctionHasInstanceOf(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
@@ -208,8 +199,8 @@ static Value builtinCallerAndArgumentsGetterSetter(ExecutionState& state, Value 
     FunctionObject* targetFunction = nullptr;
     bool needThrow = false;
     if (thisValue.isCallable()) {
-        if (thisValue.isFunction()) {
-            targetFunction = thisValue.asFunction();
+        if (thisValue.isFunctionObject()) {
+            targetFunction = thisValue.asFunctionObject();
             if (targetFunction->isScriptFunctionObject()) {
                 InterpretedCodeBlock* codeBlock = targetFunction->asScriptFunctionObject()->interpretedCodeBlock();
                 if (codeBlock->isStrict() || codeBlock->isArrowFunctionExpression() || codeBlock->isGenerator()) {
@@ -290,18 +281,15 @@ void GlobalObject::installFunction(ExecutionState& state)
     m_functionPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().constructor),
                                                  ObjectPropertyDescriptor(m_function, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
-    m_functionPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().toString),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().toString, builtinFunctionToString, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_functionPrototype->defineBuiltinFunction(state, state.context()->staticStrings().toString, builtinFunctionToString, 0);
 
     m_functionApply = new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().apply, builtinFunctionApply, 2, NativeFunctionInfo::Strict));
     m_functionPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().apply),
                                                  ObjectPropertyDescriptor(m_functionApply, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
-    m_functionPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().call),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().call, builtinFunctionCall, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_functionPrototype->defineBuiltinFunction(state, state.context()->staticStrings().call, builtinFunctionCall, 1);
 
-    m_functionPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().bind),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().bind, builtinFunctionBind, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_functionPrototype->defineBuiltinFunction(state, state.context()->staticStrings().bind, builtinFunctionBind, 1);
 
     m_functionPrototype->directDefineOwnProperty(state, ObjectPropertyName(state, Value(state.context()->vmInstance()->globalSymbols().hasInstance)),
                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(AtomicString(state, String::fromASCII("[Symbol.hasInstance]")), builtinFunctionHasInstanceOf, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::NonWritablePresent | ObjectPropertyDescriptor::NonConfigurablePresent)));

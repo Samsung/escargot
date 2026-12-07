@@ -22,10 +22,14 @@
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
 #include "runtime/ArrayObject.h"
+#include "runtime/SetObject.h"
 #include "runtime/IteratorObject.h"
+#include "runtime/AsyncFromSyncIteratorObject.h"
 #include "runtime/ToStringRecursionPreventer.h"
 #include "runtime/ErrorObject.h"
 #include "runtime/NativeFunctionObject.h"
+#include "runtime/ExtendedNativeFunctionObject.h"
+#include "runtime/PromiseObject.h"
 #include "interpreter/ByteCodeInterpreter.h"
 
 namespace Escargot {
@@ -142,6 +146,7 @@ static Object* arraySpeciesCreate(ExecutionState& state, Object* originalArray, 
 // FlattenIntoArray(target, source, sourceLen, start, depth [ , mapperFunction, thisArg ])
 static int64_t flattenIntoArray(ExecutionState& state, Value target, Value source, int64_t sourceLen, int64_t start, double depth, Value mappedValue = Value(Value::EmptyValue), Value thisArg = Value(Value::EmptyValue))
 {
+    CHECK_STACK_OVERFLOW(state);
     ASSERT(target.isObject());
     ASSERT(source.isObject());
     ASSERT(sourceLen >= 0);
@@ -216,14 +221,37 @@ static Value builtinArrayFrom(ExecutionState& state, Value thisValue, size_t arg
     Value usingIterator = Object::getMethod(state, items, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().iterator));
     // If usingIterator is not undefined, then
     if (!usingIterator.isUndefined()) {
-        Object* A;
-        // If IsConstructor(C) is true, then
-        if (C.isConstructor()) {
-            // Let A be ? Construct(C).
-            A = Object::construct(state, C, 0, nullptr).toObject(state);
-        } else {
-            // Let A be ArrayCreate(0).
-            A = new ArrayObject(state);
+        // when C is the builtin Array constructor the target array is created here
+        // and stays unreachable from user code until it is returned, so the elements
+        // can be collected in a local buffer and stored in one go. that keeps the
+        // storage growth amortized instead of re-fitting it on every element
+        bool buffered = (C.isObject() && C.asObject() == state.context()->globalObject()->array());
+        if (LIKELY(buffered && !mapping)) {
+            // copying a pristine fast-mode array element by element is what the
+            // builtin ArrayIterator would do, so it can be done in one bulk copy
+            Optional<ArrayObject*> fastSource = IteratorObject::tryFastArrayIterationSource(state, items);
+            if (LIKELY(fastSource)) {
+                return ArrayObject::createDenseCopy(state, fastSource.value());
+            }
+            // same idea for a Set: bypass GetIterator (which would otherwise
+            // call Set.prototype.values() and materialize a SetIteratorObject)
+            // and scan its ordered backing storage directly
+            Optional<SetObject*> fastSet = IteratorObject::tryFastSetIterationSource(state, items);
+            if (LIKELY(fastSet)) {
+                return SetObject::createDenseArrayCopy(state, fastSet.value());
+            }
+        }
+        ValueVector buffer;
+        Optional<Object*> A;
+        if (!buffered) {
+            // If IsConstructor(C) is true, then
+            if (C.isConstructor()) {
+                // Let A be ? Construct(C).
+                A = Object::construct(state, C, 0, nullptr).toObject(state);
+            } else {
+                // Let A be ArrayCreate(0).
+                A = new ArrayObject(state);
+            }
         }
         // Let iteratorRecord be ? GetIterator(items, sync, usingIterator).
         IteratorRecord* iteratorRecord = IteratorObject::getIterator(state, items, true, usingIterator);
@@ -239,19 +267,20 @@ static Value builtinArrayFrom(ExecutionState& state, Value thisValue, size_t arg
                 Value throwCompletion = ErrorObject::createError(state, ErrorCode::TypeError, new ASCIIStringFromExternalMemory("Got invalid index"));
                 return IteratorObject::iteratorClose(state, iteratorRecord, throwCompletion, true);
             }
-            // Let Pk be ! ToString(k).
-            ObjectPropertyName pk(state, k);
-            // Let next be ? IteratorStep(iteratorRecord).
-            Optional<Object*> next = IteratorObject::iteratorStep(state, iteratorRecord);
-            // If next is false, then
+            // Let next be ? IteratorStepValue(iteratorRecord).
+            Optional<Value> next = IteratorObject::iteratorStepValue(state, iteratorRecord);
+            // If next is done, then
             if (!next.hasValue()) {
+                if (buffered) {
+                    // Return A.
+                    return new ArrayObject(state, buffer.data(), buffer.size());
+                }
                 // Perform ? Set(A, "length", k, true).
-                A->setThrowsException(state, ObjectPropertyName(state, state.context()->staticStrings().length), Value(k), A);
+                A->setThrowsException(state, ObjectPropertyName(state, state.context()->staticStrings().length), Value(k), A.value());
                 // Return A.
-                return A;
+                return A.value();
             }
-            // Let nextValue be ? IteratorValue(next).
-            Value nextValue = IteratorObject::iteratorValue(state, next.value());
+            Value nextValue = next.value();
             Value mappedValue;
             // If mapping is true, then
             if (mapping) {
@@ -269,13 +298,18 @@ static Value builtinArrayFrom(ExecutionState& state, Value thisValue, size_t arg
                 mappedValue = nextValue;
             }
 
-            try {
-                // Let defineStatus be CreateDataPropertyOrThrow(A, Pk, mappedValue).
-                A->defineOwnPropertyThrowsException(state, pk, ObjectPropertyDescriptor(mappedValue, ObjectPropertyDescriptor::AllPresent));
-            } catch (const Value& v) {
-                // If defineStatus is an abrupt completion, return ? IteratorClose(iteratorRecord, defineStatus).
-                Value exceptionValue = v;
-                return IteratorObject::iteratorClose(state, iteratorRecord, exceptionValue, true);
+            if (buffered) {
+                buffer.pushBack(mappedValue);
+            } else {
+                try {
+                    // Let defineStatus be CreateDataPropertyOrThrow(A, Pk, mappedValue).
+                    // Let Pk be ! ToString(k).
+                    A->defineOwnPropertyThrowsException(state, ObjectPropertyName(state, k), ObjectPropertyDescriptor(mappedValue, ObjectPropertyDescriptor::AllPresent));
+                } catch (const Value& v) {
+                    // If defineStatus is an abrupt completion, return ? IteratorClose(iteratorRecord, defineStatus).
+                    Value exceptionValue = v;
+                    return IteratorObject::iteratorClose(state, iteratorRecord, exceptionValue, true);
+                }
             }
             // Increase k by 1.
             k++;
@@ -325,6 +359,456 @@ static Value builtinArrayFrom(ExecutionState& state, Value thisValue, size_t arg
     A->setThrowsException(state, ObjectPropertyName(state, state.context()->staticStrings().length), Value(len), A);
     // Return A.
     return A;
+}
+
+struct ArrayFromAsyncRecord : public PointerValue {
+    bool m_mapping;
+    int m_awaitResumeStage;
+    EncodedValue m_mapper;
+    EncodedValue m_thisArg;
+    EncodedValue m_a;
+    int64_t m_k;
+    IteratorRecord* m_iteratorRecord;
+    EncodedValue m_asyncCloseReturnValue;
+    EncodedValue m_asyncCloseInnerResult;
+    EncodedValue m_throwCompletion;
+    EncodedValue m_awaitResult;
+    EncodedValue m_nextResult;
+    EncodedValue m_nextValue;
+    EncodedValue m_mappedValue;
+
+    PromiseReaction::Capability m_promiseCapability;
+
+    ArrayFromAsyncRecord(bool mapping, EncodedValue mapper, EncodedValue thisArg, EncodedValue a, IteratorRecord* record, PromiseReaction::Capability promiseCapability)
+        : m_mapping(mapping)
+        , m_awaitResumeStage(0)
+        , m_mapper(mapper)
+        , m_thisArg(thisArg)
+        , m_a(a)
+        , m_k(0)
+        , m_iteratorRecord(record)
+        , m_promiseCapability(promiseCapability)
+    {
+    }
+
+    virtual bool isArrayFromAsyncRecord() const override
+    {
+        return true;
+    }
+};
+
+static PromiseObject* arrayFromAsyncAsyncAwaitOperation(ExecutionState& state, const Value& awaitValue, ArrayFromAsyncRecord* data, size_t stage);
+static Value closeAsyncIterator(ExecutionState& state, IteratorRecord* iteratorRecord, const Value& completionValue, bool hasThrowOnCompletionType);
+
+#define ASYNCITERATOR_CLOSE(iteratorRecord, stage, completion, completionHasThrownRecord)                                      \
+    try {                                                                                                                      \
+        closeAsyncIterator(state, iteratorRecord, completion, completionHasThrownRecord);                                      \
+    } catch (const Value& error) {                                                                                             \
+        data->m_promiseCapability.m_promise->asPromiseObject()->reject(state, error);                                          \
+        return;                                                                                                                \
+    }                                                                                                                          \
+    ArrayFromAsyncAsyncWorkerStage##stage : data->m_promiseCapability.m_promise->asPromiseObject()->reject(state, completion); \
+    return;
+
+static void builtinArrayFromAsyncAsyncWorker(ExecutionState& state, ArrayFromAsyncRecord* data)
+{
+    if (data->m_awaitResumeStage == 1) {
+        data->m_awaitResumeStage = 0;
+        goto ArrayFromAsyncAsyncWorkerStage1;
+    } else if (data->m_awaitResumeStage == 2) {
+        data->m_awaitResumeStage = 0;
+        goto ArrayFromAsyncAsyncWorkerStage2;
+    } else if (data->m_awaitResumeStage == 3) {
+        data->m_awaitResumeStage = 0;
+        goto ArrayFromAsyncAsyncWorkerStage3;
+    } else if (data->m_awaitResumeStage == 4) {
+        data->m_awaitResumeStage = 0;
+        goto ArrayFromAsyncAsyncWorkerStage4;
+    } else if (data->m_awaitResumeStage == 5) {
+        data->m_awaitResumeStage = 0;
+        goto ArrayFromAsyncAsyncWorkerStage5;
+    } else if (data->m_awaitResumeStage == 6) {
+        data->m_awaitResumeStage = 0;
+        goto ArrayFromAsyncAsyncWorkerStage6;
+    }
+    // Repeat,
+    while (true) {
+    ArrayFromAsyncAsyncWorkerStage6:
+        // If k ≥ 2**53 - 1, then
+        if (data->m_k >= ((1LL << 53) - 1)) {
+            // Let error be ThrowCompletion(a newly created TypeError object).
+            data->m_throwCompletion = ErrorObject::createError(state, ErrorCode::TypeError, new ASCIIStringFromExternalMemory("Got invalid index"));
+            // Return ? AsyncIteratorClose(iteratorRecord, error).
+            ASYNCITERATOR_CLOSE(data->m_iteratorRecord, 1, data->m_throwCompletion, true);
+        }
+        // Let Pk be ! ToString(𝔽(k)).
+        // Let nextResult be ? Call(iteratorRecord.[[NextMethod]], iteratorRecord.[[Iterator]]).
+        data->m_nextResult = Object::call(state, data->m_iteratorRecord->nextMethod(), data->m_iteratorRecord->iterator(state), 0, nullptr);
+        // Set nextResult to ? Await(nextResult).
+        arrayFromAsyncAsyncAwaitOperation(state, data->m_nextResult, data, 2);
+        return;
+    ArrayFromAsyncAsyncWorkerStage2:
+        data->m_nextResult = data->m_awaitResult;
+        // If nextResult is not an Object, throw a TypeError excetion.
+        if (!data->m_nextResult.toValue().isObject()) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "iterator result is not Object");
+        }
+        // Let done be ? IteratorComplete(nextResult).
+        // If done is true, then
+        if (IteratorObject::iteratorComplete(state, data->m_nextResult.toValue().asObject())) {
+            // Perform ? Set(A, "length", 𝔽(k), true).
+            try {
+                data->m_a.toValue().toObject(state)->setThrowsException(state, state.context()->staticStrings().length, Value(data->m_k), data->m_a.toValue());
+            } catch (const Value& error) {
+                data->m_promiseCapability.m_promise->asPromiseObject()->reject(state, error);
+                return;
+            }
+            // Return A.
+            data->m_promiseCapability.m_promise->asPromiseObject()->fulfill(state, data->m_a);
+            return;
+        }
+        // Let nextValue be ? IteratorValue(nextResult)
+        data->m_nextValue = IteratorObject::iteratorValue(state, data->m_nextResult.toValue().asObject());
+
+        // If mapping is true, then
+        if (data->m_mapping) {
+            // Let mappedValue be Completion(Call(mapper, thisArg, « nextValue, 𝔽(k) »)).
+            // IfAbruptCloseAsyncIterator(mappedValue, iteratorRecord).
+            try {
+                data->m_throwCompletion = Value(Value::EmptyValue);
+                Value arg[2] = { data->m_nextValue, Value(data->m_k) };
+                data->m_mappedValue = Object::call(state, data->m_mapper, data->m_thisArg, 2, arg);
+            } catch (const Value& error) {
+                data->m_throwCompletion = error;
+            }
+            if (!data->m_throwCompletion.isEmpty()) {
+                ASYNCITERATOR_CLOSE(data->m_iteratorRecord, 3, data->m_throwCompletion, true);
+            }
+            // Set mappedValue to Completion(Await(mappedValue)).
+            // IfAbruptCloseAsyncIterator(mappedValue, iteratorRecord).
+            arrayFromAsyncAsyncAwaitOperation(state, data->m_mappedValue, data, 4);
+            return;
+        ArrayFromAsyncAsyncWorkerStage4:
+            data->m_mappedValue = data->m_awaitResult;
+        } else {
+            data->m_mappedValue = data->m_nextValue;
+        }
+
+        // Let defineStatus be Completion(CreateDataPropertyOrThrow(A, Pk, mappedValue)).
+        // IfAbruptCloseAsyncIterator(defineStatus, iteratorRecord).
+        try {
+            data->m_throwCompletion = Value(Value::EmptyValue);
+            data->m_a.toValue().toObject(state)->defineOwnPropertyThrowsException(state, ObjectPropertyName(state, data->m_k),
+                                                                                  ObjectPropertyDescriptor(data->m_mappedValue, ObjectPropertyDescriptor::AllPresent));
+        } catch (const Value& error) {
+            data->m_throwCompletion = error;
+        }
+        if (!data->m_throwCompletion.isEmpty()) {
+            ASYNCITERATOR_CLOSE(data->m_iteratorRecord, 5, data->m_throwCompletion, true);
+        }
+        // Set k to k + 1.
+        data->m_k++;
+        // Continue to next iteration asynchronously to allow microtasks to run between iterations
+        // This is important for correct behavior when the source array is mutated during iteration
+        arrayFromAsyncAsyncAwaitOperation(state, Value(), data, 6);
+        return;
+    }
+}
+
+static Value arrayFromAsyncAsyncAwaitFulfilledFunction(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    auto s = state.resolveCallee()->asExtendedNativeFunctionObject();
+    auto data = s->internalSlot(0).asPointerValue()->asArrayFromAsyncRecord();
+    data->m_awaitResult = argv[0];
+    builtinArrayFromAsyncAsyncWorker(state, data);
+    return Value();
+}
+
+static Value arrayFromAsyncAsyncAwaitRejectedFunction(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    auto s = state.resolveCallee()->asExtendedNativeFunctionObject();
+    auto data = s->internalSlot(0).asPointerValue()->asArrayFromAsyncRecord();
+    // Close the iterator before rejecting the promise
+    try {
+        closeAsyncIterator(state, data->m_iteratorRecord, *argv, true);
+    } catch (const Value& closeError) {
+        // If closing the iterator throws, reject with the close error
+        data->m_promiseCapability.m_promise->asPromiseObject()->reject(state, closeError);
+        return Value();
+    }
+    data->m_promiseCapability.m_promise->asPromiseObject()->reject(state, *argv);
+    return Value();
+}
+
+static PromiseObject* arrayFromAsyncAsyncAwaitOperation(ExecutionState& state, const Value& awaitValue, ArrayFromAsyncRecord* source, size_t stage)
+{
+    source->m_awaitResumeStage = stage;
+    PromiseObject* promise = PromiseObject::promiseResolve(state, state.context()->globalObject()->promise(), awaitValue)->asPromiseObject();
+    ExtendedNativeFunctionObject* onFulfilled = new ExtendedNativeFunctionObjectImpl<1>(state, NativeFunctionInfo(AtomicString(), arrayFromAsyncAsyncAwaitFulfilledFunction, 1));
+    onFulfilled->setInternalSlot(0, source);
+    ExtendedNativeFunctionObject* onRejected = new ExtendedNativeFunctionObjectImpl<1>(state, NativeFunctionInfo(AtomicString(), arrayFromAsyncAsyncAwaitRejectedFunction, 1));
+    onRejected->setInternalSlot(0, source);
+    promise->then(state, onFulfilled, onRejected, Optional<PromiseReaction::Capability>());
+    return promise;
+}
+
+struct ArrayFromAsyncSyncRecord : public PointerValue {
+    bool m_mapping;
+    int m_awaitResumeStage;
+    EncodedValue m_mapper;
+    EncodedValue m_thisArg;
+    EncodedValue m_a;
+    int64_t m_len;
+    Object* m_arrayLike;
+    int64_t m_k;
+    EncodedValue m_awaitResult;
+    EncodedValue m_kValue;
+    EncodedValue m_mappedValue;
+
+    PromiseReaction::Capability m_promiseCapability;
+
+    ArrayFromAsyncSyncRecord(bool mapping, EncodedValue mapper, EncodedValue thisArg, EncodedValue a, int64_t len, Object* arrayLike, PromiseReaction::Capability promiseCapability)
+        : m_mapping(mapping)
+        , m_awaitResumeStage(0)
+        , m_mapper(mapper)
+        , m_thisArg(thisArg)
+        , m_a(a)
+        , m_len(len)
+        , m_arrayLike(arrayLike)
+        , m_k(0)
+        , m_promiseCapability(promiseCapability)
+    {
+    }
+
+    virtual bool isArrayFromAsyncSyncRecord() const override
+    {
+        return true;
+    }
+};
+
+static PromiseObject* arrayFromAsyncSyncAwaitOperation(ExecutionState& state, const Value& awaitValue, ArrayFromAsyncSyncRecord* data, size_t stage);
+
+static void builtinArrayFromSyncAsyncWorker(ExecutionState& state, ArrayFromAsyncSyncRecord* data)
+{
+    if (data->m_awaitResumeStage == 1) {
+        data->m_awaitResumeStage = 0;
+        goto ArrayFromAsyncSyncWorkerStage1;
+    } else if (data->m_awaitResumeStage == 2) {
+        data->m_awaitResumeStage = 0;
+        goto ArrayFromAsyncSyncWorkerStage2;
+    }
+    // Let k be 0.
+    // Repeat, while k < len,
+    while (data->m_k < data->m_len) {
+        // Let Pk be ! ToString(𝔽(k)).
+        // Let kValue be ? Get(arrayLike, Pk).
+        try {
+            data->m_kValue = data->m_arrayLike->get(state, ObjectPropertyName(state, data->m_k)).value(state, data->m_arrayLike);
+        } catch (const Value& error) {
+            data->m_promiseCapability.m_promise->asPromiseObject()->reject(state, error);
+            return;
+        }
+        // Set kValue to ? Await(kValue).
+        arrayFromAsyncSyncAwaitOperation(state, data->m_kValue, data, 1);
+        return;
+    ArrayFromAsyncSyncWorkerStage1:
+        data->m_kValue = data->m_awaitResult;
+
+        // If mapping is true, then
+        if (data->m_mapping) {
+            // Let mappedValue be ? Call(mapper, thisArg, « kValue, 𝔽(k) »).
+            try {
+                Value arg[2] = { data->m_kValue, Value(data->m_k) };
+                data->m_mappedValue = Object::call(state, data->m_mapper, data->m_thisArg, 2, arg);
+            } catch (const Value& error) {
+                data->m_promiseCapability.m_promise->asPromiseObject()->reject(state, error);
+                return;
+            }
+            // Set mappedValue to ? Await(mappedValue).
+            arrayFromAsyncSyncAwaitOperation(state, data->m_mappedValue, data, 2);
+            return;
+        ArrayFromAsyncSyncWorkerStage2:
+            data->m_mappedValue = data->m_awaitResult;
+        } else {
+            // Else,
+            // Let mappedValue be kValue.
+            data->m_mappedValue = data->m_kValue;
+        }
+        // Perform ? CreateDataPropertyOrThrow(A, Pk, mappedValue).
+        data->m_a.toValue().toObject(state)->defineOwnPropertyThrowsException(
+            state, ObjectPropertyName(state, data->m_k), ObjectPropertyDescriptor(data->m_mappedValue, ObjectPropertyDescriptor::AllPresent));
+        // Set k to k + 1.
+        data->m_k++;
+    }
+    // Perform ? Set(A, "length", 𝔽(len), true).
+    // Return A.
+    try {
+        data->m_a.toValue().toObject(state)->setThrowsException(state, state.context()->staticStrings().length, Value(data->m_k), data->m_a.toValue());
+    } catch (const Value& error) {
+        data->m_promiseCapability.m_promise->asPromiseObject()->reject(state, error);
+        return;
+    }
+    data->m_promiseCapability.m_promise->asPromiseObject()->fulfill(state, data->m_a);
+}
+
+static Value arrayFromAsyncSyncAwaitFulfilledFunction(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    auto s = state.resolveCallee()->asExtendedNativeFunctionObject();
+    auto data = s->internalSlot(0).asPointerValue()->asArrayFromAsyncSyncRecord();
+    data->m_awaitResult = argv[0];
+    builtinArrayFromSyncAsyncWorker(state, data);
+    return Value();
+}
+
+static Value arrayFromAsyncSyncAwaitRejectedFunction(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    auto s = state.resolveCallee()->asExtendedNativeFunctionObject();
+    auto data = s->internalSlot(0).asPointerValue()->asArrayFromAsyncSyncRecord();
+    data->m_promiseCapability.m_promise->asPromiseObject()->reject(state, *argv);
+    return Value();
+}
+
+static PromiseObject* arrayFromAsyncSyncAwaitOperation(ExecutionState& state, const Value& awaitValue, ArrayFromAsyncSyncRecord* source, size_t stage)
+{
+    source->m_awaitResumeStage = stage;
+    PromiseObject* promise = PromiseObject::promiseResolve(state, state.context()->globalObject()->promise(), awaitValue)->asPromiseObject();
+    ExtendedNativeFunctionObject* onFulfilled = new ExtendedNativeFunctionObjectImpl<1>(state, NativeFunctionInfo(AtomicString(), arrayFromAsyncSyncAwaitFulfilledFunction, 1));
+    onFulfilled->setInternalSlot(0, source);
+    ExtendedNativeFunctionObject* onRejected = new ExtendedNativeFunctionObjectImpl<1>(state, NativeFunctionInfo(AtomicString(), arrayFromAsyncSyncAwaitRejectedFunction, 1));
+    onRejected->setInternalSlot(0, source);
+    promise->then(state, onFulfilled, onRejected, Optional<PromiseReaction::Capability>());
+    return promise;
+}
+
+// Helper function to close an async iterator (handles both async and sync iterators wrapped in async-from-sync)
+static Value closeAsyncIterator(ExecutionState& state, IteratorRecord* iteratorRecord, const Value& completionValue, bool hasThrowOnCompletionType)
+{
+    // Check if this is an async-from-sync iterator
+    if (iteratorRecord->iterator(state)->isAsyncFromSyncIteratorObject()) {
+        // For async-from-sync iterators, we need to close the underlying sync iterator
+        auto asyncFromSyncIterator = iteratorRecord->iterator(state)->asAsyncFromSyncIteratorObject();
+        IteratorRecord* syncIteratorRecord = asyncFromSyncIterator->syncIteratorRecord();
+        // Use the sync iterator close logic
+        return IteratorObject::iteratorClose(state, syncIteratorRecord, completionValue, hasThrowOnCompletionType);
+    } else {
+        // Regular async iterator - use the async iterator close logic
+        auto strings = &state.context()->staticStrings();
+        Value returnFunction = Object::getMethod(state, iteratorRecord->iterator(state), ObjectPropertyName(strings->stringReturn));
+        if (returnFunction.isUndefined()) {
+            if (hasThrowOnCompletionType) {
+                state.throwException(completionValue);
+            }
+            return completionValue;
+        }
+
+        Value innerResult;
+        bool innerResultHasException = false;
+        try {
+            innerResult = Object::call(state, returnFunction, iteratorRecord->iterator(state), 0, nullptr);
+        } catch (const Value& e) {
+            innerResult = e;
+            innerResultHasException = true;
+        }
+        if (hasThrowOnCompletionType) {
+            state.throwException(completionValue);
+        }
+        if (innerResultHasException) {
+            state.throwException(innerResult);
+        }
+        if (!innerResult.isObject()) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Iterator close result is not an object");
+        }
+        return completionValue;
+    }
+}
+
+
+// Array.fromAsync ( asyncItems [ , mapper [ , thisArg ] ] )
+static Value builtinArrayFromAsync(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    // Create promise capability first to ensure all errors are handled asynchronously
+    auto promiseCapability = PromiseObject::newPromiseCapability(state, state.context()->globalObject()->promise());
+
+    try {
+        // Let C be the this value.
+        const Value& C = thisValue;
+        Value mapper = argc < 2 ? Value() : argv[1];
+        Value thisArg = argc < 3 ? Value() : argv[2];
+        // If mapper is undefined, then
+        bool mapping = false;
+        if (mapper.isUndefined()) {
+            // Let mapping be false.
+        } else {
+            // Else,
+            // If IsCallable(mapper) is false, throw a TypeError exception.
+            if (!mapper.isCallable()) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "argument mapper is not callable nor undefined");
+            }
+            // Let mapping be true.
+            mapping = true;
+        }
+        // Let usingAsyncIterator be ? GetMethod(asyncItems, %Symbol.asyncIterator%).
+        auto usingAsyncIterator = Object::getMethod(state, argv[0], state.context()->vmInstance()->globalSymbols().asyncIterator);
+        // If usingAsyncIterator is undefined, then
+        Value usingSyncIterator;
+        if (usingAsyncIterator.isUndefined()) {
+            // Let usingSyncIterator be ? GetMethod(asyncItems, %Symbol.iterator%).
+            usingSyncIterator = Object::getMethod(state, argv[0], state.context()->vmInstance()->globalSymbols().iterator);
+        }
+        // Let iteratorRecord be undefined.
+        Optional<IteratorRecord*> iteratorRecord;
+        // If usingAsyncIterator is not undefined, then
+        if (!usingAsyncIterator.isUndefined()) {
+            // Set iteratorRecord to ? GetIteratorFromMethod(asyncItems, usingAsyncIterator).
+            iteratorRecord = IteratorObject::getIteratorFromMethod(state, argv[0], usingAsyncIterator);
+        } else if (!usingSyncIterator.isUndefined()) {
+            // Else if usingSyncIterator is not undefined, then
+            // Set iteratorRecord to CreateAsyncFromSyncIterator(? GetIteratorFromMethod(asyncItems, usingSyncIterator)).
+            iteratorRecord = AsyncFromSyncIteratorObject::createAsyncFromSyncIterator(state, IteratorObject::getIteratorFromMethod(state, argv[0], usingSyncIterator));
+        }
+        // If iteratorRecord is not undefined, then
+        if (iteratorRecord) {
+            // If IsConstructor(C) is true, then
+            Value A;
+            if (C.isConstructor()) {
+                // Let A be ? Construct(C).
+                A = Object::construct(state, C, 0, nullptr);
+            } else {
+                // Else,
+                // Let A be ! ArrayCreate(0).
+                A = new ArrayObject(state);
+            }
+            // Let k be 0.
+            auto record = new ArrayFromAsyncRecord(mapping, mapper, thisArg, A, iteratorRecord.value(), promiseCapability);
+            // Start the iteration synchronously for the first element
+            builtinArrayFromAsyncAsyncWorker(state, record);
+            return record->m_promiseCapability.m_promise;
+        } else {
+            // Let arrayLike be ! ToObject(asyncItems).
+            auto arrayLike = argv[0].toObject(state);
+            // Let len be ? LengthOfArrayLike(arrayLike).
+            int64_t len = static_cast<int64_t>(arrayLike->length(state));
+            Value A;
+            // If IsConstructor(C) is true, then
+            if (C.isConstructor()) {
+                // Let A be ? Construct(C, « 𝔽(len) »).
+                Value v(len);
+                A = Object::construct(state, C, 1, &v);
+            } else {
+                // Else,
+                // Let A be ? ArrayCreate(len).
+                A = new ArrayObject(state, len);
+            }
+
+            auto record = new ArrayFromAsyncSyncRecord(mapping, mapper, thisArg, A, len, arrayLike, promiseCapability);
+            builtinArrayFromSyncAsyncWorker(state, record);
+            return record->m_promiseCapability.m_promise;
+        }
+    } catch (const Value& error) {
+        // Reject the promise asynchronously for any errors
+        promiseCapability.m_promise->asPromiseObject()->reject(state, error);
+        return promiseCapability.m_promise;
+    }
 }
 
 // Array.of ( ...items )
@@ -382,48 +866,39 @@ static Value builtinArrayJoin(ExecutionState& state, Value thisValue, size_t arg
             }
             builder.appendString(sep, &state);
         }
-        Value elem = thisBinded->getIndexedPropertyValue(state, Value(curIndex), thisBinded);
+        auto property = thisBinded->getIndexedProperty(state, Value(curIndex), thisBinded);
+        Value elem = property.value(state, thisBinded);
 
         if (!elem.isUndefinedOrNull()) {
             builder.appendString(elem.toString(state), &state);
         }
         prevIndex = curIndex;
-        if (elem.isUndefined()) {
-            struct Data {
-                bool exists;
-                int64_t cur;
-                int64_t ret;
-            } data;
-            data.exists = false;
-            data.cur = curIndex;
-            data.ret = len;
+        curIndex++;
+        if (!property.hasValue() && curIndex < len
+            && !(thisBinded->isArrayObject() && thisBinded->asArrayObject()->isFastModeArray())) {
+            struct Search {
+                Value::ValueIndex first;
+                Value::ValueIndex next;
+            } search{ static_cast<Value::ValueIndex>(curIndex), static_cast<Value::ValueIndex>(len) };
 
-            Value ptr = thisBinded;
-            while (ptr.isObject()) {
-                if (!ptr.asObject()->isOrdinary()) {
-                    curIndex++;
+            auto visitIndex = [](ExecutionState& state, Object*, const ObjectPropertyName& name, const ObjectStructurePropertyDescriptor&, void* data) {
+                auto& search = *static_cast<Search*>(data);
+                Value::ValueIndex index = name.toPlainValue().tryToUseAsIndex(state);
+                if (index >= search.first && index < search.next) {
+                    search.next = index;
+                }
+                return search.next != search.first;
+            };
+
+            // Skip holes only when inspecting the prototype chain cannot run user code.
+            for (Object* object = thisBinded; object && search.next != search.first; object = object->getPrototypeObject(state)) {
+                if (!object->isOrdinary() || object->isGlobalObjectProxyObject() || object->isModuleNamespaceObject() || object->isGlobalObject()) {
+                    search.next = search.first;
                     break;
                 }
-                ptr.asObject()->enumeration(state, [](ExecutionState& state, Object* self, const ObjectPropertyName& name, const ObjectStructurePropertyDescriptor& desc, void* data) {
-                    int64_t index;
-                    Data* e = (Data*)data;
-                    int64_t* ret = &e->ret;
-                    Value key = name.toPlainValue();
-                    index = key.toNumber(state);
-                    if ((uint64_t)index != Value::InvalidIndexValue) {
-                        if (self->get(state, name).value(state, self).isUndefined()) {
-                            return true;
-                        }
-                        if (index > e->cur && e->ret > index) {
-                            e->ret = std::min(index, e->ret);
-                        }
-                    }
-                    return true; }, &data);
-                ptr = ptr.asObject()->getPrototype(state);
+                object->enumeration(state, visitIndex, &search);
             }
-            curIndex = data.ret;
-        } else {
-            curIndex++;
+            curIndex = search.next;
         }
     }
     if (sep->length() > 0) {
@@ -702,8 +1177,22 @@ static Value builtinArrayConcat(ExecutionState& state, Value thisValue, size_t a
                 // If n + len > 2^53 - 1, throw a TypeError exception.
                 CHECK_ARRAY_LENGTH(n + len > Value::maximumLength());
 
+                bool fastCopied = false;
+                if (LIKELY(arr->isArrayObject() && obj->isArrayObject()
+                           && n + len < (int64_t)std::numeric_limits<uint32_t>::max())) {
+                    auto* src = arr->asArrayObject();
+                    auto* dst = obj->asArrayObject();
+                    // both being in fast mode is enough: that already means no
+                    // object in either prototype chain can answer an array
+                    // index, so a hole reads as undefined
+                    if (src->isFastModeArray() && dst->isFastModeArray() && dst->isExtensible(state)
+                        && (uint64_t)len <= src->length(state) && dst->length(state) == (uint64_t)n) {
+                        fastCopied = dst->copyFastModeElementsFrom(state, src, 0, (uint32_t)n, (uint32_t)len);
+                    }
+                }
+
                 // Repeat, while k < len
-                while (k < len) {
+                while (!fastCopied && k < len) {
                     // Let exists be the result of calling the [[HasProperty]] internal method of E with P.
                     ObjectHasPropertyResult exists = arr->hasIndexedProperty(state, Value(k));
                     if (exists) {
@@ -747,6 +1236,17 @@ static Value builtinArraySlice(ExecutionState& state, Value thisValue, size_t ar
     // Let count be max(final - k, 0).
     // Let A be ArraySpeciesCreate(O, count).
     Object* ArrayObject = arraySpeciesCreate(state, thisObject, std::max(((int64_t)finalEnd - (int64_t)k), (int64_t)0));
+    if (LIKELY(thisObject->isArrayObject() && ArrayObject->isArrayObject())) {
+        auto* src = thisObject->asArrayObject();
+        auto* dst = ArrayObject->asArrayObject();
+        uint32_t count = (uint32_t)std::max(finalEnd - kStart, (int64_t)0);
+        // see the prototype note in builtinArrayConcat's fast path
+        if (src->isFastModeArray() && dst->isFastModeArray() && dst->isExtensible(state)
+            && (uint64_t)finalEnd <= src->length(state) && (int64_t)dst->length(state) == (int64_t)count
+            && dst->copyFastModeElementsFrom(state, src, (uint32_t)kStart, 0, count)) {
+            return dst;
+        }
+    }
     while (k < finalEnd) {
         ObjectHasPropertyResult exists = thisObject->hasIndexedProperty(state, Value(k));
         if (exists) {
@@ -1229,6 +1729,41 @@ static Value builtinArrayMap(ExecutionState& state, Value thisValue, size_t argc
     // Let k be 0.
     int64_t k = 0;
 
+    if (O->isArrayObject() && A->isArrayObject()) {
+        auto* arrayO = static_cast<ArrayObject*>(O);
+        auto* arrayA = static_cast<ArrayObject*>(A);
+        if (LIKELY(arrayO->isFastModeArray() && arrayA->isFastModeArray() && arrayO->isLengthPropertyWritableDirect() && arrayA->isLengthPropertyWritableDirect())) {
+            // fast path
+            arrayA->setArrayLengthDirect(state, len, false, false, false); // clearNewSlots = false since we will write them!
+
+            bool bailedOut = false;
+            while (k < len) {
+                if (UNLIKELY(!arrayO->isFastModeArray() || !arrayA->isFastModeArray() || arrayO->fastModeArrayLength() != len || arrayA->fastModeArrayLength() != len)) {
+                    bailedOut = true;
+                    break;
+                }
+                Value kValue = arrayO->getFastModeValue(k);
+                if (LIKELY(!kValue.isEmpty())) {
+                    Value v[] = { kValue, Value(k), O };
+                    Value mappedValue = Object::call(state, callbackfn, T, 3, v);
+                    if (UNLIKELY(!arrayO->isFastModeArray() || !arrayA->isFastModeArray() || arrayO->fastModeArrayLength() != len || arrayA->fastModeArrayLength() != len)) {
+                        A->defineOwnPropertyThrowsException(state, ObjectPropertyName(state, Value(k)), ObjectPropertyDescriptor(mappedValue, ObjectPropertyDescriptor::AllPresent));
+                        k++;
+                        bailedOut = true;
+                        break;
+                    }
+                    arrayA->setFastModeValue(k, mappedValue);
+                } else {
+                    arrayA->setFastModeValue(k, Value(Value::EmptyValue));
+                }
+                k++;
+            }
+            if (LIKELY(!bailedOut)) {
+                return A;
+            }
+        }
+    }
+
     // Repeat, while k < len
     while (k < len) {
         // Let Pk be ToString(k).
@@ -1397,7 +1932,11 @@ static Value builtinArrayToLocaleString(ExecutionState& state, Value thisValue, 
         if (!nextElement.isUndefinedOrNull()) {
             // Let S be ? ToString(? Invoke(nextElement, "toLocaleString", « locales, options »)).
             Value func = nextElement.toObject(state)->get(state, state.context()->staticStrings().toLocaleString).value(state, nextElement);
-            String* S = Object::call(state, func, nextElement, argc, argv).toString(state);
+            Value callArgv[2] = {
+                argc > 0 ? argv[0] : Value(),
+                argc > 1 ? argv[1] : Value()
+            };
+            String* S = Object::call(state, func, nextElement, 2, callArgv).toString(state);
             // Set R to the string-concatenation of R and S.
             StringBuilder builder;
             builder.appendString(R, &state);
@@ -1426,7 +1965,7 @@ static Value builtinArrayReduce(ExecutionState& state, Value thisValue, size_t a
     if (!callbackfn.isCallable()) // 4
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().Array.string(), true, state.context()->staticStrings().reduce.string(), ErrorObject::Messages::GlobalObject_CallbackNotCallable);
 
-    if (len == 0 && (initialValue.isUndefined() || initialValue.isEmpty())) // 5
+    if (len == 0 && initialValue.isEmpty()) // 5
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().Array.string(), true, state.context()->staticStrings().reduce.string(), ErrorObject::Messages::GlobalObject_ReduceError);
 
     int64_t k = 0; // 6
@@ -1588,6 +2127,35 @@ static Value builtinArrayPush(ExecutionState& state, Value thisValue, size_t arg
     // If len + argCount > 2^53 - 1, throw a TypeError exception.
     CHECK_ARRAY_LENGTH((uint64_t)n + argc > Value::maximumLength());
 
+    // fast path: for a genuine fast-mode array, skip the per-element virtual
+    // setIndexedProperty dispatch (index boxing into a Value + re-deriving
+    // the same index back out via isUInt32/tryToUseAsIndexProperty on every
+    // element) and grow+write the whole batch at once. push() never reads
+    // through the prototype chain (unlike concat/slice), so there is no
+    // exotic-prototype guard needed here.
+    if (LIKELY(argc > 0 && O->isArrayObject())) {
+        ArrayObject* arr = O->asArrayObject();
+        if (LIKELY(arr->isFastModeArray() && arr->isExtensible(state)
+                   && (uint64_t)n + argc <= std::numeric_limits<uint32_t>::max())) {
+            if (LIKELY(arr->pushIntoFastModeElements(state, argv, argc))) {
+                // pushIntoFastModeElements's own setArrayLength call already
+                // made length = n + argc a real, observable change -- the
+                // same side effect the spec's per-index [[DefineOwnProperty]]
+                // (step 5) would have produced. Its explicit final
+                // Set(O, "length", len, true) (step 6) would just be
+                // reconfirming a value that's already correct (and we've
+                // already ruled out non-writable length, the one case where
+                // that call could differ), so skip the extra property-set
+                // dispatch entirely.
+                return Value(n + argc);
+            }
+            // fell out of fast mode while growing (huge sparse gap /
+            // non-writable length) -- length is already bumped to n + argc,
+            // but nothing was written; finish the batch through the slow
+            // path below, which now writes plain named properties
+        }
+    }
+
     // Let items be an internal List whose elements are, in left to right order, the arguments that were passed to this function invocation.
     // Repeat, while items is not empty
     // Remove the first element from items and let E be the value of the element.
@@ -1653,6 +2221,26 @@ static Value builtinArrayShift(ExecutionState& state, Value thisValue, size_t ar
         // Return undefined.
         return Value();
     }
+
+    if (O->isArrayObject()) {
+        auto* arrayO = static_cast<ArrayObject*>(O);
+        if (LIKELY(arrayO->isFastModeArray() && arrayO->isLengthPropertyWritableDirect())) {
+            // fast path
+            Value first = arrayO->getFastModeValue(0);
+            if (UNLIKELY(first.isEmpty())) {
+                first = Value(Value::Undefined);
+            }
+            if (len > 1) {
+                for (int64_t i = 0; i < len - 1; i++) {
+                    arrayO->setFastModeValue(i, arrayO->getFastModeValue(i + 1));
+                }
+            }
+            arrayO->setFastModeValue(len - 1, Value(Value::EmptyValue));
+            arrayO->setArrayLengthDirect(state, len - 1, false, false, false); // clearNewSlots = false
+            return first;
+        }
+    }
+
     // Let first be the result of calling the [[Get]] internal method of O with argument "0".
     Value first = O->get(state, ObjectPropertyName(state, Value(0))).value(state, O);
     // Let k be 1.
@@ -1710,6 +2298,26 @@ static Value builtinArrayUnshift(ExecutionState& state, Value thisValue, size_t 
 
     // Let argCount be the number of actual arguments.
     int64_t argCount = argc;
+
+    if (O->isArrayObject()) {
+        auto* arrayO = static_cast<ArrayObject*>(O);
+        if (LIKELY(arrayO->isFastModeArray() && arrayO->isLengthPropertyWritableDirect())) {
+            // If len + argCount > 2^53 - 1, throw a TypeError exception.
+            CHECK_ARRAY_LENGTH(len + argCount > Value::maximumLength());
+
+            if (argCount > 0) {
+                arrayO->setArrayLengthDirect(state, len + argCount, false, false, false);
+                for (int64_t i = len - 1; i >= 0; i--) {
+                    arrayO->setFastModeValue(i + argCount, arrayO->getFastModeValue(i));
+                }
+                for (int64_t i = 0; i < argCount; i++) {
+                    arrayO->setFastModeValue(i, argv[i]);
+                }
+            }
+            return Value(len + argCount);
+        }
+    }
+
     // Let k be len.
     int64_t k = len;
 
@@ -1968,7 +2576,7 @@ static Value builtinArrayEntries(ExecutionState& state, Value thisValue, size_t 
 static Value builtinArrayIteratorNext(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     if (!thisValue.isObject() || !thisValue.asObject()->isArrayIteratorObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().ArrayIterator.string(), true, state.context()->staticStrings().next.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyArrayIterator().string(), true, state.context()->staticStrings().next.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
     }
 
     ArrayIteratorObject* iter = thisValue.asObject()->asIteratorObject()->asArrayIteratorObject();
@@ -2090,89 +2698,52 @@ void GlobalObject::installArray(ExecutionState& state)
 
     m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().constructor), ObjectPropertyDescriptor(m_array, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
-    m_array->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().isArray),
-                                     ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().isArray, builtinArrayIsArray, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_array->defineBuiltinFunction(state, state.context()->staticStrings().isArray, builtinArrayIsArray, 1);
 
-    m_array->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().from),
-                                     ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().from, builtinArrayFrom, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_array->defineBuiltinFunction(state, state.context()->staticStrings().from, builtinArrayFrom, 1);
 
-    m_array->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().of),
-                                     ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().of, builtinArrayOf, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_array->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "fromAsync"), builtinArrayFromAsync, 1);
 
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().concat),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().concat, builtinArrayConcat, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().forEach),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().forEach, builtinArrayForEach, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().indexOf),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().indexOf, builtinArrayIndexOf, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().lastIndexOf),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().lastIndexOf, builtinArrayLastIndexOf, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().join),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().join, builtinArrayJoin, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().sort),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().sort, builtinArraySort, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().splice),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().splice, builtinArraySplice, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().slice),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().slice, builtinArraySlice, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().toReversed),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().toReversed, builtinArrayToReversed, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().toSorted),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().toSorted, builtinArrayToSorted, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().toSpliced),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().toSpliced, builtinArrayToSpliced, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().every),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().every, builtinArrayEvery, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().fill),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().fill, builtinArrayFill, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().includes),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().includes, builtinArrayIncludes, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().filter),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().filter, builtinArrayFilter, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().reduce),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().reduce, builtinArrayReduce, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().reduceRight),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().reduceRight, builtinArrayReduceRight, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().pop),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().pop, builtinArrayPop, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().push),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().push, builtinArrayPush, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().shift),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().shift, builtinArrayShift, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().reverse),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().reverse, builtinArrayReverse, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_array->defineBuiltinFunction(state, state.context()->staticStrings().of, builtinArrayOf, 0);
+
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().concat, builtinArrayConcat, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().forEach, builtinArrayForEach, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().indexOf, builtinArrayIndexOf, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().lastIndexOf, builtinArrayLastIndexOf, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().join, builtinArrayJoin, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().sort, builtinArraySort, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "splice"), builtinArraySplice, 2);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().slice, builtinArraySlice, 2);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().toReversed, builtinArrayToReversed, 0);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().toSorted, builtinArrayToSorted, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().toSpliced, builtinArrayToSpliced, 2);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().every, builtinArrayEvery, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().fill, builtinArrayFill, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().includes, builtinArrayIncludes, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().filter, builtinArrayFilter, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().reduce, builtinArrayReduce, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().reduceRight, builtinArrayReduceRight, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().pop, builtinArrayPop, 0);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().push, builtinArrayPush, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "shift"), builtinArrayShift, 0);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().reverse, builtinArrayReverse, 0);
 
     m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().toString),
                                               ObjectPropertyDescriptor(m_arrayToString, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().map),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().map, builtinArrayMap, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().some),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().some, builtinArraySome, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().toLocaleString),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().toLocaleString, builtinArrayToLocaleString, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().unshift),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().unshift, builtinArrayUnshift, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().keys),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().keys, builtinArrayKeys, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().find),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().find, builtinArrayFind, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().findIndex),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().findIndex, builtinArrayFindIndex, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().copyWithin),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().copyWithin, builtinArrayCopyWithin, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().with),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().with, builtinArrayWith, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().flat),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().flat, builtinArrayFlat, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().flatMap),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().flatMap, builtinArrayFlatMap, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().at),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().at, builtinArrayAt, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().findLast),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().findLast, builtinArrayFindLast, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().findLastIndex),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().findLastIndex, builtinArrayFindLastIndex, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().map, builtinArrayMap, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().some, builtinArraySome, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().toLocaleString, builtinArrayToLocaleString, 0);
+    m_arrayPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "unshift"), builtinArrayUnshift, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().keys, builtinArrayKeys, 0);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().find, builtinArrayFind, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().findIndex, builtinArrayFindIndex, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().copyWithin, builtinArrayCopyWithin, 2);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().with, builtinArrayWith, 2);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().flat, builtinArrayFlat, 0);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().flatMap, builtinArrayFlatMap, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().at, builtinArrayAt, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().findLast, builtinArrayFindLast, 1);
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().findLastIndex, builtinArrayFindLastIndex, 1);
     Object* blackList = new Object(state, Object::PrototypeIsNull);
     blackList->markThisObjectDontNeedStructureTransitionTable();
     blackList->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().at), ObjectPropertyDescriptor(Value(true), ObjectPropertyDescriptor::AllPresent));
@@ -2203,8 +2774,7 @@ void GlobalObject::installArray(ExecutionState& state)
                                               ObjectPropertyDescriptor(values,
                                                                        (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
-    m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().entries),
-                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().entries, builtinArrayEntries, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().entries, builtinArrayEntries, 0);
 
     m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().unscopables),
                                               ObjectPropertyDescriptor(blackList, ObjectPropertyDescriptor::ConfigurablePresent));
@@ -2214,8 +2784,7 @@ void GlobalObject::installArray(ExecutionState& state)
     m_arrayIteratorPrototype = new PrototypeObject(state, m_iteratorPrototype);
     m_arrayIteratorPrototype->setGlobalIntrinsicObject(state, true);
 
-    m_arrayIteratorPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().next),
-                                                      ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().next, builtinArrayIteratorNext, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_arrayIteratorPrototypeNext = m_arrayIteratorPrototype->defineBuiltinFunction(state, state.context()->staticStrings().next, builtinArrayIteratorNext, 0);
     m_arrayIteratorPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().toStringTag),
                                                       ObjectPropertyDescriptor(Value(String::fromASCII("Array Iterator")), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
 

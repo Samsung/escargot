@@ -21,6 +21,7 @@
 #define __EscargotBigInt__
 
 #include "runtime/PointerValue.h"
+#include "util/Int128.h"
 
 namespace Escargot {
 
@@ -30,21 +31,40 @@ class BigIntData {
     friend class BigInt;
 
 public:
+    BigIntData(BigInt* src);
+    BigIntData(const uint64_t& d = 0);
+    BigIntData(const int64_t& d);
     BigIntData(const double& d);
+    BigIntData(const Int128& d);
     BigIntData(String* src, int radix = 10);
     BigIntData(const char* buf, size_t length, int radix = 10);
     BigIntData(BigIntData&& src);
-    BigIntData(const BigIntData& src) = delete;
-    BigIntData operator=(const BigIntData& src) = delete;
+    BigIntData(const BigIntData& src);
+    BigIntData& operator=(const BigIntData& src);
     ~BigIntData();
+
+    BigIntData addition(const int64_t& d) const;
+    BigIntData addition(const BigIntData& src) const;
+    BigIntData multiply(const int64_t& d) const;
+    BigIntData division(const int64_t& d, size_t prec = BF_PREC_MAX) const;
+    BigIntData division(const BigIntData& d, size_t prec = BF_PREC_MAX) const;
+    BigIntData remainder(const int64_t& d, size_t prec = BF_PREC_MAX) const;
 
     bool lessThan(BigInt* b) const;
     bool lessThanEqual(BigInt* b) const;
+    bool lessThan(const BigIntData& b) const;
+    bool lessThanEqual(const BigIntData& b) const;
     bool greaterThan(BigInt* b) const;
     bool greaterThanEqual(BigInt* b) const;
+    bool greaterThan(const BigIntData& src) const;
+    bool greaterThanEqual(const BigIntData& src) const;
 
-    bool isNaN();
-    bool isInfinity();
+    bool isNaN() const;
+    bool isInfinity() const;
+
+    std::string toNonGCStdString();
+    int64_t toInt64() const;
+    double toDouble() const;
 
 private:
     void init(const char* buf, size_t length, int radix);
@@ -55,6 +75,17 @@ class BigInt : public PointerValue {
     friend class BigIntData;
 
 public:
+    // Implementation-defined upper bound on the magnitude of a BigInt, in bits.
+    // libbf stores a value as mantissa * 2^exponent, so an operation like
+    // `1n << 1000000000000n` builds an astronomically large number for free and
+    // only pays for it when the value has to be materialized - printing it with
+    // a power-of-two radix, or adding anything to it, then burns unbounded time
+    // and memory. Operations that can grow a value reject a result larger than
+    // this bound with a RangeError instead, as the specification permits. The
+    // bound is the one V8 uses. A 32bit target gives up earlier than this, when
+    // the libbf exponent itself overflows, but the error is the same RangeError.
+    static const uint32_t maxBitLength = 1 << 30;
+
     BigInt(int64_t num);
     BigInt(uint64_t num);
     BigInt(BigIntData&& n);
@@ -64,6 +95,7 @@ public:
     static Optional<BigInt*> parseString(String* str, int radix = 10);
     static void throwBFException(ExecutionState& state, int status);
 
+    static void clear(void* self, void* cd);
     void* operator new(size_t size);
     void* operator new(size_t, void* p)
     {
@@ -111,6 +143,8 @@ public:
     BigInt* negativeValue(ExecutionState& state);
     BigInt* negativeValue();
 
+    Optional<Int128> toInt128();
+
     bool isZero() const;
     bool isNaN() const;
     bool isInfinity() const;
@@ -124,11 +158,19 @@ public:
 private:
     BigInt();
 
+    // deletes `r` and throws a RangeError if `r` needs more than maxBitLength bits
+    static void throwIfExceedsMaxBitLength(ExecutionState& state, bf_t* r);
+
+    // true when a shift of `shift` bits (a negative `shift` goes right) pushes
+    // every bit out of the value
+    bool isShiftedOutOfRange(slimb_t shift) const;
+
     void initFinalizer();
 
     size_t m_typeTag;
     bf_t m_bf;
 };
+COMPILE_ASSERT(sizeof(BigInt) >= sizeof(PointerValue) + sizeof(size_t), "BigInt must contain the type-tag word read by PointerValue::getTypeTag()");
 } // namespace Escargot
 
 #endif

@@ -89,14 +89,57 @@ Script* ScriptParser::InitializeScriptResult::scriptThrowsExceptionIfParseError(
     return script.value();
 }
 
-InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* ctx, StringView source, Script* script, ASTScopeContext* scopeCtx, InterpretedCodeBlock* parentCodeBlock, bool isEvalCode, bool isEvalCodeInFunction)
+static bool isPrivateClassContext(InterpretedCodeBlock* codeBlock)
+{
+    return codeBlock->isClassMethod() || codeBlock->isClassStaticMethod()
+        || codeBlock->isClassConstructor()
+        || codeBlock->isOneExpressionOnlyVirtualArrowFunctionExpression()
+        || codeBlock->isFunctionBodyOnlyVirtualArrowFunctionExpression();
+}
+
+static bool hasShadowedPrivateNameInClassChain(InterpretedCodeBlock* codeBlock)
+{
+    for (InterpretedCodeBlock* current = codeBlock; current; current = current->parent()) {
+        if (!isPrivateClassContext(current)) {
+            continue;
+        }
+
+        auto privateNames = current->classPrivateNames();
+        if (!privateNames) {
+            continue;
+        }
+
+        for (InterpretedCodeBlock* outer = current->parent(); outer; outer = outer->parent()) {
+            if (!isPrivateClassContext(outer)) {
+                continue;
+            }
+
+            auto outerPrivateNames = outer->classPrivateNames();
+            if (!outerPrivateNames) {
+                continue;
+            }
+
+            for (size_t i = 0; i < privateNames->size(); i++) {
+                for (size_t j = 0; j < outerPrivateNames->size(); j++) {
+                    if (privateNames->data()[i] == outerPrivateNames->data()[j]) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* ctx, Script* script, ASTScopeContext* scopeCtx, Optional<InterpretedCodeBlock*> parentCodeBlock, bool isEvalCode, bool isEvalCodeInFunction)
 {
     InterpretedCodeBlock* codeBlock;
-    if (parentCodeBlock == nullptr) {
+    if (!parentCodeBlock) {
         // globalBlock
-        codeBlock = InterpretedCodeBlock::createInterpretedCodeBlock(ctx, script, source, scopeCtx, isEvalCode, isEvalCodeInFunction);
+        codeBlock = InterpretedCodeBlock::createInterpretedCodeBlock(ctx, script, scopeCtx, isEvalCode, isEvalCodeInFunction);
     } else {
-        codeBlock = InterpretedCodeBlock::createInterpretedCodeBlock(ctx, script, source, scopeCtx, parentCodeBlock, isEvalCode, isEvalCodeInFunction);
+        codeBlock = InterpretedCodeBlock::createInterpretedCodeBlock(ctx, script, scopeCtx, parentCodeBlock.value(), isEvalCode, isEvalCodeInFunction);
     }
 
 #if defined(ENABLE_CODE_CACHE)
@@ -126,16 +169,41 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
             }
         }
 
-        if (scopeCtx->m_hasThisExpression && scopeCtx->m_isArrowFunctionExpression) {
+        // private name access (e.g. `#f in o`) needs the upper env's homeObject
+        // at call time just like `this` does, so it forces the same walk.
+        if ((scopeCtx->m_hasThisExpression || scopeCtx->m_hasClassPrivateNameExpression)
+            && scopeCtx->m_isArrowFunctionExpression) {
             // every arrow function should save this value of upper env.
             // except arrow function is localed on class constructor(class constructor needs test of this binding is valid)
             InterpretedCodeBlock* c = codeBlock;
             while (c) {
                 if (c->isKindOfFunction()) {
                     if (c->isArrowFunctionExpression()) {
+                        if (c != codeBlock && c->isOneExpressionOnlyVirtualArrowFunctionExpression()
+                            && scopeCtx->m_hasClassPrivateNameExpression) {
+                            // A field initializer is a virtual arrow. Its
+                            // environment carries the class home object needed
+                            // by a nested arrow after initialization completes.
+                            // The initializer itself runs before its frame dies,
+                            // so it can stay on the stack.
+                            // Runtime lookup cannot stop at an intermediate
+                            // same-named declaration. Preserve the existing
+                            // allocation for that nested-class edge case.
+                            if (!hasShadowedPrivateNameInClassChain(c)) {
+                                c->m_canAllocateEnvironmentOnStack = false;
+                                break;
+                            }
+                            if (!scopeCtx->m_hasThisExpression) {
+                                // Private access alone entered this walk, so
+                                // leave the previous allocation unchanged.
+                                break;
+                            }
+                        }
                         // pass
                     } else if (c->isClassConstructor()) {
-                        c->m_canAllocateEnvironmentOnStack = false;
+                        if (scopeCtx->m_hasThisExpression || !hasShadowedPrivateNameInClassChain(c)) {
+                            c->m_canAllocateEnvironmentOnStack = false;
+                        }
                         break;
                     } else if ((c->isClassMethod() || c->isClassStaticMethod()) && scopeCtx->m_hasClassPrivateNameExpression) {
                         /*
@@ -152,7 +220,12 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
                           }
                         }
                         */
-                        c->m_canAllocateEnvironmentOnStack = false;
+                        // an arrow entered here only by a private name gets the
+                        // same shadow suppression as field initializers; a
+                        // `this` arrow keeps the historical allocation.
+                        if (scopeCtx->m_hasThisExpression || !hasShadowedPrivateNameInClassChain(c)) {
+                            c->m_canAllocateEnvironmentOnStack = false;
+                        }
                         break;
                     } else {
                         break;
@@ -186,7 +259,7 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
                     bool needToCaptureArguments = false;
                     InterpretedCodeBlock* argumentsObjectHolder = codeBlock;
                     while (argumentsObjectHolder && !argumentsObjectHolder->isGlobalCodeBlock()) {
-                        if (UNLIKELY(argumentsObjectHolder->hasParameterName(arguments))) {
+                        if (UNLIKELY(argumentsObjectHolder->isParameterName(arguments))) {
                             // no need to create arguments object since it has a parameter of which name is `arguments`
                             break;
                         }
@@ -259,7 +332,7 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
         ASTScopeContext* childScope = scopeCtx->firstChild();
         for (size_t i = 0; i < childCount; i++) {
             ASSERT(!!childScope);
-            InterpretedCodeBlock* newBlock = generateCodeBlockTreeFromASTWalker(ctx, source, script, childScope, codeBlock, isEvalCode, isEvalCodeInFunction);
+            InterpretedCodeBlock* newBlock = generateCodeBlockTreeFromASTWalker(ctx, script, childScope, codeBlock, isEvalCode, isEvalCodeInFunction);
             (*codeBlockVector)[i] = newBlock;
             childScope = childScope->nextSibling();
         }
@@ -272,9 +345,9 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
 }
 
 // generate code blocks from AST
-InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromAST(Context* ctx, StringView source, Script* script, ProgramNode* program, bool isEvalCode, bool isEvalCodeInFunction)
+InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromAST(Context* ctx, Script* script, ProgramNode* program, bool isEvalCode, bool isEvalCodeInFunction)
 {
-    return generateCodeBlockTreeFromASTWalker(ctx, source, script, program->scopeContext(), nullptr, isEvalCode, isEvalCodeInFunction);
+    return generateCodeBlockTreeFromASTWalker(ctx, script, program->scopeContext(), nullptr, isEvalCode, isEvalCodeInFunction);
 }
 
 void ScriptParser::generateCodeBlockTreeFromASTWalkerPostProcess(InterpretedCodeBlock* cb)
@@ -288,13 +361,14 @@ void ScriptParser::generateCodeBlockTreeFromASTWalkerPostProcess(InterpretedCode
     }
 
     cb->computeVariables();
-    if (cb->m_identifierOnStackCount > VARIABLE_LIMIT || cb->m_identifierOnHeapCount > VARIABLE_LIMIT || cb->m_lexicalBlockStackAllocatedIdentifierMaximumDepth > VARIABLE_LIMIT) {
+    if (cb->m_identifierOnStackCount > VARIABLE_LIMIT || cb->m_identifierOnHeapCount > VARIABLE_LIMIT || cb->m_lexicalBlockStackAllocatedIdentifierMaximumDepth > VARIABLE_LIMIT
+        || cb->totalStackAllocatedVariableSize() > VARIABLE_LIMIT) {
         auto err = new esprima::Error(new ASCIIStringFromExternalMemory("variable limit exceeded"));
         err->errorCode = ErrorCode::SyntaxError;
-        err->lineNumber = cb->m_functionStart.line;
-        err->column = cb->m_functionStart.column;
-        err->index = cb->m_functionStart.index;
-        throw *err;
+        err->lineNumber = cb->functionStart().line;
+        err->column = cb->functionStart().column;
+        err->index = cb->functionStart().index;
+        throw err;
     }
 }
 
@@ -313,7 +387,7 @@ void ScriptParser::deleteCodeBlockCacheInfo()
 }
 #endif
 
-ScriptParser::InitializeScriptResult ScriptParser::initializeScript(String* originSource, size_t originLineOffset, String* source, String* srcName, InterpretedCodeBlock* parentCodeBlock, bool isModule, bool isEvalMode, bool isEvalCodeInFunction, bool inWithOperation, bool strictFromOutside, bool allowSuperCall, bool allowSuperProperty, bool allowNewTarget, bool needByteCodeGeneration)
+ScriptParser::InitializeScriptResult ScriptParser::initializeScript(Optional<String*> originSource, size_t originLineOffset, ScriptSource* source, String* srcName, Optional<InterpretedCodeBlock*> parentCodeBlock, bool isModule, bool isEvalMode, bool isEvalCodeInFunction, bool inWithOperation, bool strictFromOutside, bool allowSuperCall, bool allowSuperProperty, bool allowNewTarget, bool needByteCodeGeneration)
 {
     ASSERT(m_context->astAllocator().isInitialized());
 
@@ -323,13 +397,15 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(String* orig
     CodeCacheIndex cacheIndex;
     CodeBlockCacheInfoHolder cacheInfoHolder;
     CodeCache* codeCache = m_context->vmInstance()->codeCache();
-    bool cacheable = codeCache->enabled() && needByteCodeGeneration && !isModule && !isEvalMode && srcName->length() && source->length() > codeCache->minSourceLength();
+    size_t sourceLength = source->length();
+    bool cacheable = codeCache->enabled() && needByteCodeGeneration && !isModule && !isEvalMode && srcName->length() && sourceLength > codeCache->minSourceLength();
 
     // Load caching
     if (cacheable) {
         ASSERT(!parentCodeBlock);
+        size_t sourceHash = source->hashValue();
         // set m_functionIndex as SIZE_MAX for global code
-        cacheIndex = CodeCacheIndex(source->hashValue<0, false>(), source->length(), SIZE_MAX);
+        cacheIndex = CodeCacheIndex(sourceHash, sourceLength, SIZE_MAX);
         auto result = codeCache->searchCache(cacheIndex);
         if (result.first) {
             GC_disable();
@@ -342,6 +418,7 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(String* orig
             GC_enable();
 
             if (LIKELY(loadingDone)) {
+                source->compactUTF8(m_context->vmInstance());
                 ScriptParser::InitializeScriptResult result;
                 result.script = script;
                 return result;
@@ -371,16 +448,18 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(String* orig
     bool allowArguments = (parentCodeBlock ? parentCodeBlock->allowArguments() : true);
 
     InterpretedCodeBlock* topCodeBlock = nullptr;
-    StringView sourceView(source, 0, source->length());
+    bool stream = !source->hasFlatString();
+    StringView sourceView = stream ? StringView(String::emptyString()) : source->range().toStringView();
     ProgramNode* programNode = nullptr;
     Script* script = nullptr;
 
     // Parsing
     try {
-        ASTClassInfo* outerClassInfo = esprima::generateClassInfoFrom(m_context, parentCodeBlock);
+        ASTClassInfo* outerClassInfo = esprima::generateClassInfoFrom(m_context, parentCodeBlock.unwrap());
 
         programNode = esprima::parseProgram(m_context, sourceView, outerClassInfo,
-                                            isModule, strictFromOutside, inWith, allowSC, allowSP, allowNewTarget, allowArguments);
+                                            isModule, strictFromOutside, inWith, allowSC, allowSP, allowNewTarget, allowArguments,
+                                            stream ? Optional<SourceRange>(source->range()) : Optional<SourceRange>());
 
         script = new Script(srcName, source, programNode->moduleData(), originLineOffset, !parentCodeBlock
 #if defined(ENABLE_CODE_CACHE)
@@ -399,9 +478,9 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(String* orig
             programNode->scopeContext()->m_allowSuperCall = parentCodeBlock->allowSuperCall();
             programNode->scopeContext()->m_allowSuperProperty = parentCodeBlock->allowSuperProperty();
             programNode->scopeContext()->m_allowArguments = parentCodeBlock->allowArguments();
-            topCodeBlock = generateCodeBlockTreeFromASTWalker(m_context, sourceView, script, programNode->scopeContext(), parentCodeBlock, isEvalMode, isEvalCodeInFunction);
+            topCodeBlock = generateCodeBlockTreeFromASTWalker(m_context, script, programNode->scopeContext(), parentCodeBlock, isEvalMode, isEvalCodeInFunction);
         } else {
-            topCodeBlock = generateCodeBlockTreeFromAST(m_context, sourceView, script, programNode, isEvalMode, isEvalCodeInFunction);
+            topCodeBlock = generateCodeBlockTreeFromAST(m_context, script, programNode, isEvalMode, isEvalCodeInFunction);
         }
 
         generateCodeBlockTreeFromASTWalkerPostProcess(topCodeBlock);
@@ -458,6 +537,8 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(String* orig
 
     GC_enable();
 
+    source->compactUTF8(m_context->vmInstance());
+
     ScriptParser::InitializeScriptResult result;
     result.script = script;
     return result;
@@ -480,7 +561,7 @@ void ScriptParser::generateFunctionByteCode(ExecutionState& state, InterpretedCo
     // Load cache
     if (cacheable) {
         // loading source code hash value can cause computing hash value of entire source code
-        cacheIndex = CodeCacheIndex(codeBlock->script()->sourceCodeHashValue(), codeBlock->script()->sourceCode()->length(), codeBlock->functionStart().index);
+        cacheIndex = CodeCacheIndex(codeBlock->script()->sourceCodeHashValue(), codeBlock->script()->source()->length(), codeBlock->functionStart().index);
         auto result = codeCache->searchCache(cacheIndex);
         if (result.first) {
             GC_disable();
@@ -517,7 +598,7 @@ void ScriptParser::generateFunctionByteCode(ExecutionState& state, InterpretedCo
         auto str = orgError->message->toUTF8StringData();
         delete orgError;
         ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, str.data());
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     // Generate ByteCode
@@ -537,7 +618,7 @@ void ScriptParser::generateFunctionByteCode(ExecutionState& state, InterpretedCo
         m_context->astAllocator().reset();
         GC_enable();
         ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, message);
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     // reset ASTAllocator
@@ -555,7 +636,7 @@ Script* ScriptParser::initializeJSONModule(String* source, String* srcName)
 
     moduleData->m_localExportEntries.push_back(entry);
 
-    Script* script = new Script(srcName, source, moduleData, 0, false);
+    Script* script = new Script(srcName, ScriptSource::createFromString(source), moduleData, 0, false);
 
     ModuleEnvironmentRecord* moduleRecord = new ModuleEnvironmentRecord(script);
     moduleData->m_moduleRecord = moduleRecord;
@@ -591,7 +672,7 @@ void ScriptParser::recursivelyGenerateChildrenByteCode(InterpretedCodeBlock* par
     }
 }
 
-ScriptParser::InitializeScriptResult ScriptParser::initializeScriptWithDebugger(String* originSource, size_t originLineOffset, String* source, String* srcName, InterpretedCodeBlock* parentCodeBlock, bool isModule, bool isEvalMode, bool isEvalCodeInFunction, bool inWithOperation, bool strictFromOutside, bool allowSuperCall, bool allowSuperProperty, bool allowNewTarget)
+ScriptParser::InitializeScriptResult ScriptParser::initializeScriptWithDebugger(Optional<String*> originSource, size_t originLineOffset, ScriptSource* source, String* srcName, Optional<InterpretedCodeBlock*> parentCodeBlock, bool isModule, bool isEvalMode, bool isEvalCodeInFunction, bool inWithOperation, bool strictFromOutside, bool allowSuperCall, bool allowSuperProperty, bool allowNewTarget)
 {
     // src name should have valid string
     ASSERT(srcName && srcName->length());
@@ -607,15 +688,17 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScriptWithDebugger(
     bool allowArguments = (parentCodeBlock ? parentCodeBlock->allowArguments() : true);
 
     InterpretedCodeBlock* topCodeBlock = nullptr;
-    StringView sourceView(source, 0, source->length());
+    bool stream = !source->hasFlatString();
+    StringView sourceView = stream ? StringView(String::emptyString()) : source->range().toStringView();
     ProgramNode* programNode = nullptr;
     Script* script = nullptr;
 
     // Parsing
     try {
-        ASTClassInfo* outerClassInfo = esprima::generateClassInfoFrom(m_context, parentCodeBlock);
+        ASTClassInfo* outerClassInfo = esprima::generateClassInfoFrom(m_context, parentCodeBlock.unwrap());
 
-        programNode = esprima::parseProgram(m_context, sourceView, outerClassInfo, isModule, strictFromOutside, inWith, allowSC, allowSP, allowNewTarget, allowArguments);
+        programNode = esprima::parseProgram(m_context, sourceView, outerClassInfo, isModule, strictFromOutside, inWith, allowSC, allowSP, allowNewTarget, allowArguments,
+                                            stream ? Optional<SourceRange>(source->range()) : Optional<SourceRange>());
 
         script = new Script(srcName, source, programNode->moduleData(), originLineOffset, !parentCodeBlock);
         if (parentCodeBlock) {
@@ -627,9 +710,9 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScriptWithDebugger(
             programNode->scopeContext()->m_isClassStaticMethod = parentCodeBlock->isClassStaticMethod();
             programNode->scopeContext()->m_allowSuperCall = parentCodeBlock->allowSuperCall();
             programNode->scopeContext()->m_allowSuperProperty = parentCodeBlock->allowSuperProperty();
-            topCodeBlock = generateCodeBlockTreeFromASTWalker(m_context, sourceView, script, programNode->scopeContext(), parentCodeBlock, isEvalMode, isEvalCodeInFunction);
+            topCodeBlock = generateCodeBlockTreeFromASTWalker(m_context, script, programNode->scopeContext(), parentCodeBlock, isEvalMode, isEvalCodeInFunction);
         } else {
-            topCodeBlock = generateCodeBlockTreeFromAST(m_context, sourceView, script, programNode, isEvalMode, isEvalCodeInFunction);
+            topCodeBlock = generateCodeBlockTreeFromAST(m_context, script, programNode, isEvalMode, isEvalCodeInFunction);
         }
 
         generateCodeBlockTreeFromASTWalkerPostProcess(topCodeBlock);
@@ -638,7 +721,7 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScriptWithDebugger(
         m_context->astAllocator().reset();
 
         if (m_context->debuggerEnabled()) {
-            m_context->debugger()->parseCompleted(originSource ? originSource : source, srcName, originLineOffset, orgError->message);
+            m_context->debugger()->parseCompleted(originSource.hasValue() ? originSource.value() : source->string(), srcName, originLineOffset, orgError->message);
             m_context->debugger()->clearParsingData();
             m_context->debugger()->setInDebuggingCodeMode(false);
         }
@@ -674,7 +757,7 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScriptWithDebugger(
         if (debugger != nullptr) {
             recursivelyGenerateChildrenByteCode(topCodeBlock);
 
-            debugger->parseCompleted(originSource ? originSource : source, srcName, originLineOffset);
+            debugger->parseCompleted(originSource.hasValue() ? originSource.value() : source->string(), srcName, originLineOffset);
             debugger->clearParsingData();
             debugger->setInDebuggingCodeMode(false);
         }
@@ -686,7 +769,7 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScriptWithDebugger(
         String* msg = String::fromASCII(message, strlen(message));
 
         if (m_context->debuggerEnabled()) {
-            m_context->debugger()->parseCompleted(originSource ? originSource : source, srcName, originLineOffset, msg);
+            m_context->debugger()->parseCompleted(originSource.hasValue() ? originSource.value() : source->string(), srcName, originLineOffset, msg);
             m_context->debugger()->clearParsingData();
             m_context->debugger()->setInDebuggingCodeMode(false);
         }
@@ -698,6 +781,8 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScriptWithDebugger(
         result.parseErrorMessage = msg;
         return result;
     }
+
+    source->compactUTF8(m_context->vmInstance());
 
     ScriptParser::InitializeScriptResult result;
     result.script = script;
@@ -726,8 +811,8 @@ void ScriptParser::dumpCodeBlockTree(InterpretedCodeBlock* topCodeBlock)
                cb->m_isStrict ? "Strict " : "",
                cb->m_isGenerator ? "Generator " : "",
                cb->m_isAsync ? "Async" : "",
-               (int)cb->m_functionStart.line,
-               (int)cb->m_functionStart.column,
+               (int)cb->functionStart().line,
+               (int)cb->functionStart().column,
                (int)cb->m_bodyEndLOC.line,
                (int)cb->m_bodyEndLOC.column,
                (int)cb->lexicalBlockIndexFunctionLocatedIn(),
@@ -752,17 +837,22 @@ void ScriptParser::dumpCodeBlockTree(InterpretedCodeBlock* topCodeBlock)
         for (size_t i = 0; i < cb->m_blockInfosLength; i++) {
             puts("");
             PRINT_TAB_BLOCK()
-            printf("Block %p %d:%d [%d parent(%d)]: %s, %s", cb->m_blockInfos[i], (int)cb->scopeContext()->m_childBlockScopes[i]->m_loc.line, (int)cb->scopeContext()->m_childBlockScopes[i]->m_loc.column, (int)cb->m_blockInfos[i]->blockIndex(), (int)cb->m_blockInfos[i]->parentBlockIndex(), cb->m_blockInfos[i]->canAllocateEnvironmentOnStack() ? "Stack" : "Heap", cb->m_blockInfos[i]->shouldAllocateEnvironment() ? "Allocated" : "Skipped");
+            printf("Block %p %d:%d [%d parent(%d)]: %s, %s", cb->blockInfos()[i], (int)cb->scopeContext()->m_childBlockScopes[i]->m_loc.line, (int)cb->scopeContext()->m_childBlockScopes[i]->m_loc.column, (int)cb->blockInfos()[i]->blockIndex(), (int)cb->blockInfos()[i]->parentBlockIndex(), cb->blockInfos()[i]->canAllocateEnvironmentOnStack() ? "Stack" : "Heap", cb->blockInfos()[i]->shouldAllocateEnvironment() ? "Allocated" : "Skipped");
 
             puts("");
             PRINT_TAB_BLOCK()
             printf("Names : ");
 
-            for (size_t j = 0; j < cb->m_blockInfos[i]->identifiers().size(); j++) {
-                printf("%s(%s, %s, %d), ", cb->m_blockInfos[i]->identifiers()[j].m_name.string()->toUTF8StringData().data(),
-                       cb->m_blockInfos[i]->identifiers()[j].m_needToAllocateOnStack ? "Stack" : "Heap",
-                       cb->m_blockInfos[i]->identifiers()[j].m_isMutable ? "Mutable" : "Inmmutable",
-                       (int)cb->m_blockInfos[i]->identifiers()[j].m_indexForIndexedStorage);
+            for (size_t j = 0; j < cb->blockInfos()[i]->identifiers().size(); j++) {
+                std::string kind = cb->blockInfos()[i]->identifiers()[j].m_isMutable ? "Mutable" : "Inmmutable";
+                if (cb->blockInfos()[i]->identifiers()[j].m_isUsing) {
+                    kind += "+Using";
+                }
+
+                printf("%s(%s, %s, %d), ", cb->blockInfos()[i]->identifiers()[j].m_name.string()->toUTF8StringData().data(),
+                       cb->blockInfos()[i]->identifiers()[j].m_needToAllocateOnStack ? "Stack" : "Heap",
+                       kind.data(),
+                       (int)cb->blockInfos()[i]->identifiers()[j].m_indexForIndexedStorage);
             }
 
             puts("");

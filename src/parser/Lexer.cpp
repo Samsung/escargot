@@ -19,9 +19,9 @@
 
 #include "Escargot.h"
 #include "parser/Lexer.h"
-#include "parser/UnicodeIdentifierTables.h"
 #include "parser/esprima_cpp/ParserContext.h"
 #include "runtime/Context.h"
+#include "util/PowerOfTwoInteger.h"
 // These two must be the last because they overwrite the ASSERT macro.
 #include "double-conversion.h"
 #include "ieee.h"
@@ -29,8 +29,6 @@
 using namespace Escargot::EscargotLexer;
 
 namespace Escargot {
-
-#define IDENT_RANGE_LONG 200
 
 /* The largest code-point that an UTF16 surrogate pair can represent is 0x10ffff,
  * so any codepoint above this can be a valid value for empty. The UINT32_MAX is
@@ -40,6 +38,8 @@ namespace Escargot {
 /* The largest octal value is 255, so any higher
  * value can represent an invalid octal value. */
 #define NON_OCTAL_VALUE 256
+
+const size_t EscargotLexer::Scanner::utf16WindowCapacity;
 
 char EscargotLexer::g_asciiRangeCharMap[128] = {
     0,
@@ -186,60 +186,32 @@ NEVER_INLINE bool EscargotLexer::isWhiteSpaceSlowCase(char16_t ch)
             || ch == 0x205F || ch == 0x3000 || ch == 0xFEFF);
 }
 
+// ZERO WIDTH NON-JOINER and ZERO WIDTH JOINER are not ID_Continue, but
+// IdentifierPartChar explicitly allows them (ECMA-262 12.7).
+#define ZERO_WIDTH_NON_JOINER 0x200C
+#define ZERO_WIDTH_JOINER 0x200D
+
 static NEVER_INLINE bool isIdentifierPartSlow(char32_t ch)
 {
-    int bottom = 0;
-    int top = (EscargotLexer::basic_plane_length / sizeof(uint16_t)) - 1;
-
-    while (true) {
-        int middle = (bottom + top) >> 1;
-        char32_t rangeStart = identRangeStart[middle];
-
-        if (ch >= rangeStart) {
-            if (ch < identRangeStart[middle + 1]) {
-                char32_t length = identRangeLength[middle];
-
-                if (UNLIKELY(length >= IDENT_RANGE_LONG)) {
-                    length = identRangeLongLength[length - IDENT_RANGE_LONG];
-                }
-                return ch <= rangeStart + length;
-            }
-
-            bottom = middle + 1;
-        } else {
-            top = middle;
-        }
-
-        if (bottom == top) {
-            return false;
-        }
+    if (ch == ZERO_WIDTH_NON_JOINER || ch == ZERO_WIDTH_JOINER) {
+        return true;
     }
+#if defined(ENABLE_ICU)
+    return u_hasBinaryProperty(ch, UCHAR_ID_CONTINUE);
+#else
+    // noicu: only ASCII identifiers are supported
+    return false;
+#endif
 }
 
-static NEVER_INLINE bool isIdentifierPartSlowSupplementary(char32_t ch)
+static NEVER_INLINE bool isIdentifierStartSlow(char32_t ch)
 {
-    int bottom = 0;
-    int top = (EscargotLexer::supplementary_plane_length / sizeof(uint32_t)) - 1;
-
-    while (true) {
-        int middle = (bottom + top) >> 1;
-        char32_t rangeStart = identRangeStartSupplementaryPlane[middle];
-
-        if (ch >= rangeStart) {
-            if (ch < identRangeStartSupplementaryPlane[middle + 1]) {
-                char32_t length = identRangeLengthSupplementaryPlane[middle];
-                return ch <= rangeStart + length;
-            }
-
-            bottom = middle + 1;
-        } else {
-            top = middle;
-        }
-
-        if (bottom == top) {
-            return false;
-        }
-    }
+#if defined(ENABLE_ICU)
+    return u_hasBinaryProperty(ch, UCHAR_ID_START);
+#else
+    // noicu: only ASCII identifiers are supported
+    return false;
+#endif
 }
 
 static ALWAYS_INLINE bool isIdentifierPart(char32_t ch)
@@ -248,7 +220,7 @@ static ALWAYS_INLINE bool isIdentifierPart(char32_t ch)
         return g_asciiRangeCharMap[ch] & LexerIsCharIdent;
     }
 
-    return isIdentifierPartSlow(ch) || isIdentifierPartSlowSupplementary(ch);
+    return isIdentifierPartSlow(ch);
 }
 
 static ALWAYS_INLINE bool isIdentifierStart(char32_t ch)
@@ -257,7 +229,7 @@ static ALWAYS_INLINE bool isIdentifierStart(char32_t ch)
         return g_asciiRangeCharMap[ch] & LexerIsCharIdentStart;
     }
 
-    return isIdentifierPartSlow(ch) || isIdentifierPartSlowSupplementary(ch);
+    return isIdentifierStartSlow(ch);
 }
 
 static ALWAYS_INLINE bool isDecimalDigit(char16_t ch)
@@ -441,6 +413,8 @@ AtomicString keywordToString(::Escargot::Context* ctx, KeywordKind keyword)
         return ctx->staticStrings().as;
     case FromKeyword:
         return ctx->staticStrings().from;
+    case UsingKeyword:
+        return ctx->staticStrings().stringUsing;
     default:
         ASSERT_NOT_REACHED();
         return ctx->staticStrings().error;
@@ -482,14 +456,14 @@ void ErrorHandler::throwError(size_t index, size_t line, size_t col, String* des
     throw error;
 };
 
-ParserStringView Scanner::SmallScannerResult::relatedSource(const ParserStringView& source) const
+ParserStringView Scanner::SmallScannerResult::relatedSource(Scanner* scanner) const
 {
-    return ParserStringView(source, this->start, this->end);
+    return scanner->sourceSlice(this->start, this->end);
 }
 
-ParserStringView Scanner::ScannerResult::relatedSource(const ParserStringView& source)
+ParserStringView Scanner::ScannerResult::relatedSource(Scanner* scanner)
 {
-    return ParserStringView(source, this->start, this->end);
+    return scanner->sourceSlice(this->start, this->end);
 }
 
 Value Scanner::ScannerResult::valueStringLiteralToValue(Scanner* scannerInstance)
@@ -509,7 +483,7 @@ Value Scanner::ScannerResult::valueStringLiteralToValue(Scanner* scannerInstance
     size_t end = this->valueStringLiteralData.m_end;
     size_t length = end - start;
     if (length > 5 && length < 10) {
-        ParserStringView str(scannerInstance->source, start, end);
+        ParserStringView str = scannerInstance->sourceSlice(start, end);
         switch (str.bufferedCharAt(0)) {
         case 'o': {
             if (length == 6 && str.equalsSameLength("object", 1)) {
@@ -535,7 +509,28 @@ Value Scanner::ScannerResult::valueStringLiteralToValue(Scanner* scannerInstance
         }
     }
 
-    return new StringView(scannerInstance->sourceAsNormalView, start, end);
+    // a literal longer than the inline buffer limit can be handed out as a StringView over
+    // the source. the view itself is free, but it keeps the whole source text alive for as
+    // long as the string lives, and a literal easily outlives every code block of its
+    // script -- `globalThis.s = '<long literal>'` leaves nothing else of the script
+    // reachable -- so the source would be retained for nothing. hence a literal normally
+    // gets a buffer of its own.
+    //
+    // the exception is a literal that is essentially the whole source, the shape of a
+    // generated file that is one big string: there the copy doubles the peak memory of the
+    // parse to save nothing, because retaining the source is barely more than retaining the
+    // literal. the ratio below has to stay close to 1 for that to hold -- a view costs the
+    // whole source for as long as the literal lives, while a copy costs the literal
+    // permanently plus a transient double during the parse, so the two break even at about
+    // 2 and the view only gets worse from there
+    const size_t maxSourceToLiteralRatioForView = 2;
+    if (UNLIKELY(!scannerInstance->isStreamingUTF8() && LATIN1_LARGE_INLINE_BUFFER_MAX_SIZE < length && scannerInstance->source.length() <= length * maxSourceToLiteralRatioForView)) {
+        return StringView::create(scannerInstance->sourceAsNormalView, start, end);
+    }
+
+    constructStringLiteral(scannerInstance);
+    this->hasAllocatedString = true;
+    return this->valueStringLiteralData.m_stringIfNewlyAllocated;
 }
 
 ParserStringView Scanner::ScannerResult::valueStringLiteral(Scanner* scannerInstance)
@@ -550,7 +545,7 @@ ParserStringView Scanner::ScannerResult::valueStringLiteral(Scanner* scannerInst
         }
         return ParserStringView(this->valueStringLiteralData.m_stringIfNewlyAllocated);
     }
-    return ParserStringView(scannerInstance->source, this->valueStringLiteralData.m_start, this->valueStringLiteralData.m_end);
+    return scannerInstance->sourceSlice(this->valueStringLiteralData.m_start, this->valueStringLiteralData.m_end);
 }
 
 std::pair<Value, bool> Scanner::ScannerResult::valueNumberLiteral(Scanner* scannerInstance)
@@ -560,8 +555,20 @@ std::pair<Value, bool> Scanner::ScannerResult::valueNumberLiteral(Scanner* scann
         char* buffer;
         int length = this->end - this->start;
 
-        if (UNLIKELY(this->hasNumberSeparatorOnNumberLiteral)) {
-            buffer = ALLOCA(this->end - this->start, char);
+        if (UNLIKELY(scannerInstance->isStreamingUTF8())) {
+            buffer = ALLOCA_ATOMIC(length, char);
+            int underScoreCount = 0;
+            for (int i = 0; i < length; i++) {
+                char16_t c = scannerInstance->sourceCharAt(this->start + i);
+                if (c == '_') {
+                    underScoreCount++;
+                } else {
+                    buffer[i - underScoreCount] = static_cast<char>(c);
+                }
+            }
+            length -= underScoreCount;
+        } else if (UNLIKELY(this->hasNumberSeparatorOnNumberLiteral)) {
+            buffer = ALLOCA_ATOMIC(this->end - this->start, char);
             int underScoreCount = 0;
             for (int i = 0; i < length; i++) {
                 auto c = bd.charAt(i + this->start);
@@ -577,7 +584,7 @@ std::pair<Value, bool> Scanner::ScannerResult::valueNumberLiteral(Scanner* scann
             if (bd.has8BitContent) {
                 buffer = ((char*)bd.buffer) + this->start;
             } else {
-                buffer = ALLOCA(this->end - this->start, char);
+                buffer = ALLOCA_ATOMIC(this->end - this->start, char);
 
                 for (int i = 0; i < length; i++) {
                     buffer[i] = bd.uncheckedCharAtFor16Bit(i + this->start);
@@ -691,7 +698,10 @@ void Scanner::ScannerResult::constructStringLiteral(Scanner* scannerInstance)
                 }
                 scannerInstance->lineStart = scannerInstance->index;
             }
-        } else if (UNLIKELY(isLineTerminator(ch))) {
+        } else if (UNLIKELY(ch < 128 && (g_asciiRangeCharMap[ch] & LexerIsCharLineTerminator))) {
+            // while parsing string literal, we should not end parsing string token with 0x2028 or 0x2029
+            // (mirrors the same ASCII-only check in scanStringLiteral -- isLineTerminator() also treats
+            // U+2028/U+2029 as terminators, which are legal unescaped inside a string literal)
             break;
         } else {
             stringUTF16 += ch;
@@ -707,7 +717,13 @@ void Scanner::ScannerResult::constructStringLiteral(Scanner* scannerInstance)
 
     String* newStr;
     if (isEveryCharLatin1) {
-        newStr = String::fromLatin1(stringUTF16.data(), stringUTF16.length());
+        // pass the context so that a short literal goes through the shared short string
+        // cache: the same literal text occurs over and over in a script, and now that a
+        // literal gets a string of its own rather than a view, that is a fresh allocation
+        // every time unless they are shared. a parse walks through far more distinct
+        // literals than the cache can hold, so it admits them on probation rather than
+        // evicting what the running code is relying on
+        newStr = String::fromLatin1(stringUTF16.data(), stringUTF16.length(), scannerInstance->escargotContext, String::ShortStringCacheAdmission::Probation);
     } else {
         newStr = new UTF16String(stringUTF16.data(), stringUTF16.length());
     }
@@ -720,6 +736,11 @@ Scanner::Scanner(::Escargot::Context* escargotContext, ::Escargot::esprima::Pars
     , escargotContext(escargotContext)
     , parserContext(parserContext)
     , sourceCodeAccessData(code.bufferAccessData())
+    , streamingSource(nullptr)
+    , streamingSourceStart(0)
+    , utf16WindowASCIIBytes(nullptr)
+    , utf16WindowStart(0)
+    , utf16WindowEnd(0)
     , isModule(isModule)
     , length(code.length())
     , index(0)
@@ -730,8 +751,90 @@ Scanner::Scanner(::Escargot::Context* escargotContext, ::Escargot::esprima::Pars
     // trackComment = false;
 }
 
+Scanner::Scanner(::Escargot::Context* escargotContext, ::Escargot::esprima::ParserContext* parserContext, SourceRange code, bool isModule, size_t startLine, size_t startColumn)
+    : Scanner(escargotContext, parserContext, StringView(String::emptyString()), isModule, startLine, startColumn)
+{
+    resetStreamingSource(code);
+}
+
+void Scanner::resetStreamingSource(SourceRange code)
+{
+    ASSERT(!!code.source && !code.source->hasFlatString());
+    streamingSource = code.source;
+    streamingSourceStart = code.start;
+    length = code.length();
+    index = 0;
+    utf16WindowASCIIBytes = nullptr;
+    utf16WindowStart = utf16WindowEnd = 0;
+}
+
+ParserStringView Scanner::sourceSlice(size_t start, size_t end) const
+{
+    ASSERT(start <= end && end <= length);
+    if (streamingSource) {
+        auto ascii = directASCIIRange(start, end);
+        if (ascii) {
+            return ParserStringView(ascii.value(), end - start);
+        }
+        return ParserStringView(streamingSource->substring(streamingSourceStart + start, streamingSourceStart + end));
+    }
+    return ParserStringView(source, start, end);
+}
+
+Optional<const char*> Scanner::directASCIIRange(size_t start, size_t end) const
+{
+    if (!streamingSource || start == end || end - start > utf16WindowCapacity) {
+        return nullptr;
+    }
+    if (start < utf16WindowStart || start >= utf16WindowEnd) {
+        sourceCharAt(start);
+    }
+    if (end > utf16WindowEnd) {
+        return nullptr;
+    }
+
+    if (utf16WindowASCIIBytes) {
+        return utf16WindowASCIIBytes.value() + start - utf16WindowStart;
+    }
+
+    uint32_t byteStart = utf8WindowByteOffsets[start - utf16WindowStart];
+    uint32_t byteEnd = utf8WindowByteOffsets[end - utf16WindowStart];
+    if (byteEnd - byteStart != end - start) {
+        return nullptr;
+    }
+    const char* bytes = streamingSource->rawUTF8Data(byteStart, end - start);
+    for (size_t i = 0; i < end - start; i++) {
+        if (static_cast<unsigned char>(bytes[i]) >= 0x80) {
+            return nullptr;
+        }
+    }
+    return bytes;
+}
+
+String* Scanner::sourceSliceAsString(size_t start, size_t end) const
+{
+    ASSERT(start <= end && end <= length);
+    if (streamingSource) {
+        return streamingSource->substring(streamingSourceStart + start, streamingSourceStart + end);
+    }
+    return StringView::create(sourceAsNormalView, start, end);
+}
+
+ClassSourceText* Scanner::sourceSliceAsClassSourceText(size_t start, size_t end) const
+{
+    ASSERT(start <= end && end <= length);
+    if (streamingSource) {
+        return new ClassSourceText(streamingSource->range(streamingSourceStart + start, streamingSourceStart + end));
+    }
+    return new ClassSourceText(StringView::create(sourceAsNormalView, start, end));
+}
+
 void Scanner::resetSource(StringView code)
 {
+    this->streamingSource = nullptr;
+    this->streamingSourceStart = 0;
+    this->utf16WindowASCIIBytes = nullptr;
+    this->utf16WindowStart = this->utf16WindowEnd = 0;
     this->source = ParserStringView(code, 0, code.length());
     this->sourceAsNormalView = code;
     this->sourceCodeAccessData = code.bufferAccessData();
@@ -753,7 +856,7 @@ void Scanner::skipSingleLine()
         ++this->index;
 
         if (isLineTerminator(ch)) {
-            if (ch == 13 && this->peekCharWithoutEOF() == 10) {
+            if (ch == 13 && !this->eof() && this->peekCharWithoutEOF() == 10) {
                 ++this->index;
             }
             ++this->lineNumber;
@@ -770,7 +873,7 @@ void Scanner::skipSingleLineComment(void)
         ++this->index;
 
         if (isLineTerminator(ch)) {
-            if (ch == 13 && this->peekCharWithoutEOF() == 10) {
+            if (ch == 13 && !this->eof() && this->peekCharWithoutEOF() == 10) {
                 ++this->index;
             }
             ++this->lineNumber;
@@ -788,12 +891,12 @@ void Scanner::skipMultiLineComment(void)
         ++this->index;
 
         if (isLineTerminator(ch)) {
-            if (ch == 0x0D && this->peekCharWithoutEOF() == 0x0A) {
+            if (ch == 0x0D && !this->eof() && this->peekCharWithoutEOF() == 0x0A) {
                 ++this->index;
             }
             ++this->lineNumber;
             this->lineStart = this->index;
-        } else if (ch == 0x2A && this->peekCharWithoutEOF() == 0x2F) {
+        } else if (ch == 0x2A && !this->eof() && this->peekCharWithoutEOF() == 0x2F) {
             // Block comment ends with '*/'.
             ++this->index;
             return;
@@ -866,6 +969,18 @@ Scanner::ScanIDResult Scanner::getIdentifier()
         } else {
             break;
         }
+    }
+
+    if (UNLIKELY(isStreamingUTF8())) {
+        auto ascii = directASCIIRange(start, index);
+        if (ascii) {
+            StringBufferAccessData data(true, index - start, const_cast<char*>(ascii.value()));
+            return std::make_tuple(data, nullptr);
+        }
+        String* identifier = sourceSliceAsString(start, index);
+        // This is still a plain identifier from the source. Keep the token's
+        // range form: hasAllocatedString also means that escapes were used.
+        return std::make_tuple(identifier->bufferAccessData(), nullptr);
     }
 
     const auto& srcData = this->source.bufferAccessData();
@@ -1333,12 +1448,14 @@ void Scanner::scanBinaryLiteral(Scanner::ScannerResult* token, size_t start)
 {
     ASSERT(token != nullptr);
     uint64_t number = 0;
+    bool overflow = false;
     bool scanned = false;
     bool seenUnderscore = false;
 
     while (!this->eof()) {
         char16_t ch = this->peekCharWithoutEOF();
         if (ch == '0' || ch == '1') {
+            overflow |= number > (std::numeric_limits<uint64_t>::max() >> 1);
             number = (number << 1) + ch - '0';
             this->index++;
             scanned = true;
@@ -1370,13 +1487,25 @@ void Scanner::scanBinaryLiteral(Scanner::ScannerResult* token, size_t start)
         testNumericSeparator(start, isBigInt, false, true, false);
     }
 
-    token->setNumericLiteralResult(number, this->lineNumber, this->lineStart, start, this->index, isBigInt, seenUnderscore);
+    if (UNLIKELY(overflow && !isBigInt)) {
+        PowerOfTwoInteger integer;
+        for (size_t i = start + 2; i < this->index; ++i) {
+            char16_t ch = this->sourceCharAt(i);
+            if (ch != '_') {
+                integer.append(ch - '0', 1);
+            }
+        }
+        token->setNumericLiteralResult(integer.toDouble(), this->lineNumber, this->lineStart, start, this->index, false, seenUnderscore);
+    } else {
+        token->setNumericLiteralResult(number, this->lineNumber, this->lineStart, start, this->index, isBigInt, seenUnderscore);
+    }
 }
 
 void Scanner::scanOctalLiteral(Scanner::ScannerResult* token, char16_t prefix, size_t start, bool isLegacyOctal)
 {
     ASSERT(token != nullptr);
     uint64_t number = 0;
+    bool overflow = false;
     bool scanned = false;
     bool octal = isOctalDigit(prefix);
     bool seenUnderscore = false;
@@ -1395,6 +1524,7 @@ void Scanner::scanOctalLiteral(Scanner::ScannerResult* token, char16_t prefix, s
             break;
         }
 
+        overflow |= number > (std::numeric_limits<uint64_t>::max() >> 3);
         number = (number << 3) + ch - '0';
         this->index++;
         scanned = true;
@@ -1421,7 +1551,18 @@ void Scanner::scanOctalLiteral(Scanner::ScannerResult* token, char16_t prefix, s
         testNumericSeparator(start, isBigInt, false, false, true);
     }
 
-    token->setNumericLiteralResult(number, this->lineNumber, this->lineStart, start, this->index, isBigInt, seenUnderscore);
+    if (UNLIKELY(overflow && !isBigInt)) {
+        PowerOfTwoInteger integer;
+        for (size_t i = start + (isLegacyOctal ? 1 : 2); i < this->index; ++i) {
+            char16_t digit = this->sourceCharAt(i);
+            if (digit != '_') {
+                integer.append(digit - '0', 3);
+            }
+        }
+        token->setNumericLiteralResult(integer.toDouble(), this->lineNumber, this->lineStart, start, this->index, false, seenUnderscore);
+    } else {
+        token->setNumericLiteralResult(number, this->lineNumber, this->lineStart, start, this->index, isBigInt, seenUnderscore);
+    }
     token->octal = octal;
 }
 
@@ -1727,7 +1868,8 @@ void Scanner::scanTemplate(Scanner::ScannerResult* token, bool head)
                     case 'u':
                         if (this->peekChar() == '{') {
                             ++this->index;
-                            cooked += this->scanUnicodeCodePointEscape();
+                            ParserCharPiece piece(this->scanUnicodeCodePointEscape());
+                            cooked += UTF16StringDataNonGCStd(piece.data, piece.length);
                         } else {
                             const size_t restore = this->index;
                             const char32_t unescaped = this->scanHexEscape(ch);
@@ -1764,8 +1906,8 @@ void Scanner::scanTemplate(Scanner::ScannerResult* token, bool head)
                                 this->throwUnexpectedToken(Messages::TemplateOctalLiteral);
                             }
                             cooked += (char16_t)'\0';
-                        } else if (isOctalDigit(ch)) {
-                            // Illegal: \1 \2
+                        } else if (isDecimalDigit(ch)) {
+                            // Illegal: \1 \2 and also \8 \9
                             this->throwUnexpectedToken(Messages::TemplateOctalLiteral);
                         } else {
                             cooked += ch;
@@ -2255,6 +2397,11 @@ static ALWAYS_INLINE KeywordKind getKeyword(const StringBufferAccessData& data)
             break;
         }
         break;
+    case 'u':
+        if (length == 5 && data.equalsSameLength("using", 1)) {
+            return UsingKeyword;
+        }
+        break;
     case 'v':
         if (length == 3 && data.equalsSameLength("var", 1)) {
             return VarKeyword;
@@ -2308,6 +2455,7 @@ ALWAYS_INLINE void Scanner::scanIdentifier(Scanner::ScannerResult* token, char32
             break;
         case YieldKeyword:
         case LetKeyword:
+        case UsingKeyword:
             token->setKeywordResult(this->lineNumber, this->lineStart, start, this->index, keywordKind);
             return;
         default:

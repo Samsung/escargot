@@ -35,6 +35,7 @@
 #include "ScriptClassConstructorFunctionObject.h"
 
 #include "Global.h"
+#include "heap/Heap.h"
 
 namespace Escargot {
 
@@ -42,7 +43,7 @@ COMPILE_ASSERT(OBJECT_PROPERTY_NAME_UINT32_VIAS == (OBJECT_PROPERTY_NAME_ATOMIC_
 COMPILE_ASSERT(OBJECT_PROPERTY_NAME_UINT32_VIAS <= (1 << 3), "");
 
 ObjectStructurePropertyName::ObjectStructurePropertyName()
-    : m_data(((size_t)AtomicString().string()) | OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS)
+    : m_data(reinterpret_cast<size_t>(AtomicString().string()) | OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS)
 {
 }
 
@@ -61,21 +62,20 @@ ObjectStructurePropertyName::ObjectStructurePropertyName(ExecutionState& state, 
 {
     Value value = valueIn.toPrimitive(state, Value::PreferString);
     if (UNLIKELY(value.isSymbol())) {
-        m_data = (size_t)value.asSymbol();
+        m_data = reinterpret_cast<size_t>(value.asSymbol());
         return;
     }
 
     String* string = value.toString(state);
     size_t v = string->getTypeTag();
     if (v > POINTER_VALUE_STRING_TAG_IN_DATA) {
-        ASSERT(v == ((v & ~POINTER_VALUE_STRING_TAG_IN_DATA) | OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS));
-        m_data = v;
+        m_data = reinterpret_cast<size_t>(string->canonicalAtomicString()) | OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS;
         return;
     }
 
     const auto& data = string->bufferAccessData();
     if (data.length == 0) {
-        m_data = ((size_t)AtomicString().string()) | OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS;
+        m_data = reinterpret_cast<size_t>(AtomicString().string()) | OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS;
         return;
     }
     bool needsRemainNormalString = false;
@@ -85,12 +85,12 @@ ObjectStructurePropertyName::ObjectStructurePropertyName(ExecutionState& state, 
     }
 
     if (UNLIKELY(needsRemainNormalString)) {
-        m_data = (size_t)string;
+        m_data = reinterpret_cast<size_t>(string);
     } else {
         if (c < ESCARGOT_ASCII_TABLE_MAX && (data.length == 1)) {
-            m_data = ((size_t)state.context()->staticStrings().asciiTable[c].string()) | OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS;
+            m_data = reinterpret_cast<size_t>(state.context()->staticStrings().asciiTable[c].string()) | OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS;
         } else {
-            m_data = ((size_t)AtomicString(state, string).string()) | OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS;
+            m_data = reinterpret_cast<size_t>(AtomicString(state, string).string()) | OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS;
         }
     }
 }
@@ -98,31 +98,27 @@ ObjectStructurePropertyName::ObjectStructurePropertyName(ExecutionState& state, 
 ObjectStructurePropertyName ObjectPropertyName::toObjectStructurePropertyNameUintCase(ExecutionState& state) const
 {
     ASSERT(isUIntType());
-
-    auto uint = uintValue();
-    if (uint < ESCARGOT_STRINGS_NUMBERS_MAX) {
-        return ObjectStructurePropertyName(state.context()->staticStrings().numbers[uint]);
-    }
-
-    return ObjectStructurePropertyName(state, String::fromDouble(uint));
+    return ObjectStructurePropertyName(state, String::fromUint32(uintValue(), state));
 }
 
-ObjectRareData::ObjectRareData(Object* obj)
+ObjectRareData::ObjectRareData(Optional<Object*> obj)
     : m_isExtensible(true)
     , m_isEverSetAsPrototypeObject(false)
+    , m_isIndexedPropertyDirtyAsPrototype(false)
     , m_isArrayObjectLengthWritable(true)
     , m_isSpreadArrayObject(false)
     , m_isFinalizerRegistered(false)
     , m_isInlineCacheable(true)
     , m_hasExtendedExtraData(false)
-#if defined(ESCARGOT_ENABLE_TEST)
     , m_isHTMLDDA(false)
-#endif
     , m_arrayObjectFastModeBufferExpandCount(0)
     , m_extraData(nullptr)
-    , m_prototype(obj ? obj->m_prototype : nullptr)
+    , m_prototype(obj ? obj->m_prototype.get() : nullptr)
     , m_internalSlot(nullptr)
 {
+    if (obj && obj->isArrayObject()) {
+        new (&m_arrayObjectFastModeBufferCapacity) StorePositiveNumberAsOddNumber();
+    }
 }
 
 void* ObjectRareData::operator new(size_t size)
@@ -464,6 +460,31 @@ void ObjectPropertyDescriptor::completePropertyDescriptor(ObjectPropertyDescript
     // 8. Return Desc.
 }
 
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+void CompressedObjectPropertyValueVector::resizeWithRealloc(size_t newSize)
+{
+    if (newSize) {
+        m_buffer = m_buffer
+            ? static_cast<ObjectPropertyValue*>(GC_REALLOC(m_buffer.raw(), newSize * sizeof(ObjectPropertyValue)))
+            : CustomAllocator<ObjectPropertyValue>().allocate(newSize);
+    } else if (m_buffer) {
+        GC_FREE(m_buffer.raw());
+        m_buffer = nullptr;
+    }
+}
+
+void* Object::operator new(size_t size)
+{
+    ASSERT(size == sizeof(Object));
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::Object))) {
+        GC_word bitmap[(sizeof(Object) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        fillCompressedGCDescriptor(bitmap);
+        Heap::initializeCompressedType(Heap::CompressedType::Object, size, bitmap, sizeof(Object) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::Object, size);
+}
+#endif
+
 Object::Object(ExecutionState& state)
     : m_structure(state.context()->defaultStructureForObject())
     , m_prototype(state.context()->globalObject()->objectPrototype())
@@ -511,6 +532,11 @@ Object::Object(ObjectStructure* structure, ObjectPropertyValueVector&& values, O
     ASSERT(!!proto);
 }
 
+Object* Object::createWithStructure(ExecutionState& state, ObjectStructure* structure, ObjectPropertyValueVector&& values)
+{
+    return new Object(structure, std::move(values), state.context()->globalObject()->objectPrototype());
+}
+
 Object::Object(ExecutionState& state, size_t propertyCount,
                std::pair<Value, Value> (*keyAndValueCallback)(ExecutionState& state, void* data), void* callbackData,
                bool isWritable, bool isEnumerable, bool isConfigurable)
@@ -549,14 +575,26 @@ Object::Object(ExecutionState& state, size_t propertyCount,
             hasSymbolPropertyName = true;
         }
 
-        if (keyVector->at(i).m_propertyName.isPlainString() && keyVector->at(i).m_propertyName.hasAtomicString()) {
+        if (keyVector->at(i).m_propertyName.hasNonAtomicString()) {
             hasNonAtomicPropertyName = true;
         }
     }
 
-    if (propertyCount > ESCARGOT_OBJECT_STRUCTURE_ACCESS_CACHE_BUILD_MIN_SIZE) {
+    if (hasIndexPropertyName || hasSymbolPropertyName) {
+        m_structure = new ObjectStructureWithIndexProperties(*keyVector);
+        ObjectPropertyValueVector reorderedValues;
+        reorderedValues.resizeWithUninitializedValues(0, propertyCount);
+        for (size_t i = 0; i < propertyCount; i++) {
+            size_t valueIndex = m_structure->findProperty((*keyVector)[i].m_propertyName).first;
+            ASSERT(valueIndex != SIZE_MAX);
+            reorderedValues[valueIndex] = m_values[i];
+        }
+        m_values = std::move(reorderedValues);
+        delete keyVector;
+    } else if (propertyCount > ESCARGOT_OBJECT_STRUCTURE_ACCESS_CACHE_BUILD_MIN_SIZE) {
         m_structure = new ObjectStructureWithMap(hasIndexPropertyName,
                                                  hasSymbolPropertyName, hasEnumerableProperty, std::move(*keyVector));
+        delete keyVector;
     } else {
         m_structure = new ObjectStructureWithoutTransition(keyVector,
                                                            hasIndexPropertyName, hasSymbolPropertyName, hasNonAtomicPropertyName, hasEnumerableProperty);
@@ -624,17 +662,25 @@ void Object::setGlobalIntrinsicObject(ExecutionState& state, bool isPrototype)
     }
 }
 
-String* Object::constructorName(ExecutionState& state)
+String* Object::constructorName(ExecutionState& state, bool allowSideEffects)
 {
+    auto ownPropertyValue = [&](Object* object, const ObjectPropertyName& name) -> Value {
+        if (allowSideEffects) {
+            return object->getOwnProperty(state, name).value(state, object);
+        }
+        ObjectGetResult property = object->Object::getOwnProperty(state, name);
+        return property.hasValue() && !property.isDataAccessorProperty() ? property.value(state, object) : Value();
+    };
+
     Optional<FunctionObject*> ctor;
     if (hasExtendedExtraData() && extendedExtraData()->m_meaningfulConstructor) {
         ctor = extendedExtraData()->m_meaningfulConstructor;
-    } else {
-        Optional<Object*> object = getPrototypeObject(state);
+    } else if (allowSideEffects || (!isProxyObject() && !isGlobalObjectProxyObject())) {
+        Optional<Object*> object = allowSideEffects ? getPrototypeObject(state) : rawInternalPrototypeObject();
         if (object) {
-            Value c = object->getOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().constructor)).value(state, object.value());
-            if (c.isFunction()) {
-                ctor = c.asFunction();
+            Value c = ownPropertyValue(object.value(), ObjectPropertyName(state.context()->staticStrings().constructor));
+            if (c.isFunctionObject()) {
+                ctor = c.asFunctionObject();
             }
         }
     }
@@ -642,7 +688,7 @@ String* Object::constructorName(ExecutionState& state)
     Value name;
     if (ctor) {
         if (ctor->isScriptClassConstructorFunctionObject()) {
-            name = ctor->getOwnProperty(state, state.context()->staticStrings().name).value(state, ctor.value());
+            name = ownPropertyValue(ctor.value(), ObjectPropertyName(state.context()->staticStrings().name));
         } else {
             name = ctor->codeBlock()->functionName().string();
         }
@@ -653,6 +699,15 @@ String* Object::constructorName(ExecutionState& state)
     } else {
         return state.context()->staticStrings().Object.string();
     }
+}
+
+String* Object::classTag(ExecutionState& state)
+{
+    StringBuilder builder;
+    builder.appendString("#<", &state);
+    builder.appendString(constructorName(state, false), &state);
+    builder.appendChar('>', &state);
+    return builder.finalize(&state);
 }
 
 bool Object::setPrototype(ExecutionState& state, const Value& proto)
@@ -725,11 +780,19 @@ bool Object::setPrototype(ExecutionState& state, const Value& proto)
                 ensureExtendedExtraData()->m_meaningfulConstructor = lastPrototype.asObject()->asScriptClassConstructorPrototypeObject()->constructor();
             } else {
                 auto ctor = lastPrototype.asObject()->readConstructorSlotWithoutState();
-                if (ctor && ctor.value().isFunction()) {
-                    ensureExtendedExtraData()->m_meaningfulConstructor = ctor.value().asFunction();
+                if (ctor && ctor.value().isFunctionObject()) {
+                    ensureExtendedExtraData()->m_meaningfulConstructor = ctor.value().asFunctionObject();
                 }
             }
         }
+    }
+
+    // re-parenting can hand this object -- and everything that inherits
+    // through it -- a chain that answers an array index, which no fast-mode
+    // array is allowed to have
+    if (UNLIKELY(state.context()->vmInstance()->didSomePrototypeObjectDefineIndexedProperty()
+                 && prototypeChainMayHaveIndexedProperty(o))) {
+        state.context()->vmInstance()->prototypeChainOfObjectBecameDirty(state, this);
     }
 
     // 10. Return true.
@@ -738,15 +801,39 @@ bool Object::setPrototype(ExecutionState& state, const Value& proto)
 
 void Object::markAsPrototypeObject(ExecutionState& state)
 {
+    // nothing inherits from an object that is only now becoming a prototype,
+    // so if it turns out to be dirty no array in the heap has to be looked at
+    bool mayHaveInheritingObjects = isEverSetAsPrototypeObject();
+
     if (hasVTag(g_objectTag)) {
         writeVTag(g_prototypeObjectTag);
     } else {
         ensureRareData()->m_isEverSetAsPrototypeObject = true;
     }
 
-    if (UNLIKELY(!state.context()->vmInstance()->didSomePrototypeObjectDefineIndexedProperty() && (structure()->hasIndexPropertyName() || isProxyObject()))) {
-        state.context()->vmInstance()->somePrototypeObjectDefineIndexedProperty(state);
+    if (UNLIKELY(mayHaveIndexedPropertyAsPrototype() && !isIndexedPropertyDirtyAsPrototype())) {
+        state.context()->vmInstance()->somePrototypeObjectDefineIndexedProperty(state, this, mayHaveInheritingObjects);
     }
+}
+
+void Object::markIndexedPropertyAppearedAsPrototype(ExecutionState& state)
+{
+    ASSERT(isEverSetAsPrototypeObject());
+    if (LIKELY(!isIndexedPropertyDirtyAsPrototype())) {
+        state.context()->vmInstance()->somePrototypeObjectDefineIndexedProperty(state, this, true);
+    }
+}
+
+bool Object::prototypeChainMayHaveIndexedProperty(Optional<Object*> proto)
+{
+    while (proto) {
+        Object* p = proto.value();
+        if (p->isIndexedPropertyDirtyAsPrototype()) {
+            return true;
+        }
+        proto = p->rawInternalPrototypeObject();
+    }
+    return false;
 }
 
 ObjectGetResult Object::getOwnProperty(ExecutionState& state, const ObjectPropertyName& propertyName)
@@ -754,11 +841,9 @@ ObjectGetResult Object::getOwnProperty(ExecutionState& state, const ObjectProper
     if (propertyName.isUIntType() && !m_structure->hasIndexPropertyName()) {
         return ObjectGetResult();
     }
-    ObjectStructurePropertyName P = propertyName.toObjectStructurePropertyName(state);
-    auto findResult = m_structure->findProperty(P);
+    auto findResult = findPropertyInStructure(propertyName);
     if (LIKELY(findResult.first != SIZE_MAX)) {
-        const ObjectStructureItem* item = findResult.second.value();
-        const auto& desc = item->m_descriptor;
+        const auto& desc = *findResult.second.value();
         auto presentAttributes = desc.descriptorData().presentAttributes();
         if (desc.isDataProperty()) {
             if (LIKELY(!desc.isNativeAccessorProperty())) {
@@ -781,30 +866,32 @@ bool Object::defineOwnPropertyMethod(ExecutionState& state, const ObjectProperty
     // TODO Return true, if every field in Desc is absent.
     // TODO Return true, if every field in Desc also occurs in current and the value of every field in Desc is the same value as the corresponding field in current when compared using the SameValue algorithm (9.12).
 
-    ObjectStructurePropertyName propertyName = P.toObjectStructurePropertyName(state);
-    auto findResult = m_structure->findProperty(propertyName);
+    auto findResult = findPropertyInStructure(P);
     if (findResult.first == SIZE_MAX) {
         // 3. If current is undefined and extensible is false, then Reject.
         if (UNLIKELY(!isExtensible(state))) {
             return false;
         }
 
-        auto structureBefore = m_structure;
-        m_structure = m_structure->addProperty(propertyName, desc.toObjectStructurePropertyDescriptor());
+        ObjectStructure* structureBefore = m_structure;
+        size_t previousPropertyCount = structureBefore->propertyCount();
+        m_structure = addPropertyToStructure(P, desc.toObjectStructurePropertyDescriptor());
         ASSERT(structureBefore != m_structure);
+        size_t newPropertyIndex = newPropertyIndexAfterAdd(P, previousPropertyCount);
+        ASSERT(newPropertyIndex != SIZE_MAX);
         if (LIKELY(desc.isDataProperty())) {
             const Value& val = desc.isValuePresent() ? desc.value() : Value();
-            m_values.pushBack(val, m_structure->propertyCount());
+            addValueForNewProperty(structureBefore, previousPropertyCount, newPropertyIndex, val);
         } else {
-            m_values.pushBack(Value(new JSGetterSetter(desc.getterSetter())), m_structure->propertyCount());
+            addValueForNewProperty(structureBefore, previousPropertyCount, newPropertyIndex, Value(new JSGetterSetter(desc.getterSetter())));
         }
 
         // ASSERT(m_values.size() == m_structure->propertyCount());
         return true;
     } else {
         size_t idx = findResult.first;
-        const ObjectStructureItem* item = findResult.second.value();
-        auto current = item->m_descriptor;
+        const ObjectStructurePropertyDescriptor* item = findResult.second.value();
+        auto current = *item;
 
         // If the [[Configurable]] field of current is false then
         if (!current.isConfigurable()) {
@@ -819,7 +906,7 @@ bool Object::defineOwnPropertyMethod(ExecutionState& state, const ObjectProperty
         }
 
         bool shouldDelete = false;
-        Value v = current.isNativeAccessorProperty() ? this->get(state, ObjectPropertyName(state, propertyName)).value(state, this) : Value(m_values[idx]);
+        Value v = current.isNativeAccessorProperty() ? this->get(state, P).value(state, this) : Value(m_values[idx]);
         ObjectPropertyDescriptor newDesc = ObjectPropertyDescriptor::fromObjectStructurePropertyDescriptor(current, v);
 
         // If IsGenericDescriptor(Desc) is true, then
@@ -852,16 +939,16 @@ bool Object::defineOwnPropertyMethod(ExecutionState& state, const ObjectProperty
                 newDesc = ObjectPropertyDescriptor(desc.isValuePresent() ? desc.value() : Value(), (ObjectPropertyDescriptor::PresentAttribute)f);
             }
             // Else, if IsDataDescriptor(current) and IsDataDescriptor(Desc) are both true, then
-        } else if (item->m_descriptor.isDataProperty() && desc.isDataDescriptor()) {
+        } else if (item->isDataProperty() && desc.isDataDescriptor()) {
             // If the [[Configurable]] field of current is false, then
-            if (!item->m_descriptor.isConfigurable()) {
+            if (!item->isConfigurable()) {
                 // Reject, if the [[Writable]] field of current is false and the [[Writable]] field of Desc is true.
-                if (!item->m_descriptor.isWritable() && desc.isWritable()) {
+                if (!item->isWritable() && desc.isWritable()) {
                     return false;
                 }
                 // If the [[Writable]] field of current is false, then
                 // Reject, if the [[Value]] field of Desc is present and SameValue(Desc.[[Value]], current.[[Value]]) is false.
-                if (!item->m_descriptor.isWritable() && desc.isValuePresent() && !desc.value().equalsToByTheSameValueAlgorithm(state, getOwnDataPropertyUtilForObject(state, idx, this))) {
+                if (!item->isWritable() && desc.isValuePresent() && !desc.value().equalsToByTheSameValueAlgorithm(state, getOwnDataPropertyUtilForObject(state, idx, this))) {
                     return false;
                 }
             }
@@ -933,16 +1020,16 @@ bool Object::defineOwnPropertyMethod(ExecutionState& state, const ObjectProperty
             }
         } else {
             auto oldDesc = findResult.second.value();
-            if (newDesc.isDataDescriptor() && oldDesc->m_descriptor.isNativeAccessorProperty()) {
+            if (newDesc.isDataDescriptor() && oldDesc->isNativeAccessorProperty()) {
                 auto newNative = new ObjectPropertyNativeGetterSetterData(newDesc.isWritable(), newDesc.isEnumerable(), newDesc.isConfigurable(),
-                                                                          oldDesc->m_descriptor.nativeGetterSetterData()->m_getter, oldDesc->m_descriptor.nativeGetterSetterData()->m_setter);
+                                                                          oldDesc->nativeGetterSetterData()->m_getter, oldDesc->nativeGetterSetterData()->m_setter);
                 m_structure = m_structure->replacePropertyDescriptor(idx, ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(newNative));
             } else {
                 m_structure = m_structure->replacePropertyDescriptor(idx, newDesc.toObjectStructurePropertyDescriptor());
             }
 
             if (newDesc.isDataDescriptor()) {
-                return setOwnDataPropertyUtilForObjectInner(state, idx, m_structure->readProperty(idx), newDesc.value(), Value(this));
+                return setOwnDataPropertyUtilForObjectInner(state, idx, m_structure->propertyDescriptor(idx), newDesc.value(), Value(this));
             } else {
                 m_values[idx] = Value(new JSGetterSetter(newDesc.getterSetter()));
             }
@@ -969,13 +1056,16 @@ void Object::directDefineOwnProperty(ExecutionState& state, const ObjectProperty
     ASSERT(!hasOwnProperty(state, P));
     ASSERT(isExtensible(state));
 
-    ObjectStructurePropertyName propertyName = P.toObjectStructurePropertyName(state);
-    m_structure = m_structure->addProperty(propertyName, desc.toObjectStructurePropertyDescriptor());
+    ObjectStructure* previousStructure = m_structure;
+    size_t previousPropertyCount = previousStructure->propertyCount();
+    m_structure = addPropertyToStructure(P, desc.toObjectStructurePropertyDescriptor());
+    size_t newPropertyIndex = newPropertyIndexAfterAdd(P, previousPropertyCount);
+    ASSERT(newPropertyIndex != SIZE_MAX);
     if (LIKELY(desc.isDataProperty())) {
         const Value& val = desc.isValuePresent() ? desc.value() : Value();
-        m_values.pushBack(val, m_structure->propertyCount());
+        addValueForNewProperty(previousStructure, previousPropertyCount, newPropertyIndex, val);
     } else {
-        m_values.pushBack(Value(new JSGetterSetter(desc.getterSetter())), m_structure->propertyCount());
+        addValueForNewProperty(previousStructure, previousPropertyCount, newPropertyIndex, Value(new JSGetterSetter(desc.getterSetter())));
     }
 }
 
@@ -983,7 +1073,7 @@ bool Object::deleteOwnProperty(ExecutionState& state, const ObjectPropertyName& 
 {
     auto result = getOwnProperty(state, P);
     if (result.hasValue() && result.isConfigurable()) {
-        deleteOwnProperty(state, m_structure->findProperty(P.toObjectStructurePropertyName(state)).first);
+        deleteOwnProperty(state, findPropertyInStructure(P).first);
         return true;
     } else if (result.hasValue() && !result.isConfigurable()) {
         return false;
@@ -991,48 +1081,119 @@ bool Object::deleteOwnProperty(ExecutionState& state, const ObjectPropertyName& 
     return true;
 }
 
+template <typename Callback>
+static NEVER_INLINE void enumeratePartitionedTransition(ExecutionState& state, Object* self, ObjectStructure* structure,
+                                                        Callback callback, Optional<void*> data, bool shouldSkipSymbolKey)
+{
+    size_t stringCount = structure->stringPropertyCount();
+    auto strings = structure->stringPropertiesData();
+    for (size_t i = 0; i < stringCount; i++) {
+        const auto& item = strings.value()[i];
+        if (!callback(state, self, ObjectPropertyName(state, item.m_propertyName), item.m_descriptor, data.unwrap())) {
+            return;
+        }
+    }
+    if (!shouldSkipSymbolKey) {
+        size_t symbolCount = structure->propertyCount() - stringCount;
+        auto symbols = structure->symbolPropertiesData();
+        for (size_t i = 0; i < symbolCount; i++) {
+            const auto& item = symbols.value()[i];
+            if (!callback(state, self, ObjectPropertyName(state, item.m_propertyName), item.m_descriptor, data.unwrap())) {
+                return;
+            }
+        }
+    }
+}
+
 void Object::enumeration(ExecutionState& state, bool (*callback)(ExecutionState& state, Object* self, const ObjectPropertyName&, const ObjectStructurePropertyDescriptor& desc, void* data), void* data, bool shouldSkipSymbolKey)
 {
-    const ObjectStructureItem* propertiesVector;
-    propertiesVector = m_structure->properties();
-    size_t cnt = m_structure->propertyCount();
-    bool inTransitionMode = m_structure->inTransitionMode();
-    if (!inTransitionMode) {
-        auto newData = ALLOCA(sizeof(ObjectStructureItem) * cnt, ObjectStructureItem);
-        memcpy(newData, propertiesVector, sizeof(ObjectStructureItem) * cnt);
-        propertiesVector = newData;
+    struct IndexEnumerationItem {
+        uint32_t index;
+        ObjectStructurePropertyDescriptor descriptor;
+    };
+
+    ObjectStructure* structure = m_structure;
+    if (UNLIKELY(structure->hasPartitionedNonIndexProperties() && structure->inTransitionMode())) {
+        enumeratePartitionedTransition(state, this, structure, callback, data, shouldSkipSymbolKey);
+        return;
     }
-    for (size_t i = 0; i < cnt; i++) {
-        const ObjectStructureItem& item = propertiesVector[i];
-        if (shouldSkipSymbolKey && item.m_propertyName.isSymbol()) {
-            continue;
+    if (LIKELY(!structure->hasPartitionedNonIndexProperties())) {
+        size_t propertyCount = structure->propertyCount();
+        auto items = structure->stringPropertiesData();
+        if (!structure->inTransitionMode()) {
+            auto snapshot = ALLOCA(sizeof(ObjectStructureItem) * propertyCount, ObjectStructureItem);
+            if (propertyCount) {
+                memcpy(snapshot, items.value(), sizeof(ObjectStructureItem) * propertyCount);
+            }
+            items = snapshot;
         }
+        for (size_t i = 0; i < propertyCount; i++) {
+            const ObjectStructureItem& item = items.value()[i];
+            if (!callback(state, this, ObjectPropertyName(state, item.m_propertyName), item.m_descriptor, data)) {
+                return;
+            }
+        }
+        return;
+    }
+
+    size_t namedCount = structure->namedPropertyCount();
+    size_t stringCount = structure->stringPropertyCount();
+    size_t indexCount = structure->indexPropertyCount();
+    auto indexItems = ALLOCA(sizeof(IndexEnumerationItem) * indexCount, IndexEnumerationItem);
+    auto indexOrdinals = ALLOCA(sizeof(uint32_t) * indexCount, uint32_t);
+    auto namedItems = ALLOCA(sizeof(ObjectStructureItem) * namedCount, ObjectStructureItem);
+
+    structure->fillIndexPropertyOrdinalsInOrder(indexOrdinals);
+    for (size_t i = 0; i < indexCount; i++) {
+        size_t valueIndex = namedCount + indexOrdinals[i];
+        indexItems[i] = { structure->indexPropertyName(valueIndex), structure->propertyDescriptor(valueIndex) };
+    }
+    for (size_t i = 0; i < namedCount; i++) {
+        namedItems[i] = ObjectStructureItem(structure->nonIndexPropertyName(i), structure->propertyDescriptor(i));
+    }
+
+    for (size_t i = 0; i < indexCount; i++) {
+        ObjectPropertyName propertyName(state, indexItems[i].index);
+        if (!callback(state, this, propertyName, indexItems[i].descriptor, data)) {
+            return;
+        }
+    }
+    for (size_t i = 0; i < stringCount; i++) {
+        const ObjectStructureItem& item = namedItems[i];
         if (!callback(state, this, ObjectPropertyName(state, item.m_propertyName), item.m_descriptor, data)) {
-            break;
+            return;
+        }
+    }
+    if (!shouldSkipSymbolKey && structure->hasSymbolPropertyName()) {
+        for (size_t i = stringCount; i < namedCount; i++) {
+            const ObjectStructureItem& item = namedItems[i];
+            if (!callback(state, this, ObjectPropertyName(state, item.m_propertyName), item.m_descriptor, data)) {
+                return;
+            }
         }
     }
 }
 
 ObjectHasPropertyResult Object::hasProperty(ExecutionState& state, const ObjectPropertyName& propertyName)
 {
-    // https://www.ecma-international.org/ecma-262/6.0/#sec-ordinary-object-internal-methods-and-internal-slots-hasproperty-p
-    // 1. Assert: IsPropertyKey(P) is true.
-    // 2. Let hasOwn be OrdinaryGetOwnProperty(O, P).
-    auto hasOwn = getOwnProperty(state, propertyName);
-    // 3. If hasOwn is not undefined, return true.
-    if (hasOwn.hasValue()) {
-        return ObjectHasPropertyResult(hasOwn);
+    Object* current = this;
+    while (true) {
+        auto hasOwn = current->getOwnProperty(state, propertyName);
+        if (hasOwn.hasValue()) {
+            return ObjectHasPropertyResult(hasOwn);
+        }
+        Object* parent = current->getPrototypeObject(state);
+        if (!parent) {
+            return ObjectHasPropertyResult();
+        }
+        // Only bypass virtual dispatch for ordinary Object vtables. Proxies,
+        // typed arrays and embedding handlers can have different [[HasProperty]].
+        if (UNLIKELY(!parent->hasVTag(g_objectTag) && !parent->hasVTag(g_prototypeObjectTag))) {
+            CHECK_STACK_OVERFLOW(state);
+            return parent->hasProperty(state, propertyName);
+        }
+        current = parent;
     }
-    // 4. Let parent be O.[[GetPrototypeOf]]().
-    // 5. ReturnIfAbrupt(parent).
-    auto parent = getPrototypeObject(state);
-    // 6. If parent is not null, then
-    if (parent) {
-        // a. Return parent.[[HasProperty]](P).
-        return parent->hasProperty(state, propertyName);
-    }
-    // 7. Return false.
-    return ObjectHasPropertyResult();
 }
 
 ObjectHasPropertyResult Object::hasIndexedProperty(ExecutionState& state, const Value& propertyName)
@@ -1049,15 +1210,13 @@ struct CompareIndexItem {
 };
 
 template <typename ResultType, typename ResultBinder>
-static ResultType objectOwnPropertyKeys(ExecutionState& state, Object* self)
+static ResultType objectOwnPropertyKeysCanonicalized(ExecutionState& state, Object* self)
 {
-    // TODO turn-on gc if replace std::multiset to another gc-well-supported type
-    GCDisabler disableGC;
     // https://www.ecma-international.org/ecma-262/6.0/#sec-ordinary-object-internal-methods-and-internal-slots-ownpropertykeys
     struct Properties {
-        std::multiset<IndexItem, CompareIndexItem, GCUtil::gc_malloc_allocator<IndexItem>> indexes;
-        VectorWithInlineStorage<32, std::pair<String*, ObjectStructurePropertyDescriptor>, GCUtil::gc_malloc_allocator<std::pair<String*, ObjectStructurePropertyDescriptor>>> strings;
-        VectorWithInlineStorage<4, std::pair<Symbol*, ObjectStructurePropertyDescriptor>, GCUtil::gc_malloc_allocator<std::pair<Symbol*, ObjectStructurePropertyDescriptor>>> symbols;
+        VectorWithInlineStorage<16, IndexItem, CompressiblePointerAllocator<IndexItem>> indexes;
+        VectorWithInlineStorage<32, std::pair<String*, ObjectStructurePropertyDescriptor>, CompressiblePointerAllocator<std::pair<String*, ObjectStructurePropertyDescriptor>>> strings;
+        VectorWithInlineStorage<4, std::pair<Symbol*, ObjectStructurePropertyDescriptor>, CompressiblePointerAllocator<std::pair<Symbol*, ObjectStructurePropertyDescriptor>>> symbols;
     } properties;
 
     self->enumeration(
@@ -1066,7 +1225,7 @@ static ResultType objectOwnPropertyKeys(ExecutionState& state, Object* self)
 
             auto indexProperty = name.tryToUseAsIndexProperty();
             if (indexProperty != Value::InvalidIndexPropertyValue) {
-                properties->indexes.insert(std::make_pair(indexProperty, desc));
+                properties->indexes.push_back(std::make_pair(indexProperty, desc));
             } else {
                 const ObjectStructurePropertyName& propertyName = name.objectStructurePropertyName();
 
@@ -1082,6 +1241,10 @@ static ResultType objectOwnPropertyKeys(ExecutionState& state, Object* self)
         },
         &properties, false);
 
+    if (properties.indexes.size() > 1) {
+        std::sort(properties.indexes.begin(), properties.indexes.end(), CompareIndexItem());
+    }
+
     ResultType result(properties.indexes.size() + properties.strings.size() + properties.symbols.size());
 
     ResultBinder b;
@@ -1096,6 +1259,50 @@ static ResultType objectOwnPropertyKeys(ExecutionState& state, Object* self)
         result[idx++] = b(v.first, v.second);
     }
 
+    return result;
+}
+
+template <typename ResultType, typename ResultBinder>
+static ResultType objectOwnPropertyKeysInEnumerationOrder(ExecutionState& state, Object* self, ObjectStructure* structure)
+{
+    if (structure->inTransitionMode()) {
+        // Transition buffers are immutable and already follow key order.
+        ResultType result;
+        result.reserve(structure->propertyCount());
+        ResultBinder binder;
+        auto strings = structure->stringPropertiesData();
+        size_t stringCount = structure->stringPropertyCount();
+        for (size_t i = 0; i < stringCount; i++) {
+            const auto& item = strings.value()[i];
+            result.pushBack(binder(item.m_propertyName.plainString(), item.m_descriptor));
+        }
+        if (structure->hasSymbolPropertyName()) {
+            auto symbols = structure->symbolPropertiesData();
+            size_t symbolCount = structure->propertyCount() - stringCount;
+            for (size_t i = 0; i < symbolCount; i++) {
+                const auto& item = symbols.value()[i];
+                result.pushBack(binder(item.m_propertyName.symbol(), item.m_descriptor));
+            }
+        }
+        return result;
+    }
+
+    struct ResultData {
+        ResultType* result;
+        ResultBinder binder;
+    };
+
+    ResultType result;
+    ResultData data{ &result, ResultBinder() };
+    self->enumeration(
+        state, [](ExecutionState& state, Object*, const ObjectPropertyName& name, const ObjectStructurePropertyDescriptor& desc, void* rawData) -> bool {
+            ResultData* data = static_cast<ResultData*>(rawData);
+            Value key = name.toPropertyKeyValue(state);
+            ASSERT(key.isString() || key.isSymbol());
+            data->result->pushBack(data->binder(key.asPointerValue(), desc));
+            return true;
+        },
+        &data, false);
     return result;
 }
 
@@ -1118,12 +1325,18 @@ public:
 Object::OwnPropertyKeyAndDescVector Object::ownPropertyKeysFastPath(ExecutionState& state)
 {
     ASSERT(canUseOwnPropertyKeysFastPath());
-    return objectOwnPropertyKeys<Object::OwnPropertyKeyAndDescVector, OwnPropertyKeyAndDescResultResultBinder>(state, this);
+    if (hasOwnEnumeration()) {
+        return objectOwnPropertyKeysCanonicalized<Object::OwnPropertyKeyAndDescVector, OwnPropertyKeyAndDescResultResultBinder>(state, this);
+    }
+    return objectOwnPropertyKeysInEnumerationOrder<Object::OwnPropertyKeyAndDescVector, OwnPropertyKeyAndDescResultResultBinder>(state, this, m_structure);
 }
 
 Object::OwnPropertyKeyVector Object::ownPropertyKeys(ExecutionState& state)
 {
-    return objectOwnPropertyKeys<Object::OwnPropertyKeyVector, OwnPropertyKeyResultResultBinder>(state, this);
+    if (canUseOwnPropertyKeysFastPath() && !hasOwnEnumeration()) {
+        return objectOwnPropertyKeysInEnumerationOrder<Object::OwnPropertyKeyVector, OwnPropertyKeyResultResultBinder>(state, this, m_structure);
+    }
+    return objectOwnPropertyKeysCanonicalized<Object::OwnPropertyKeyVector, OwnPropertyKeyResultResultBinder>(state, this);
 }
 
 // https://www.ecma-international.org/ecma-262/6.0/#sec-ordinary-object-internal-methods-and-internal-slots-get-p-receiver
@@ -1153,22 +1366,28 @@ ObjectGetResult Object::get(ExecutionState& state, const ObjectPropertyName& pro
 // https://www.ecma-international.org/ecma-262/6.0/#sec-ordinary-object-internal-methods-and-internal-slots-set-p-v-receiver
 bool Object::set(ExecutionState& state, const ObjectPropertyName& propertyName, const Value& v, const Value& receiver)
 {
-    // 2. Let ownDesc be O.[[GetOwnProperty]](P).
-    auto ownDesc = this->getOwnProperty(state, propertyName);
-    // 4. If ownDesc is undefined, then
-    bool hasValue = ownDesc.hasValue();
-    if (!hasValue) {
-        // FIXME need to optimize prototype iteration
-        // 4.a. Let parent be O.[[GetPrototypeOf]]().
-        Value parent = this->getPrototype(state);
-        // 4.c. If parent is not null, then
-        if (parent.isObject()) {
-            // 4.c.i. Return parent.[[Set]](P, V, Receiver).
-            return parent.asObject()->set(state, propertyName, v, receiver);
-        } else {
-            // 4.d.i. Let ownDesc be the PropertyDescriptor{[[Value]]: undefined, [[Writable]]: true, [[Enumerable]]: true, [[Configurable]]: true}.
-            ownDesc = ObjectGetResult(Value(), true, true, true);
+    Object* current = this;
+    ObjectGetResult ownDesc;
+    bool hasValue;
+    while (true) {
+        ownDesc = current->getOwnProperty(state, propertyName);
+        hasValue = ownDesc.hasValue();
+        if (hasValue) {
+            break;
         }
+        Value parent = current->getPrototype(state);
+        if (!parent.isObject()) {
+            ownDesc = ObjectGetResult(Value(), true, true, true);
+            break;
+        }
+        Object* parentObject = parent.asObject();
+        // Preserve exotic [[Set]] behavior and the original receiver. Ordinary
+        // prototype hops do not need another native call frame.
+        if (UNLIKELY(!parentObject->hasVTag(g_objectTag) && !parentObject->hasVTag(g_prototypeObjectTag))) {
+            CHECK_STACK_OVERFLOW(state);
+            return parentObject->set(state, propertyName, v, receiver);
+        }
+        current = parentObject;
     }
     // 5. If IsDataDescriptor(ownDesc) is true, then
     if (ownDesc.isDataProperty()) {
@@ -1182,21 +1401,19 @@ bool Object::set(ExecutionState& state, const ObjectPropertyName& propertyName, 
         }
 
         if (UNLIKELY(ownDesc.isDataAccessorProperty() && ownDesc.nativeGetterSetterData()->m_actsLikeJSGetterSetter)) {
-            if (UNLIKELY(isEverSetAsPrototypeObject() && !state.context()->vmInstance()->didSomePrototypeObjectDefineIndexedProperty() && propertyName.isIndexString())) {
-                state.context()->vmInstance()->somePrototypeObjectDefineIndexedProperty(state);
+            if (UNLIKELY(current->isEverSetAsPrototypeObject() && !current->isIndexedPropertyDirtyAsPrototype() && propertyName.isIndexString())) {
+                state.context()->vmInstance()->somePrototypeObjectDefineIndexedProperty(state, current, true);
             }
-            ObjectStructurePropertyName propertyStructureName = propertyName.toObjectStructurePropertyName(state);
-            auto findResult = m_structure->findProperty(propertyStructureName);
+            auto findResult = current->findPropertyInStructure(propertyName);
             ASSERT(findResult.first != SIZE_MAX);
-            const ObjectStructureItem* item = findResult.second.value();
-            return setOwnDataPropertyUtilForObjectInner(state, findResult.first, *item, v, receiver.asObject());
+            return current->setOwnDataPropertyUtilForObjectInner(state, findResult.first, *findResult.second.value(), v, receiver.asObject());
         }
 
         // 5.c. Let existingDescriptor be Receiver.[[GetOwnProperty]](P).
         Object* receiverObj = receiver.asObject();
 
         ObjectGetResult existingDesc;
-        if (hasValue && LIKELY(this == receiverObj)) {
+        if (hasValue && LIKELY(current == receiverObj)) {
             existingDesc = ownDesc;
             ObjectPropertyDescriptor propertyDesc(v);
             // 5.e.iv. Return Receiver.[[DefineOwnProperty]](P, valueDesc).
@@ -1267,17 +1484,17 @@ static Object* internalFastToObjectForGetMethodGetV(ExecutionState& state, const
 Value Object::getMethod(ExecutionState& state, const Value& O, const ObjectPropertyName& propertyName)
 {
     Object* obj = internalFastToObjectForGetMethodGetV(state, O);
-    auto r = obj->getMethod(state, propertyName);
+    auto r = obj->getMethod(state, propertyName, O);
     if (r) {
         return Value(r.value());
     }
     return Value();
 }
 
-Optional<Object*> Object::getMethod(ExecutionState& state, const ObjectPropertyName& propertyName)
+Optional<Object*> Object::getMethod(ExecutionState& state, const ObjectPropertyName& propertyName, const Value& receiver)
 {
     // 2. Let func be GetV(O, P).
-    Value func = get(state, propertyName).value(state, this);
+    Value func = get(state, propertyName).value(state, receiver);
     // 4. If func is either undefined or null, return undefined.
     if (func.isUndefinedOrNull()) {
         return nullptr;
@@ -1322,40 +1539,75 @@ Object* Object::getPrototypeFromConstructor(ExecutionState& state, Object* const
     return proto.asObject();
 }
 
+#if defined(ENABLE_TCO)
+bool Object::canBeTailCallTargetRuntime(size_t argc)
+{
+    return isScriptFunctionObject() && asScriptFunctionObject()->interpretedCodeBlock()->isTailCallTarget(argc);
+}
+#endif
+
+Value Object::call(ExecutionState& state, const Value& thisValue, const size_t argc, Value* argv)
+{
+    ASSERT(!isCallable());
+    ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::NOT_Callable);
+    ASSERT_NOT_REACHED();
+
+    // never get here. but I add return statement for removing compile warning
+    return Value(Value::EmptyValue);
+}
+
+Value Object::construct(ExecutionState& state, const size_t argc, Value* argv, Object* newTarget)
+{
+    ASSERT(!isConstructor());
+    if (isFunctionObject()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::Not_Constructor_Function, asFunctionObject()->codeBlock()->functionName());
+    }
+    ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::Not_Constructor);
+    ASSERT_NOT_REACHED();
+
+    // never get here. but I add return statement for removing compile warning
+    return Value();
+}
+
+void Object::callConstructor(ExecutionState& state, Object* receiver, const size_t argc, Value* argv, Object* newTarget)
+{
+    ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::Not_Constructor);
+}
+
 // https://www.ecma-international.org/ecma-262/6.0/#sec-call
 Value Object::call(ExecutionState& state, const Value& callee, const Value& thisValue, const size_t argc, Value* argv)
 {
-    if (!callee.isPointerValue()) {
+    if (!callee.isObject()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::NOT_Callable);
     }
     // Return F.[[Call]](V, argumentsList).
-    return callee.asPointerValue()->call(state, thisValue, argc, argv);
+    return callee.asObject()->call(state, thisValue, argc, argv);
 }
 
 // https://www.ecma-international.org/ecma-262/10.0/#sec-construct
-Value Object::construct(ExecutionState& state, const Value& constructor, const size_t argc, Value* argv, Object* newTarget)
+Value Object::construct(ExecutionState& state, const Value& constructor, const size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     // If newTarget was not passed, let newTarget be F.
-    if (newTarget == nullptr) {
+    if (!newTarget) {
         newTarget = constructor.asObject();
     }
 
     ASSERT(constructor.isConstructor());
     ASSERT(newTarget->isConstructor());
 
-    return constructor.asPointerValue()->construct(state, argc, argv, newTarget);
+    return constructor.asObject()->construct(state, argc, argv, newTarget.value());
 }
 
-void Object::callConstructor(ExecutionState& state, const Value& constructor, Object* receiver, const size_t argc, Value* argv, Object* newTarget)
+void Object::callConstructor(ExecutionState& state, const Value& constructor, Object* receiver, const size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    if (newTarget == nullptr) {
+    if (!newTarget) {
         newTarget = constructor.asObject();
     }
 
     ASSERT(constructor.isConstructor());
     ASSERT(newTarget->isConstructor());
 
-    return constructor.asPointerValue()->callConstructor(state, receiver, argc, argv, newTarget);
+    return constructor.asObject()->callConstructor(state, receiver, argc, argv, newTarget.value());
 }
 
 // https://www.ecma-international.org/ecma-262/#sec-setintegritylevel
@@ -1570,8 +1822,21 @@ void Object::setThrowsException(ExecutionState& state, const ObjectPropertyName&
 void Object::setThrowsExceptionWhenStrictMode(ExecutionState& state, const ObjectPropertyName& P, const Value& v, const Value& receiver)
 {
     if (UNLIKELY(!set(state, P, v, receiver)) && state.inStrictMode()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, P.toExceptionString(), false, String::emptyString(), ErrorObject::Messages::DefineProperty_NotWritable);
+        Object* tagObject = receiver.isObject() ? receiver.asObject() : this;
+        bool isGetterOnlyAccessor = Object::isGetterOnlyAccessorProperty(state, this, P);
+        throwCannotWriteError(state, tagObject, P.toObjectStructurePropertyName(state), isGetterOnlyAccessor);
     }
+}
+
+bool Object::isGetterOnlyAccessorProperty(ExecutionState& state, Object* object, const ObjectPropertyName& P)
+{
+    for (Object* o = object; o && !o->isProxyObject() && !o->isGlobalObjectProxyObject(); o = o->rawInternalPrototypeObject().unwrap()) {
+        ObjectGetResult desc = o->Object::getOwnProperty(state, P);
+        if (desc.hasValue()) {
+            return !desc.isDataProperty();
+        }
+    }
+    return false;
 }
 
 void Object::throwCannotDefineError(ExecutionState& state, const ObjectStructurePropertyName& P)
@@ -1579,9 +1844,14 @@ void Object::throwCannotDefineError(ExecutionState& state, const ObjectStructure
     ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, P.toExceptionString(), false, String::emptyString(), ErrorObject::Messages::DefineProperty_RedefineNotConfigurable);
 }
 
-void Object::throwCannotWriteError(ExecutionState& state, const ObjectStructurePropertyName& P)
+void Object::throwCannotWriteError(ExecutionState& state, Object* object, const ObjectStructurePropertyName& P, bool isGetterOnlyAccessor)
 {
-    ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, P.toExceptionString(), false, String::emptyString(), ErrorObject::Messages::DefineProperty_NotWritable);
+    String* tag = object->classTag(state);
+    if (isGetterOnlyAccessor) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::Assign_ToGetterOnlyProperty, P.toExceptionString(), tag);
+    } else {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::Assign_ToReadOnlyProperty, P.toExceptionString(), tag);
+    }
 }
 
 void Object::throwCannotDeleteError(ExecutionState& state, const ObjectStructurePropertyName& P)
@@ -1617,6 +1887,12 @@ ValueVector Object::createListFromArrayLike(ExecutionState& state, Value obj, ui
     // Let list be an empty List.
     // Let index be 0.
     ValueVector list;
+    // Fast arrays already have storage for their length. Reserve bounded
+    // argument lists once instead of repeatedly copying them, while still
+    // performing every indexed Get below.
+    if (o->isArrayObject() && o->asArrayObject()->isFastModeArray() && len <= ESCARGOT_ARRAY_NON_FASTMODE_MIN_SIZE) {
+        list.reserve(static_cast<size_t>(len));
+    }
     uint64_t index = 0;
     bool allTypes = (elementTypes == static_cast<uint8_t>(ElementTypes::ALL));
 
@@ -1679,13 +1955,11 @@ void Object::redefineOwnProperty(ExecutionState& state, const ObjectPropertyName
     ASSERT(desc.isWritable());
     ASSERT(desc.isConfigurable());
 
-    ObjectStructurePropertyName propertyName = P.toObjectStructurePropertyName(state);
-    auto findResult = m_structure->findProperty(propertyName);
+    auto findResult = findPropertyInStructure(P);
     ASSERT(findResult.first != SIZE_MAX);
 
     size_t idx = findResult.first;
-    const ObjectStructureItem* item = findResult.second.value();
-    auto current = item->m_descriptor;
+    auto current = *findResult.second.value();
     ASSERT(current.isDataProperty());
     ASSERT(current.isWritable());
     ASSERT(current.isConfigurable());
@@ -1719,6 +1993,21 @@ bool Object::isArray(ExecutionState& state)
     return false;
 }
 
+// nextIndexForward/Backward below run every non-index property key through
+// toNumber() and truncate straight to int64_t, expecting a non-numeric key
+// (which yields NaN) or an out-of-range one (Infinity/huge magnitude) to
+// truncate to some fixed hardware sentinel. That sentinel isn't actually
+// InvalidIndexValue on x86 (cvttsd2siq maps all of those to INT64_MIN), but
+// INT64_MIN is extreme enough that it's excluded by the range comparisons
+// right below the cast either way -- so the cast is safe by construction,
+// just not expressible in standard C++. Isolate it here instead of adding a
+// real range check to this hot path.
+ATTRIBUTE_NO_SANITIZE_FLOAT_CAST_OVERFLOW
+static int64_t doubleToInt64ForIndexCompare(double d)
+{
+    return static_cast<int64_t>(d);
+}
+
 void Object::nextIndexForward(ExecutionState& state, Object* obj, const int64_t cur, const int64_t end, int64_t& nextIndex)
 {
     Value ptr = obj;
@@ -1743,7 +2032,7 @@ void Object::nextIndexForward(ExecutionState& state, Object* obj, const int64_t 
                 Data* e = (Data*)data;
                 int64_t* ret = e->ret;
                 Value key = name.toPlainValue();
-                index = key.toNumber(state);
+                index = doubleToInt64ForIndexCompare(key.toNumber(state));
                 if ((uint64_t)index != Value::InvalidIndexValue) {
                     if (index > *e->cur && *ret > index) {
                         *ret = std::min(index, *ret);
@@ -1779,7 +2068,7 @@ void Object::nextIndexBackward(ExecutionState& state, Object* obj, const int64_t
                 Data* e = (Data*)data;
                 int64_t* ret = e->ret;
                 Value key = name.toPlainValue();
-                index = key.toNumber(state);
+                index = doubleToInt64ForIndexCompare(key.toNumber(state));
                 if ((uint64_t)index != Value::InvalidIndexValue) {
                     if (index < *e->cur) {
                         *ret = std::max(index, *ret);
@@ -1901,8 +2190,12 @@ bool Object::defineNativeDataAccessorProperty(ExecutionState& state, const Objec
     ASSERT(!hasOwnProperty(state, P));
     ASSERT(isExtensible(state));
 
-    m_structure = m_structure->addProperty(P.toObjectStructurePropertyName(state), ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(data));
-    m_values.pushBack(objectInternalData, m_structure->propertyCount());
+    ObjectStructure* previousStructure = m_structure;
+    size_t previousPropertyCount = previousStructure->propertyCount();
+    m_structure = addPropertyToStructure(P, ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(data));
+    size_t newPropertyIndex = newPropertyIndexAfterAdd(P, previousPropertyCount);
+    ASSERT(newPropertyIndex != SIZE_MAX);
+    addValueForNewProperty(previousStructure, previousPropertyCount, newPropertyIndex, objectInternalData);
 
     if (UNLIKELY(data->m_actsLikeJSGetterSetter)) {
         markAsNonInlineCachable();
@@ -1958,16 +2251,25 @@ static void addPrivateMember(ExecutionState& state, ObjectExtendedExtraData* e, 
 
 void Object::addPrivateField(ExecutionState& state, Object* contextObject, AtomicString propertyName, const Value& value)
 {
+    if (UNLIKELY(!isExtensible(state))) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Cannot add private member to a non-extensible object");
+    }
     addPrivateMember(state, ensureExtendedExtraData(), contextObject, propertyName, ObjectPrivateMemberStructureItemKind::Field, value);
 }
 
 void Object::addPrivateMethod(ExecutionState& state, Object* contextObject, AtomicString propertyName, FunctionObject* fn)
 {
+    if (UNLIKELY(!isExtensible(state))) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Cannot add private member to a non-extensible object");
+    }
     addPrivateMember(state, ensureExtendedExtraData(), contextObject, propertyName, ObjectPrivateMemberStructureItemKind::Method, EncodedValue(fn));
 }
 
 void Object::addPrivateAccessor(ExecutionState& state, Object* contextObject, AtomicString propertyName, FunctionObject* callback, bool isGetter, bool isSetter)
 {
+    if (UNLIKELY(!isExtensible(state))) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Cannot add private member to a non-extensible object");
+    }
     auto e = ensureExtendedExtraData();
     ObjectPrivateMemberDataChain* piece = ensurePieceOnPrivateMemberChain(state, e, contextObject);
 
@@ -2029,7 +2331,9 @@ Value Object::getPrivateMember(ExecutionState& state, Object* contextObject, Ato
                 return piece->m_privateMemberValues[r.value()];
             }
         }
-    } else if (shouldReferOuterClass && contextObject->asScriptClassConstructorFunctionObject()->outerClassConstructor()) {
+    } else if (shouldReferOuterClass && contextObject->isScriptClassConstructorFunctionObject() && contextObject->asScriptClassConstructorFunctionObject()->outerClassConstructor()) {
+        // the isScriptClassConstructorFunctionObject() check treats a non-class
+        // outer context as a miss instead of crashing on the cast
         return getPrivateMember(state, contextObject->asScriptClassConstructorFunctionObject()->outerClassConstructor().value(), propertyName);
     }
     ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::CanNotReadPrivateMember, propertyName.string());
@@ -2042,7 +2346,7 @@ bool Object::hasPrivateMember(ExecutionState& state, Object* contextObject, Atom
     auto piece = findPieceOnPrivateMemberChain(state, e, contextObject);
     if (piece) {
         return piece->m_privateMemberStructure->findProperty(propertyName);
-    } else if (shouldReferOuterClass && contextObject->asScriptClassConstructorFunctionObject()->outerClassConstructor()) {
+    } else if (shouldReferOuterClass && contextObject->isScriptClassConstructorFunctionObject() && contextObject->asScriptClassConstructorFunctionObject()->outerClassConstructor()) {
         return hasPrivateMember(state, contextObject->asScriptClassConstructorFunctionObject()->outerClassConstructor().value(), propertyName);
     }
     return false;
@@ -2072,7 +2376,7 @@ void Object::setPrivateMember(ExecutionState& state, Object* contextObject, Atom
                 return;
             }
         }
-    } else if (shouldReferOuterClass && contextObject->asScriptClassConstructorFunctionObject()->outerClassConstructor()) {
+    } else if (shouldReferOuterClass && contextObject->isScriptClassConstructorFunctionObject() && contextObject->asScriptClassConstructorFunctionObject()->outerClassConstructor()) {
         return setPrivateMember(state, contextObject->asScriptClassConstructorFunctionObject()->outerClassConstructor().value(), propertyName, value);
     }
     ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::CanNotWritePrivateMember, propertyName.string());
@@ -2123,6 +2427,22 @@ ValueVectorWithInlineStorage Object::enumerableOwnProperties(ExecutionState& sta
 {
     // https://www.ecma-international.org/ecma-262/8.0/#sec-enumerableownproperties
     if (object->canUseOwnPropertyKeysFastPath()) {
+        auto structure = object->structure();
+        if (kind == EnumerableOwnPropertiesType::Key && !object->hasOwnEnumeration() && structure->inTransitionMode()) {
+            // Collect enumerable strings directly; key enumeration invokes no
+            // getters and needs neither a descriptor snapshot nor symbol keys.
+            ValueVectorWithInlineStorage properties;
+            size_t stringCount = structure->stringPropertyCount();
+            properties.reserve(stringCount);
+            auto strings = structure->stringPropertiesData();
+            for (size_t i = 0; i < stringCount; i++) {
+                const auto& item = strings.value()[i];
+                if (item.m_descriptor.isEnumerable()) {
+                    properties.pushBack(Value(item.m_propertyName.plainString()));
+                }
+            }
+            return properties;
+        }
         // FAST PATH
         Object::OwnPropertyKeyAndDescVector ownKeysAndDesc = object->ownPropertyKeysFastPath(state);
 
@@ -2222,32 +2542,36 @@ void Object::addFinalizer(FinalizerFunction fn, void* data)
     if (!rareData()->m_isFinalizerRegistered) {
         rareData()->m_isFinalizerRegistered = true;
 
-#define FINALIZER_CALLBACK()                                         \
-    Object* self = (Object*)obj;                                     \
-    auto r = self->extendedExtraData();                              \
-    for (size_t i = 0; i < r->m_finalizer.size(); i++) {             \
-        if (LIKELY(!!r->m_finalizer[i].first)) {                     \
-            r->m_finalizer[i].first(self, r->m_finalizer[i].second); \
-        }                                                            \
-    }                                                                \
-    r->m_finalizer.clear();
-
-#ifndef NDEBUG
-        GC_finalization_proc of = nullptr;
-        void* od = nullptr;
-        GC_REGISTER_FINALIZER_NO_ORDER(
-            this, [](void* obj, void*) {
-                FINALIZER_CALLBACK()
-            },
-            nullptr, &of, &od);
-        ASSERT(!of);
-        ASSERT(!od);
+        GC_finalization_proc oldFinalizer = nullptr;
+        void* oldData = nullptr;
+        // The collector roots client_data. Keep the extra data reachable through
+        // the object instead, so private fields and other back references can die.
+        auto finalizer = [](void* obj, void*) {
+            Object* self = static_cast<Object*>(obj);
+            auto r = self->extendedExtraData();
+            for (size_t i = 0; i < r->m_finalizer.size(); i++) {
+                if (LIKELY(!!r->m_finalizer[i].first)) {
+                    r->m_finalizer[i].first(self, r->m_finalizer[i].second);
+                }
+            }
+            r->m_finalizer.clear();
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+            if (r->m_nativeFinalizer) {
+                r->m_nativeFinalizer.value()(self, r->m_nativeFinalizerData.unwrap());
+                r->m_nativeFinalizer = nullptr;
+                r->m_nativeFinalizerData = nullptr;
+            }
+#endif
+        };
+        GC_REGISTER_FINALIZER_NO_ORDER(this, finalizer, nullptr, &oldFinalizer, &oldData);
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        // Typed Intl and Temporal allocations already have a native resource
+        // finalizer. Preserve it separately from removable Object callbacks.
+        r->m_nativeFinalizer = oldFinalizer;
+        r->m_nativeFinalizerData = oldData;
 #else
-        GC_REGISTER_FINALIZER_NO_ORDER(
-            this, [](void* obj, void*) {
-                FINALIZER_CALLBACK()
-            },
-            nullptr, nullptr, nullptr);
+        ASSERT(!oldFinalizer);
+        ASSERT(!oldData);
 #endif
     }
 
@@ -2342,8 +2666,8 @@ Object::FastLookupSymbolResult Object::fastLookupForSymbol(ExecutionState& state
 bool DerivedObject::defineOwnProperty(ExecutionState& state, const ObjectPropertyName& P, const ObjectPropertyDescriptor& desc)
 {
     // check indexed property to confirm that there is no indexed property in prototype objects
-    if (UNLIKELY(isEverSetAsPrototypeObject() && !state.context()->vmInstance()->didSomePrototypeObjectDefineIndexedProperty() && P.isIndexString())) {
-        state.context()->vmInstance()->somePrototypeObjectDefineIndexedProperty(state);
+    if (UNLIKELY(isEverSetAsPrototypeObject() && !isIndexedPropertyDirtyAsPrototype() && P.isIndexString())) {
+        state.context()->vmInstance()->somePrototypeObjectDefineIndexedProperty(state, this, true);
     }
 
     return defineOwnPropertyMethod(state, P, desc);

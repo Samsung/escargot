@@ -328,10 +328,10 @@ private:
 
         // parseEscape() should never call these delegate methods when
         // invoked with inCharacterClass set.
-        NO_RETURN_DUE_TO_ASSERT void assertionWordBoundary(bool) { RELEASE_ASSERT_NOT_REACHED(); }
-        NO_RETURN_DUE_TO_ASSERT void atomBackReference(unsigned) { RELEASE_ASSERT_NOT_REACHED(); }
-        NO_RETURN_DUE_TO_ASSERT void atomNamedBackReference(const String&) { RELEASE_ASSERT_NOT_REACHED(); }
-        NO_RETURN_DUE_TO_ASSERT void atomNamedForwardReference(const String&) { RELEASE_ASSERT_NOT_REACHED(); }
+        NO_RETURN_DUE_TO_ASSERT void assertionWordBoundary(bool) { ASSERT_UNREACHABLE(); }
+        NO_RETURN_DUE_TO_ASSERT void atomBackReference(unsigned) { ASSERT_UNREACHABLE(); }
+        NO_RETURN_DUE_TO_ASSERT void atomNamedBackReference(const String&) { ASSERT_UNREACHABLE(); }
+        NO_RETURN_DUE_TO_ASSERT void atomNamedForwardReference(const String&) { ASSERT_UNREACHABLE(); }
 
     private:
         Delegate& m_delegate;
@@ -737,10 +737,10 @@ private:
 
         // parseEscape() should never call these delegate methods when
         // invoked with inCharacterClass set.
-        NO_RETURN_DUE_TO_ASSERT void assertionWordBoundary(bool) { RELEASE_ASSERT_NOT_REACHED(); }
-        NO_RETURN_DUE_TO_ASSERT void atomBackReference(unsigned) { RELEASE_ASSERT_NOT_REACHED(); }
-        NO_RETURN_DUE_TO_ASSERT void atomNamedBackReference(const String&) { RELEASE_ASSERT_NOT_REACHED(); }
-        NO_RETURN_DUE_TO_ASSERT void atomNamedForwardReference(const String&) { RELEASE_ASSERT_NOT_REACHED(); }
+        NO_RETURN_DUE_TO_ASSERT void assertionWordBoundary(bool) { ASSERT_UNREACHABLE(); }
+        NO_RETURN_DUE_TO_ASSERT void atomBackReference(unsigned) { ASSERT_UNREACHABLE(); }
+        NO_RETURN_DUE_TO_ASSERT void atomNamedBackReference(const String&) { ASSERT_UNREACHABLE(); }
+        NO_RETURN_DUE_TO_ASSERT void atomNamedForwardReference(const String&) { ASSERT_UNREACHABLE(); }
 
     private:
         Delegate& m_delegate;
@@ -807,11 +807,11 @@ private:
         bool mayContainStrings() { return m_mayContainStrings; }
 
         // parseEscape() should never call these delegate methods when parsing a class string disjunction.
-        NO_RETURN_DUE_TO_ASSERT void assertionWordBoundary(bool) { RELEASE_ASSERT_NOT_REACHED(); }
-        NO_RETURN_DUE_TO_ASSERT void atomBackReference(unsigned) { RELEASE_ASSERT_NOT_REACHED(); }
-        NO_RETURN_DUE_TO_ASSERT void atomNamedBackReference(const String&) { RELEASE_ASSERT_NOT_REACHED(); }
-        NO_RETURN_DUE_TO_ASSERT void atomNamedForwardReference(const String&) { RELEASE_ASSERT_NOT_REACHED(); }
-        NO_RETURN_DUE_TO_ASSERT void atomBuiltInCharacterClass(BuiltInCharacterClassID, bool) { RELEASE_ASSERT_NOT_REACHED(); }
+        NO_RETURN_DUE_TO_ASSERT void assertionWordBoundary(bool) { ASSERT_UNREACHABLE(); }
+        NO_RETURN_DUE_TO_ASSERT void atomBackReference(unsigned) { ASSERT_UNREACHABLE(); }
+        NO_RETURN_DUE_TO_ASSERT void atomNamedBackReference(const String&) { ASSERT_UNREACHABLE(); }
+        NO_RETURN_DUE_TO_ASSERT void atomNamedForwardReference(const String&) { ASSERT_UNREACHABLE(); }
+        NO_RETURN_DUE_TO_ASSERT void atomBuiltInCharacterClass(BuiltInCharacterClassID, bool) { ASSERT_UNREACHABLE(); }
 
     private:
         Delegate& m_delegate;
@@ -2174,7 +2174,12 @@ private:
     unsigned m_maxSeenBackReference { 0 };
     bool m_isNamedForwardReferenceAllowed;
     bool m_kIdentityEscapeSeen { false };
-    Vector<ParenthesesType, 16> m_parenthesesStack;
+    // NOTE: kept at inline capacity 0 (not 16) on purpose. Vector<T,N>'s inline storage
+    // (third_party/yarr/Vector.h) measured a WebTooling geomean regression (-1.43%) when this
+    // field actually used its N>0 inline slots; see YARR.md "Variant B reverted per user
+    // request; Variant A alone re-measured" section. The SBO implementation itself is kept
+    // (it's a reusable improvement), just not applied here.
+    Vector<ParenthesesType, 0> m_parenthesesStack;
     NamedCaptureGroups m_namedCaptureGroups;
     GCHashSet<String> m_forwardReferenceNames;
 

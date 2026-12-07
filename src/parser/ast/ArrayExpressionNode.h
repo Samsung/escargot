@@ -22,6 +22,7 @@
 
 #include "ExpressionNode.h"
 #include "ArrayPatternNode.h"
+#include "SpreadElementNode.h"
 
 namespace Escargot {
 
@@ -43,8 +44,27 @@ public:
     }
 
     virtual ASTNodeType type() override { return ASTNodeType::ArrayExpression; }
+
+    virtual bool mayWriteDestinationBeforeCompletion() override
+    {
+        // The array is created in dstRegister before its elements are evaluated.
+        return true;
+    }
+
     virtual void generateExpressionByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex dstRegister) override
     {
+        // `[...x]` builds its array straight from the iterable; see CreateArrayFromIterable
+        if (m_hasSpreadElement && !m_additionalPropertyExpression && !m_isTaggedTemplateExpression
+            && m_elements.size() == 1 && m_elements.begin()->astNode() && m_elements.begin()->astNode()->type() == ASTNodeType::SpreadElement) {
+            Node* argument = m_elements.begin()->astNode()->asSpreadElement()->argument();
+            ByteCodeRegisterIndex argumentIndex = argument->getRegister(codeBlock, context);
+            argument->generateExpressionByteCode(codeBlock, context, argumentIndex);
+            codeBlock->pushCode(CreateArrayFromIterable(ByteCodeLOC(m_loc.index), dstRegister, argumentIndex), context, this->m_loc.index);
+            context->giveUpRegister();
+            codeBlock->m_shouldClearStack = true;
+            return;
+        }
+
         size_t arrayIndex = codeBlock->currentCodeSize();
         size_t arrLen = 0;
         codeBlock->pushCode(CreateArray(ByteCodeLOC(m_loc.index), dstRegister), context, this->m_loc.index);
@@ -60,8 +80,28 @@ public:
             while (regIndex < ARRAY_DEFINE_OPERATION_MERGE_COUNT && element != m_elements.end()) {
                 ByteCodeRegisterIndex valueIndex = REGISTER_LIMIT;
                 if (element->astNode()) {
+                    bool canSkipCopy = context->m_canSkipCopyToRegister;
+                    Node* value = element->astNode();
+                    if (canSkipCopy && (value->isIdentifier() || (value->isAssignmentOperation() && !value->isAssignmentExpressionSimple()))) {
+                        std::vector<AtomicString> names;
+                        value->iterateChildrenIdentifier([&](AtomicString name, bool) { names.push_back(name); });
+                        SentinelNode* later = element->next();
+                        for (size_t i = regIndex + 1; canSkipCopy && i < ARRAY_DEFINE_OPERATION_MERGE_COUNT && later != m_elements.end(); i++, later = later->next()) {
+                            if (later->astNode()) {
+                                later->astNode()->iterateChildrenIdentifier([&](AtomicString name, bool isAssignment) {
+                                    if (isAssignment && std::find(names.begin(), names.end(), name) != names.end()) {
+                                        canSkipCopy = false;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    // The batched write uses this value after later elements run.
+                    bool previousCanSkipCopy = context->m_canSkipCopyToRegister;
+                    context->m_canSkipCopyToRegister = canSkipCopy;
                     valueIndex = element->astNode()->getRegister(codeBlock, context);
                     element->astNode()->generateExpressionByteCode(codeBlock, context, valueIndex);
+                    context->m_canSkipCopyToRegister = previousCanSkipCopy;
                     regCount++;
                 }
                 regs[regIndex] = valueIndex;

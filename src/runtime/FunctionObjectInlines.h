@@ -60,6 +60,8 @@ public:
             // Let thisValue be calleeRealm.[[globalThis]]
             if (thisArgument.isUndefinedOrNull()) {
                 return calleeState.context()->globalObjectProxy();
+            } else if (thisArgument.isObject()) {
+                return thisArgument;
             } else {
                 // Else
                 // Let thisValue be ToObject(thisArgument).
@@ -106,6 +108,7 @@ public:
         bool isStrict = codeBlock->isStrict();
         const size_t registerFileSize = blk->m_requiredTotalRegisterNumber;
         const size_t generalRegisterSize = blk->m_requiredOperandRegisterNumber;
+        blk->m_lastUsedGcEpoch = ThreadLocal::gcEpoch();
 
         // prepare env, ec
         FunctionEnvironmentRecord* record;
@@ -140,7 +143,12 @@ public:
         ThisValueBinder thisValueBinder;
         if (std::is_same<FunctionObjectType, ScriptGeneratorFunctionObject>::value || std::is_same<FunctionObjectType, ScriptAsyncGeneratorFunctionObject>::value) {
             Value* arguments = CustomAllocator<Value>().allocate(argc);
-            memcpy(arguments, argv, sizeof(Value) * argc);
+            // argv is null when called with no arguments (argc == 0); memcpy's
+            // args are declared nonnull, so passing that through unconditionally
+            // is UB even at length 0. Skip the copy instead.
+            if (argc) {
+                memcpy(arguments, argv, sizeof(Value) * argc);
+            }
 
             ExecutionState* newState = new ExtendedExecutionState(ctx, nullptr, lexEnv, argc, arguments, isStrict);
 
@@ -194,7 +202,13 @@ public:
         ExecutionState* newState;
 
         if (std::is_same<FunctionObjectType, ScriptAsyncFunctionObject>::value) {
-            newState = new ExtendedExecutionState(ctx, nullptr, lexEnv, argc, argv, isStrict);
+            // The caller's argument buffer can disappear while awaiting. Keep
+            // indexed arguments alive even before an ArgumentsObject is made.
+            Value* arguments = CustomAllocator<Value>().allocate(argc);
+            if (argc) {
+                memcpy(arguments, argv, sizeof(Value) * argc);
+            }
+            newState = new ExtendedExecutionState(ctx, nullptr, lexEnv, argc, arguments, isStrict);
             newState->setPauseSource(new ExecutionPauser(state, self, newState, registerFile, blk));
             newState->pauseSource()->m_promiseCapability = PromiseObject::newPromiseCapability(*newState, newState->context()->globalObject()->promise());
         } else if (blk->needsExtendedExecutionState()) {
@@ -222,7 +236,7 @@ public:
                                                     thisArgument, record);
 
         if (UNLIKELY(blk->m_shouldClearStack)) {
-            clearStack<512>();
+            CLEARSTACK_IF_NEEDED();
         }
 #if defined(ENABLE_TCO)
         if (!isConstructCall) {
@@ -240,20 +254,7 @@ public:
     static NEVER_INLINE FunctionEnvironmentRecord* createFunctionEnvironmentRecord(ExecutionState& state, FunctionObjectType* self, InterpretedCodeBlock* codeBlock)
     {
         if (LIKELY(codeBlock->canUseIndexedVariableStorage())) {
-            switch (codeBlock->identifierOnHeapCount()) {
-            case 1:
-                return new FunctionEnvironmentRecordOnHeapWithInlineStorage<canBindThisValueOnEnvironment, hasNewTargetOnEnvironment, 1>(self);
-            case 2:
-                return new FunctionEnvironmentRecordOnHeapWithInlineStorage<canBindThisValueOnEnvironment, hasNewTargetOnEnvironment, 2>(self);
-            case 3:
-                return new FunctionEnvironmentRecordOnHeapWithInlineStorage<canBindThisValueOnEnvironment, hasNewTargetOnEnvironment, 3>(self);
-            case 4:
-                return new FunctionEnvironmentRecordOnHeapWithInlineStorage<canBindThisValueOnEnvironment, hasNewTargetOnEnvironment, 4>(self);
-            case 5:
-                return new FunctionEnvironmentRecordOnHeapWithInlineStorage<canBindThisValueOnEnvironment, hasNewTargetOnEnvironment, 5>(self);
-            default:
-                return new FunctionEnvironmentRecordOnHeap<canBindThisValueOnEnvironment, hasNewTargetOnEnvironment>(self);
-            }
+            return FunctionEnvironmentRecordOnHeap<canBindThisValueOnEnvironment, hasNewTargetOnEnvironment>::create(self);
         } else {
             if (LIKELY(!codeBlock->needsVirtualIDOperation())) {
                 return new FunctionEnvironmentRecordNotIndexed<canBindThisValueOnEnvironment, hasNewTargetOnEnvironment>(self);
@@ -302,15 +303,25 @@ Value NativeFunctionObject::processNativeFunctionCall(ExecutionState& state, con
     }
 
     Value result;
-    if (isConstruct) {
-        result = nativeFunc(newState, receiver, argc, argv, newTarget);
-        if (shouldReturnsObjectOnConstructCall && UNLIKELY(!result.isObject())) {
-            ErrorObject::throwBuiltinError(newState, ErrorCode::TypeError, "Native Constructor must returns constructed new object");
+#if defined(ENABLE_RUNTIME_ICU_BINDER)
+    try {
+#endif
+        if (isConstruct) {
+            result = nativeFunc(newState, receiver, argc, argv, newTarget);
+            if (shouldReturnsObjectOnConstructCall && UNLIKELY(!result.isObject())) {
+                ErrorObject::throwBuiltinError(newState, ErrorCode::TypeError, "Native Constructor must returns constructed new object");
+            }
+        } else {
+            ASSERT(!newTarget);
+            result = nativeFunc(newState, receiver, argc, argv, nullptr);
         }
-    } else {
-        ASSERT(!newTarget);
-        result = nativeFunc(newState, receiver, argc, argv, nullptr);
+#if defined(ENABLE_RUNTIME_ICU_BINDER)
+    } catch (const RuntimeICUBinder::LoadError& error) {
+        // Convert before unwinding the native frame so JS try/catch and the
+        // usual exception stack capture apply to dependency failures too.
+        ErrorObject::throwBuiltinError(newState, ErrorCode::TypeError, String::fromUTF8(error.what(), strlen(error.what())));
     }
+#endif
 
 #ifdef ESCARGOT_DEBUGGER
     Debugger::updateStopState(state.context()->debugger(), &newState, ESCARGOT_DEBUGGER_ALWAYS_STOP);

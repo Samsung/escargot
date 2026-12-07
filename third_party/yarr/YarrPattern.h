@@ -24,6 +24,38 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
  */
 
+/*
+ * Portions adapted from V8 RegExp optimizations.
+ * Copyright 2019 the V8 project authors. All rights reserved.
+ * Copyright 2014, the V8 project authors. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are
+ * met:
+ *
+ *     * Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions and the following disclaimer.
+ *     * Redistributions in binary form must reproduce the above
+ *       copyright notice, this list of conditions and the following
+ *       disclaimer in the documentation and/or other materials provided
+ *       with the distribution.
+ *     * Neither the name of Google Inc. nor the names of its
+ *       contributors may be used to endorse or promote products derived
+ *       from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
 #pragma once
 
 #include "YarrErrorCode.h"
@@ -125,6 +157,9 @@ public:
     }
 
     void copyOnly8BitCharacterData(const CharacterClass& other);
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    void initializeLatin1Bitmap();
+#endif
 
     bool hasNonBMPCharacters() const { return m_characterWidths & CharacterClassWidths::HasNonBMPChars; }
 
@@ -144,6 +179,17 @@ public:
     bool m_tableInverted : 1;
     bool m_anyCharacter : 1;
     bool m_inCanonicalForm : 1;
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    // Keep word alignment on ARM32, including GC allocations.
+    uint32_t m_latin1Bitmap[8] { };
+    bool m_hasLatin1Bitmap { false };
+    bool m_hasNonLatin1Matches { false };
+    // Exit-set metadata for V8-style SkipUntilChar / SkipUntilCharOrChar.
+    // 0x100 in the first slot disables the small-set scan; in the second
+    // slot it denotes a singleton instead of a pair.
+    uint16_t m_latin1SmallMatches[2] { 0x100, 0x100 };
+    uint16_t m_latin1SmallNonMatches[2] { 0x100, 0x100 };
+#endif
 };
 
 struct ClassSet : public CharacterClass {
@@ -214,12 +260,15 @@ struct PatternTerm {
     bool m_capture : 1;
     bool m_invert : 1;
     MatchDirection m_matchDirection : 1;
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    bool m_possessive { false };
+#endif
     QuantifierType quantityType;
     Checked<unsigned> quantityMinCount;
     Checked<unsigned> quantityMaxCount;
     union {
         char32_t patternCharacter;
-        CharacterClass* characterClass;
+        const CharacterClass* characterClass;
         unsigned backReferenceSubpatternId;
         struct {
             PatternDisjunction* disjunction;
@@ -273,7 +322,7 @@ struct PatternTerm {
         quantityMinCount = quantityMaxCount = 1;
     }
 
-    PatternTerm(CharacterClass* charClass, bool invert, OptionSet<Flags> currFlags, MatchDirection matchDirection = Forward)
+    PatternTerm(const CharacterClass* charClass, bool invert, OptionSet<Flags> currFlags, MatchDirection matchDirection = Forward)
         : type(PatternTerm::Type::CharacterClass)
         , m_currentFlags(currFlags)
         , m_capture(false)
@@ -559,13 +608,18 @@ struct TermChain {
 
 
 struct YarrPattern : public gc {
-    JS_EXPORT_PRIVATE YarrPattern(StringView pattern, OptionSet<Flags>, ErrorCode&);
+    JS_EXPORT_PRIVATE YarrPattern(::Escargot::AtomicStringMap* map, StringView pattern, OptionSet<Flags>, ErrorCode&);
 
     void resetForReparsing()
     {
         m_numSubpatterns = 0;
         m_initialStartValueFrameLocation = 0;
         m_numDuplicateNamedCaptureGroups = 0;
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+        m_endAnchoredFixedSize = endAnchoredFixedSizeNotSet;
+#else
+        m_builtinCharacterClasses.fill(nullptr);
+#endif
 
         m_containsBackreferences = false;
         m_containsBOL = false;
@@ -575,16 +629,6 @@ struct YarrPattern : public gc {
         m_hasNamedCaptureGroups = false;
         m_saveInitialStartValue = false;
 
-        anycharCached = nullptr;
-        newlineCached = nullptr;
-        digitsCached = nullptr;
-        spacesCached = nullptr;
-        wordcharCached = nullptr;
-        wordUnicodeIgnoreCaseCharCached = nullptr;
-        nondigitsCached = nullptr;
-        nonspacesCached = nullptr;
-        nonwordcharCached = nullptr;
-        nonwordUnicodeIgnoreCasecharCached = nullptr;
         unicodePropertiesCached.clear();
 
         m_disjunctions.clear();
@@ -599,87 +643,52 @@ struct YarrPattern : public gc {
         return m_containsUnsignedLengthPattern;
     }
 
-    CharacterClass* anyCharacterClass()
+private:
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    template<std::unique_ptr<CharacterClass> (*create)()>
+    static const CharacterClass* sharedCharacterClass();
+#else
+    template <std::unique_ptr<CharacterClass> (*create)()>
+    const CharacterClass* cachedCharacterClass(unsigned index)
     {
-        if (!anycharCached) {
-            m_userCharacterClasses.append(anycharCreate());
-            anycharCached = m_userCharacterClasses.last().get();
+        auto& cached = m_builtinCharacterClasses[index];
+        if (!cached) {
+            m_userCharacterClasses.append(create());
+            cached = m_userCharacterClasses.last().get();
         }
-        return anycharCached;
+        return cached.value();
     }
-    CharacterClass* newlineCharacterClass()
-    {
-        if (!newlineCached) {
-            m_userCharacterClasses.append(newlineCreate());
-            newlineCached = m_userCharacterClasses.last().get();
-        }
-        return newlineCached;
-    }
-    CharacterClass* digitsCharacterClass()
-    {
-        if (!digitsCached) {
-            m_userCharacterClasses.append(digitsCreate());
-            digitsCached = m_userCharacterClasses.last().get();
-        }
-        return digitsCached;
-    }
-    CharacterClass* spacesCharacterClass()
-    {
-        if (!spacesCached) {
-            m_userCharacterClasses.append(spacesCreate());
-            spacesCached = m_userCharacterClasses.last().get();
-        }
-        return spacesCached;
-    }
-    CharacterClass* wordcharCharacterClass()
-    {
-        if (!wordcharCached) {
-            m_userCharacterClasses.append(wordcharCreate());
-            wordcharCached = m_userCharacterClasses.last().get();
-        }
-        return wordcharCached;
-    }
-    CharacterClass* wordUnicodeIgnoreCaseCharCharacterClass()
-    {
-        if (!wordUnicodeIgnoreCaseCharCached) {
-            m_userCharacterClasses.append(wordUnicodeIgnoreCaseCharCreate());
-            wordUnicodeIgnoreCaseCharCached = m_userCharacterClasses.last().get();
-        }
-        return wordUnicodeIgnoreCaseCharCached;
-    }
-    CharacterClass* nondigitsCharacterClass()
-    {
-        if (!nondigitsCached) {
-            m_userCharacterClasses.append(nondigitsCreate());
-            nondigitsCached = m_userCharacterClasses.last().get();
-        }
-        return nondigitsCached;
-    }
-    CharacterClass* nonspacesCharacterClass()
-    {
-        if (!nonspacesCached) {
-            m_userCharacterClasses.append(nonspacesCreate());
-            nonspacesCached = m_userCharacterClasses.last().get();
-        }
-        return nonspacesCached;
-    }
-    CharacterClass* nonwordcharCharacterClass()
-    {
-        if (!nonwordcharCached) {
-            m_userCharacterClasses.append(nonwordcharCreate());
-            nonwordcharCached = m_userCharacterClasses.last().get();
-        }
-        return nonwordcharCached;
-    }
-    CharacterClass* nonwordUnicodeIgnoreCaseCharCharacterClass()
-    {
-        if (!nonwordUnicodeIgnoreCasecharCached) {
-            m_userCharacterClasses.append(nonwordUnicodeIgnoreCaseCharCreate());
-            nonwordUnicodeIgnoreCasecharCached = m_userCharacterClasses.last().get();
-        }
-        return nonwordUnicodeIgnoreCasecharCached;
-    }
-    CharacterClass* unicodeCharacterClassFor(BuiltInCharacterClassID unicodeClassID)
+    std::array<::Escargot::Optional<const CharacterClass*>, 10> m_builtinCharacterClasses;
+#endif
+
+public:
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    static void destroySharedCharacterClassesForUnload();
+    static const CharacterClass* anyCharacterClass();
+    static const CharacterClass* newlineCharacterClass();
+    static const CharacterClass* digitsCharacterClass();
+    static const CharacterClass* spacesCharacterClass();
+    static const CharacterClass* wordcharCharacterClass();
+    static const CharacterClass* wordUnicodeIgnoreCaseCharCharacterClass();
+    static const CharacterClass* nondigitsCharacterClass();
+    static const CharacterClass* nonspacesCharacterClass();
+    static const CharacterClass* nonwordcharCharacterClass();
+    static const CharacterClass* nonwordUnicodeIgnoreCaseCharCharacterClass();
+
+#else
+    const CharacterClass* anyCharacterClass() { return cachedCharacterClass<anycharCreate>(0); }
+    const CharacterClass* newlineCharacterClass() { return cachedCharacterClass<newlineCreate>(1); }
+    const CharacterClass* digitsCharacterClass() { return cachedCharacterClass<digitsCreate>(2); }
+    const CharacterClass* spacesCharacterClass() { return cachedCharacterClass<spacesCreate>(3); }
+    const CharacterClass* wordcharCharacterClass() { return cachedCharacterClass<wordcharCreate>(4); }
+    const CharacterClass* wordUnicodeIgnoreCaseCharCharacterClass() { return cachedCharacterClass<wordUnicodeIgnoreCaseCharCreate>(5); }
+    const CharacterClass* nondigitsCharacterClass() { return cachedCharacterClass<nondigitsCreate>(6); }
+    const CharacterClass* nonspacesCharacterClass() { return cachedCharacterClass<nonspacesCreate>(7); }
+    const CharacterClass* nonwordcharCharacterClass() { return cachedCharacterClass<nonwordcharCreate>(8); }
+    const CharacterClass* nonwordUnicodeIgnoreCaseCharCharacterClass() { return cachedCharacterClass<nonwordUnicodeIgnoreCaseCharCreate>(9); }
+#endif
+
+    const CharacterClass* unicodeCharacterClassFor(BuiltInCharacterClassID unicodeClassID)
     {
         ASSERT(unicodeClassID >= BuiltInCharacterClassID::BaseUnicodePropertyID);
 
@@ -687,7 +696,7 @@ struct YarrPattern : public gc {
 
         if (unicodePropertiesCached.find(classID) == unicodePropertiesCached.end()) {
             m_userCharacterClasses.append(createUnicodeCharacterClassFor(unicodeClassID));
-            CharacterClass* result = m_userCharacterClasses.last().get();
+            const CharacterClass* result = m_userCharacterClasses.last().get();
             unicodePropertiesCached.add(classID, result);
             return result;
         }
@@ -727,6 +736,11 @@ struct YarrPattern : public gc {
 
     bool hasDuplicateNamedCaptureGroups() const { return !!m_numDuplicateNamedCaptureGroups; }
 
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    static constexpr unsigned endAnchoredFixedSizeNotSet = std::numeric_limits<unsigned>::max();
+    bool hasEndAnchoredFixedSize() const { return m_endAnchoredFixedSize != endAnchoredFixedSizeNotSet; }
+
+#endif
     CompileMode compileMode() const
     {
         if (unicode())
@@ -747,56 +761,45 @@ struct YarrPattern : public gc {
     bool m_hasNamedCaptureGroups : 1;
     bool m_saveInitialStartValue : 1;
     OptionSet<Flags> m_flags;
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    unsigned m_endAnchoredFixedSize { endAnchoredFixedSizeNotSet };
+#endif
     unsigned m_numSubpatterns { 0 };
     unsigned m_initialStartValueFrameLocation { 0 };
     unsigned m_numDuplicateNamedCaptureGroups { 0 };
     PatternDisjunction* m_body { nullptr };
-    Vector<std::unique_ptr<PatternDisjunction>, 4> m_disjunctions;
+    // NOTE: kept at inline capacity 0 (not 4) on purpose. Vector<T,N>'s inline storage
+    // (third_party/yarr/Vector.h) measured a WebTooling geomean regression (-1.43%) when this
+    // field actually used its N>0 inline slots; see YARR.md "Variant B reverted per user
+    // request; Variant A alone re-measured" section. The SBO implementation itself is kept
+    // (it's a reusable improvement), just not applied here.
+    Vector<std::unique_ptr<PatternDisjunction>, 0> m_disjunctions;
     Vector<std::unique_ptr<CharacterClass>> m_userCharacterClasses;
-    ::Escargot::Vector<String, GCUtil::gc_malloc_allocator<String>> m_captureGroupNames;
+    Vector<::Escargot::AtomicString> m_captureGroupNames;
     // The contents of the RHS Vector of m_namedGroupToParenIndices depends on whether the String is a
     // duplicate named group or not.
     // For a named group that is only used once in the pattern, the vector size is one and the only entry
     // is the subpatterenId for a non-duplicate named group.
     // For a duplicate named group, the size will be greater than 2. The first vector entry it is the
     // duplicateNamedGroupId. Subsequent vector entries are the subpatternId's for that duplicateNamedGroupId.
-    HashMap<String, Vector<unsigned>> m_namedGroupToParenIndices;
+    HashMap<::Escargot::AtomicString, Vector<unsigned>> m_namedGroupToParenIndices;
     Vector<unsigned> m_duplicateNamedGroupForSubpatternId;
-    String m_atom;
+    // unused variable m_atom
+    // String m_atom;
 
-    void* operator new(size_t size)
-    {
-        static MAY_THREAD_LOCAL bool typeInited = false;
-        static MAY_THREAD_LOCAL GC_descr descr;
-        if (!typeInited) {
-            GC_word obj_bitmap[GC_BITMAP_SIZE(YarrPattern)] = { 0 };
-            GC_set_bit(obj_bitmap, GC_WORD_OFFSET(YarrPattern, m_captureGroupNames));
-            GC_set_bit(obj_bitmap, GC_WORD_OFFSET(YarrPattern, m_atom));
-            descr = GC_make_descriptor(obj_bitmap, GC_WORD_LEN(YarrPattern));
-            typeInited = true;
-        }
-        return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
-    }
+    // NOTE(weak pointer)
+    ::Escargot::AtomicStringMap* m_atomicStringMap;
 
+    void* operator new(size_t size);
 private:
     ErrorCode compile(StringView patternString);
 
-    CharacterClass* anycharCached { nullptr };
-    CharacterClass* newlineCached { nullptr };
-    CharacterClass* digitsCached { nullptr };
-    CharacterClass* spacesCached { nullptr };
-    CharacterClass* wordcharCached { nullptr };
-    CharacterClass* wordUnicodeIgnoreCaseCharCached { nullptr };
-    CharacterClass* nondigitsCached { nullptr };
-    CharacterClass* nonspacesCached { nullptr };
-    CharacterClass* nonwordcharCached { nullptr };
-    CharacterClass* nonwordUnicodeIgnoreCasecharCached { nullptr };
-    HashMap<unsigned, CharacterClass*> unicodePropertiesCached;
+    HashMap<unsigned, const CharacterClass*> unicodePropertiesCached;
 };
 
     void indentForNestingLevel(PrintStream&, unsigned);
     void dumpUChar32(PrintStream&, char32_t);
-    void dumpCharacterClass(PrintStream&, YarrPattern*, CharacterClass*);
+    void dumpCharacterClass(PrintStream&, YarrPattern*, const CharacterClass*);
 
     struct BackTrackInfoPatternCharacter {
         uintptr_t begin; // Only needed for unicode patterns
@@ -846,8 +849,14 @@ private:
 
     struct BackTrackInfoParenthesesTerminal {
         uintptr_t begin;
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+        uintptr_t entryPosition;
+#endif
 
         static unsigned beginIndex() { return offsetof(BackTrackInfoParenthesesTerminal, begin) / sizeof(uintptr_t); }
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+        static unsigned entryPositionIndex() { return offsetof(BackTrackInfoParenthesesTerminal, entryPosition) / sizeof(uintptr_t); }
+#endif
     };
 
     struct BackTrackInfoParentheses {

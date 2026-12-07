@@ -19,6 +19,7 @@
 
 #include "Escargot.h"
 #include "BackingStore.h"
+#include "heap/CustomAllocator.h"
 #include "runtime/Global.h"
 #include "runtime/Platform.h"
 
@@ -27,7 +28,7 @@ namespace Escargot {
 static void backingStorePlatformDeleter(void* data, size_t length, void* deleterData)
 {
     if (!!data) {
-        Global::platform()->onFreeArrayBufferObjectDataBuffer(data, length);
+        Global::platform()->onFreeArrayBufferObjectDataBuffer(data, length, deleterData);
     }
 }
 
@@ -46,51 +47,58 @@ BackingStore* BackingStore::createDefaultResizableNonSharedBackingStore(size_t b
         byteLength, backingStorePlatformDeleter, maxByteLength, true);
 }
 
-BackingStore* BackingStore::createNonSharedBackingStore(void* data, size_t byteLength, BackingStoreDeleterCallback callback, void* callbackData)
+BackingStore* BackingStore::createNonSharedBackingStore(void* data, size_t byteLength, BackingStoreDeleterCallback deleter, void* callbackData)
 {
-    return new NonSharedBackingStore(data, byteLength, callback, callbackData, false);
+    return new NonSharedBackingStore(data, byteLength, deleter, callbackData, false);
 }
 
-NonSharedBackingStore::NonSharedBackingStore(void* data, size_t byteLength, BackingStoreDeleterCallback callback, void* callbackData, bool isAllocatedByPlatform)
+NonSharedBackingStore::NonSharedBackingStore(void* data, size_t byteLength, BackingStoreDeleterCallback deleter, void* callbackData, bool isAllocatedByPlatform)
     : m_data(data)
     , m_byteLength(byteLength)
-    , m_deleter(callback)
+    , m_deleter(deleter)
     , m_deleterData(callbackData)
     , m_isAllocatedByPlatform(isAllocatedByPlatform)
     , m_isResizable(false)
+    , m_gcDisclaimAlive(true)
 {
-    GC_REGISTER_FINALIZER_NO_ORDER(this, [](void* obj, void*) {
-        NonSharedBackingStore* self = (NonSharedBackingStore*)obj;
-        self->m_deleter(self->m_data, self->m_byteLength, self->m_deleterData); }, nullptr, nullptr, nullptr);
 }
 
-NonSharedBackingStore::NonSharedBackingStore(void* data, size_t byteLength, BackingStoreDeleterCallback callback, size_t maxByteLength, bool isAllocatedByPlatform)
+NonSharedBackingStore::NonSharedBackingStore(void* data, size_t byteLength, BackingStoreDeleterCallback deleter, size_t maxByteLength, bool isAllocatedByPlatform)
     : m_data(data)
     , m_byteLength(byteLength)
-    , m_deleter(callback)
+    , m_deleter(deleter)
     , m_maxByteLength(maxByteLength)
     , m_isAllocatedByPlatform(isAllocatedByPlatform)
     , m_isResizable(true)
+    , m_gcDisclaimAlive(true)
 {
     ASSERT(isAllocatedByPlatform);
+}
 
-    GC_REGISTER_FINALIZER_NO_ORDER(this, [](void* obj, void*) {
-        NonSharedBackingStore* self = (NonSharedBackingStore*)obj;
-        self->m_deleter(self->m_data, self->m_maxByteLength, nullptr); }, nullptr, nullptr, nullptr);
+int NonSharedBackingStore::clearNonSharedBackingStore(void* obj)
+{
+#ifdef GC_DEBUG
+    obj = GC_USR_PTR_FROM_BASE(obj);
+#endif
+    NonSharedBackingStore* self = (NonSharedBackingStore*)obj;
+    if (!self->m_gcDisclaimAlive) {
+        // already freed
+        return 0;
+    }
+    if (!self->m_isResizable) {
+        self->m_deleter(self->m_data, self->m_byteLength, self->m_deleterData);
+    } else {
+        self->m_deleter(self->m_data, self->m_maxByteLength, nullptr);
+    }
+    // mark cleaned; must not use the vptr (word 0) for this -- see the
+    // comment on m_gcDisclaimAlive in BackingStore.h
+    self->m_gcDisclaimAlive = false;
+    return 0;
 }
 
 void* NonSharedBackingStore::operator new(size_t size)
 {
-    static MAY_THREAD_LOCAL bool typeInited = false;
-    static MAY_THREAD_LOCAL GC_descr descr;
-    if (!typeInited) {
-        GC_word obj_bitmap[GC_BITMAP_SIZE(NonSharedBackingStore)] = { 0 };
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(NonSharedBackingStore, m_observerItems));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(NonSharedBackingStore, m_deleterData));
-        descr = GC_make_descriptor(obj_bitmap, GC_WORD_LEN(NonSharedBackingStore));
-        typeInited = true;
-    }
-    return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+    return CustomAllocator<NonSharedBackingStore>().allocate(1);
 }
 
 void NonSharedBackingStore::resize(size_t newByteLength)
@@ -132,7 +140,8 @@ BackingStore* BackingStore::createDefaultSharedBackingStore(size_t byteLength)
 {
     SharedDataBlockInfo* sharedInfo = new SharedDataBlockInfo(
         Global::platform()->onMallocArrayBufferObjectDataBuffer(byteLength),
-        byteLength);
+        byteLength,
+        backingStorePlatformDeleter);
     return new SharedBackingStore(sharedInfo);
 }
 
@@ -140,13 +149,13 @@ BackingStore* BackingStore::createDefaultGrowableSharedBackingStore(size_t byteL
 {
     SharedDataBlockInfo* sharedInfo = new GrowableSharedDataBlockInfo(
         Global::platform()->onMallocArrayBufferObjectDataBuffer(maxByteLength),
-        byteLength, maxByteLength);
+        byteLength, maxByteLength,
+        backingStorePlatformDeleter);
     return new SharedBackingStore(sharedInfo);
 }
 
 BackingStore* BackingStore::createSharedBackingStore(SharedDataBlockInfo* sharedInfo)
 {
-    ASSERT(sharedInfo->hasValidReference());
     return new SharedBackingStore(sharedInfo);
 }
 
@@ -157,9 +166,9 @@ void SharedDataBlockInfo::deref()
     auto oldValue = m_refCount.fetch_sub(1);
     if (oldValue == 1) {
         if (isGrowable()) {
-            Global::platform()->onFreeArrayBufferObjectDataBuffer(m_data, maxByteLength());
+            m_deleter(m_data, maxByteLength(), nullptr);
         } else {
-            Global::platform()->onFreeArrayBufferObjectDataBuffer(m_data, m_byteLength);
+            m_deleter(m_data, m_byteLength, nullptr);
         }
 
         m_data = nullptr;
@@ -175,10 +184,27 @@ SharedBackingStore::SharedBackingStore(SharedDataBlockInfo* sharedInfo)
 {
     // increase reference count
     sharedInfo->ref();
+}
 
-    GC_REGISTER_FINALIZER_NO_ORDER(this, [](void* obj, void*) {
-        SharedBackingStore* self = (SharedBackingStore*)obj;
-        self->sharedDataBlockInfo()->deref(); }, nullptr, nullptr, nullptr);
+int SharedBackingStore::clearSharedBackingStore(void* obj)
+{
+#ifdef GC_DEBUG
+    obj = GC_USR_PTR_FROM_BASE(obj);
+#endif
+    SharedBackingStore* self = (SharedBackingStore*)obj;
+    // Read m_sharedDataBlockInfo directly rather than through the virtual
+    // sharedDataBlockInfo() accessor (which ASSERTs it's non-null) -- and
+    // not the vptr (word 0), which GC_clear_block() does not zero on a
+    // revisit of an already-reclaimed slot; see the comment on this member
+    // in BackingStore.h.
+    if (self->m_sharedDataBlockInfo == nullptr) {
+        // already freed
+        return 0;
+    }
+    self->m_sharedDataBlockInfo->deref();
+    // mark cleaned
+    self->m_sharedDataBlockInfo = nullptr;
+    return 0;
 }
 
 void SharedBackingStore::resize(size_t newByteLength)
@@ -192,15 +218,7 @@ void SharedBackingStore::resize(size_t newByteLength)
 
 void* SharedBackingStore::operator new(size_t size)
 {
-    static MAY_THREAD_LOCAL bool typeInited = false;
-    static MAY_THREAD_LOCAL GC_descr descr;
-    if (!typeInited) {
-        GC_word obj_bitmap[GC_BITMAP_SIZE(SharedBackingStore)] = { 0 };
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(SharedBackingStore, m_observerItems));
-        descr = GC_make_descriptor(obj_bitmap, GC_WORD_LEN(SharedBackingStore));
-        typeInited = true;
-    }
-    return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+    return CustomAllocator<SharedBackingStore>().allocate(1);
 }
 #endif
 

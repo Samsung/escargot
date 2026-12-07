@@ -19,6 +19,7 @@
 
 #include "Escargot.h"
 #include "FunctionObject.h"
+#include "heap/Heap.h"
 #include "runtime/VMInstance.h"
 #include "runtime/Context.h"
 #include "runtime/ReloadableString.h"
@@ -31,6 +32,21 @@
 
 namespace Escargot {
 
+void* FunctionObject::operator new(size_t size)
+{
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    ASSERT(size == sizeof(FunctionObject));
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::FunctionObject))) {
+        GC_word bitmap[(sizeof(FunctionObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        fillCompressedGCDescriptor(bitmap);
+        Heap::initializeCompressedType(Heap::CompressedType::FunctionObject, size, bitmap, sizeof(FunctionObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::FunctionObject, size);
+#else
+    return GC_MALLOC(size);
+#endif
+}
+
 void FunctionObject::initStructureAndValues(ExecutionState& state, bool isConstructor, bool isGenerator)
 {
     if (isGenerator) {
@@ -40,18 +56,18 @@ void FunctionObject::initStructureAndValues(ExecutionState& state, bool isConstr
         ASSERT(ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 0 < m_structure->propertyCount());
         ASSERT(ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 1 < m_structure->propertyCount());
         ASSERT(ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 2 < m_structure->propertyCount());
-        m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 0] = ObjectPropertyValue::EmptyValue; // lazy init on VMInstance::functionPrototypeNativeGetter
-        m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 1] = (Value(m_codeBlock->functionLength()));
-        m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 2] = (Value(m_codeBlock->functionName().string()));
+        m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 0] = (Value(m_codeBlock->functionLength()));
+        m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 1] = (Value(m_codeBlock->functionName().string()));
+        m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 2] = ObjectPropertyValue::EmptyValue; // lazy init on VMInstance::functionPrototypeNativeGetter
     } else {
         if (isConstructor) {
             m_structure = state.context()->defaultStructureForFunctionObject();
             ASSERT(ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 0 < m_structure->propertyCount());
             ASSERT(ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 1 < m_structure->propertyCount());
             ASSERT(ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 2 < m_structure->propertyCount());
-            m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 0] = ObjectPropertyValue::EmptyValue; // lazy init on VMInstance::functionPrototypeNativeGetter
-            m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 1] = (Value(m_codeBlock->functionLength()));
-            m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 2] = (Value(m_codeBlock->functionName().string()));
+            m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 0] = (Value(m_codeBlock->functionLength()));
+            m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 1] = (Value(m_codeBlock->functionName().string()));
+            m_values[ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 2] = ObjectPropertyValue::EmptyValue; // lazy init on VMInstance::functionPrototypeNativeGetter
         } else {
             m_structure = state.context()->defaultStructureForNotConstructorFunctionObject();
             ASSERT(ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER + 0 < m_structure->propertyCount());
@@ -242,7 +258,7 @@ FunctionObject::FunctionSource FunctionObject::createDynamicFunctionScript(Execu
         }
     }
 
-    Script* script = parser.initializeScript(nullptr, 0, scriptSource, srcName, nullptr, false, false, false, false, false, allowSuperCall, false, true, false).scriptThrowsExceptionIfParseError(state);
+    Script* script = parser.initializeScript(nullptr, 0, ScriptSource::createFromString(scriptSource), srcName, nullptr, false, false, false, false, false, allowSuperCall, false, true, false).scriptThrowsExceptionIfParseError(state);
 
     InterpretedCodeBlock* cb = script->topCodeBlock()->childBlockAt(0);
     // mark it as dynamic code
@@ -266,7 +282,7 @@ ScriptParser::InitializeScriptResult FunctionObject::createFunctionScript(Execut
 
     ScriptParser parser(state.context());
     // originLineOffset is set to 2 because `createFunctionSource` adds 2 lines at start
-    auto result = parser.initializeScript(sourceBodyString, 2, scriptSource, sourceName, nullptr, false, false, false, false, false, false, false, true
+    auto result = parser.initializeScript(sourceBodyString, 2, ScriptSource::createFromString(scriptSource), sourceName, nullptr, false, false, false, false, false, false, false, true
 #ifdef ESCARGOT_DEBUGGER
                                           // in debugger mode, all bytecodes should be compiled at once
                                           ,

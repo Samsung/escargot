@@ -30,7 +30,7 @@ namespace Escargot {
 class ClassExpressionNode : public ExpressionNode {
 public:
     ClassExpressionNode() {}
-    ClassExpressionNode(Node* id, Node* superClass, Node* classBody, LexicalBlockIndex classBodyLexicalBlockIndex, StringView classSrc)
+    ClassExpressionNode(Node* id, Node* superClass, Node* classBody, LexicalBlockIndex classBodyLexicalBlockIndex, ClassSourceText* classSrc)
         : ExpressionNode()
         // id can be nullptr
         , m_class(id, superClass, classBody->asClassBody(), classBodyLexicalBlockIndex, classSrc)
@@ -43,10 +43,27 @@ public:
     }
 
     virtual ASTNodeType type() override { return ASTNodeType::ClassExpression; }
+
+    virtual bool mayWriteDestinationBeforeCompletion() override
+    {
+        // The constructor is created in dstRegister before computed keys and static initializers run.
+        return true;
+    }
+
     virtual void generateExpressionByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex dstIndex) override
     {
         Node* classIdent = m_class.id();
         bool hasSuper = m_class.superClass();
+
+        // A class definition is always strict mode code. When the surrounding code
+        // is not strict, force strict mode while the heritage expression and the
+        // computed property names are evaluated.
+        bool needStrictModeSwitch = !codeBlock->m_codeBlock->isStrict();
+        ByteCodeRegisterIndex savedStrictRegister = REGISTER_LIMIT;
+        if (needStrictModeSwitch) {
+            savedStrictRegister = context->getRegister();
+            codeBlock->pushCode(SetExecutionStateInStrictMode(ByteCodeLOC(m_loc.index), true, savedStrictRegister), context, this->m_loc.index);
+        }
 
         const ClassContextInformation classInfoBefore = context->m_classInfo;
         context->m_classInfo.m_constructorIndex = dstIndex;
@@ -58,12 +75,8 @@ public:
         } else {
             context->m_classInfo.m_name = classIdent ? classIdent->asIdentifier()->name() : m_implicitName;
         }
-        context->m_classInfo.m_src = new StringView(m_class.classSrc());
-        codeBlock->m_stringLiteralData.push_back(context->m_classInfo.m_src);
-
-        if (hasSuper && !m_class.superClass()->isIdentifier()) {
-            m_class.superClass()->generateExpressionByteCode(codeBlock, context, context->m_classInfo.m_superIndex);
-        }
+        context->m_classInfo.m_src = m_class.classSrc();
+        codeBlock->m_otherLiteralData.push_back(context->m_classInfo.m_src.value());
 
         size_t lexicalBlockIndexBefore = context->m_lexicalBlockIndex;
         ByteCodeBlock::ByteCodeLexicalBlockContext blockContext;
@@ -71,6 +84,10 @@ public:
             context->m_lexicalBlockIndex = m_class.classBodyLexicalBlockIndex();
             InterpretedCodeBlock::BlockInfo* bi = codeBlock->m_codeBlock->blockInfo(m_class.classBodyLexicalBlockIndex());
             blockContext = codeBlock->pushLexicalBlock(context, bi, this);
+        }
+
+        if (hasSuper && !m_class.superClass()->isIdentifier()) {
+            m_class.superClass()->generateExpressionByteCode(codeBlock, context, context->m_classInfo.m_superIndex);
         }
 
         if (hasSuper && m_class.superClass()->isIdentifier()) {
@@ -81,7 +98,7 @@ public:
             m_class.classBody()->constructor()->generateExpressionByteCode(codeBlock, context, dstIndex);
         } else {
             codeBlock->pushCode(InitializeClass(ByteCodeLOC(m_loc.index), dstIndex, context->m_classInfo.m_prototypeIndex,
-                                                context->m_classInfo.m_superIndex, nullptr, context->m_classInfo.m_src,
+                                                context->m_classInfo.m_superIndex, nullptr, context->m_classInfo.m_src.value(),
                                                 context->m_classInfo.m_name),
                                 context, this->m_loc.index);
         }
@@ -107,6 +124,11 @@ public:
         context->giveUpRegister(); // for drop m_bodyIndex
 
         context->m_classInfo = classInfoBefore;
+
+        if (needStrictModeSwitch) {
+            codeBlock->pushCode(SetExecutionStateInStrictMode(ByteCodeLOC(m_loc.index), false, savedStrictRegister), context, this->m_loc.index);
+            context->giveUpRegister(); // for drop savedStrictRegister
+        }
     }
 
     virtual void iterateChildren(const std::function<void(Node* node)>& fn) override

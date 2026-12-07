@@ -42,19 +42,21 @@ public:
     }
 
 protected:
-    virtual void serializeValueData(std::ostringstream& outputStream) override
+    virtual void serializeValueData(std::string& output) override
     {
-        size_t ptr = reinterpret_cast<size_t>(m_bufferData);
-        outputStream << ptr;
-        outputStream << std::endl;
+        using namespace SerializerDetail;
+        size_t byteLength = m_bufferData->byteLength();
+        writePOD(output, byteLength);
+        writeBytes(output, m_bufferData->data(), byteLength);
     }
 
-    static std::unique_ptr<SerializedValue> deserializeFrom(std::istringstream& inputStream)
+    static std::unique_ptr<SerializedValue> deserializeFrom(SerializerDetail::Reader& reader)
     {
-        size_t ptr;
-        inputStream >> ptr;
-        SharedDataBlockInfo* data = reinterpret_cast<SharedDataBlockInfo*>(ptr);
-        return std::unique_ptr<SerializedValue>(new SerializedSharedArrayBufferObjectValue(data));
+        size_t size = 0;
+        reader.readPOD(size);
+        BackingStore* bs = SharedBackingStore::createDefaultSharedBackingStore(size);
+        reader.readBytes(bs->data(), size);
+        return std::unique_ptr<SerializedValue>(new SerializedSharedArrayBufferObjectValue(bs->sharedDataBlockInfo()));
     }
 
     SerializedSharedArrayBufferObjectValue(SharedDataBlockInfo* bufferData)

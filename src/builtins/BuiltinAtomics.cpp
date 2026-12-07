@@ -77,6 +77,21 @@ static size_t validateAtomicAccess(ExecutionState& state, TypedArrayObject* type
     return (static_cast<size_t>(accessIndex) * elementSize) + offset;
 }
 
+// Revalidate atomic access after potential user code execution (valueOf, etc.)
+// This prevents OOB access if the buffer was detached or resized during coercion
+static void revalidateAtomicAccess(ExecutionState& state, ArrayBuffer* buffer, size_t indexedPosition, size_t elementSize)
+{
+    // Check if buffer is detached
+    if (buffer->isDetachedBuffer()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "ArrayBuffer is detached");
+    }
+
+    // Re-check bounds against current buffer length
+    if (UNLIKELY(indexedPosition + elementSize > buffer->byteLength())) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, ErrorObject::Messages::GlobalObject_RangeError);
+    }
+}
+
 template <typename T>
 static T atomicOperation(volatile uint8_t* rawStart, int64_t v, AtomicBinaryOps op)
 {
@@ -179,6 +194,10 @@ static Value atomicReadModifyWrite(ExecutionState& state, Value typedArray, Valu
         v = Value(Value::DoubleToIntConvertibleTestNeeds, value.toInteger(state));
     }
 
+    // Revalidate access after potential user code execution (valueOf, etc.)
+    size_t elemSize = TypedArrayHelper::elementSize(type);
+    revalidateAtomicAccess(state, buffer, indexedPosition, elemSize);
+
     return getModifySetValueInBuffer(state, buffer, indexedPosition, type, v, op);
 }
 
@@ -218,13 +237,15 @@ static Value builtinAtomicsCompareExchange(ExecutionState& state, Value thisValu
         replacement = Value(Value::DoubleToIntConvertibleTestNeeds, argv[3].toInteger(state));
     }
 
+    // Revalidate access after potential user code execution (valueOf in toInteger/toBigInt)
     size_t elemSize = TypedArrayHelper::elementSize(type);
-    ASSERT(indexedPosition + elemSize <= buffer->byteLength());
-    uint8_t* expectedBytes = ALLOCA(8, uint8_t);
+    revalidateAtomicAccess(state, buffer, indexedPosition, elemSize);
+
+    uint8_t* expectedBytes = ALLOCA_ATOMIC(8, uint8_t);
     TypedArrayHelper::numberToRawBytes(state, type, expected, expectedBytes);
     uint8_t* rawStart = const_cast<uint8_t*>(buffer->data()) + indexedPosition;
 #if defined(HAVE_BUILTIN_ATOMIC_FUNCTIONS)
-    uint8_t* replacementBytes = ALLOCA(8, uint8_t);
+    uint8_t* replacementBytes = ALLOCA_ATOMIC(8, uint8_t);
     TypedArrayHelper::numberToRawBytes(state, type, replacement, replacementBytes);
     switch (type) {
     case TypedArrayType::Int8:
@@ -269,7 +290,7 @@ static Value builtinAtomicsCompareExchange(ExecutionState& state, Value thisValu
         }
     }
     if (isByteListEqual) {
-        uint8_t* replacementBytes = ALLOCA(8, uint8_t);
+        uint8_t* replacementBytes = ALLOCA_ATOMIC(8, uint8_t);
         TypedArrayHelper::numberToRawBytes(state, type, replacement, replacementBytes);
         memcpy(rawStart, replacementBytes, elemSize);
     }
@@ -288,6 +309,10 @@ static Value builtinAtomicsLoad(ExecutionState& state, Value thisValue, size_t a
     TypedArrayObject* TA = argv[0].asObject()->asTypedArrayObject();
     size_t indexedPosition = validateAtomicAccess(state, TA, argv[1]);
     TypedArrayType type = TA->typedArrayType();
+
+    // Revalidate access after potential user code execution (valueOf in toIndex)
+    size_t elemSize = TypedArrayHelper::elementSize(type);
+    revalidateAtomicAccess(state, buffer, indexedPosition, elemSize);
 
     return buffer->getValueFromBuffer(state, indexedPosition, type);
 }
@@ -311,6 +336,10 @@ static Value builtinAtomicsStore(ExecutionState& state, Value thisValue, size_t 
     } else {
         v = Value(Value::DoubleToIntConvertibleTestNeeds, value.toInteger(state));
     }
+
+    // Revalidate access after potential user code execution (valueOf in toInteger)
+    size_t elemSize = TypedArrayHelper::elementSize(type);
+    revalidateAtomicAccess(state, buffer, indexedPosition, elemSize);
 
     buffer->setValueInBuffer(state, indexedPosition, type, v);
     return v;
@@ -373,7 +402,7 @@ static Value doWait(ExecutionState& state, bool isAsync, const Value& typedArray
     // Let indexedPosition be (i × 4) + offset.
     void* indexedPosition = reinterpret_cast<int32_t*>(buffer->data()) + i;
     // Let WL be GetWaiterList(block, indexedPosition).
-    Global::Waiter* WL = Global::waiter(indexedPosition);
+    auto WL = Global::waiter(indexedPosition);
 
     // Let promiseCapability be undefined.
     PromiseReaction::Capability promiseCapability;
@@ -437,26 +466,30 @@ static Value doWait(ExecutionState& state, bool isAsync, const Value& typedArray
         auto waiterItem = std::shared_ptr<Global::WaiterItem>(new Global::WaiterItem(state.context(), WL, promiseCapability.m_promise));
         WL->m_waiterList.push_back(waiterItem);
         {
-            auto worker = [](double t, Global::Waiter* WL, std::shared_ptr<Global::WaiterItem> waiterItem, Context* context) {
+            auto worker = [](double t, std::shared_ptr<Global::Waiter> WL, std::shared_ptr<Global::WaiterItem> waiterItem, Context* context) {
                 bool notified = true;
                 {
                     std::unique_lock<std::mutex> ul(WL->m_mutex);
-                    bool isExistOnWaiterList = std::find(WL->m_waiterList.begin(), WL->m_waiterList.end(), waiterItem) != WL->m_waiterList.end();
-                    if (isExistOnWaiterList) {
-                        if (t == std::numeric_limits<double>::infinity()) {
-                            WL->m_waiter.wait(ul);
-                        } else {
-                            notified = WL->m_waiter.wait_for(ul, std::chrono::milliseconds((int64_t)t)) == std::cv_status::no_timeout;
-                        }
+                    if (t == std::numeric_limits<double>::infinity()) {
+                        waiterItem->m_conditionVariable.wait(ul, [&] { return waiterItem->m_notified || waiterItem->m_cancelled; });
+                    } else {
+                        notified = waiterItem->m_conditionVariable.wait_for(ul, std::chrono::milliseconds((int64_t)t), [&] { return waiterItem->m_notified || waiterItem->m_cancelled; });
+                    }
+                    WL->m_waiterList.erase(std::remove(WL->m_waiterList.begin(), WL->m_waiterList.end(), waiterItem), WL->m_waiterList.end());
+                    if (waiterItem->m_cancelled) {
+                        return;
                     }
                 }
 
                 {
                     std::unique_lock<std::mutex> ul(context->vmInstance()->asyncWaiterDataMutex());
+                    if (context->vmInstance()->asyncWaitersStopping()) {
+                        return;
+                    }
                     auto& v = context->vmInstance()->asyncWaiterData();
                     for (auto& item : v) {
-                        if (std::get<2>(item) == waiterItem.get()) {
-                            std::get<2>(item) = nullptr;
+                        if (std::get<2>(item) == waiterItem) {
+                            std::get<5>(item) = true;
                             std::get<3>(item) = notified;
                             context->vmInstance()->pendingAsyncWaiterCount()++;
                             context->vmInstance()->waitEventFromAnotherThreadConditionVariable().notify_all();
@@ -464,15 +497,11 @@ static Value doWait(ExecutionState& state, bool isAsync, const Value& typedArray
                         }
                     }
                 }
-                {
-                    std::unique_lock<std::mutex> ul(WL->m_mutex);
-                    WL->m_waiterList.erase(std::remove(WL->m_waiterList.begin(), WL->m_waiterList.end(), waiterItem), WL->m_waiterList.end());
-                }
                 Global::platform()->markJSJobFromAnotherThreadExists(context);
             };
             std::unique_lock<std::mutex> ul(state.context()->vmInstance()->asyncWaiterDataMutex());
-            state.context()->vmInstance()->asyncWaiterData().pushBack(std::make_tuple(state.context(), promiseCapability.m_promise, waiterItem.get(), false,
-                                                                                      std::shared_ptr<std::thread>(new std::thread(worker, t, WL, waiterItem, state.context()))));
+            state.context()->vmInstance()->asyncWaiterData().push_back(std::make_tuple(state.context(), promiseCapability.m_promise, waiterItem, false,
+                                                                                       std::shared_ptr<std::thread>(new std::thread(worker, t, WL, waiterItem, state.context())), false));
         }
         WL->m_mutex.unlock();
 
@@ -481,14 +510,13 @@ static Value doWait(ExecutionState& state, bool isAsync, const Value& typedArray
         return Value(resultObject.value());
     } else {
         bool notified = true;
-        WL->m_mutex.unlock();
-        std::unique_lock<std::mutex> ul(WL->m_mutex);
+        std::unique_lock<std::mutex> ul(WL->m_mutex, std::adopt_lock);
         auto waiterItem = std::shared_ptr<Global::WaiterItem>(new Global::WaiterItem(state.context(), WL));
         WL->m_waiterList.push_back(waiterItem);
         if (t == std::numeric_limits<double>::infinity()) {
-            WL->m_waiter.wait(ul);
+            waiterItem->m_conditionVariable.wait(ul, [&] { return waiterItem->m_notified; });
         } else {
-            notified = WL->m_waiter.wait_for(ul, std::chrono::milliseconds((int64_t)t)) == std::cv_status::no_timeout;
+            notified = waiterItem->m_conditionVariable.wait_for(ul, std::chrono::milliseconds((int64_t)t), [&] { return waiterItem->m_notified; });
         }
         WL->m_waiterList.erase(std::remove(WL->m_waiterList.begin(), WL->m_waiterList.end(), waiterItem), WL->m_waiterList.end());
         if (notified) {
@@ -536,7 +564,7 @@ static Value builtinAtomicsNotify(ExecutionState& state, Value thisValue, size_t
         return Value(0);
     }
     // 8. Let WL be GetWaiterList(block, indexedPosition).
-    Global::Waiter* WL = Global::waiter(blockAddress);
+    auto WL = Global::waiter(blockAddress);
     // 9. Let n be 0.
     double n = 0;
     // 10. Perform EnterCriticalSection(WL).
@@ -549,9 +577,10 @@ static Value builtinAtomicsNotify(ExecutionState& state, Value thisValue, size_t
     //     c. Perform NotifyWaiter(WL, W).
     //     d. Set n to n + 1.
     for (n = 0; n < count; n++) {
-        const auto& f = WL->m_waiterList.front();
-        f->m_waiter->m_waiter.notify_one();
+        auto f = WL->m_waiterList.front();
         WL->m_waiterList.erase(WL->m_waiterList.begin());
+        f->m_notified = true;
+        f->m_conditionVariable.notify_one();
     }
     // 13. Perform LeaveCriticalSection(WL).
     WL->m_mutex.unlock();
@@ -577,11 +606,6 @@ static Value builtinAtomicsIsLockFree(ExecutionState& state, Value thisValue, si
     UNUSED_VARIABLE(size);
     return Value(false);
 #endif
-}
-
-inline bool isIntegralNumber(double value)
-{
-    return std::isfinite(value) && std::trunc(value) == value;
 }
 
 // https://tc39.es/proposal-atomics-microwait/#Atomics.pause
@@ -620,47 +644,33 @@ void GlobalObject::installAtomics(ExecutionState& state)
     m_atomics->directDefineOwnProperty(state, ObjectPropertyName(state, Value(state.context()->vmInstance()->globalSymbols().toStringTag)),
                                        ObjectPropertyDescriptor(Value(state.context()->staticStrings().Atomics.string()), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
 
-    m_atomics->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().add),
-                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().add, builtinAtomicsAdd, 3, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_atomics->defineBuiltinFunction(state, state.context()->staticStrings().add, builtinAtomicsAdd, 3);
 
-    m_atomics->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().stringAnd),
-                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().stringAnd, builtinAtomicsAnd, 3, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_atomics->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "and"), builtinAtomicsAnd, 3);
 
-    m_atomics->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().compareExchange),
-                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().compareExchange, builtinAtomicsCompareExchange, 4, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_atomics->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "compareExchange"), builtinAtomicsCompareExchange, 4);
 
-    m_atomics->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().exchange),
-                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().exchange, builtinAtomicsExchange, 3, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_atomics->defineBuiltinFunction(state, state.context()->staticStrings().exchange, builtinAtomicsExchange, 3);
 
-    m_atomics->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().load),
-                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().load, builtinAtomicsLoad, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_atomics->defineBuiltinFunction(state, state.context()->staticStrings().load, builtinAtomicsLoad, 2);
 
-    m_atomics->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().stringOr),
-                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().stringOr, builtinAtomicsOr, 3, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_atomics->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "or"), builtinAtomicsOr, 3);
 
-    m_atomics->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().store),
-                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().store, builtinAtomicsStore, 3, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_atomics->defineBuiltinFunction(state, state.context()->staticStrings().store, builtinAtomicsStore, 3);
 
-    m_atomics->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().sub),
-                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().sub, builtinAtomicsSub, 3, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_atomics->defineBuiltinFunction(state, state.context()->staticStrings().sub, builtinAtomicsSub, 3);
 
-    m_atomics->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().stringXor),
-                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().stringXor, builtinAtomicsXor, 3, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_atomics->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "xor"), builtinAtomicsXor, 3);
 
-    m_atomics->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().isLockFree),
-                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().isLockFree, builtinAtomicsIsLockFree, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_atomics->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "isLockFree"), builtinAtomicsIsLockFree, 1);
 
-    m_atomics->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().wait),
-                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().wait, builtinAtomicsWait, 4, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_atomics->defineBuiltinFunction(state, state.context()->staticStrings().wait, builtinAtomicsWait, 4);
 
-    m_atomics->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().waitAsync),
-                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().waitAsync, builtinAtomicsWaitAsync, 4, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_atomics->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "waitAsync"), builtinAtomicsWaitAsync, 4);
 
-    m_atomics->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().notify),
-                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().notify, builtinAtomicsNotify, 3, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_atomics->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "notify"), builtinAtomicsNotify, 3);
 
-    m_atomics->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().pause),
-                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().pause, builtinAtomicsPause, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_atomics->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "pause"), builtinAtomicsPause, 0);
 
     redefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().Atomics),
                         ObjectPropertyDescriptor(m_atomics, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));

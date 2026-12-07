@@ -30,6 +30,8 @@ class Script;
 class ModuleNamespaceObject : public DerivedObject {
 public:
     ModuleNamespaceObject(ExecutionState& state, Script* script);
+    void* operator new(size_t size);
+    void* operator new[](size_t size) = delete;
 
     virtual bool isModuleNamespaceObject() const override
     {
@@ -90,6 +92,12 @@ public:
 
     // http://www.ecma-international.org/ecma-262/6.0/#sec-module-namespace-exotic-objects-getownproperty-p
     virtual ObjectGetResult getOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override;
+
+    virtual bool hasIndexedPropertyOutsideStructure() const override
+    {
+        return true;
+    }
+
     // http://www.ecma-international.org/ecma-262/6.0/#sec-module-namespace-exotic-objects-defineownproperty-p-desc
     virtual bool defineOwnProperty(ExecutionState& state, const ObjectPropertyName& P, const ObjectPropertyDescriptor& desc) override;
     // http://www.ecma-international.org/ecma-262/6.0/#sec-module-namespace-exotic-objects-hasproperty-p
@@ -115,8 +123,8 @@ public:
 
 private:
     bool m_isInitialized;
-    Script* m_script;
-    AtomicStringVector m_exports;
+    CompressibleHeapPointer<Script> m_script;
+    CompressibleHeapVectorOwner<AtomicStringVector, AtomicString> m_exports;
 };
 } // namespace Escargot
 

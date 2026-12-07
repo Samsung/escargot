@@ -95,11 +95,11 @@ static Value builtinProxyRevocable(ExecutionState& state, Value thisValue, size_
 
     // 6. Perform CreateDataProperty(result, "proxy", p).
     result->defineOwnPropertyThrowsException(state, ObjectPropertyName(strings->proxy),
-                                             ObjectPropertyDescriptor(proxy, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+                                             ObjectPropertyDescriptor(proxy, ObjectPropertyDescriptor::AllPresent));
 
     // 7. Perform CreateDataProperty(result, "revoke", revoker).
     result->defineOwnPropertyThrowsException(state, ObjectPropertyName(strings->revoke),
-                                             ObjectPropertyDescriptor(revoker, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+                                             ObjectPropertyDescriptor(revoker, ObjectPropertyDescriptor::AllPresent));
 
     // 8. Return result.
     return result;
@@ -120,7 +120,7 @@ void GlobalObject::installProxy(ExecutionState& state)
     m_proxy = new NativeFunctionObject(state, NativeFunctionInfo(strings->Proxy, builtinProxyConstructor, 2), NativeFunctionObject::__ForBuiltinProxyConstructor__);
     m_proxy->setGlobalIntrinsicObject(state);
 
-    m_proxy->directDefineOwnProperty(state, ObjectPropertyName(strings->revocable), ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->revocable, builtinProxyRevocable, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_proxy->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "revocable"), builtinProxyRevocable, 2);
 
     redefineOwnProperty(state, ObjectPropertyName(strings->Proxy),
                         ObjectPropertyDescriptor(m_proxy, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));

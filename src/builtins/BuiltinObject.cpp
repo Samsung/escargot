@@ -27,7 +27,7 @@
 
 namespace Escargot {
 
-typedef VectorWithInlineStorage<48, std::pair<ObjectPropertyName, ObjectStructurePropertyDescriptor>, GCUtil::gc_malloc_allocator<std::pair<ObjectPropertyName, ObjectStructurePropertyDescriptor>>> ObjectStructurePropertyVector;
+typedef VectorWithInlineStorage<48, std::pair<ObjectPropertyName, ObjectStructurePropertyDescriptor>, CompressiblePointerAllocator<std::pair<ObjectPropertyName, ObjectStructurePropertyDescriptor>>> ObjectStructurePropertyVector;
 
 static Value builtinObject__proto__Getter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
@@ -571,19 +571,20 @@ static Value builtinObjectAssign(ExecutionState& state, Value thisValue, size_t 
         // For each element nextKey of keys in List order, do
         for (size_t i = 0; i < keys.size(); i++) {
             Value nextKey = keys[i];
+            ObjectPropertyName nextPropertyName(state, nextKey);
             // Let desc be ? from.[[GetOwnProperty]](nextKey).
-            auto desc = from->getOwnProperty(state, ObjectPropertyName(state, nextKey));
+            auto desc = from->getOwnProperty(state, nextPropertyName);
             // If desc is not undefined and desc.[[Enumerable]] is true, then
             if (desc.hasValue() && desc.isEnumerable()) {
                 // Let propValue be ? Get(from, nextKey).
                 Value propValue;
                 if (from->isProxyObject()) {
-                    propValue = from->get(state, ObjectPropertyName(state, Value(nextKey))).value(state, from);
+                    propValue = from->get(state, nextPropertyName).value(state, from);
                 } else {
                     propValue = desc.value(state, from);
                 }
                 // Perform ? Set(to, nextKey, propValue, true).
-                to->setThrowsException(state, ObjectPropertyName(state, nextKey), propValue, to);
+                to->setThrowsException(state, nextPropertyName, propValue, to);
             }
         }
     }
@@ -943,8 +944,8 @@ void GlobalObject::installObject(ExecutionState& state)
                                                                         (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
     JSGetterSetter gs(
-        new NativeFunctionObject(state, NativeFunctionInfo(strings.get__proto__, builtinObject__proto__Getter, 0, NativeFunctionInfo::Strict)),
-        new NativeFunctionObject(state, NativeFunctionInfo(strings.set__proto__, builtinObject__proto__Setter, 1, NativeFunctionInfo::Strict)));
+        new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "get __proto__"), builtinObject__proto__Getter, 0, NativeFunctionInfo::Strict)),
+        new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "set __proto__"), builtinObject__proto__Setter, 1, NativeFunctionInfo::Strict)));
     ObjectPropertyDescriptor __proto__desc(gs, ObjectPropertyDescriptor::ConfigurablePresent);
     m_objectPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings.__proto__), __proto__desc);
 

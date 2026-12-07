@@ -24,6 +24,8 @@
 
 namespace Escargot {
 
+class ClassSourceText;
+
 #define FOR_EACH_TARGET_NODE(F)               \
     F(ArrayExpression)                        \
     F(ArrayPattern)                           \
@@ -224,6 +226,8 @@ public:
         m_string = string;
     }
 
+    void markAwaitUsing() {} // ignore
+
     bool async()
     {
         ASSERT(m_nodeType == ASTNodeType::ArrowParameterPlaceHolder);
@@ -350,6 +354,12 @@ public:
         return this;
     }
 
+    ALWAYS_INLINE SyntaxNode* asVariableDeclaration()
+    {
+        ASSERT(m_nodeType == VariableDeclaration);
+        return this;
+    }
+
     ALWAYS_INLINE SyntaxNode appendChild(SyntaxNode c)
     {
         ASSERT(m_nodeType == ASTStatementContainer);
@@ -371,7 +381,7 @@ public:
     {
         // dummy function for expressions() of SequenceExpressionNode
         // this function should never be invoked
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
         SyntaxNodeList* tempVector;
         return *tempVector;
     }
@@ -380,7 +390,7 @@ public:
     {
         // dummy function for scopeContext() of FunctionDeclarationNode
         // this function should never be invoked
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
         ASTScopeContext* scopeContext;
         return scopeContext;
     }
@@ -389,7 +399,7 @@ public:
     {
         // dummy function for classNode() of ClassDeclarationNode
         // this function should never be invoked
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
         ClassNode* tempClassNode;
         return *tempClassNode;
     }
@@ -398,7 +408,7 @@ public:
     {
         // dummy function for value() of LiteralNode
         // this function should never be invoked
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
         return Value();
     }
 
@@ -406,7 +416,7 @@ public:
     {
         // dummy function for imported() of ImportSpecifierNode
         // this function should never be invoked
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
         IdentifierNode* identifier;
         return identifier;
     }
@@ -415,7 +425,7 @@ public:
     {
         // dummy function for imported() of ExportSpecifierNode
         // this function should never be invoked
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
         IdentifierNode* identifier;
         return identifier;
     }
@@ -424,7 +434,7 @@ public:
     {
         // dummy function for local() of Import/ExportSpecifierNode
         // this function should never be invoked
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
         IdentifierNode* identifier;
         return identifier;
     }
@@ -433,7 +443,7 @@ public:
     {
         // dummy function for node() of ASTSentinelNode
         // this function should never be invoked
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
         return *this;
     }
 
@@ -441,7 +451,7 @@ public:
     {
         // dummy function for next() of ASTSentinelNode
         // this function should never be invoked
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
         return this;
     }
 
@@ -449,7 +459,7 @@ public:
     {
         // dummy function for setASTNode() of ASTSentinelNode
         // this function should never be invoked
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     ALWAYS_INLINE operator bool() const
@@ -510,7 +520,7 @@ public:
 
     SyntaxNode* back()
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
         return &m_node;
     }
 
@@ -544,7 +554,7 @@ public:
     }
 
     template <class ClassType>
-    SyntaxNode createClass(SyntaxNode id, SyntaxNode superClass, SyntaxNode classBody, LexicalBlockIndex classBodyLexicalBlockIndex, StringView classSrc)
+    SyntaxNode createClass(SyntaxNode id, SyntaxNode superClass, SyntaxNode classBody, LexicalBlockIndex classBodyLexicalBlockIndex, ClassSourceText* classSrc)
     {
         // temporally generated Class to identify the type
         ClassType tempClass;
@@ -720,7 +730,7 @@ public:
     }
 
     template <class ClassType>
-    ClassType* createClass(Node* id, Node* superClass, Node* classBody, LexicalBlockIndex classBodyLexicalBlockIndex, StringView classSrc)
+    ClassType* createClass(Node* id, Node* superClass, Node* classBody, LexicalBlockIndex classBodyLexicalBlockIndex, ClassSourceText* classSrc)
     {
         return new (m_allocator) ClassType(id, superClass, classBody, classBodyLexicalBlockIndex, classSrc);
     }
@@ -884,7 +894,7 @@ public:
 
     void setValueStringLiteral(const ParserStringView& string)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     template <const size_t len>

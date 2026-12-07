@@ -35,7 +35,7 @@ public:
 
     virtual void fillRestElement(ExecutionState& state, Object* result)
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 
     size_t m_index;
@@ -63,11 +63,21 @@ protected:
 // include symbol, exclude prototype chain and check modification during enumetation
 class EnumerateObjectWithDestruction : public EnumerateObject {
 public:
-    EnumerateObjectWithDestruction(ExecutionState& state, Object* obj)
+    // for an object pattern with a rest element (isObjectRest), the own keys are read only
+    // when the rest element is filled, after every other property of the pattern is bound,
+    // and m_keys holds the excluded keys until then
+    EnumerateObjectWithDestruction(ExecutionState& state, Object* obj, bool isObjectRest = false)
         : EnumerateObject(obj)
         , m_hiddenClass(nullptr)
     {
-        executeEnumeration(state, m_keys);
+        if (!isObjectRest) {
+            executeEnumeration(state, m_keys);
+        }
+    }
+
+    void addExcludedKey(const Value& key)
+    {
+        m_keys.pushBack(key);
     }
 
     virtual void fillRestElement(ExecutionState& state, Object* result) override;
@@ -82,6 +92,14 @@ public:
 protected:
     virtual void executeEnumeration(ExecutionState& state, EncodedValueTightVector& keys) override;
     virtual bool checkIfModified(ExecutionState& state) override;
+
+    // m_hiddenClass is left null only for a proxy (see executeEnumeration)
+    bool isProxyEnumeration() const
+    {
+        return !m_hiddenClass;
+    }
+
+    void fillRestElementFromProxy(ExecutionState& state, Object* result, const EncodedValueTightVector& excludedKeys);
 
     ObjectStructure* m_hiddenClass;
 };

@@ -27,10 +27,47 @@
 #include "runtime/VMInstance.h"
 #include "Intl.h"
 #include "IntlRelativeTimeFormat.h"
+#include "heap/Heap.h"
 
 #if defined(ENABLE_INTL_RELATIVETIMEFORMAT)
 
 namespace Escargot {
+
+static void intlRelativeTimeFormatClear(void* obj, void* cd)
+{
+    IntlRelativeTimeFormatObject* self = reinterpret_cast<IntlRelativeTimeFormatObject*>(obj);
+    self->clearNativeResources();
+}
+
+void* IntlRelativeTimeFormatObject::operator new(size_t size)
+{
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::IntlRelativeTimeFormatObject))) {
+        GC_word bitmap[(sizeof(IntlRelativeTimeFormatObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        Object::fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(IntlRelativeTimeFormatObject, m_locale) / 4);
+        GC_set_bit(bitmap, offsetof(IntlRelativeTimeFormatObject, m_dataLocale) / 4);
+        GC_set_bit(bitmap, offsetof(IntlRelativeTimeFormatObject, m_numberingSystem) / 4);
+        GC_set_bit(bitmap, offsetof(IntlRelativeTimeFormatObject, m_style) / 4);
+        GC_set_bit(bitmap, offsetof(IntlRelativeTimeFormatObject, m_numeric) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::IntlRelativeTimeFormatObject, size, bitmap, sizeof(IntlRelativeTimeFormatObject) / 4);
+    }
+    return Heap::mallocCompressedFinalized(Heap::CompressedType::IntlRelativeTimeFormatObject, size, intlRelativeTimeFormatClear);
+#else
+    constexpr static GC_finalizer_closure data = { intlRelativeTimeFormatClear, nullptr };
+    return GC_finalized_malloc(size, &data);
+#endif
+}
+
+void IntlRelativeTimeFormatObject::clearNativeResources()
+{
+    if (m_icuRelativeDateTimeFormatter) {
+        ureldatefmt_close(m_icuRelativeDateTimeFormatter);
+    }
+    if (m_icuNumberFormat) {
+        unum_close(m_icuNumberFormat);
+    }
+}
 
 static const char* const intlRelativeTimeFormatRelevantExtensionKeys[1] = { "nu" };
 static size_t intlRelativeTimeFormatRelevantExtensionKeysLength = 1;
@@ -66,8 +103,8 @@ IntlRelativeTimeFormatObject::IntlRelativeTimeFormatObject(ExecutionState& state
 #if defined(ENABLE_RUNTIME_ICU_BINDER)
     UVersionInfo versionArray;
     u_getVersion(versionArray);
-    if (versionArray[0] < 62) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Intl.NumberFormat needs 62+ version of ICU");
+    if (versionArray[0] < 68) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Intl.NumberFormat needs 68+ version of ICU");
     }
 #endif
     // Let requestedLocales be ? CanonicalizeLocaleList(locales).
@@ -97,7 +134,7 @@ IntlRelativeTimeFormatObject::IntlRelativeTimeFormatObject(ExecutionState& state
     // Let numberingSystem be ? GetOption(options, "numberingSystem", "string", undefined, undefined).
     Value numberingSystem;
     if (options) {
-        numberingSystem = Intl::getOption(state, options.value(), state.context()->staticStrings().numberingSystem.string(), Intl::StringValue, nullptr, 0, Value());
+        numberingSystem = Intl::getOption(state, options.value(), state.context()->staticStrings().lazyNumberingSystem().string(), Intl::StringValue, nullptr, 0, Value());
     }
     // If numberingSystem is not undefined, then
     if (!numberingSystem.isUndefined()) {
@@ -135,13 +172,38 @@ IntlRelativeTimeFormatObject::IntlRelativeTimeFormatObject(ExecutionState& state
     Value numericValues[2] = { state.context()->staticStrings().lazyAlways().string(), state.context()->staticStrings().lazyAuto().string() };
     String* numeric = numericValues[0].asString();
     if (options) {
-        numeric = Intl::getOption(state, options.value(), state.context()->staticStrings().numeric.string(), Intl::StringValue, numericValues, 2, numericValues[0]).asString();
+        numeric = Intl::getOption(state, options.value(), state.context()->staticStrings().lazyNumeric().string(), Intl::StringValue, numericValues, 2, numericValues[0]).asString();
     }
     // Set relativeTimeFormat.[[Numeric]] to numeric.
     m_numeric = numeric;
     // Let relativeTimeFormat.[[NumberFormat]] be ! Construct(%NumberFormat%, « locale »).
     // Let relativeTimeFormat.[[PluralRules]] be ! Construct(%PluralRules%, « locale »).
     // Return relativeTimeFormat.
+
+    StringBuilder dataLocaleBuilder;
+    dataLocaleBuilder.appendString(m_dataLocale);
+    dataLocaleBuilder.appendString("-u-nu-");
+    dataLocaleBuilder.appendString(m_numberingSystem);
+    String* dataLocaleWithExtensions = dataLocaleBuilder.finalize();
+
+    UErrorCode status = U_ZERO_ERROR;
+    m_icuNumberFormat = unum_open(UNUM_DECIMAL, nullptr, 0, dataLocaleWithExtensions->toNonGCUTF8StringData().data(), nullptr, &status);
+    if (UNLIKELY(U_FAILURE(status))) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to initialize RelativeTimeFormat");
+    }
+
+    unum_setAttribute(m_icuNumberFormat, UNUM_MIN_INTEGER_DIGITS, 1);
+    unum_setAttribute(m_icuNumberFormat, UNUM_MIN_FRACTION_DIGITS, 0);
+    unum_setAttribute(m_icuNumberFormat, UNUM_MAX_FRACTION_DIGITS, 3);
+    unum_setAttribute(m_icuNumberFormat, UNUM_GROUPING_USED, true);
+    unum_setAttribute(m_icuNumberFormat, UNUM_GROUPING_SIZE, UNUM_MINIMUM_GROUPING_DIGITS_AUTO);
+    unum_setAttribute(m_icuNumberFormat, UNUM_SECONDARY_GROUPING_SIZE, UNUM_MINIMUM_GROUPING_DIGITS_AUTO);
+    unum_setAttribute(m_icuNumberFormat, UNUM_MINIMUM_GROUPING_DIGITS, UNUM_MINIMUM_GROUPING_DIGITS_AUTO);
+    UNumberFormat* clonedNumberFormat = unum_clone(m_icuNumberFormat, &status);
+
+    if (UNLIKELY(U_FAILURE(status))) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to initialize RelativeTimeFormat");
+    }
 
     UDateRelativeDateTimeFormatterStyle icuStyle;
     if (m_style->equals("short")) {
@@ -153,18 +215,11 @@ IntlRelativeTimeFormatObject::IntlRelativeTimeFormatObject(ExecutionState& state
         icuStyle = UDAT_STYLE_LONG;
     }
 
-    UErrorCode status = U_ZERO_ERROR;
-    m_icuRelativeDateTimeFormatter = ureldatefmt_open(m_locale->toNonGCUTF8StringData().data(), nullptr, icuStyle, UDISPCTX_CAPITALIZATION_FOR_STANDALONE, &status);
+    m_icuRelativeDateTimeFormatter = ureldatefmt_open(dataLocaleWithExtensions->toNonGCUTF8StringData().data(), clonedNumberFormat, icuStyle, UDISPCTX_CAPITALIZATION_FOR_STANDALONE, &status);
 
     if (U_FAILURE(status)) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to initialize RelativeTimeFormat");
     }
-
-    addFinalizer([](PointerValue* obj, void* data) {
-        IntlRelativeTimeFormatObject* self = (IntlRelativeTimeFormatObject*)obj;
-        ureldatefmt_close(self->m_icuRelativeDateTimeFormatter);
-    },
-                 nullptr);
 }
 
 static URelativeDateTimeUnit icuRelativeTimeUnitFromString(String* unit)
@@ -343,7 +398,7 @@ ArrayObject* IntlRelativeTimeFormatObject::formatToParts(ExecutionState& state, 
         const Intl::NumberFieldItem& item = fields[i];
 
         Object* o = new Object(state);
-        o->defineOwnPropertyThrowsException(state, ObjectPropertyName(typeAtom), ObjectPropertyDescriptor(Intl::icuNumberFieldToString(state, item.type, value), ObjectPropertyDescriptor::AllPresent));
+        o->defineOwnPropertyThrowsException(state, ObjectPropertyName(typeAtom), ObjectPropertyDescriptor(Intl::icuNumberFieldToString(state, item.type, value, String::emptyString()), ObjectPropertyDescriptor::AllPresent));
         auto sub = resultString.substr(item.start, item.end - item.start);
         o->defineOwnPropertyThrowsException(state, ObjectPropertyName(valueAtom), ObjectPropertyDescriptor(new UTF16String(sub.data(), sub.length()), ObjectPropertyDescriptor::AllPresent));
         if (item.type != -1) {

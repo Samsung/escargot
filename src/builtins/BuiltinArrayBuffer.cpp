@@ -72,17 +72,17 @@ static Value builtinArrayBufferIsView(ExecutionState& state, Value thisValue, si
 }
 
 
-#define RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(NAME, OBJ, BUILT_IN_METHOD)                                                                                                                                                                                \
-    if (UNLIKELY(!thisValue.isObject() || !thisValue.asObject()->isArrayBuffer() || thisValue.asObject()->isSharedArrayBufferObject())) {                                                                                                              \
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().OBJ.string(), true, state.context()->staticStrings().BUILT_IN_METHOD.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver); \
-    }                                                                                                                                                                                                                                                  \
-                                                                                                                                                                                                                                                       \
+#define RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(NAME, OBJ, BUILT_IN_METHOD)                                                                                                                                                         \
+    if (UNLIKELY(!thisValue.isObject() || !thisValue.asObject()->isArrayBuffer() || thisValue.asObject()->isSharedArrayBufferObject())) {                                                                                       \
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().OBJ.string(), true, String::fromASCII(BUILT_IN_METHOD), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver); \
+    }                                                                                                                                                                                                                           \
+                                                                                                                                                                                                                                \
     ArrayBuffer* NAME = thisValue.asObject()->asArrayBuffer();
 
 // https://262.ecma-international.org/#sec-get-arraybuffer.prototype.bytelength
 static Value builtinArrayBufferByteLengthGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, getbyteLength);
+    RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, "get byteLength");
 
     if (obj->isDetachedBuffer()) {
         return Value(0);
@@ -93,7 +93,7 @@ static Value builtinArrayBufferByteLengthGetter(ExecutionState& state, Value thi
 
 static Value builtinArrayBufferMaxByteLengthGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, getmaxByteLength);
+    RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, "get maxByteLength");
 
     if (obj->isDetachedBuffer()) {
         return Value(0);
@@ -108,28 +108,27 @@ static Value builtinArrayBufferMaxByteLengthGetter(ExecutionState& state, Value 
 
 static Value builtinArrayBufferResizableGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, getresizable);
+    RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, "get resizable");
 
     return Value(obj->isResizableArrayBuffer());
 }
 
 static Value builtinArrayBufferDetachedGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, getDetached);
+    RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, "get detached");
 
     return Value(obj->isDetachedBuffer());
 }
 
 static Value builtinArrayBufferResize(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, resize);
-    obj->throwTypeErrorIfDetached(state);
-
+    RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, "resize");
     if (!obj->isResizableArrayBuffer()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().ArrayBuffer.string(), true, state.context()->staticStrings().resize.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
     }
 
     double newByteLength = argv[0].toInteger(state);
+    obj->throwTypeErrorIfDetached(state);
     if (newByteLength < 0 || newByteLength > obj->maxByteLength()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().ArrayBuffer.string(), true, state.context()->staticStrings().resize.string(), ErrorObject::Messages::GlobalObject_FirstArgumentInvalidLength);
     }
@@ -141,19 +140,29 @@ static Value builtinArrayBufferResize(ExecutionState& state, Value thisValue, si
 
 static Value builtinArrayBufferTransfer(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, transfer);
+    RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, "transfer");
     obj->throwTypeErrorIfDetached(state);
 
     uint64_t newByteLength = obj->byteLength();
     if (argc > 0 && !argv[0].isUndefined()) {
         newByteLength = argv[0].toIndex(state);
+        if (UNLIKELY(newByteLength == Value::InvalidIndexValue)) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().ArrayBuffer.string(), true, state.context()->staticStrings().transfer.string(), ErrorObject::Messages::GlobalObject_FirstArgumentInvalidLength);
+        }
     }
 
+    obj->throwTypeErrorIfDetached(state);
     Optional<uint64_t> maxLength;
     if (obj->isResizableArrayBuffer()) {
         maxLength = obj->maxByteLength();
+        if (newByteLength > maxLength.value()) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().ArrayBuffer.string(), true, state.context()->staticStrings().transfer.string(), ErrorObject::Messages::GlobalObject_FirstArgumentInvalidLength);
+        }
+    } else {
+        // For non-resizable ArrayBuffer, the new buffer should also be non-resizable
+        maxLength = newByteLength;
     }
-    ArrayBuffer* newValue = ArrayBufferObject::allocateArrayBuffer(state, state.context()->globalObject()->arrayBuffer(), newByteLength, maxLength);
+    ArrayBuffer* newValue = ArrayBufferObject::allocateArrayBuffer(state, state.context()->globalObject()->arrayBuffer(), newByteLength, maxLength, obj->isResizableArrayBuffer());
 
     // Let copyLength be min(newByteLength, O.[[ArrayBufferByteLength]]).
     // Perform CopyDataBlockBytes(toBlock, 0, fromBlock, 0, copyLength).
@@ -166,12 +175,15 @@ static Value builtinArrayBufferTransfer(ExecutionState& state, Value thisValue, 
 
 static Value builtinArrayBufferTransferToFixedLength(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, transferToFixedLength);
+    RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, "transferToFixedLength");
     obj->throwTypeErrorIfDetached(state);
 
     uint64_t newByteLength = obj->byteLength();
     if (argc > 0 && !argv[0].isUndefined()) {
         newByteLength = argv[0].toIndex(state);
+        if (UNLIKELY(newByteLength == Value::InvalidIndexValue)) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().ArrayBuffer.string(), true, state.context()->staticStrings().transferToFixedLength.string(), ErrorObject::Messages::GlobalObject_FirstArgumentInvalidLength);
+        }
     }
 
     ArrayBuffer* newValue = ArrayBufferObject::allocateArrayBuffer(state, state.context()->globalObject()->arrayBuffer(), newByteLength, newByteLength, false);
@@ -187,7 +199,7 @@ static Value builtinArrayBufferTransferToFixedLength(ExecutionState& state, Valu
 // https://262.ecma-international.org/#sec-arraybuffer.prototype.slice
 static Value builtinArrayBufferSlice(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, slice);
+    RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, "slice");
 
     obj->throwTypeErrorIfDetached(state);
 
@@ -195,8 +207,8 @@ static Value builtinArrayBufferSlice(ExecutionState& state, Value thisValue, siz
     double relativeStart = argv[0].toInteger(state);
     size_t first = (relativeStart < 0) ? std::max(len + relativeStart, 0.0) : std::min(relativeStart, len);
     double relativeEnd = argv[1].isUndefined() ? len : argv[1].toInteger(state);
-    double final_ = (relativeEnd < 0) ? std::max(len + relativeEnd, 0.0) : std::min(relativeEnd, len);
-    size_t newLen = std::max((int)final_ - (int)first, 0);
+    size_t finalIndex = (relativeEnd < 0) ? std::max(len + relativeEnd, 0.0) : std::min(relativeEnd, len);
+    size_t newLen = finalIndex > first ? finalIndex - first : 0;
 
     Value constructor = obj->speciesConstructor(state, state.context()->globalObject()->arrayBuffer());
     Value arguments[] = { Value(newLen) };
@@ -217,7 +229,11 @@ static Value builtinArrayBufferSlice(ExecutionState& state, Value thisValue, siz
     }
     obj->throwTypeErrorIfDetached(state);
 
-    newObject->fillData(obj->data() + first, newLen);
+    // The species constructor may have resized the source buffer.
+    size_t currentLength = obj->byteLength();
+    if (newLen > 0 && first < currentLength) {
+        newObject->fillData(obj->data() + first, std::min(newLen, currentLength - first));
+    }
     return newObject;
 }
 
@@ -267,29 +283,25 @@ void GlobalObject::installArrayBuffer(ExecutionState& state)
         m_arrayBufferPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->maxByteLength), maxByteLengthDesc);
 
         JSGetterSetter resizableGS(
-            new NativeFunctionObject(state, NativeFunctionInfo(strings->getresizable, builtinArrayBufferResizableGetter, 0, NativeFunctionInfo::Strict)),
+            new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "get resizable"), builtinArrayBufferResizableGetter, 0, NativeFunctionInfo::Strict)),
             Value(Value::EmptyValue));
         ObjectPropertyDescriptor resizableDesc(resizableGS, ObjectPropertyDescriptor::ConfigurablePresent);
         m_arrayBufferPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->resizable), resizableDesc);
 
         JSGetterSetter detachedGS(
-            new NativeFunctionObject(state, NativeFunctionInfo(strings->getDetached, builtinArrayBufferDetachedGetter, 0, NativeFunctionInfo::Strict)),
+            new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "get detached"), builtinArrayBufferDetachedGetter, 0, NativeFunctionInfo::Strict)),
             Value(Value::EmptyValue));
         ObjectPropertyDescriptor detachedDesc(detachedGS, ObjectPropertyDescriptor::ConfigurablePresent);
         m_arrayBufferPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->detached), detachedDesc);
     }
 
-    m_arrayBufferPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->resize),
-                                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->resize, builtinArrayBufferResize, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_arrayBufferPrototype->defineBuiltinFunction(state, strings->resize, builtinArrayBufferResize, 1);
 
-    m_arrayBufferPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->transfer),
-                                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->transfer, builtinArrayBufferTransfer, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_arrayBufferPrototype->defineBuiltinFunction(state, strings->transfer, builtinArrayBufferTransfer, 0);
 
-    m_arrayBufferPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->transferToFixedLength),
-                                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->transferToFixedLength, builtinArrayBufferTransferToFixedLength, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_arrayBufferPrototype->defineBuiltinFunction(state, strings->transferToFixedLength, builtinArrayBufferTransferToFixedLength, 0);
 
-    m_arrayBufferPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->slice),
-                                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->slice, builtinArrayBufferSlice, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_arrayBufferPrototype->defineBuiltinFunction(state, strings->slice, builtinArrayBufferSlice, 2);
 
     m_arrayBuffer->setFunctionPrototype(state, m_arrayBufferPrototype);
 

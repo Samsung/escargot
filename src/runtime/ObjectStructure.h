@@ -20,30 +20,184 @@
 #ifndef __EscargotObjectStructure__
 #define __EscargotObjectStructure__
 
+#include "runtime/String.h"
 #include "runtime/AtomicString.h"
 #include "runtime/ExecutionState.h"
 #include "runtime/ObjectStructurePropertyName.h"
 #include "runtime/ObjectStructurePropertyDescriptor.h"
+#include "runtime/CompressibleHeapPointer.h"
 
 namespace Escargot {
 
 class ObjectStructure;
 
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+using ObjectStructurePropertyNameResult = ObjectStructurePropertyName;
+#else
+using ObjectStructurePropertyNameResult = const ObjectStructurePropertyName&;
+#endif
+
+using ObjectStructureFindResult = std::pair<size_t, Optional<const ObjectStructurePropertyDescriptor*>>;
+
+class CompressibleObjectStructurePropertyName {
+public:
+    CompressibleObjectStructurePropertyName(const ObjectStructurePropertyName& name)
+    {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        ASSERT(name.rawValue() - ThreadLocal::cageBase() <= UINT32_MAX);
+#endif
+        m_data = name.rawValue();
+    }
+    ObjectStructurePropertyName get() const
+    {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        return ObjectStructurePropertyName(ThreadLocal::cageBase() + m_data);
+#else
+        return ObjectStructurePropertyName(m_data);
+#endif
+    }
+    ALWAYS_INLINE ObjectStructurePropertyName getWithBase(uintptr_t base) const
+    {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        ASSERT(!(base & UINT32_MAX));
+        return ObjectStructurePropertyName(base + m_data);
+#else
+        return ObjectStructurePropertyName(m_data);
+#endif
+    }
+    operator ObjectStructurePropertyName() const { return get(); }
+    bool hasAtomicString() const { return m_data & OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS; }
+    bool hasNonAtomicString() const { return get().hasNonAtomicString(); }
+    bool isSymbol() const { return get().isSymbol(); }
+    bool isPlainString() const { return get().isPlainString(); }
+    bool isIndexString() const { return get().isIndexString(); }
+    String* plainString() const { return get().plainString(); }
+    Symbol* symbol() const { return get().symbol(); }
+    AtomicString asAtomicString() const { return get().asAtomicString(); }
+    Value toValue() const { return get().toValue(); }
+    uint32_t tryToUseAsIndexProperty() const { return get().tryToUseAsIndexProperty(); }
+    size_t rawValue() const { return get().rawValue(); }
+
+    size_t hashValue() const
+    {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        if (LIKELY(m_data & OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS)) {
+            return m_data - OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS;
+        }
+#endif
+        return get().hashValue();
+    }
+    bool operator==(const CompressibleObjectStructurePropertyName& other) const
+    {
+        if (m_data == other.m_data) {
+            return true;
+        }
+        if (LIKELY((m_data & OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS) && (other.m_data & OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS))) {
+            return false;
+        }
+        return get() == other.get();
+    }
+    bool operator==(const AtomicString& other) const { return get() == other; }
+    bool operator==(const ObjectStructurePropertyName& other) const
+    {
+        if (LIKELY((m_data & OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS) && other.hasAtomicString())) {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+            // Canonical atomic strings share the cage, so their offsets identify them.
+            return m_data == static_cast<uint32_t>(other.rawValue());
+#else
+            return m_data == other.rawValue();
+#endif
+        }
+        if (UNLIKELY(other.isSymbol())) {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+            return m_data == static_cast<uint32_t>(other.rawValue());
+#else
+            return m_data == other.rawValue();
+#endif
+        }
+        return get() == other;
+    }
+
+private:
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    uint32_t m_data;
+#else
+    size_t m_data;
+#endif
+};
+
+class CompressibleObjectStructurePropertyDescriptor {
+public:
+    CompressibleObjectStructurePropertyDescriptor(const ObjectStructurePropertyDescriptor& descriptor)
+    {
+        size_t data = descriptor.rawValue();
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        ASSERT((data & 1) || data - ThreadLocal::cageBase() <= UINT32_MAX);
+#endif
+        m_data = data;
+    }
+    ObjectStructurePropertyDescriptor get() const
+    {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        return ObjectStructurePropertyDescriptor((m_data & 1) ? m_data : ThreadLocal::cageBase() + m_data);
+#else
+        return ObjectStructurePropertyDescriptor(m_data);
+#endif
+    }
+    operator ObjectStructurePropertyDescriptor() const { return get(); }
+    size_t rawValue() const { return get().rawValue(); }
+    size_t hashValue() const { return m_data; }
+    bool operator==(const CompressibleObjectStructurePropertyDescriptor& other) const { return m_data == other.m_data; }
+    bool operator==(const ObjectStructurePropertyDescriptor& other) const
+    {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        return m_data == static_cast<uint32_t>(other.rawValue());
+#else
+        return m_data == other.rawValue();
+#endif
+    }
+
+private:
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    uint32_t m_data;
+#else
+    size_t m_data;
+#endif
+};
+
 struct ObjectStructureItem : public gc {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    void* operator new(size_t size) { return allocateObjectStructureItemBuffer(size); }
+    void* operator new(size_t, void* pointer) { return pointer; }
+#endif
     ObjectStructureItem(const ObjectStructurePropertyName& as, const ObjectStructurePropertyDescriptor& desc)
         : m_propertyName(as)
         , m_descriptor(desc)
     {
     }
 
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    CompressibleObjectStructurePropertyName m_propertyName;
+#else
     ObjectStructurePropertyName m_propertyName;
+#endif
     ObjectStructurePropertyDescriptor m_descriptor;
 };
 
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+// Names use bit 0 as an atomic-string pointer tag; descriptors use it as
+// an inline-attributes tag. The two slots require different marking rules.
+template <>
+inline ObjectStructureItem* CompressiblePointerAllocator<ObjectStructureItem>::allocate(size_t count, const void*)
+{
+    return static_cast<ObjectStructureItem*>(allocateObjectStructureItemBuffer(sizeof(ObjectStructureItem) * count));
+}
+#endif
+
 struct ObjectStructureTransitionVectorItem : public gc {
-    ObjectStructurePropertyName m_propertyName;
-    ObjectStructurePropertyDescriptor m_descriptor;
-    ObjectStructure* m_structure;
+    CompressibleObjectStructurePropertyName m_propertyName;
+    CompressibleObjectStructurePropertyDescriptor m_descriptor;
+    CompressiblePointer<ObjectStructure> m_structure;
 
     ObjectStructureTransitionVectorItem(const ObjectStructurePropertyName& as, const ObjectStructurePropertyDescriptor& desc, ObjectStructure* structure)
         : m_propertyName(as)
@@ -54,24 +208,117 @@ struct ObjectStructureTransitionVectorItem : public gc {
 };
 
 struct ObjectStructureTransitionMapItem : public gc {
-    ObjectStructurePropertyName m_propertyName;
-    ObjectStructurePropertyDescriptor m_descriptor;
+    static constexpr bool should_never_store_hash = true;
+    CompressibleObjectStructurePropertyName m_propertyName;
+    CompressibleObjectStructurePropertyDescriptor m_descriptor;
 
     ObjectStructureTransitionMapItem(const ObjectStructurePropertyName& as, const ObjectStructurePropertyDescriptor& desc)
         : m_propertyName(as)
         , m_descriptor(desc)
     {
     }
+
+    ObjectStructureTransitionMapItem(const CompressibleObjectStructurePropertyName& as, const CompressibleObjectStructurePropertyDescriptor& desc)
+        : m_propertyName(as)
+        , m_descriptor(desc)
+    {
+    }
 };
 
-typedef HashMap<ObjectStructureTransitionMapItem, ObjectStructure*, std::hash<ObjectStructureTransitionMapItem>,
-                std::equal_to<ObjectStructureTransitionMapItem>, GCUtil::gc_malloc_allocator<std::pair<ObjectStructureTransitionMapItem const, ObjectStructure*>>>
+typedef HashMap<ObjectStructureTransitionMapItem, CompressiblePointer<ObjectStructure>, std::hash<ObjectStructureTransitionMapItem>,
+                std::equal_to<ObjectStructureTransitionMapItem>, CompressiblePointerAllocator<std::pair<ObjectStructureTransitionMapItem const, CompressiblePointer<ObjectStructure>>>>
     ObjectStructureTransitionTableMap;
 
-typedef TightVector<ObjectStructureItem, GCUtil::gc_malloc_allocator<ObjectStructureItem>> ObjectStructureItemTightVector;
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+static_assert(sizeof(ObjectStructureTransitionVectorItem) == 12, "Transition entries must use four-byte slots");
+#endif
 
-class ObjectStructureItemVector : public Vector<ObjectStructureItem, GCUtil::gc_malloc_allocator<ObjectStructureItem>> {
-    typedef Vector<ObjectStructureItem, GCUtil::gc_malloc_allocator<ObjectStructureItem>> ObjectStructureItemVectorType;
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+static_assert(sizeof(ObjectStructureItem) == 8, "Property entries must use two four-byte slots");
+static_assert(sizeof(ObjectStructurePropertyDescriptor) == 4, "Property descriptors must use four-byte slots");
+#endif
+
+typedef TightVector<ObjectStructureItem, CompressiblePointerAllocator<ObjectStructureItem>> ObjectStructureItemTightVector;
+
+class PropertyNameMapWithCache;
+
+// Each structure sees an immutable prefix. Only a view of the complete
+// storage can append; branching from a shorter prefix creates new storage.
+class ObjectStructureTransitionPropertyVector {
+public:
+    ObjectStructureTransitionPropertyVector() = default;
+    ObjectStructureTransitionPropertyVector(ObjectStructureItemTightVector&& properties);
+    ObjectStructureTransitionPropertyVector(const ObjectStructureTransitionPropertyVector& properties, const ObjectStructureItem& newItem);
+
+    size_t size() const { return m_size; }
+    bool empty() const { return !m_size; }
+    Optional<const ObjectStructureItem*> data() const { return m_storage ? m_storage->m_buffer.get().unwrap() : nullptr; }
+    Optional<const ObjectStructureItem*> dataWithBase(uintptr_t base) const
+    {
+        auto storage = m_storage.getWithBase(base);
+        return storage ? storage->m_buffer.getWithBase(base).unwrap() : nullptr;
+    }
+    const ObjectStructureItem& atWithBase(size_t index, uintptr_t base) const
+    {
+        ASSERT(index < m_size);
+        auto buffer = dataWithBase(base);
+        ASSERT(buffer);
+        return buffer.value()[index];
+    }
+    const ObjectStructureItem& operator[](size_t index) const
+    {
+        ASSERT(index < m_size);
+        return data().value()[index];
+    }
+    size_t find(const ObjectStructurePropertyName& name) const;
+    size_t findWithBase(const ObjectStructurePropertyName& name, uintptr_t base) const;
+
+private:
+    // Keep old allocations alive when a callback grows the shared storage
+    // while an enumeration or descriptor reference still uses its old buffer.
+    struct RetiredBuffer : public gc {
+        RetiredBuffer(ObjectStructureItem* buffer, Optional<RetiredBuffer*> previous)
+            : m_buffer(buffer)
+            , m_previous(previous)
+        {
+        }
+        void* operator new(size_t size);
+        CompressibleHeapPointer<ObjectStructureItem> m_buffer;
+        CompressibleHeapPointer<RetiredBuffer> m_previous;
+    };
+
+    struct Storage : public gc {
+        void* operator new(size_t size);
+        CompressibleHeapPointer<ObjectStructureItem> m_buffer;
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        uint32_t m_size{ 0 };
+        uint32_t m_capacity{ 0 };
+#else
+        size_t m_size{ 0 };
+        size_t m_capacity{ 0 };
+#endif
+        CompressibleHeapPointer<RetiredBuffer> m_retiredBuffers;
+        CompressibleHeapPointer<PropertyNameMapWithCache> m_map;
+    };
+
+    CompressiblePointer<Storage> m_storage;
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    uint32_t m_size{ 0 };
+#else
+    size_t m_size{ 0 };
+#endif
+};
+
+// Structure GC descriptors trace the first pointer slot, now the shared storage
+// pointer instead of the TightVector buffer pointer.
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+static_assert(sizeof(ObjectStructureTransitionPropertyVector) == 8, "Transition property views must use four-byte slots");
+#else
+COMPILE_ASSERT(sizeof(ObjectStructureTransitionPropertyVector) == sizeof(ObjectStructureItemTightVector), "");
+#endif
+
+class ObjectStructureItemVector : public Vector<ObjectStructureItem, CompressiblePointerAllocator<ObjectStructureItem>> {
+    typedef Vector<ObjectStructureItem, CompressiblePointerAllocator<ObjectStructureItem>> ObjectStructureItemVectorType;
 
 public:
     ObjectStructureItemVector()
@@ -81,6 +328,22 @@ public:
     ObjectStructureItemVector(const ObjectStructureItemTightVector& other)
     {
         assign(other.data(), other.data() + other.size());
+    }
+
+    ObjectStructureItemVector(const ObjectStructureTransitionPropertyVector& other)
+    {
+        if (!other.empty()) {
+            assign(other.data().value(), other.data().value() + other.size());
+        }
+    }
+
+    ObjectStructureItemVector(const ObjectStructureTransitionPropertyVector& other, const ObjectStructureItem& newItem)
+    {
+        resizeFitWithUninitializedValues(other.size() + 1);
+        if (!other.empty()) {
+            memcpy(data(), other.data().value(), other.size() * sizeof(ObjectStructureItem));
+        }
+        back() = newItem;
     }
 
     ObjectStructureItemVector(const ObjectStructureItemVector& other)
@@ -97,22 +360,50 @@ public:
     void* operator new[](size_t size) = delete;
 };
 
+class ObjectStructureIndexPropertyVector : public Vector<uint32_t, GCUtil::gc_malloc_atomic_allocator<uint32_t>> {
+    using Base = Vector<uint32_t, GCUtil::gc_malloc_atomic_allocator<uint32_t>>;
+
+public:
+    ObjectStructureIndexPropertyVector() = default;
+    ObjectStructureIndexPropertyVector(const ObjectStructureIndexPropertyVector& other)
+        : Base(other)
+    {
+    }
+
+    void* operator new(size_t size);
+    void* operator new[](size_t size) = delete;
+};
+
+class ObjectStructureIndexDescriptorVector : public Vector<ObjectStructurePropertyDescriptor, CompressiblePointerAllocator<ObjectStructurePropertyDescriptor>> {
+    using Base = Vector<ObjectStructurePropertyDescriptor, CompressiblePointerAllocator<ObjectStructurePropertyDescriptor>>;
+
+public:
+    ObjectStructureIndexDescriptorVector() = default;
+    ObjectStructureIndexDescriptorVector(const ObjectStructureIndexDescriptorVector& other)
+        : Base(other)
+    {
+    }
+
+    void* operator new(size_t size);
+    void* operator new[](size_t size) = delete;
+};
+
 #if defined(ESCARGOT_SMALL_CONFIG)
 #ifndef ESCARGOT_OBJECT_STRUCTURE_ACCESS_CACHE_BUILD_MIN_SIZE
 #define ESCARGOT_OBJECT_STRUCTURE_ACCESS_CACHE_BUILD_MIN_SIZE 2048
 #endif
 #ifndef ESCARGOT_OBJECT_STRUCTURE_TRANSITION_MODE_MAX_SIZE
-#define ESCARGOT_OBJECT_STRUCTURE_TRANSITION_MODE_MAX_SIZE 12
+#define ESCARGOT_OBJECT_STRUCTURE_TRANSITION_MODE_MAX_SIZE 128
 #endif
 #ifndef ESCARGOT_OBJECT_STRUCTURE_TRANSITION_MAP_MIN_SIZE
 #define ESCARGOT_OBJECT_STRUCTURE_TRANSITION_MAP_MIN_SIZE 32
 #endif
 #else
 #ifndef ESCARGOT_OBJECT_STRUCTURE_ACCESS_CACHE_BUILD_MIN_SIZE
-#define ESCARGOT_OBJECT_STRUCTURE_ACCESS_CACHE_BUILD_MIN_SIZE 512
+#define ESCARGOT_OBJECT_STRUCTURE_ACCESS_CACHE_BUILD_MIN_SIZE 64
 #endif
 #ifndef ESCARGOT_OBJECT_STRUCTURE_TRANSITION_MODE_MAX_SIZE
-#define ESCARGOT_OBJECT_STRUCTURE_TRANSITION_MODE_MAX_SIZE 36
+#define ESCARGOT_OBJECT_STRUCTURE_TRANSITION_MODE_MAX_SIZE 128
 #endif
 #ifndef ESCARGOT_OBJECT_STRUCTURE_TRANSITION_MAP_MIN_SIZE
 #define ESCARGOT_OBJECT_STRUCTURE_TRANSITION_MAP_MIN_SIZE 32
@@ -120,6 +411,10 @@ public:
 #endif
 
 COMPILE_ASSERT(ESCARGOT_OBJECT_STRUCTURE_ACCESS_CACHE_BUILD_MIN_SIZE < 65536, "");
+
+#ifndef ESCARGOT_OBJECT_STRUCTURE_TRANSITION_ACCESS_CACHE_MIN_SIZE
+#define ESCARGOT_OBJECT_STRUCTURE_TRANSITION_ACCESS_CACHE_MIN_SIZE 48
+#endif
 
 class ObjectStructure : public gc {
 public:
@@ -131,25 +426,88 @@ public:
     }
     static ObjectStructure* create(Context* ctx, ObjectStructureItemTightVector&& properties, bool preferTransition = false);
 
-    std::pair<size_t, Optional<const ObjectStructureItem*>> findProperty(ExecutionState& state, String* propertyName)
+    ObjectStructureFindResult findProperty(ExecutionState& state, String* propertyName)
     {
+        if (UNLIKELY(m_hasIndexPropertyName)) {
+            uint32_t index = propertyName->tryToUseAsIndexProperty();
+            if (index != Value::InvalidIndexPropertyValue) {
+                return findIndexProperty(index);
+            }
+        }
         ObjectStructurePropertyName name(state, propertyName);
-        return findProperty(name);
+        return findNonIndexProperty(name);
     }
 
     ObjectStructure* addProperty(ExecutionState& state, String* propertyName, const ObjectStructurePropertyDescriptor& desc)
     {
+        uint32_t index = propertyName->tryToUseAsIndexProperty();
+        if (index != Value::InvalidIndexPropertyValue) {
+            return addIndexProperty(index, desc);
+        }
         ObjectStructurePropertyName name(state, propertyName);
-        return addProperty(name, desc);
+        return addNonIndexProperty(name, desc);
     }
 
-    virtual std::pair<size_t, Optional<const ObjectStructureItem*>> findProperty(const ObjectStructurePropertyName& s) = 0;
-    virtual const ObjectStructureItem& readProperty(size_t idx) = 0;
-    virtual const ObjectStructureItem* properties() const = 0;
+    virtual ObjectStructureFindResult findProperty(const ObjectStructurePropertyName& s) = 0;
+    virtual ObjectStructureFindResult findNonIndexProperty(const ObjectStructurePropertyName& s)
+    {
+        return findProperty(s);
+    }
+    virtual ObjectStructureFindResult findIndexProperty(uint32_t index) = 0;
+    virtual const ObjectStructurePropertyDescriptor& propertyDescriptor(size_t valueIndex) const = 0;
+    virtual bool isIndexProperty(size_t valueIndex) const = 0;
+    virtual uint32_t indexPropertyName(size_t valueIndex) const = 0;
+    // Value indexes span the string and symbol buffers; array indexes have a
+    // separate accessor. Each data accessor returns only its own key domain.
+    virtual ObjectStructurePropertyNameResult nonIndexPropertyName(size_t valueIndex) const = 0;
+    virtual Optional<const ObjectStructureItem*> stringPropertiesData() const
+    {
+        return nullptr;
+    }
+    virtual Optional<const ObjectStructureItem*> symbolPropertiesData() const
+    {
+        return nullptr;
+    }
     virtual size_t propertyCount() const = 0;
+    virtual size_t namedPropertyCount() const = 0;
+    virtual size_t indexPropertyCount() const
+    {
+        return propertyCount() - namedPropertyCount();
+    }
+    virtual void fillIndexPropertyOrdinalsInOrder(uint32_t* ordinals) const
+    {
+        ASSERT(indexPropertyCount() < UINT32_MAX);
+        for (size_t i = 0; i < indexPropertyCount(); i++) {
+            ordinals[i] = static_cast<uint32_t>(i);
+        }
+    }
+
+    ObjectStructurePropertyName propertyName(ExecutionState& state, size_t valueIndex) const
+    {
+        if (isIndexProperty(valueIndex)) {
+            return ObjectStructurePropertyName(state, String::fromUint32(indexPropertyName(valueIndex), state));
+        }
+        return nonIndexPropertyName(valueIndex);
+    }
     virtual ObjectStructure* addProperty(const ObjectStructurePropertyName& name, const ObjectStructurePropertyDescriptor& desc) = 0;
+    virtual ObjectStructure* addNonIndexProperty(const ObjectStructurePropertyName& name, const ObjectStructurePropertyDescriptor& desc)
+    {
+        return addProperty(name, desc);
+    }
+    virtual ObjectStructure* addIndexProperty(uint32_t index, const ObjectStructurePropertyDescriptor& desc) = 0;
     virtual ObjectStructure* removeProperty(size_t pIndex) = 0;
     virtual ObjectStructure* replacePropertyDescriptor(size_t idx, const ObjectStructurePropertyDescriptor& newDesc) = 0;
+
+    virtual bool hasPartitionedNonIndexProperties() const
+    {
+        return false;
+    }
+
+    virtual size_t stringPropertyCount() const
+    {
+        ASSERT(!hasSymbolPropertyName());
+        return propertyCount();
+    }
 
     virtual ObjectStructure* convertToNonTransitionStructure()
     {
@@ -191,10 +549,14 @@ public:
         size_t myCount = propertyCount();
         size_t srcCount = src->propertyCount();
         if (myCount == srcCount) {
-            auto myProperties = properties();
-            auto srcProperties = src->properties();
             for (size_t j = 0; j < myCount; j++) {
-                if (myProperties[j].m_propertyName != srcProperties[j].m_propertyName || myProperties[j].m_descriptor != srcProperties[j].m_descriptor) {
+                bool myIndex = isIndexProperty(j);
+                bool srcIndex = src->isIndexProperty(j);
+                if (myIndex != srcIndex || propertyDescriptor(j) != src->propertyDescriptor(j)) {
+                    return false;
+                }
+                if (myIndex ? indexPropertyName(j) != src->indexPropertyName(j)
+                            : nonIndexPropertyName(j) != src->nonIndexPropertyName(j)) {
                     return false;
                 }
             }
@@ -204,6 +566,18 @@ public:
     }
 
 protected:
+    template <typename Properties>
+    static void assertPropertyDomain(const Properties& properties, bool isSymbol)
+    {
+#ifndef NDEBUG
+        for (size_t i = 0; i < properties.size(); i++) {
+            const auto& item = properties[i];
+            ASSERT(item.m_propertyName.isSymbol() == isSymbol);
+            ASSERT(item.m_propertyName.tryToUseAsIndexProperty() == Value::InvalidIndexPropertyValue);
+        }
+#endif
+    }
+
     ObjectStructure(bool hasIndexPropertyName,
                     bool hasSymbolPropertyName, bool hasEnumerableProperty)
         : m_doesTransitionTableUseMap(false)
@@ -255,9 +629,8 @@ struct ObjectStructureHash {
         size_t propertyCount = x->propertyCount();
         size_t result = propertyCount;
         size_t hashPropertyCount = std::min(propertyCount, static_cast<size_t>(6));
-        auto properties = x->properties();
         for (size_t i = 0; i < hashPropertyCount; i++) {
-            result += properties[i].m_propertyName.hashValue();
+            result += x->isIndexProperty(i) ? x->indexPropertyName(i) : x->nonIndexPropertyName(i).hashValue();
         }
         return result;
     }
@@ -271,6 +644,8 @@ public:
                           hasSymbolPropertyName, hasNonAtomicPropertyName, hasEnumerableProperty)
         , m_properties(properties)
     {
+        ASSERT(!hasSymbolPropertyName);
+        assertPropertyDomain(*m_properties.value(), false);
         size_t propertyCount = m_properties->size();
         ASSERT(propertyCount < 65535);
         if (LIKELY(propertyCount)) {
@@ -279,11 +654,17 @@ public:
         }
     }
 
-    virtual std::pair<size_t, Optional<const ObjectStructureItem*>> findProperty(const ObjectStructurePropertyName& s) override;
-    virtual const ObjectStructureItem& readProperty(size_t idx) override;
-    virtual const ObjectStructureItem* properties() const override;
+    virtual ObjectStructureFindResult findProperty(const ObjectStructurePropertyName& s) override;
+    virtual ObjectStructureFindResult findIndexProperty(uint32_t index) override;
+    virtual const ObjectStructurePropertyDescriptor& propertyDescriptor(size_t valueIndex) const override;
+    virtual bool isIndexProperty(size_t valueIndex) const override;
+    virtual uint32_t indexPropertyName(size_t valueIndex) const override;
+    virtual ObjectStructurePropertyNameResult nonIndexPropertyName(size_t valueIndex) const override;
+    virtual Optional<const ObjectStructureItem*> stringPropertiesData() const override;
     virtual size_t propertyCount() const override;
+    virtual size_t namedPropertyCount() const override;
     virtual ObjectStructure* addProperty(const ObjectStructurePropertyName& name, const ObjectStructurePropertyDescriptor& desc) override;
+    virtual ObjectStructure* addIndexProperty(uint32_t index, const ObjectStructurePropertyDescriptor& desc) override;
     virtual ObjectStructure* removeProperty(size_t pIndex) override;
     virtual ObjectStructure* replacePropertyDescriptor(size_t idx, const ObjectStructurePropertyDescriptor& newDesc) override;
 
@@ -309,25 +690,38 @@ public:
     }
 
 private:
-    ObjectStructureItemVector* m_properties;
+    Optional<ObjectStructureItemVector*> m_properties;
     ObjectStructurePropertyName m_lastFoundPropertyName;
 };
 
 class ObjectStructureWithTransition : public ObjectStructure {
 public:
-    ObjectStructureWithTransition(ObjectStructureItemTightVector&& properties, bool hasIndexPropertyName, bool hasSymbolPropertyName, bool hasNonAtomicPropertyName, bool hasEnumerableProperty)
+    static ObjectStructureWithTransition* create(ObjectStructureItemTightVector&& strings, ObjectStructureItemTightVector&& symbols,
+                                                 bool hasNonAtomicPropertyName, bool hasEnumerableProperty);
+    static ObjectStructureWithTransition* create(ObjectStructureTransitionPropertyVector&& strings, ObjectStructureTransitionPropertyVector&& symbols,
+                                                 bool hasNonAtomicPropertyName, bool hasEnumerableProperty);
+
+    ObjectStructureWithTransition(ObjectStructureTransitionPropertyVector&& properties, bool hasIndexPropertyName, bool hasSymbolPropertyName, bool hasNonAtomicPropertyName, bool hasEnumerableProperty)
         : ObjectStructure(hasIndexPropertyName,
                           hasSymbolPropertyName, hasNonAtomicPropertyName, hasEnumerableProperty)
         , m_properties(std::move(properties))
-        , m_transitionTableVectorBuffer(nullptr)
+        , m_transitionTableStorage(nullptr)
     {
+        ASSERT(!hasIndexPropertyName);
+        assertPropertyDomain(m_properties, false);
     }
 
-    virtual std::pair<size_t, Optional<const ObjectStructureItem*>> findProperty(const ObjectStructurePropertyName& s) override;
-    virtual const ObjectStructureItem& readProperty(size_t idx) override;
-    virtual const ObjectStructureItem* properties() const override;
+    virtual ObjectStructureFindResult findProperty(const ObjectStructurePropertyName& s) override;
+    virtual ObjectStructureFindResult findIndexProperty(uint32_t index) override;
+    virtual const ObjectStructurePropertyDescriptor& propertyDescriptor(size_t valueIndex) const override;
+    virtual bool isIndexProperty(size_t valueIndex) const override;
+    virtual uint32_t indexPropertyName(size_t valueIndex) const override;
+    virtual ObjectStructurePropertyNameResult nonIndexPropertyName(size_t valueIndex) const override;
+    virtual Optional<const ObjectStructureItem*> stringPropertiesData() const override;
     virtual size_t propertyCount() const override;
+    virtual size_t namedPropertyCount() const override;
     virtual ObjectStructure* addProperty(const ObjectStructurePropertyName& name, const ObjectStructurePropertyDescriptor& desc) override;
+    virtual ObjectStructure* addIndexProperty(uint32_t index, const ObjectStructurePropertyDescriptor& desc) override;
     virtual ObjectStructure* removeProperty(size_t pIndex) override;
     virtual ObjectStructure* replacePropertyDescriptor(size_t idx, const ObjectStructurePropertyDescriptor& newDesc) override;
     virtual ObjectStructure* convertToNonTransitionStructure() override;
@@ -350,75 +744,148 @@ private:
         return size_t(1) << (base + 1);
     }
 
-    ObjectStructureItemTightVector m_properties;
-    union {
-        ObjectStructureTransitionVectorItem* m_transitionTableVectorBuffer;
-        ObjectStructureTransitionTableMap* m_transitionTableMap;
-    };
+protected:
+    uintptr_t propertyStorageBase() const
+    {
+        return reinterpret_cast<uintptr_t>(this) & ~uintptr_t(UINT32_MAX);
+    }
+
+    virtual Optional<const ObjectStructureTransitionPropertyVector*> symbolProperties() const
+    {
+        return nullptr;
+    }
+
+    ObjectStructureTransitionPropertyVector m_properties;
+    CompressibleHeapPointer<void> m_transitionTableStorage;
+
+    Optional<ObjectStructureTransitionVectorItem*> transitionTableVectorBuffer() const
+    {
+        ASSERT(!m_doesTransitionTableUseMap);
+        return static_cast<ObjectStructureTransitionVectorItem*>(m_transitionTableStorage.get().unwrap());
+    }
+
+    ObjectStructureTransitionTableMap* transitionTableMap() const
+    {
+        ASSERT(m_doesTransitionTableUseMap && m_transitionTableStorage);
+        return static_cast<ObjectStructureTransitionTableMap*>(m_transitionTableStorage.value());
+    }
+};
+
+// Keep symbol keys in their own buffer while sharing the transition machinery.
+class ObjectStructureWithTransitionAndSymbols : public ObjectStructureWithTransition {
+public:
+    ObjectStructureWithTransitionAndSymbols(ObjectStructureTransitionPropertyVector&& strings, ObjectStructureTransitionPropertyVector&& symbols,
+                                            bool hasNonAtomicPropertyName, bool hasEnumerableProperty)
+        : ObjectStructureWithTransition(std::move(strings), false, !symbols.empty(), hasNonAtomicPropertyName, hasEnumerableProperty)
+        , m_symbolProperties(std::move(symbols))
+    {
+        assertPropertyDomain(m_symbolProperties, true);
+    }
+
+    virtual ObjectStructureFindResult findProperty(const ObjectStructurePropertyName& s) override;
+    virtual const ObjectStructurePropertyDescriptor& propertyDescriptor(size_t valueIndex) const override;
+    virtual ObjectStructurePropertyNameResult nonIndexPropertyName(size_t valueIndex) const override;
+    virtual Optional<const ObjectStructureItem*> symbolPropertiesData() const override
+    {
+        return m_symbolProperties.data();
+    }
+    virtual size_t propertyCount() const override
+    {
+        return m_properties.size() + m_symbolProperties.size();
+    }
+    virtual bool hasPartitionedNonIndexProperties() const override
+    {
+        return hasSymbolPropertyName();
+    }
+    virtual size_t stringPropertyCount() const override
+    {
+        return m_properties.size();
+    }
+
+    void* operator new(size_t size);
+    void* operator new[](size_t size) = delete;
+
+protected:
+    virtual Optional<const ObjectStructureTransitionPropertyVector*> symbolProperties() const override
+    {
+        return &m_symbolProperties;
+    }
+
+    ObjectStructureTransitionPropertyVector m_symbolProperties;
 };
 
 COMPILE_ASSERT(ESCARGOT_OBJECT_STRUCTURE_TRANSITION_MAP_MIN_SIZE <= 32, "");
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+static_assert(sizeof(ObjectStructureWithTransition) == 24, "Transition structures must keep compact views and pointers");
+#else
 COMPILE_ASSERT(sizeof(ObjectStructureWithTransition) == sizeof(size_t) * 5, "");
+#endif
 
-class PropertyNameMapWithCache : protected PropertyNameMap, public gc {
-    struct CacheItem {
-        ObjectStructurePropertyName m_name;
-        size_t m_index;
-        CacheItem()
-            : m_name()
-            , m_index(SIZE_MAX)
-        {
-        }
-    };
-
+// An index into the insertion-ordered properties, not a second copy of the
+// keys. The bucket storage contains only integers and is not scanned by GC.
+class PropertyNameMapWithCache : public gc {
 public:
-    PropertyNameMapWithCache()
-        : PropertyNameMap()
-    {
-    }
+    explicit PropertyNameMapWithCache(const ObjectStructureItemVector& properties);
+    explicit PropertyNameMapWithCache(const ObjectStructureItemTightVector& properties);
+    explicit PropertyNameMapWithCache(const ObjectStructureTransitionPropertyVector& properties);
+    PropertyNameMapWithCache(const ObjectStructureTransitionPropertyVector& properties, uintptr_t base);
 
-    void reserve(size_t t)
+    ~PropertyNameMapWithCache()
     {
-        PropertyNameMap::reserve(t);
+        GC_FREE(m_entries.unwrap());
     }
 
     size_t size() const
     {
-        return PropertyNameMap::size();
+        return m_size;
     }
 
-    void insert(const ObjectStructurePropertyName& name, size_t idx)
-    {
-        m_lastItem.m_name = name;
-        m_lastItem.m_index = idx;
-        PropertyNameMap::insert(std::make_pair(name, idx));
-    }
-
-    size_t find(const ObjectStructurePropertyName& name)
-    {
-        if (name == m_lastItem.m_name) {
-#ifndef NDEBUG
-            auto iter = PropertyNameMap::find(name);
-            if (iter == end()) {
-                ASSERT(m_lastItem.m_index == SIZE_MAX);
-            } else {
-                ASSERT(m_lastItem.m_index == m_lastItem.m_index);
-            }
-#endif
-            return m_lastItem.m_index;
-        }
-        m_lastItem.m_name = name;
-        auto iter = PropertyNameMap::find(name);
-        if (iter == end()) {
-            m_lastItem.m_index = SIZE_MAX;
-            return SIZE_MAX;
-        }
-        m_lastItem.m_index = iter->second;
-        return iter->second;
-    }
+    void insert(const ObjectStructureItemVector& properties);
+    void insert(const ObjectStructureTransitionPropertyVector& properties);
+    size_t find(const ObjectStructurePropertyName& name, const ObjectStructureItemVector& properties);
+    size_t find(const ObjectStructurePropertyName& name, const ObjectStructureItemTightVector& properties);
+    size_t find(const ObjectStructurePropertyName& name, const ObjectStructureTransitionPropertyVector& properties);
+    size_t find(const ObjectStructurePropertyName& name, const ObjectStructureTransitionPropertyVector& properties, uintptr_t base);
 
 private:
-    CacheItem m_lastItem;
+    static uint8_t entryWidth(size_t count);
+    size_t hash(const ObjectStructurePropertyName& name) const;
+    template <typename Properties>
+    void rebuild(const Properties& properties);
+    template <typename Properties>
+    void insertInProperties(const Properties& properties);
+    template <typename Properties>
+    size_t findInProperties(const ObjectStructurePropertyName& name, const Properties& properties);
+    template <typename Entry>
+    void insertEntry(const ObjectStructurePropertyName& name, size_t index);
+    template <typename Entry, typename Properties>
+    size_t findEntry(const ObjectStructurePropertyName& name, const Properties& properties) const;
+
+    Optional<void*> m_entries;
+    size_t m_capacity{ 0 };
+    size_t m_denseCapacity{ 0 };
+    size_t m_occupied{ 0 };
+    size_t m_size{ 0 };
+    ObjectStructurePropertyName m_lastName;
+    size_t m_lastIndex{ SIZE_MAX };
+    uint8_t m_entryWidth{ 1 };
+    bool m_hasNonAtomicNames{ false };
+};
+
+// Small structures retain their compact layout. Large key domains lazily
+// allocate bucket indexes into the existing, separately stored keys.
+class ObjectStructureWithTransitionWithMap : public ObjectStructureWithTransitionAndSymbols {
+public:
+    ObjectStructureWithTransitionWithMap(ObjectStructureTransitionPropertyVector&& strings, ObjectStructureTransitionPropertyVector&& symbols,
+                                         bool hasNonAtomicPropertyName, bool hasEnumerableProperty)
+        : ObjectStructureWithTransitionAndSymbols(std::move(strings), std::move(symbols), hasNonAtomicPropertyName, hasEnumerableProperty)
+    {
+    }
+
+    virtual ObjectStructureFindResult findProperty(const ObjectStructurePropertyName& name) override;
+
+    void* operator new(size_t size);
+    void* operator new[](size_t size) = delete;
 };
 
 class ObjectStructureWithMap : public ObjectStructure {
@@ -429,6 +896,8 @@ public:
         , m_properties(properties)
         , m_propertyNameMap(map)
     {
+        ASSERT(!hasSymbolPropertyName);
+        assertPropertyDomain(*m_properties.value(), false);
     }
 
     template <typename SourceProperties>
@@ -443,6 +912,8 @@ public:
         newProperties->at(properties.size()) = newItem;
 
         m_properties = newProperties;
+        ASSERT(!hasSymbolPropertyName);
+        assertPropertyDomain(*m_properties.value(), false);
     }
 
     ObjectStructureWithMap(bool hasIndexPropertyName, bool hasSymbolPropertyName, bool hasEnumerableProperty, const ObjectStructureItemTightVector& properties)
@@ -455,6 +926,8 @@ public:
         memcpy(newProperties->data(), properties.data(), properties.size() * sizeof(ObjectStructureItem));
 
         m_properties = newProperties;
+        ASSERT(!hasSymbolPropertyName);
+        assertPropertyDomain(*m_properties.value(), false);
     }
 
     template <typename ItemVector>
@@ -463,35 +936,302 @@ public:
                           hasSymbolPropertyName, hasEnumerableProperty)
     {
         m_properties = new ObjectStructureItemVector(std::move(properties));
+        ASSERT(!hasSymbolPropertyName);
+        assertPropertyDomain(*m_properties.value(), false);
     }
 
-    virtual std::pair<size_t, Optional<const ObjectStructureItem*>> findProperty(const ObjectStructurePropertyName& s) override;
-    virtual const ObjectStructureItem& readProperty(size_t idx) override;
-    virtual const ObjectStructureItem* properties() const override;
+    virtual ObjectStructureFindResult findProperty(const ObjectStructurePropertyName& s) override;
+    virtual ObjectStructureFindResult findIndexProperty(uint32_t index) override;
+    virtual const ObjectStructurePropertyDescriptor& propertyDescriptor(size_t valueIndex) const override;
+    virtual bool isIndexProperty(size_t valueIndex) const override;
+    virtual uint32_t indexPropertyName(size_t valueIndex) const override;
+    virtual ObjectStructurePropertyNameResult nonIndexPropertyName(size_t valueIndex) const override;
+    virtual Optional<const ObjectStructureItem*> stringPropertiesData() const override;
     virtual size_t propertyCount() const override;
+    virtual size_t namedPropertyCount() const override;
     virtual ObjectStructure* addProperty(const ObjectStructurePropertyName& name, const ObjectStructurePropertyDescriptor& desc) override;
+    virtual ObjectStructure* addIndexProperty(uint32_t index, const ObjectStructurePropertyDescriptor& desc) override;
     virtual ObjectStructure* removeProperty(size_t pIndex) override;
     virtual ObjectStructure* replacePropertyDescriptor(size_t idx, const ObjectStructurePropertyDescriptor& newDesc) override;
 
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
 
-    template <typename SourceVectorType>
-    static PropertyNameMapWithCache* createPropertyNameMap(SourceVectorType* from)
+    static PropertyNameMapWithCache* createPropertyNameMap(ObjectStructureItemVector* from)
     {
-        PropertyNameMapWithCache* map = new PropertyNameMapWithCache();
-
-        map->reserve(from->size());
-        for (size_t i = 0; i < from->size(); i++) {
-            map->insert((*from)[i].m_propertyName, i);
-        }
-
-        return map;
+        return new PropertyNameMapWithCache(*from);
     }
 
 private:
-    ObjectStructureItemVector* m_properties;
-    Optional<PropertyNameMapWithCache*> m_propertyNameMap;
+    CompressibleHeapPointer<ObjectStructureItemVector> m_properties;
+    CompressibleHeapPointer<PropertyNameMapWithCache> m_propertyNameMap;
+};
+
+// Property metadata is partitioned into string, symbol, and canonical
+// array-index areas. Values use the same string -> symbol -> index partition
+// in Object::m_values; enumeration visits indexes first without sorting the
+// string/symbol areas.
+class IndexPropertyOrderChunk : public gc {
+public:
+    static constexpr size_t Capacity = 128;
+
+    void* operator new(size_t size);
+    void* operator new[](size_t size) = delete;
+
+    size_t m_size{ 0 };
+    uint32_t m_ordinals[Capacity];
+};
+
+class IndexPropertyMapWithCache : public gc {
+public:
+    explicit IndexPropertyMapWithCache(const ObjectStructureIndexPropertyVector& properties);
+
+    size_t find(uint32_t index, const ObjectStructureIndexPropertyVector& properties) const;
+    void insert(const ObjectStructureIndexPropertyVector& properties);
+    void fillOrdinalsInOrder(uint32_t* ordinals) const;
+
+private:
+    void rebuildHash(const ObjectStructureIndexPropertyVector& properties);
+    void insertHashEntry(uint32_t index, size_t ordinal);
+    void rebuildOrder(const ObjectStructureIndexPropertyVector& properties);
+    void insertOrder(const ObjectStructureIndexPropertyVector& properties, uint32_t ordinal);
+
+    Vector<IndexPropertyOrderChunk*, GCUtil::gc_malloc_allocator<IndexPropertyOrderChunk*>> m_orderChunks;
+    Optional<uint32_t*> m_entries;
+    size_t m_capacity{ 0 };
+    size_t m_size{ 0 };
+};
+
+class ObjectStructureWithIndexProperties : public ObjectStructure {
+public:
+    struct InlineIndexProperties {
+        static constexpr size_t Capacity = 2;
+
+        uint32_t m_keys[Capacity]{ 0, 0 };
+        uint8_t m_size{ 0 };
+    };
+
+    template <typename SourceProperties>
+    explicit ObjectStructureWithIndexProperties(const SourceProperties& properties)
+        : ObjectStructure(false, false, false, false)
+        , m_namedProperties(emptyProperties())
+        , m_symbolProperties(emptyProperties())
+        , m_indexProperties(nullptr)
+        , m_indexDescriptors(nullptr)
+    {
+        size_t indexPropertyCount = 0;
+        size_t namedPropertyCount = 0;
+        size_t symbolPropertyCount = 0;
+        for (size_t i = 0; i < properties.size(); i++) {
+            const auto& name = properties[i].m_propertyName;
+            if (name.tryToUseAsIndexProperty() != Value::InvalidIndexPropertyValue) {
+                indexPropertyCount++;
+            } else if (name.isSymbol()) {
+                symbolPropertyCount++;
+            } else {
+                namedPropertyCount++;
+            }
+        }
+        if (indexPropertyCount > InlineIndexProperties::Capacity) {
+            m_indexProperties = new ObjectStructureIndexPropertyVector();
+            m_indexProperties->reserve(indexPropertyCount);
+        }
+        if (namedPropertyCount) {
+            m_namedProperties = new ObjectStructureItemVector();
+            m_namedProperties->reserve(namedPropertyCount);
+        }
+        if (symbolPropertyCount) {
+            m_symbolProperties = new ObjectStructureItemVector();
+            m_symbolProperties->reserve(symbolPropertyCount);
+        }
+        for (size_t i = 0; i < properties.size(); i++) {
+            appendPartitioned(properties[i]);
+        }
+        sortIndexProperties();
+        finishConstruction();
+    }
+
+    template <typename SourceProperties>
+    ObjectStructureWithIndexProperties(const SourceProperties& properties, uint32_t index, const ObjectStructurePropertyDescriptor& desc)
+        : ObjectStructure(true, false, false, false)
+        , m_namedProperties(emptyProperties())
+        , m_symbolProperties(emptyProperties())
+        , m_indexProperties(nullptr)
+        , m_indexDescriptors(nullptr)
+    {
+        size_t indexPropertyCount = 1;
+        size_t namedPropertyCount = 0;
+        size_t symbolPropertyCount = 0;
+        for (size_t i = 0; i < properties.size(); i++) {
+            const auto& name = properties[i].m_propertyName;
+            if (name.tryToUseAsIndexProperty() != Value::InvalidIndexPropertyValue) {
+                indexPropertyCount++;
+            } else if (name.isSymbol()) {
+                symbolPropertyCount++;
+            } else {
+                namedPropertyCount++;
+            }
+        }
+        if (indexPropertyCount > InlineIndexProperties::Capacity) {
+            m_indexProperties = new ObjectStructureIndexPropertyVector();
+            m_indexProperties->reserve(indexPropertyCount);
+        }
+        if (namedPropertyCount) {
+            m_namedProperties = new ObjectStructureItemVector();
+            m_namedProperties->reserve(namedPropertyCount);
+        }
+        if (symbolPropertyCount) {
+            m_symbolProperties = new ObjectStructureItemVector();
+            m_symbolProperties->reserve(symbolPropertyCount);
+        }
+        for (size_t i = 0; i < properties.size(); i++) {
+            appendPartitioned(properties[i]);
+        }
+        appendIndexProperty(index, desc);
+        sortIndexProperties();
+        finishConstruction();
+    }
+
+    ObjectStructureWithIndexProperties(ObjectStructureItemVector* namedProperties,
+                                       ObjectStructureItemVector* symbolProperties,
+                                       Optional<ObjectStructureIndexPropertyVector*> indexProperties,
+                                       const InlineIndexProperties& inlineIndexProperties,
+                                       Optional<ObjectStructureIndexDescriptorVector*> indexDescriptors,
+                                       Optional<PropertyNameMapWithCache*> namedMap,
+                                       Optional<IndexPropertyMapWithCache*> indexMap);
+    ObjectStructureWithIndexProperties(ObjectStructureItemVector* namedProperties,
+                                       ObjectStructureItemVector* symbolProperties,
+                                       Optional<ObjectStructureIndexPropertyVector*> indexProperties,
+                                       const InlineIndexProperties& inlineIndexProperties,
+                                       Optional<ObjectStructureIndexDescriptorVector*> indexDescriptors,
+                                       Optional<PropertyNameMapWithCache*> namedMap,
+                                       Optional<IndexPropertyMapWithCache*> indexMap,
+                                       bool hasNonAtomicPropertyName,
+                                       bool hasEnumerableProperty);
+
+    virtual ObjectStructureFindResult findProperty(const ObjectStructurePropertyName& s) override;
+    virtual ObjectStructureFindResult findNonIndexProperty(const ObjectStructurePropertyName& s) override;
+    virtual ObjectStructureFindResult findIndexProperty(uint32_t index) override;
+    virtual const ObjectStructurePropertyDescriptor& propertyDescriptor(size_t valueIndex) const override;
+    virtual bool isIndexProperty(size_t valueIndex) const override;
+    virtual uint32_t indexPropertyName(size_t valueIndex) const override;
+    virtual ObjectStructurePropertyNameResult nonIndexPropertyName(size_t valueIndex) const override;
+    virtual Optional<const ObjectStructureItem*> stringPropertiesData() const override
+    {
+        return m_namedProperties->data();
+    }
+    virtual Optional<const ObjectStructureItem*> symbolPropertiesData() const override
+    {
+        return m_symbolProperties->data();
+    }
+    virtual size_t propertyCount() const override;
+    virtual size_t namedPropertyCount() const override;
+    virtual void fillIndexPropertyOrdinalsInOrder(uint32_t* ordinals) const override;
+    virtual bool hasPartitionedNonIndexProperties() const override
+    {
+        return true;
+    }
+    virtual size_t stringPropertyCount() const override
+    {
+        return m_namedProperties->size();
+    }
+    virtual ObjectStructure* addProperty(const ObjectStructurePropertyName& name, const ObjectStructurePropertyDescriptor& desc) override;
+    virtual ObjectStructure* addNonIndexProperty(const ObjectStructurePropertyName& name, const ObjectStructurePropertyDescriptor& desc) override;
+    virtual ObjectStructure* addIndexProperty(uint32_t index, const ObjectStructurePropertyDescriptor& desc) override;
+    virtual ObjectStructure* removeProperty(size_t valueIndex) override;
+    virtual ObjectStructure* replacePropertyDescriptor(size_t valueIndex, const ObjectStructurePropertyDescriptor& newDesc) override;
+
+    void* operator new(size_t size);
+    void* operator new[](size_t size) = delete;
+
+private:
+    static ObjectStructureItemVector* emptyProperties()
+    {
+        static ObjectStructureItemVector empty;
+        return &empty;
+    }
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    // Null in the heap slot denotes the existing static empty vector.
+    // The static address is reconstructed only when C++ reads the field.
+    class PropertyVectorPointer {
+    public:
+        PropertyVectorPointer(ObjectStructureItemVector* pointer = nullptr) { set(pointer); }
+        PropertyVectorPointer(Optional<ObjectStructureItemVector*> pointer) { set(pointer); }
+        PropertyVectorPointer(const PropertyVectorPointer&) = delete;
+        PropertyVectorPointer& operator=(const PropertyVectorPointer&) = delete;
+
+        void set(Optional<ObjectStructureItemVector*> pointer)
+        {
+            if (!pointer || pointer.value() == emptyProperties()) {
+                m_pointer.set(nullptr);
+            } else {
+                m_pointer.set(pointer);
+            }
+        }
+
+        PropertyVectorPointer& operator=(ObjectStructureItemVector* pointer)
+        {
+            set(pointer);
+            return *this;
+        }
+
+        PropertyVectorPointer& operator=(Optional<ObjectStructureItemVector*> pointer)
+        {
+            set(pointer);
+            return *this;
+        }
+
+        ObjectStructureItemVector* value() const
+        {
+            return m_pointer ? m_pointer.value() : emptyProperties();
+        }
+
+        ObjectStructureItemVector* operator->() const { return value(); }
+        operator Optional<ObjectStructureItemVector*>() const { return value(); }
+
+    private:
+        CompressibleHeapPointer<ObjectStructureItemVector> m_pointer;
+    };
+    static_assert(sizeof(PropertyVectorPointer) == 4, "empty-aware pointer slot must be four bytes");
+#else
+    using PropertyVectorPointer = Optional<ObjectStructureItemVector*>;
+#endif
+
+    static ObjectStructureItemVector* copyProperties(ObjectStructureItemVector* properties)
+    {
+        return properties == emptyProperties() ? properties : new ObjectStructureItemVector(*properties);
+    }
+
+    static const ObjectStructurePropertyDescriptor& defaultIndexPropertyDescriptor();
+    static bool isDefaultIndexPropertyDescriptor(const ObjectStructurePropertyDescriptor& descriptor);
+    size_t indexPropertyStorageSize() const;
+    uint32_t indexPropertyAt(size_t ordinal) const;
+    void appendIndexProperty(uint32_t index, const ObjectStructurePropertyDescriptor& descriptor);
+    void appendPartitioned(const ObjectStructureItem& item)
+    {
+        uint32_t index = item.m_propertyName.tryToUseAsIndexProperty();
+        if (index != Value::InvalidIndexPropertyValue) {
+            appendIndexProperty(index, item.m_descriptor);
+        } else if (item.m_propertyName.isSymbol()) {
+            m_symbolProperties->push_back(item);
+        } else {
+            m_namedProperties->push_back(item);
+        }
+    }
+    void sortIndexProperties();
+    void finishConstruction();
+
+    PropertyVectorPointer m_namedProperties;
+    PropertyVectorPointer m_symbolProperties;
+    // One- and two-key numeric structures keep their sorted keys in the
+    // structure itself. The external atomic vector starts at the third key.
+    InlineIndexProperties m_inlineIndexProperties;
+    CompressibleHeapPointer<ObjectStructureIndexPropertyVector> m_indexProperties;
+    // An absent vector means every numeric property has the common plain-data W/E/C
+    // descriptor. Materialize the parallel vector only for an exception.
+    CompressibleHeapPointer<ObjectStructureIndexDescriptorVector> m_indexDescriptors;
+    CompressibleHeapPointer<PropertyNameMapWithCache> m_namedPropertyMap;
+    CompressibleHeapPointer<IndexPropertyMapWithCache> m_indexPropertyMap;
 };
 } // namespace Escargot
 
@@ -509,7 +1249,7 @@ template <>
 struct hash<Escargot::ObjectStructureTransitionMapItem> {
     size_t operator()(Escargot::ObjectStructureTransitionMapItem const& x) const
     {
-        return x.m_propertyName.hashValue() + x.m_descriptor.rawValue();
+        return x.m_propertyName.hashValue() + x.m_descriptor.hashValue();
     }
 };
 
@@ -521,4 +1261,12 @@ struct equal_to<Escargot::ObjectStructureTransitionMapItem> {
     }
 };
 } // namespace std
+
+namespace tsl {
+namespace detail_robin_hash {
+template <>
+struct should_never_store_hash<Escargot::ObjectStructure*> : std::false_type {
+};
+} // namespace detail_robin_hash
+} // namespace tsl
 #endif

@@ -127,7 +127,7 @@ SandBox::SandBoxResult CleanupSomeJob::run()
 {
     ASSERT(m_object->m_cleanupCallback);
 
-    auto oldCallback = m_object->m_cleanupCallback;
+    Object* oldCallback = m_object->m_cleanupCallback;
     if (m_callback.hasValue()) {
         m_object->m_cleanupCallback = m_callback.value();
     }
@@ -142,5 +142,26 @@ SandBox::SandBoxResult CleanupSomeJob::run()
     SandBox::SandBoxResult result;
     result.result = Value();
     return result;
+}
+
+SandBox::SandBoxResult FinalizationRegistryCleanupJob::run()
+{
+    SandBox sandbox(relatedContext());
+    return sandbox.run([](ExecutionState& state, void* data) -> Value {
+        FinalizationRegistryCleanupJob* self = reinterpret_cast<FinalizationRegistryCleanupJob*>(data);
+        Value argv = self->m_heldValue;
+        return Object::call(state, self->m_callback, Value(), 1, &argv);
+    },
+                       this);
+}
+
+SandBox::SandBoxResult EvaluateJob::run()
+{
+    SandBox sandbox(relatedContext());
+    return sandbox.run([](ExecutionState& state, void* data) -> Value {
+        EvaluateJob* self = reinterpret_cast<EvaluateJob*>(data);
+        return self->m_callback(state, self->m_data);
+    },
+                       this);
 }
 } // namespace Escargot

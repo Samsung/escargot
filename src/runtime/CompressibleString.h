@@ -23,6 +23,7 @@
 #if defined(ENABLE_COMPRESSIBLE_STRING)
 
 #include "runtime/String.h"
+#include "runtime/CompressibleHeapPointer.h"
 
 namespace Escargot {
 
@@ -30,6 +31,8 @@ class VMInstance;
 
 class CompressibleString : public String {
     friend class VMInstance;
+    friend class String;
+    friend class ScriptSource;
 
 public:
     // 8bit string constructor
@@ -51,17 +54,8 @@ public:
     virtual UTF8StringData toUTF8StringData() const override;
     virtual UTF8StringDataNonGCStd toNonGCUTF8StringData(int options = StringWriteOption::NoOptions) const override;
 
-    virtual const LChar* characters8() const override
-    {
-        return (const LChar*)bufferAccessData().buffer;
-    }
-
-    virtual const char16_t* characters16() const override
-    {
-        return (const char16_t*)bufferAccessData().buffer;
-    }
-
     virtual StringBufferAccessData bufferAccessDataSpecialImpl() override;
+    virtual StringBufferAccessData bufferAccessDataSpecialImplForRange(size_t start, size_t length) override;
 
     bool isCompressed()
     {
@@ -80,13 +74,24 @@ public:
     static void* allocateStringDataBuffer(size_t byteLength);
     static void deallocateStringDataBuffer(void* ptr, size_t byteLength);
 
-    bool compress();
+    bool compress(int acceleration = 1);
     void decompress();
+
+    bool isPartiallyDecompressed() const
+    {
+        return m_isPartiallyDecompressed;
+    }
+
+    void decompressRange(size_t start, size_t length);
 
 private:
     CompressibleString(VMInstance* instance);
+    CompressibleString(VMInstance* instance, void* buffer, size_t stringLength, bool is8bit, bool bufferIsOSAllocated);
 
-    void initBufferAccessData(void* data, size_t len, bool is8bit);
+    void initBufferAccessData(void* data, size_t len, bool is8bit, bool bufferIsOSAllocated);
+    static bool shouldUseOSAllocator(size_t byteLength);
+    static void* allocateOwnedStringDataBuffer(size_t byteLength);
+    static void deallocateOwnedStringDataBuffer(void* ptr, size_t byteLength, bool bufferIsOSAllocated);
 
     size_t decomressedBufferSize()
     {
@@ -98,17 +103,29 @@ private:
     }
 
     template <typename StringType>
-    NEVER_INLINE bool compressWorker();
+    NEVER_INLINE bool compressWorker(int acceleration);
     template <typename StringType>
     NEVER_INLINE void decompressWorker();
+    template <typename StringType>
+    NEVER_INLINE void decompressRangeWorker(size_t start, size_t length);
+    void compressColdChunks(uint64_t currentTickCount, uint64_t idleInterval);
 
     bool m_isOwnerMayFreed;
     bool m_isCompressed;
+    bool m_isPartiallyDecompressed;
+    bool m_bufferIsOSAllocated;
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    CompressibleHeapPointer<VMInstance> m_vmInstance;
+#endif
     size_t m_refCount; // reference count representing the usage of this CompressibleString
+#if !defined(ESCARGOT_USE_32BIT_IN_64BIT)
     VMInstance* m_vmInstance;
+#endif
     uint64_t m_lastUsedTickcount;
     typedef std::vector<std::vector<char>> CompressedDataVector;
     CompressedDataVector m_compressedData;
+    std::vector<char> m_isChunkDecompressed;
+    std::vector<uint64_t> m_chunkLastUsedTicks;
 };
 } // namespace Escargot
 

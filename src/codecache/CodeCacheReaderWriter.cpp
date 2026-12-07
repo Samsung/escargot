@@ -29,6 +29,7 @@
 #include "runtime/Context.h"
 #include "runtime/ThreadLocal.h"
 #include "runtime/ObjectStructurePropertyName.h"
+#include <unordered_set>
 
 namespace Escargot {
 
@@ -69,7 +70,9 @@ void CacheStringTable::initAdd(const AtomicString& string)
 
 AtomicString& CacheStringTable::get(size_t index)
 {
-    ASSERT(index < m_table.size());
+    if (index >= m_table.size()) {
+        throw CodeCacheReader::Error("out of range");
+    }
     return m_table[index];
 }
 
@@ -117,8 +120,8 @@ void CodeCacheWriter::storeInterpretedCodeBlock(InterpretedCodeBlock* codeBlock)
 
     {
         // InterpretedCodeBlock::m_src
-        size_t start = codeBlock->src().start();
-        size_t end = codeBlock->src().end();
+        size_t start = codeBlock->src().start;
+        size_t end = codeBlock->src().end;
         m_buffer.put(start);
         m_buffer.put(end);
     }
@@ -142,7 +145,7 @@ void CodeCacheWriter::storeInterpretedCodeBlock(InterpretedCodeBlock* codeBlock)
     }
 
     // InterpretedCodeBlock::m_parameterNames
-    const AtomicStringTightVector& atomicStringVector = codeBlock->m_parameterNames;
+    const auto& atomicStringVector = codeBlock->m_parameterNames;
     size = atomicStringVector.size();
     m_buffer.ensureSize((size + 1) * sizeof(size_t));
     m_buffer.put(size);
@@ -163,12 +166,12 @@ void CodeCacheWriter::storeInterpretedCodeBlock(InterpretedCodeBlock* codeBlock)
         m_buffer.put(info.m_isParameterName);
         m_buffer.put(info.m_isExplicitlyDeclaredOrParameterName);
         m_buffer.put(info.m_isVarDeclaration);
-        m_buffer.put(info.m_indexForIndexedStorage);
+        m_buffer.put(static_cast<size_t>(info.m_indexForIndexedStorage));
         m_buffer.put(m_stringTable->add(info.m_name));
     }
 
     // InterpretedCodeBlock::m_blockInfos
-    InterpretedCodeBlock::BlockInfo** blockInfoVector = codeBlock->m_blockInfos;
+    InterpretedCodeBlock::BlockInfo** blockInfoVector = codeBlock->blockInfos();
     size = codeBlock->m_blockInfosLength;
     m_buffer.ensureSize(sizeof(size_t));
     m_buffer.put(size);
@@ -184,13 +187,14 @@ void CodeCacheWriter::storeInterpretedCodeBlock(InterpretedCodeBlock* codeBlock)
         // InterpretedCodeBlock::BlockInfo::m_identifiers
         const InterpretedCodeBlock::BlockIdentifierInfoVector& infoVector = info->identifiers();
         const size_t vectorSize = infoVector.size();
-        m_buffer.ensureSize(sizeof(size_t) + vectorSize * (2 * sizeof(bool) + 2 * sizeof(size_t)));
+        m_buffer.ensureSize(sizeof(size_t) + vectorSize * (3 * sizeof(bool) + 2 * sizeof(size_t)));
         m_buffer.put(vectorSize);
         for (size_t j = 0; j < vectorSize; j++) {
             const InterpretedCodeBlock::BlockIdentifierInfo& info = infoVector[j];
             m_buffer.put(info.m_needToAllocateOnStack);
             m_buffer.put(info.m_isMutable);
-            m_buffer.put(info.m_indexForIndexedStorage);
+            m_buffer.put(info.m_isUsing);
+            m_buffer.put(static_cast<size_t>(info.m_indexForIndexedStorage));
             m_buffer.put(m_stringTable->add(info.m_name));
         }
     }
@@ -201,12 +205,18 @@ void CodeCacheWriter::storeInterpretedCodeBlock(InterpretedCodeBlock* codeBlock)
 
     // InterpretedCodeBlock::m_functionStart
     m_buffer.ensureSize(sizeof(ExtendedNodeLOC));
-    m_buffer.put(codeBlock->m_functionStart);
+    m_buffer.put(codeBlock->functionStart());
 
 #ifndef NDEBUG
     // InterpretedCodeBlock::m_bodyEndLOC
     m_buffer.ensureSize(sizeof(ExtendedNodeLOC));
     m_buffer.put(codeBlock->m_bodyEndLOC);
+#endif
+
+#ifndef ESCARGOT_DEBUGGER
+    // InterpretedCodeBlock::m_parameterUsed
+    m_buffer.ensureSize(sizeof(uint16_t));
+    m_buffer.put(codeBlock->m_parameterUsed);
 #endif
 
     m_buffer.ensureSize(5 * sizeof(uint16_t));
@@ -220,7 +230,7 @@ void CodeCacheWriter::storeInterpretedCodeBlock(InterpretedCodeBlock* codeBlock)
     m_buffer.put(codeBlock->m_functionBodyBlockIndex);
     m_buffer.put(codeBlock->m_lexicalBlockIndexFunctionLocatedIn);
 
-    m_buffer.ensureSize(31 * sizeof(bool));
+    m_buffer.ensureSize(32 * sizeof(bool));
     m_buffer.put(codeBlock->m_isFunctionNameUsedBySelf);
     m_buffer.put(codeBlock->m_isFunctionNameSaveOnHeap);
     m_buffer.put(codeBlock->m_isFunctionNameExplicitlyDeclared);
@@ -239,6 +249,7 @@ void CodeCacheWriter::storeInterpretedCodeBlock(InterpretedCodeBlock* codeBlock)
     m_buffer.put(codeBlock->m_isFunctionDeclaration);
     m_buffer.put(codeBlock->m_isArrowFunctionExpression);
     m_buffer.put(codeBlock->m_isOneExpressionOnlyVirtualArrowFunctionExpression);
+    m_buffer.put(codeBlock->m_isFunctionBodyOnlyVirtualArrowFunctionExpression);
     m_buffer.put(codeBlock->m_isClassConstructor);
     m_buffer.put(codeBlock->m_isDerivedClassConstructor);
     m_buffer.put(codeBlock->m_isObjectMethod);
@@ -294,7 +305,7 @@ void CodeCacheWriter::storeByteCodeBlock(ByteCodeBlock* block)
 
     size_t size = 0;
 
-    m_buffer.ensureSize(2 * sizeof(bool) + 2 * sizeof(uint16_t));
+    m_buffer.ensureSize(3 * sizeof(bool) + 2 * sizeof(uint16_t));
     m_buffer.put(block->m_shouldClearStack);
     m_buffer.put(block->m_isOwnerMayFreed);
     m_buffer.put(block->m_needsExtendedExecutionState);
@@ -309,8 +320,45 @@ void CodeCacheWriter::storeByteCodeBlock(ByteCodeBlock* block)
     ByteCodeJumpFlowRecordData& jumpFlowRecordData = block->m_jumpFlowRecordData;
     m_buffer.putData(jumpFlowRecordData.data(), jumpFlowRecordData.size());
 
+    // Class source text is rooted in m_otherLiteralData, but the cache stores it
+    // as a string. Collect the class sources before writing the literal tables.
+    std::unordered_set<ClassSourceText*> classSources;
+    ByteCodeStringLiteralData stringLiteralData = block->m_stringLiteralData;
+    uint8_t* code = block->m_code.data();
+    uint8_t* end = code + block->m_code.size();
+    while (code < end) {
+        ByteCode* currentCode = reinterpret_cast<ByteCode*>(code);
+#if defined(ESCARGOT_COMPUTED_GOTO_INTERPRETER)
+        Opcode opcode = (Opcode)(size_t)currentCode->m_opcodeInAddress;
+#else
+        Opcode opcode = currentCode->m_opcode;
+#endif
+        if (opcode == InitializeClassOpcode) {
+            InitializeClass* bc = static_cast<InitializeClass*>(currentCode);
+            if (bc->m_stage == InitializeClass::CreateClass && classSources.insert(bc->m_classSrc).second) {
+                stringLiteralData.push_back(bc->m_classSrc->string());
+            }
+        } else if (opcode == ExecutionPauseOpcode) {
+            ExecutionPause* bc = static_cast<ExecutionPause*>(currentCode);
+            if (bc->m_reason == ExecutionPause::Reason::Yield) {
+                code += bc->m_yieldData.m_tailDataLength;
+            } else if (bc->m_reason == ExecutionPause::Reason::Await) {
+                code += bc->m_awaitData.m_tailDataLength;
+            } else if (bc->m_reason == ExecutionPause::Reason::GeneratorsInitialize) {
+                code += bc->m_asyncGeneratorInitializeData.m_tailDataLength;
+            }
+        } else if (opcode == FinalizeDisposableOpcode) {
+            code += static_cast<FinalizeDisposable*>(currentCode)->m_tailDataLength;
+        } else if (opcode == SwitchOnInt32Opcode) {
+            code += static_cast<SwitchOnInt32*>(currentCode)->tailDataLength();
+        } else if (opcode == SwitchOnValueOpcode) {
+            code += static_cast<SwitchOnValue*>(currentCode)->tailDataLength();
+        }
+        ASSERT(opcode <= EndOpcode);
+        code += byteCodeLengths[opcode];
+    }
+
     // ByteCodeBlock::m_stringLiteralData
-    ByteCodeStringLiteralData& stringLiteralData = block->m_stringLiteralData;
     size = stringLiteralData.size();
     m_buffer.ensureSize(sizeof(size_t));
     m_buffer.put(size);
@@ -318,9 +366,13 @@ void CodeCacheWriter::storeByteCodeBlock(ByteCodeBlock* block)
         m_buffer.putString(stringLiteralData[i]);
     }
 
-    // ByteCodeBlock::m_otherLiteralData
-    // Note) only BigInt exists
-    ByteCodeOtherLiteralData& bigIntData = block->m_otherLiteralData;
+    // ByteCodeBlock::m_otherLiteralData: class sources are stored above.
+    ByteCodeOtherLiteralData bigIntData;
+    for (void* literal : block->m_otherLiteralData) {
+        if (classSources.find(static_cast<ClassSourceText*>(literal)) == classSources.end()) {
+            bigIntData.push_back(literal);
+        }
+    }
     size = bigIntData.size();
     m_buffer.ensureSize(sizeof(size_t));
     m_buffer.put(size);
@@ -331,11 +383,7 @@ void CodeCacheWriter::storeByteCodeBlock(ByteCodeBlock* block)
     }
 
     // ByteCodeBlock::m_code bytecode stream
-    storeByteCodeStream(block);
-
-    // Do not store m_inlineCacheDataSize and m_locData
-    // these members are used during the runtime
-    ASSERT(block->m_inlineCacheDataSize == 0);
+    storeByteCodeStream(block, stringLiteralData, bigIntData);
 }
 
 void CodeCacheWriter::storeStringTable()
@@ -358,19 +406,21 @@ void CodeCacheWriter::storeStringTable()
             String* string = table[i].string();
             ASSERT(string->has8BitContent());
 
-            m_buffer.putData(string->characters8(), string->length());
+            auto accessData = string->bufferAccessData();
+            m_buffer.putData((const LChar*)accessData.bufferAs8Bit, accessData.length);
         }
     } else {
         for (size_t i = 0; i < tableSize; i++) {
             String* string = table[i].string();
-            bool is8Bit = string->has8BitContent();
+            auto accessData = string->bufferAccessData();
+            bool is8Bit = accessData.has8BitContent;
 
             m_buffer.ensureSize(sizeof(bool));
             m_buffer.put(is8Bit);
             if (is8Bit) {
-                m_buffer.putData(string->characters8(), string->length());
+                m_buffer.putData((const LChar*)accessData.bufferAs8Bit, accessData.length);
             } else {
-                m_buffer.putData(string->characters16(), string->length());
+                m_buffer.putData(accessData.bufferAs16Bit, accessData.length);
             }
         }
     }
@@ -380,7 +430,7 @@ void CodeCacheWriter::storeStringTable()
     size_t stringIndex = m_stringTable->add(bc->member); \
     relocInfoVector.push_back(ByteCodeRelocInfo(ByteCodeRelocType::RELOC_ATOMICSTRING, (size_t)currentCode - codeBase, stringIndex));
 
-void CodeCacheWriter::storeByteCodeStream(ByteCodeBlock* block)
+void CodeCacheWriter::storeByteCodeStream(ByteCodeBlock* block, ByteCodeStringLiteralData& stringLiteralData, ByteCodeOtherLiteralData& bigIntData)
 {
     ByteCodeBlockData& byteCodeStream = block->m_code;
     ASSERT(byteCodeStream.size() > 0);
@@ -389,8 +439,6 @@ void CodeCacheWriter::storeByteCodeStream(ByteCodeBlock* block)
     m_buffer.putData(byteCodeStream.data(), byteCodeStream.size());
 
     Vector<ByteCodeRelocInfo, std::allocator<ByteCodeRelocInfo>> relocInfoVector;
-    ByteCodeStringLiteralData& stringLiteralData = block->m_stringLiteralData;
-    ByteCodeOtherLiteralData& bigIntData = block->m_otherLiteralData;
 
     // mark bytecode relocation infos
     {
@@ -416,15 +464,13 @@ void CodeCacheWriter::storeByteCodeStream(ByteCodeBlock* block)
                         String* string = value.asPointerValue()->asString();
                         if (UNLIKELY(!string->length())) {
                             relocInfoVector.push_back(ByteCodeRelocInfo(ByteCodeRelocType::RELOC_STRING, (size_t)currentCode - codeBase, SIZE_MAX));
+                        } else if (string->isAtomicStringSource()) {
+                            size_t stringIndex = m_stringTable->add(AtomicString(context, string));
+                            relocInfoVector.push_back(ByteCodeRelocInfo(ByteCodeRelocType::RELOC_ATOMICSTRING, (size_t)currentCode - codeBase, stringIndex));
                         } else {
                             size_t stringIndex = VectorUtil::findInVector(stringLiteralData, string);
-                            if (stringIndex != VectorUtil::invalidIndex) {
-                                relocInfoVector.push_back(ByteCodeRelocInfo(ByteCodeRelocType::RELOC_STRING, (size_t)currentCode - codeBase, stringIndex));
-                            } else {
-                                ASSERT(string->isAtomicStringSource());
-                                stringIndex = m_stringTable->add(AtomicString(context, string));
-                                relocInfoVector.push_back(ByteCodeRelocInfo(ByteCodeRelocType::RELOC_ATOMICSTRING, (size_t)currentCode - codeBase, stringIndex));
-                            }
+                            ASSERT(stringIndex != VectorUtil::invalidIndex);
+                            relocInfoVector.push_back(ByteCodeRelocInfo(ByteCodeRelocType::RELOC_STRING, (size_t)currentCode - codeBase, stringIndex));
                         }
                     } else if (value.asPointerValue()->isBigInt()) {
                         BigInt* bigInt = value.asPointerValue()->asBigInt();
@@ -472,7 +518,7 @@ void CodeCacheWriter::storeByteCodeStream(ByteCodeBlock* block)
                         relocInfoVector.push_back(ByteCodeRelocInfo(ByteCodeRelocType::RELOC_CODEBLOCK, (size_t)currentCode - codeBase, codeBlockIndex));
                     }
 
-                    String* string = bc->m_classSrc;
+                    String* string = bc->m_classSrc->string();
                     ASSERT(!!string && string->length() > 0);
                     size_t stringIndex = VectorUtil::findInVector(stringLiteralData, string);
 
@@ -558,7 +604,7 @@ void CodeCacheWriter::storeByteCodeStream(ByteCodeBlock* block)
             case BlockOperationOpcode: {
                 BlockOperation* bc = static_cast<BlockOperation*>(currentCode);
                 InterpretedCodeBlock::BlockInfo* info = reinterpret_cast<InterpretedCodeBlock::BlockInfo*>(bc->m_blockInfo);
-                size_t infoIndex = ArrayUtil::findInArray(block->codeBlock()->m_blockInfos, block->codeBlock()->m_blockInfosLength, info);
+                size_t infoIndex = ArrayUtil::findInArray(block->codeBlock()->blockInfos(), block->codeBlock()->m_blockInfosLength, info);
                 ASSERT(infoIndex != ArrayUtil::invalidIndex);
                 relocInfoVector.push_back(ByteCodeRelocInfo(ByteCodeRelocType::RELOC_BLOCKINFO, (size_t)currentCode - codeBase, infoIndex));
                 break;
@@ -566,7 +612,7 @@ void CodeCacheWriter::storeByteCodeStream(ByteCodeBlock* block)
             case ReplaceBlockLexicalEnvironmentOperationOpcode: {
                 ReplaceBlockLexicalEnvironmentOperation* bc = static_cast<ReplaceBlockLexicalEnvironmentOperation*>(currentCode);
                 InterpretedCodeBlock::BlockInfo* info = reinterpret_cast<InterpretedCodeBlock::BlockInfo*>(bc->m_blockInfo);
-                size_t infoIndex = ArrayUtil::findInArray(block->codeBlock()->m_blockInfos, block->codeBlock()->m_blockInfosLength, info);
+                size_t infoIndex = ArrayUtil::findInArray(block->codeBlock()->blockInfos(), block->codeBlock()->m_blockInfosLength, info);
                 ASSERT(infoIndex != ArrayUtil::invalidIndex);
                 relocInfoVector.push_back(ByteCodeRelocInfo(ByteCodeRelocType::RELOC_BLOCKINFO, (size_t)currentCode - codeBase, infoIndex));
                 break;
@@ -588,6 +634,7 @@ void CodeCacheWriter::storeByteCodeStream(ByteCodeBlock* block)
                 STORE_ATOMICSTRING_RELOC(m_propertyName.asAtomicString());
                 break;
             }
+            case SetObjectPreComputedCaseSimpleInlineCacheOpcode:
             case SetObjectPreComputedCaseOpcode: {
                 SetObjectPreComputedCase* bc = static_cast<SetObjectPreComputedCase*>(currentCode);
                 ASSERT(!bc->m_inlineCache);
@@ -595,7 +642,8 @@ void CodeCacheWriter::storeByteCodeStream(ByteCodeBlock* block)
                 STORE_ATOMICSTRING_RELOC(m_propertyName.asAtomicString());
                 break;
             }
-            case GetGlobalVariableOpcode: {
+            case GetGlobalVariableOpcode:
+            case TypeofGlobalVariableOpcode: {
                 GetGlobalVariable* bc = static_cast<GetGlobalVariable*>(currentCode);
                 ASSERT(!!bc->m_slot);
                 STORE_ATOMICSTRING_RELOC(m_slot->m_propertyName);
@@ -612,6 +660,14 @@ void CodeCacheWriter::storeByteCodeStream(ByteCodeBlock* block)
                 STORE_ATOMICSTRING_RELOC(m_templateDataString);
                 break;
             }
+            case CreateOnlyKeyValueObjectOpcode: {
+                CreateOnlyKeyValueObject* bc = static_cast<CreateOnlyKeyValueObject*>(currentCode);
+                for (size_t i = 0; i < bc->m_count; i++) {
+                    size_t stringIndex = m_stringTable->add(bc->m_keys[i]);
+                    relocInfoVector.push_back(ByteCodeRelocInfo(ByteCodeRelocType::RELOC_ATOMICSTRING, (size_t)currentCode - codeBase, stringIndex));
+                }
+                break;
+            }
             case GetObjectPreComputedCaseSimpleInlineCacheOpcode:
             case ExecutionPauseOpcode: {
                 // add tail data length
@@ -625,8 +681,46 @@ void CodeCacheWriter::storeByteCodeStream(ByteCodeBlock* block)
                 }
                 break;
             }
+            case FinalizeDisposableOpcode: {
+                // add tail data length
+                FinalizeDisposable* bc = static_cast<FinalizeDisposable*>(currentCode);
+                code += bc->m_tailDataLength;
+                break;
+            }
+            case SwitchOnInt32Opcode: {
+                // the jump table holds relative positions only, nothing to relocate
+                SwitchOnInt32* bc = static_cast<SwitchOnInt32*>(currentCode);
+                code += bc->tailDataLength();
+                break;
+            }
+            case SwitchOnValueOpcode: {
+                SwitchOnValue* bc = static_cast<SwitchOnValue*>(currentCode);
+                SwitchOnValueEntry* entries = bc->table();
+                // one reloc info per string key, in slot order; the reader walks
+                // the slots in the same order to find them again
+                for (uint32_t i = 0; i < bc->m_capacity; i++) {
+                    if (entries[i].m_keyKind != SwitchOnValue::KeyKindString) {
+                        continue;
+                    }
+                    String* string = entries[i].m_key.asString();
+                    if (UNLIKELY(!string->length())) {
+                        relocInfoVector.push_back(ByteCodeRelocInfo(ByteCodeRelocType::RELOC_STRING, (size_t)currentCode - codeBase, SIZE_MAX));
+                    } else {
+                        size_t stringIndex = VectorUtil::findInVector(stringLiteralData, string);
+                        if (stringIndex != VectorUtil::invalidIndex) {
+                            relocInfoVector.push_back(ByteCodeRelocInfo(ByteCodeRelocType::RELOC_STRING, (size_t)currentCode - codeBase, stringIndex));
+                        } else {
+                            ASSERT(string->isAtomicStringSource());
+                            stringIndex = m_stringTable->add(AtomicString(context, string));
+                            relocInfoVector.push_back(ByteCodeRelocInfo(ByteCodeRelocType::RELOC_ATOMICSTRING, (size_t)currentCode - codeBase, stringIndex));
+                        }
+                    }
+                }
+                code += bc->tailDataLength();
+                break;
+            }
             case ExecutionResumeOpcode:
-                RELEASE_ASSERT_NOT_REACHED();
+                ASSERT_UNREACHABLE();
                 break;
             default:
                 break;
@@ -648,6 +742,9 @@ void CodeCacheReader::CacheBuffer::resize(size_t size)
     ASSERT(!m_buffer && m_capacity == 0 && m_index == 0);
 
     m_buffer = static_cast<char*>(malloc(size));
+    if (size && !m_buffer) {
+        throw CodeCacheReader::Error("cannot allocate cache buffer");
+    }
     m_capacity = size;
 }
 
@@ -672,7 +769,7 @@ bool CodeCacheReader::loadData(FILE* file, size_t size)
     return true;
 }
 
-InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context, Script* script)
+InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context, Script* script, size_t& parentIndex)
 {
     ASSERT(!!context);
     ASSERT(GC_is_disabled());
@@ -686,18 +783,19 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
         // InterpretedCodeBlock::m_src
         size_t start = m_buffer.get<size_t>();
         size_t end = m_buffer.get<size_t>();
-        codeBlock->m_src = StringView(script->sourceCode(), start, end);
+        codeBlock->m_sourceStart = start;
+        codeBlock->m_sourceEnd = end;
     }
 
     // InterpretedCodeBlock::m_parent
-    size = m_buffer.get<size_t>();
-    codeBlock->m_parent = reinterpret_cast<InterpretedCodeBlock*>(size);
+    parentIndex = m_buffer.get<size_t>();
 
     // InterpretedCodeBlock::m_children
     ASSERT(!codeBlock->hasChildren());
     size = m_buffer.get<size_t>();
     if (size) {
         size_t vectorSize = size;
+        m_buffer.requireData(vectorSize, sizeof(size_t));
         InterpretedCodeBlockVector* codeBlockVector = new InterpretedCodeBlockVector();
         codeBlockVector->resizeWithUninitializedValues(vectorSize);
         for (size_t i = 0; i < vectorSize; i++) {
@@ -708,8 +806,9 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
     }
 
     // InterpretedCodeBlock::m_parameterNames
-    AtomicStringTightVector& atomicStringVector = codeBlock->m_parameterNames;
+    auto& atomicStringVector = codeBlock->m_parameterNames;
     size = m_buffer.get<size_t>();
+    m_buffer.requireData(size, sizeof(size_t));
     atomicStringVector.resizeWithUninitializedValues(size);
     for (size_t i = 0; i < size; i++) {
         size_t stringIndex = m_buffer.get<size_t>();
@@ -719,6 +818,7 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
     // InterpretedCodeBlock::m_identifierInfos
     InterpretedCodeBlock::IdentifierInfoVector& identifierVector = codeBlock->m_identifierInfos;
     size = m_buffer.get<size_t>();
+    m_buffer.requireData(size, 5 * sizeof(bool) + 2 * sizeof(size_t));
     identifierVector.resizeWithUninitializedValues(size);
     for (size_t i = 0; i < size; i++) {
         InterpretedCodeBlock::IdentifierInfo info;
@@ -727,13 +827,19 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
         info.m_isParameterName = m_buffer.get<bool>();
         info.m_isExplicitlyDeclaredOrParameterName = m_buffer.get<bool>();
         info.m_isVarDeclaration = m_buffer.get<bool>();
-        info.m_indexForIndexedStorage = m_buffer.get<size_t>();
+        size_t storageIndex = m_buffer.get<size_t>();
+        if (storageIndex != SIZE_MAX && storageIndex >= UINT32_MAX) {
+            throw CodeCacheReader::Error("identifier index out of range");
+        }
+        info.m_indexForIndexedStorage = storageIndex;
         info.m_name = m_stringTable->get(m_buffer.get<size_t>());
         identifierVector[i] = info;
     }
 
     size = m_buffer.get<size_t>();
-    InterpretedCodeBlock::BlockInfo** blockInfoVector = codeBlock->m_blockInfos = (InterpretedCodeBlock::BlockInfo**)GC_MALLOC(sizeof(InterpretedCodeBlock::BlockInfo*) * size);
+    m_buffer.requireData(size, 3 * sizeof(bool) + 2 * sizeof(uint16_t) + sizeof(size_t));
+    Optional<InterpretedCodeBlock::BlockInfo**> blockInfoVector = size ? (InterpretedCodeBlock::BlockInfo**)GC_MALLOC(sizeof(InterpretedCodeBlock::BlockInfo*) * size) : nullptr;
+    codeBlock->m_blockInfos = blockInfoVector;
     codeBlock->m_blockInfosLength = size;
     for (size_t i = 0; i < size; i++) {
         bool canAllocateEnvironmentOnStack = m_buffer.get<bool>();
@@ -742,6 +848,7 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
         LexicalBlockIndex parentBlockIndex = (LexicalBlockIndex)m_buffer.get<uint16_t>();
         LexicalBlockIndex blockIndex = (LexicalBlockIndex)m_buffer.get<uint16_t>();
         size_t vectorSize = m_buffer.get<size_t>();
+        m_buffer.requireData(vectorSize, 3 * sizeof(bool) + 2 * sizeof(size_t));
 
         InterpretedCodeBlock::BlockInfo* info = InterpretedCodeBlock::BlockInfo::create(
             canAllocateEnvironmentOnStack,
@@ -757,24 +864,39 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
                 InterpretedCodeBlock::BlockIdentifierInfo idInfo;
                 idInfo.m_needToAllocateOnStack = m_buffer.get<bool>();
                 idInfo.m_isMutable = m_buffer.get<bool>();
-                idInfo.m_indexForIndexedStorage = m_buffer.get<size_t>();
+                idInfo.m_isUsing = m_buffer.get<bool>();
+                size_t storageIndex = m_buffer.get<size_t>();
+                if (storageIndex != SIZE_MAX && storageIndex >= UINT32_MAX) {
+                    throw CodeCacheReader::Error("identifier index out of range");
+                }
+                idInfo.m_indexForIndexedStorage = storageIndex;
                 idInfo.m_name = m_stringTable->get(m_buffer.get<size_t>());
                 info->identifiers()[j] = idInfo;
             }
         }
 
-        blockInfoVector[i] = info;
+        blockInfoVector.value()[i] = info;
     }
 
     // InterpretedCodeBlock::m_functionName
     codeBlock->m_functionName = m_stringTable->get(m_buffer.get<size_t>());
 
     // InterpretedCodeBlock::m_functionStart
-    codeBlock->m_functionStart = m_buffer.get<ExtendedNodeLOC>();
+    ExtendedNodeLOC functionStart = m_buffer.get<ExtendedNodeLOC>();
+    if (functionStart.index != codeBlock->m_sourceStart) {
+        throw CodeCacheReader::Error("inconsistent function source position");
+    }
+    codeBlock->m_functionStartLine = functionStart.line;
+    codeBlock->m_functionStartColumn = functionStart.column;
 
 #ifndef NDEBUG
     // InterpretedCodeBlock::m_bodyEndLOC
     codeBlock->m_bodyEndLOC = m_buffer.get<ExtendedNodeLOC>();
+#endif
+
+#ifndef ESCARGOT_DEBUGGER
+    // InterpretedCodeBlock::m_parameterUsed
+    codeBlock->m_parameterUsed = m_buffer.get<uint16_t>();
 #endif
 
     codeBlock->m_functionLength = m_buffer.get<uint16_t>();
@@ -804,6 +926,7 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
     codeBlock->m_isFunctionDeclaration = m_buffer.get<bool>();
     codeBlock->m_isArrowFunctionExpression = m_buffer.get<bool>();
     codeBlock->m_isOneExpressionOnlyVirtualArrowFunctionExpression = m_buffer.get<bool>();
+    codeBlock->m_isFunctionBodyOnlyVirtualArrowFunctionExpression = m_buffer.get<bool>();
     codeBlock->m_isClassConstructor = m_buffer.get<bool>();
     codeBlock->m_isDerivedClassConstructor = m_buffer.get<bool>();
     codeBlock->m_isObjectMethod = m_buffer.get<bool>();
@@ -825,6 +948,7 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
         ASSERT(!codeBlock->identifierInfoMap());
 
         if (size_t mapSize = m_buffer.get<size_t>()) {
+            m_buffer.requireData(mapSize, 2 * sizeof(size_t));
             FunctionContextVarMap* varMap = new (GC) FunctionContextVarMap();
             for (size_t i = 0; i < mapSize; i++) {
                 size_t stringIndex = m_buffer.get<size_t>();
@@ -835,6 +959,7 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
         }
 
         if (size_t privateNameSize = m_buffer.get<size_t>()) {
+            m_buffer.requireData(privateNameSize, sizeof(size_t));
             AtomicStringTightVector* nameVector = new AtomicStringTightVector();
             nameVector->resizeWithUninitializedValues(privateNameSize);
             for (size_t i = 0; i < privateNameSize; i++) {
@@ -866,18 +991,21 @@ ByteCodeBlock* CodeCacheReader::loadByteCodeBlock(Context* context, InterpretedC
     // ByteCodeBlock::m_numeralLiteralData
     ByteCodeNumeralLiteralData& numeralLiteralData = block->m_numeralLiteralData;
     size = m_buffer.get<size_t>();
+    m_buffer.requireData(size, sizeof(numeralLiteralData[0]));
     numeralLiteralData.resizeFitWithUninitializedValues(size);
     m_buffer.getData(numeralLiteralData.data(), size);
 
     // ByteCodeBlock::m_jumpFlowRecordData
     ByteCodeJumpFlowRecordData& jumpFlowRecordData = block->m_jumpFlowRecordData;
     size = m_buffer.get<size_t>();
+    m_buffer.requireData(size, sizeof(jumpFlowRecordData[0]));
     jumpFlowRecordData.resizeFitWithUninitializedValues(size);
     m_buffer.getData(jumpFlowRecordData.data(), size);
 
     // ByteCodeBlock::m_stringLiteralData
     ByteCodeStringLiteralData& stringLiteralData = block->m_stringLiteralData;
     size = m_buffer.get<size_t>();
+    m_buffer.requireData(size, sizeof(bool) + sizeof(size_t));
     stringLiteralData.resizeFitWithUninitializedValues(size);
     for (size_t i = 0; i < size; i++) {
         stringLiteralData[i] = m_buffer.getString();
@@ -887,6 +1015,7 @@ ByteCodeBlock* CodeCacheReader::loadByteCodeBlock(Context* context, InterpretedC
     // Note) only BigInt exists
     ByteCodeOtherLiteralData& bigIntData = block->m_otherLiteralData;
     size = m_buffer.get<size_t>();
+    m_buffer.requireData(size, sizeof(int) + sizeof(slimb_t) + sizeof(limb_t));
     bigIntData.resizeFitWithUninitializedValues(size);
     for (size_t i = 0; i < size; i++) {
         bigIntData[i] = new BigInt(m_buffer.getBF(ThreadLocal::bfContext()));
@@ -909,49 +1038,58 @@ CacheStringTable* CodeCacheReader::loadStringTable(Context* context)
     size_t maxLength = m_buffer.get<size_t>();
     size_t tableSize = m_buffer.get<size_t>();
 
+    if (maxLength > STRING_MAXIMUM_LENGTH) {
+        throw CodeCacheReader::Error("invalid maxLength");
+    }
+
+    m_buffer.requireData(tableSize, sizeof(size_t) + (has16BitString ? sizeof(bool) : 0));
+    m_buffer.requireData(maxLength);
+
     if (LIKELY(!has16BitString)) {
-        LChar* buffer = new LChar[maxLength + 1];
+        std::unique_ptr<LChar[]> buffer(new LChar[maxLength + 1]);
         for (size_t i = 0; i < tableSize; i++) {
             size_t length = m_buffer.get<size_t>();
-            m_buffer.getData(buffer, length);
+            if (maxLength < length) {
+                throw CodeCacheReader::Error("invalid maxLength");
+            }
+            m_buffer.getData(buffer.get(), length);
             buffer[length] = '\0';
 
             if (UNLIKELY(length == 0)) {
                 table->initAdd(AtomicString());
             } else {
-                table->initAdd(AtomicString(context, buffer, length));
+                table->initAdd(AtomicString(context, buffer.get(), length));
             }
         }
 
-        delete[] buffer;
 
     } else {
-        LChar* lBuffer = new LChar[maxLength + 1];
-        UChar* uBuffer = new UChar[maxLength + 1];
+        std::unique_ptr<LChar[]> lBuffer(new LChar[maxLength + 1]);
+        std::unique_ptr<UChar[]> uBuffer(new UChar[maxLength + 1]);
         for (size_t i = 0; i < tableSize; i++) {
             bool is8Bit = m_buffer.get<bool>();
             size_t length = m_buffer.get<size_t>();
+            if (maxLength < length) {
+                throw CodeCacheReader::Error("invalid maxLength");
+            }
 
             if (is8Bit) {
-                m_buffer.getData(lBuffer, length);
+                m_buffer.getData(lBuffer.get(), length);
                 lBuffer[length] = '\0';
 
                 if (UNLIKELY(length == 0)) {
                     table->initAdd(AtomicString());
                 } else {
-                    table->initAdd(AtomicString(context, lBuffer, length));
+                    table->initAdd(AtomicString(context, lBuffer.get(), length));
                 }
             } else {
                 ASSERT(length > 0);
-                m_buffer.getData(uBuffer, length);
+                m_buffer.getData(uBuffer.get(), length);
                 uBuffer[length] = '\0';
 
-                table->initAdd(AtomicString(context, uBuffer, length));
+                table->initAdd(AtomicString(context, uBuffer.get(), length));
             }
         }
-
-        delete[] lBuffer;
-        delete[] uBuffer;
     }
 
     ASSERT(table->table().size() == tableSize);
@@ -970,6 +1108,7 @@ void CodeCacheReader::loadByteCodeStream(Context* context, ByteCodeBlock* block)
     // load ByteCode stream
     {
         size_t codeSize = m_buffer.get<size_t>();
+        m_buffer.requireData(codeSize);
         byteCodeStream.resizeWithUninitializedValues(codeSize);
         m_buffer.getData(byteCodeStream.data(), codeSize);
     }
@@ -981,6 +1120,7 @@ void CodeCacheReader::loadByteCodeStream(Context* context, ByteCodeBlock* block)
     // load relocInfoVector
     {
         size_t relocSize = m_buffer.get<size_t>();
+        m_buffer.requireData(relocSize, sizeof(ByteCodeRelocInfo));
         relocInfoVector.resizeWithUninitializedValues(relocSize);
         m_buffer.getData(relocInfoVector.data(), relocSize);
     }
@@ -995,9 +1135,21 @@ void CodeCacheReader::loadByteCodeStream(Context* context, ByteCodeBlock* block)
         // mark for LoadRegExp bytecode
         bool bodyStringForLoadRegExp = true;
 
+        // track key index for CreateOnlyKeyValueObject
+        size_t cokvoKeyIndex = 0;
+        size_t cokvoLastCodeOffset = SIZE_MAX;
+
+        // track slot index for SwitchOnValue string keys
+        uint32_t switchKeySlotIndex = 0;
+        size_t switchKeyLastCodeOffset = SIZE_MAX;
+
         for (size_t i = 0; i < relocInfoVector.size(); i++) {
             ByteCodeRelocInfo& info = relocInfoVector[i];
             ByteCode* currentCode = reinterpret_cast<ByteCode*>(code + info.codeOffset);
+
+            if (info.codeOffset >= byteCodeStream.size()) {
+                throw CodeCacheReader::Error("out of range");
+            }
 
 #if defined(ESCARGOT_COMPUTED_GOTO_INTERPRETER)
             Opcode opcode = (Opcode)(size_t)currentCode->m_opcodeInAddress;
@@ -1074,7 +1226,8 @@ void CodeCacheReader::loadByteCodeStream(Context* context, ByteCodeBlock* block)
                         bc->m_codeBlock = children[dataIndex];
                     } else if (info.relocType == ByteCodeRelocType::RELOC_STRING) {
                         ASSERT(dataIndex < stringLiteralData.size());
-                        bc->m_classSrc = stringLiteralData[dataIndex];
+                        bc->m_classSrc = new ClassSourceText(stringLiteralData[dataIndex]);
+                        block->m_otherLiteralData.push_back(bc->m_classSrc);
                     } else {
                         ASSERT(info.relocType == ByteCodeRelocType::RELOC_ATOMICSTRING);
                         bc->m_name = m_stringTable->get(dataIndex).string();
@@ -1148,14 +1301,14 @@ void CodeCacheReader::loadByteCodeStream(Context* context, ByteCodeBlock* block)
                 BlockOperation* bc = static_cast<BlockOperation*>(currentCode);
                 size_t blockIndex = info.dataOffset;
                 ASSERT(blockIndex < codeBlock->m_blockInfosLength);
-                bc->m_blockInfo = codeBlock->m_blockInfos[blockIndex];
+                bc->m_blockInfo = codeBlock->blockInfos()[blockIndex];
                 break;
             }
             case ReplaceBlockLexicalEnvironmentOperationOpcode: {
                 ReplaceBlockLexicalEnvironmentOperation* bc = static_cast<ReplaceBlockLexicalEnvironmentOperation*>(currentCode);
                 size_t blockIndex = info.dataOffset;
                 ASSERT(blockIndex < codeBlock->m_blockInfosLength);
-                bc->m_blockInfo = codeBlock->m_blockInfos[blockIndex];
+                bc->m_blockInfo = codeBlock->blockInfos()[blockIndex];
                 break;
             }
             case ResolveNameAddressOpcode: {
@@ -1180,7 +1333,8 @@ void CodeCacheReader::loadByteCodeStream(Context* context, ByteCodeBlock* block)
                 LOAD_ATOMICSTRING_RELOC(m_propertyName);
                 break;
             }
-            case GetGlobalVariableOpcode: {
+            case GetGlobalVariableOpcode:
+            case TypeofGlobalVariableOpcode: {
                 GetGlobalVariable* bc = static_cast<GetGlobalVariable*>(currentCode);
                 size_t stringIndex = info.dataOffset;
                 bc->m_slot = context->ensureGlobalVariableAccessCacheSlot(m_stringTable->get(stringIndex));
@@ -1198,9 +1352,49 @@ void CodeCacheReader::loadByteCodeStream(Context* context, ByteCodeBlock* block)
                 LOAD_ATOMICSTRING_RELOC(m_templateDataString);
                 break;
             }
-            default:
-                RELEASE_ASSERT_NOT_REACHED();
+            case CreateOnlyKeyValueObjectOpcode: {
+                CreateOnlyKeyValueObject* bc = static_cast<CreateOnlyKeyValueObject*>(currentCode);
+                ASSERT(info.relocType == ByteCodeRelocType::RELOC_ATOMICSTRING);
+                if (info.codeOffset != cokvoLastCodeOffset) {
+                    cokvoKeyIndex = 0;
+                    cokvoLastCodeOffset = info.codeOffset;
+                    bc->m_cachedObjectStructure = nullptr;
+                }
+                bc->m_keys[cokvoKeyIndex] = m_stringTable->get(info.dataOffset);
+                cokvoKeyIndex++;
                 break;
+            }
+            case SwitchOnValueOpcode: {
+                SwitchOnValue* bc = static_cast<SwitchOnValue*>(currentCode);
+                if (info.codeOffset != switchKeyLastCodeOffset) {
+                    switchKeySlotIndex = 0;
+                    switchKeyLastCodeOffset = info.codeOffset;
+                }
+                // the writer walked the slots in this same order
+                while ((switchKeySlotIndex < bc->m_capacity) && (bc->table()[switchKeySlotIndex].m_keyKind != SwitchOnValue::KeyKindString)) {
+                    switchKeySlotIndex++;
+                }
+                if (switchKeySlotIndex >= bc->m_capacity) {
+                    throw CodeCacheReader::Error("out of range");
+                }
+
+                if (info.relocType == ByteCodeRelocType::RELOC_ATOMICSTRING) {
+                    bc->table()[switchKeySlotIndex].m_key = Value(m_stringTable->get(info.dataOffset).string());
+                } else {
+                    ASSERT(info.relocType == ByteCodeRelocType::RELOC_STRING);
+                    if (UNLIKELY(info.dataOffset == SIZE_MAX)) {
+                        bc->table()[switchKeySlotIndex].m_key = Value(String::emptyString());
+                    } else {
+                        ASSERT(info.dataOffset < stringLiteralData.size());
+                        bc->table()[switchKeySlotIndex].m_key = Value(stringLiteralData[info.dataOffset]);
+                    }
+                }
+                switchKeySlotIndex++;
+                break;
+            }
+            default:
+                ASSERT_NOT_REACHED();
+                throw CodeCacheReader::Error("invalid relocation type");
             }
         }
     }

@@ -24,13 +24,16 @@
 #include "runtime/Platform.h"
 #include "runtime/ArrayObject.h"
 #include "runtime/ArrayBufferObject.h"
+#include "runtime/JSONStructureCache.h"
 #include "runtime/StringObject.h"
 #include "runtime/DateObject.h"
 #include "runtime/JobQueue.h"
 #include "runtime/CompressibleString.h"
 #include "runtime/ReloadableString.h"
+#include "parser/ScriptSource.h"
 #include "intl/Intl.h"
 #include "interpreter/ByteCode.h"
+#include "heap/CustomAllocator.h"
 #if defined(ENABLE_CODE_CACHE)
 #include "codecache/CodeCache.h"
 #endif
@@ -116,6 +119,7 @@ void VMInstance::compressStringsIfNeeds(uint64_t currentTickCount)
     size_t mostBigIndex = SIZE_MAX;
 
     for (size_t i = 0; i < currentAllocatedCompressibleStringsCount; i++) {
+        currentAllocatedCompressibleStrings[i]->compressColdChunks(currentTickCount, ESCARGOT_COMPRESSIBLE_COMPRESS_USED_BEFORE_INTERVAL);
         if (!currentAllocatedCompressibleStrings[i]->isCompressed()
             && currentTickCount - currentAllocatedCompressibleStrings[i]->m_lastUsedTickcount > ESCARGOT_COMPRESSIBLE_COMPRESS_USED_BEFORE_INTERVAL
             && currentAllocatedCompressibleStrings[i]->decomressedBufferSize() > ESCARGOT_COMPRESSIBLE_COMPRESS_MIN_SIZE) {
@@ -150,8 +154,6 @@ void* VMInstance::operator new(size_t size)
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
         GC_word desc[GC_BITMAP_SIZE(VMInstance)] = { 0 };
-        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_staticStrings.dtoaCache));
-
         markHashSet(desc, GC_WORD_OFFSET(VMInstance, m_atomicStringMap));
 #define DECLARE_GLOBAL_SYMBOLS(name) GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_globalSymbols.name));
         DEFINE_GLOBAL_SYMBOLS(DECLARE_GLOBAL_SYMBOLS);
@@ -160,7 +162,15 @@ void* VMInstance::operator new(size_t size)
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_globalSymbolRegistry));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_currentSandBox));
 
+        // the pooled records are only reachable from here, so every slot has to
+        // be in the descriptor; a missed slot lets the collector take a record
+        // that is still waiting to be handed out again
+        for (size_t i = 0; i < iteratorRecordPoolCapacity; i++) {
+            GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_iteratorRecordPool) + i);
+        }
+
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForObject));
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_proxyObjectStructure));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForFunctionObject));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForNotConstructorFunctionObject));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForBuiltinFunctionObject));
@@ -168,18 +178,24 @@ void* VMInstance::operator new(size_t size)
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForBoundFunctionObject));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForClassConstructorFunctionObject));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForClassConstructorFunctionObjectWithName));
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForWrappedFunctionObject));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForStringObject));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForRegExpObject));
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_regexpResultStructure));
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_regexpResultWithIndicesStructure));
+#endif
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForMappedArgumentsObject));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForUnmappedArgumentsObject));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultPrivateMemberStructure));
         markHashSet(desc, GC_WORD_OFFSET(VMInstance, m_rootedObjectStructure));
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_jsonStructureCache));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_onVMInstanceDestroyData));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_toStringRecursionPreventer));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_regexpCache));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_regexpOptionStringCache));
-        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_cachedUTC));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_jobQueue));
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_controlFlowRecordPool.m_head));
 #if defined(ENABLE_INTL)
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_intlAvailableLocales));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_intlCollatorAvailableLocales));
@@ -187,8 +203,23 @@ void* VMInstance::operator new(size_t size)
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_caseMappingAvailableLocales));
 #endif
 #if defined(ENABLE_THREADING)
-        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_asyncWaiterData));
+        // Trace all std::vector bookkeeping words without assuming the STL's
+        // layout. Its elements must be constructed/destructed for shared_ptr.
+        for (size_t i = 0; i < sizeof(AsyncWaiterData) / sizeof(GC_word); ++i) {
+            GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_asyncWaiterData) + i);
+        }
 #endif
+
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_smallStringCache.m_objects));
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_smallStringCache.m_metadata));
+
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_atomicStringLookupCache.m_objects));
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_atomicStringLookupCache.m_metadata));
+
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_int32StringCacheObjects));
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_int32StringCacheKeys));
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_doubleStringCacheObjects));
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_doubleStringCacheKeys));
 
         descr = GC_make_descriptor(desc, GC_WORD_LEN(VMInstance));
         typeInited = true;
@@ -199,27 +230,48 @@ void* VMInstance::operator new(size_t size)
 void vmMarkStartCallback(void* data)
 {
 #if !defined(ESCARGOT_DEBUGGER)
+    if (GC_is_incremental_mode() && !ThreadLocal::gcEventListenerSet().isFullGCFlag()) {
+        return;
+    }
+
     // in debugger mode, do not remove ByteCodeBlock
     VMInstance* self = (VMInstance*)data;
 
     self->m_lastGCMarkStartTickCount = fastTickCount();
 
     bool inIdleMode = self->inIdleMode();
-    if (self->m_regexpCache->size() > REGEXP_CACHE_SIZE_MAX || UNLIKELY(inIdleMode)) {
+    if (UNLIKELY(inIdleMode)) {
+        // dropping everything when the app backgrounds is intended, unlike the
+        // steady-state case below
         self->m_regexpCache->clear();
+    } else if (self->m_regexpCache->size() > REGEXP_CACHE_SIZE_MAX) {
+        // CLOCK sweep instead of a full clear(): entries a live RegExpObject still shares
+        // aren't freed by clear() anyway (internalInit copies m_yarrPattern/m_bytecodePattern
+        // into the object itself), so wiping the map only forces a duplicate recompile on next
+        // use. The sweep only drops entries untouched since the previous sweep.
+        self->m_regexpCache->pruneUnused();
     }
 
-    auto& currentCodeSizeTotal = self->compiledByteCodeSize();
-    if ((currentCodeSizeTotal > self->maxCompiledByteCodeSize() && (self->m_config & (size_t)VMInstance::ConfigFlag::PruneCompiledByteCodesWhileGC)) || UNLIKELY(inIdleMode && (self->m_config & (size_t)VMInstance::ConfigFlag::PruneCompiledByteCodesEnterIdle))) {
-        currentCodeSizeTotal = std::numeric_limits<size_t>::max();
-
-        auto& v = self->compiledByteCodeBlocks();
-        for (size_t i = 0; i < v.size(); i++) {
-            // ByteCodeBlock of top CodeBlock should be remove by Script class
-            if (v[i]->m_codeBlock->parent()) {
-                v[i]->m_codeBlock->setByteCodeBlock(nullptr);
-            }
+    if (!self->m_isPruningCompiledByteCodes
+        && ((self->compiledByteCodeSize() > self->maxCompiledByteCodeSize() && (self->m_config & (size_t)VMInstance::ConfigFlag::PruneCompiledByteCodesWhileGC)) || UNLIKELY(inIdleMode && (self->m_config & (size_t)VMInstance::ConfigFlag::PruneCompiledByteCodesEnterIdle)))) {
+        // NOTE
+        // start a bytecode pruning cycle. while this flag is set, the mark procedure of
+        // InterpretedCodeBlock does not trace m_byteCodeBlock references (see CustomAllocator.cpp),
+        // so ByteCodeBlocks reachable only through their CodeBlock are collected at the end of
+        // this GC cycle. references from the stack or from paused execution states (generators)
+        // keep their blocks alive as usual, and the mutator always observes valid references:
+        // dying blocks disconnect themselves from their CodeBlock in the disclaim callback
+        // before their memory is reclaimed.
+        // this works for both non-incremental GC (blocks are swept within the same collection)
+        // and incremental GC (marking may be abandoned and resumed freely; blocks used while
+        // the cycle is in progress survive via the stack rescan of the final mark pause).
+        // MARK_START can be fired multiple times in one incremental cycle (each stopped-mark
+        // attempt), so the flag guards against re-entering
+        self->m_isPruningCompiledByteCodes = true;
+        if (ThreadLocal::pruningCompiledByteCodesVMCount() == 0) {
+            setInterpretedCodeBlockDescriptorToProc();
         }
+        ThreadLocal::pruningCompiledByteCodesVMCount()++;
     }
 #endif
 }
@@ -228,6 +280,12 @@ void vmReclaimEndCallback(void* data)
 {
     VMInstance* self = (VMInstance*)data;
 
+    if (GC_is_incremental_mode() && !ThreadLocal::gcEventListenerSet().isFullGCFlag()) {
+        return;
+    }
+
+    ThreadLocal::gcEpoch() = GC_get_gc_no();
+    self->m_arrayBufferBytesSinceGC = 0;
 #if defined(ENABLE_COMPRESSIBLE_STRING)
     auto currentTick = fastTickCount();
     if (currentTick - self->m_lastCompressibleStringsTestTime > ESCARGOT_COMPRESSIBLE_COMPRESS_GC_CHECK_INTERVAL) {
@@ -238,43 +296,92 @@ void vmReclaimEndCallback(void* data)
     }
 #endif
 
-    auto& currentCodeSizeTotal = self->compiledByteCodeSize();
-
-    if (currentCodeSizeTotal == std::numeric_limits<size_t>::max()) {
-        GC_invoke_finalizers();
-
-        // we need to check this because ~VMInstance can be called by GC_invoke_finalizers
-        if (!self->m_isFinalized) {
-            currentCodeSizeTotal = 0;
-            auto& v = self->compiledByteCodeBlocks();
-            for (size_t i = 0; i < v.size(); i++) {
-                if (v[i]->m_codeBlock->parent()) {
-                    v[i]->m_codeBlock->setByteCodeBlock(v[i]);
-                    ASSERT(v[i]->m_codeBlock->byteCodeBlock() == v[i]);
-                }
-
-                currentCodeSizeTotal += v[i]->memoryAllocatedSize();
-            }
+    if (self->m_isPruningCompiledByteCodes) {
+        size_t remainingSize = self->compiledByteCodeSize();
+        size_t newLimit = std::max((size_t)SCRIPT_FUNCTION_OBJECT_BYTECODE_SIZE_MAX, remainingSize + SCRIPT_FUNCTION_OBJECT_BYTECODE_SIZE_MAX);
+        self->setMaxCompiledByteCodeSize(newLimit);
+        // the pruning cycle started at MARK_START is finished.
+        // dead ByteCodeBlocks already subtracted their registered size from
+        // compiledByteCodeSize() through the disclaim callback (this kind is swept
+        // eagerly through GC_new_kind_enumerable())
+        self->m_isPruningCompiledByteCodes = false;
+        ThreadLocal::pruningCompiledByteCodesVMCount()--;
+        if (ThreadLocal::pruningCompiledByteCodesVMCount() == 0) {
+            setInterpretedCodeBlockDescriptorToTyped();
         }
     }
 
     /*
     if (t == GC_EventType::GC_EVENT_RECLAIM_END) {
         printf("Done GC: HeapSize: [%f MB , %f MB]\n", GC_get_memory_use() / 1024.f / 1024.f, GC_get_heap_size() / 1024.f / 1024.f);
-        printf("bytecode Size %f KiB codeblock count %zu\n", self->compiledByteCodeSize() / 1024.f, self->m_compiledByteCodeBlocks.size());
+        printf("bytecode Size %f KiB\n", self->compiledByteCodeSize() / 1024.f);
         printf("regexp cache size %zu\n", self->regexpCache()->size());
     }
     */
 }
 
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+unsigned* VMInstance::allocateRegExpMatchBuffer(size_t count)
+{
+    if (m_regexpMatchBuffer && m_regexpMatchBufferCapacity == count) {
+        unsigned* result = m_regexpMatchBuffer.value();
+        m_regexpMatchBuffer.reset();
+        m_regexpMatchBufferCapacity = 0;
+        return result;
+    }
+    return std::allocator<unsigned>().allocate(count);
+}
+
+void VMInstance::releaseRegExpMatchBuffer(unsigned* buffer, size_t count)
+{
+    // A growing vector can return its old bounded buffer while retaining
+    // exclusive ownership of a larger one. Reentrant calls cannot borrow
+    // storage still owned by another vector.
+    constexpr size_t maximumCapacity = 8192 / sizeof(unsigned);
+    if (count <= maximumCapacity && count > m_regexpMatchBufferCapacity) {
+        if (m_regexpMatchBuffer) {
+            std::allocator<unsigned>().deallocate(m_regexpMatchBuffer.value(), m_regexpMatchBufferCapacity);
+        }
+        m_regexpMatchBuffer = buffer;
+        m_regexpMatchBufferCapacity = count;
+        return;
+    }
+    std::allocator<unsigned>().deallocate(buffer, count);
+}
+
+ObjectStructure* VMInstance::regExpResultStructure(bool hasIndices)
+{
+    auto& cached = hasIndices ? m_regexpResultWithIndicesStructure : m_regexpResultStructure;
+    if (!cached) {
+        // Share only the immutable property layout, never result values or
+        // prototypes. Create the layout on first use in this VM.
+        auto descriptor = ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::AllPresent);
+        ObjectStructure* structure = m_defaultStructureForObject->addProperty(m_staticStrings.index, descriptor);
+        structure = structure->addProperty(m_staticStrings.input, descriptor);
+        if (hasIndices) {
+            structure = structure->addProperty(m_staticStrings.indices, descriptor);
+        }
+        cached = structure->addProperty(m_staticStrings.groups, descriptor);
+        cached.value()->markReferencedByInlineCache();
+    }
+    return cached.value();
+}
+
+#endif
 VMInstance::~VMInstance()
 {
-    {
-        auto& v = compiledByteCodeBlocks();
-        for (size_t i = 0; i < v.size(); i++) {
-            v[i]->m_isOwnerMayFreed = true;
-        }
+#if defined(ENABLE_THREADING)
+    cancelAsyncWaiters();
+    if (ThreadLocal::isInited()) {
+        auto& instances = ThreadLocal::asyncWaiterVMInstances();
+        instances.erase(std::remove(instances.begin(), instances.end(), this), instances.end());
     }
+#endif
+    // set this first; the ByteCodeBlock disclaim callback reads it (through
+    // CodeBlocks which outlive this VMInstance) to skip touching dead owners
+    m_isFinalized = true;
+    m_controlFlowRecordPool.clear();
+
 #if defined(ENABLE_COMPRESSIBLE_STRING)
     {
         auto& v = compressibleStrings();
@@ -289,10 +396,21 @@ VMInstance::~VMInstance()
         for (size_t i = 0; i < v.size(); i++) {
             v[i]->m_isOwnerMayFreed = true;
         }
+        for (ReloadableSourceString* source : reloadableSourceStrings()) {
+            source->m_isOwnerMayFreed = true;
+        }
     }
 #endif
 
-    m_isFinalized = true;
+    // the mark procedure may still read this flag through CodeBlocks
+    // which outlive this VMInstance
+    if (m_isPruningCompiledByteCodes) {
+        m_isPruningCompiledByteCodes = false;
+        // we cannot modify gc-decsriptor here since there is no guarantee this timing is safe
+        ThreadLocal::pruningCompiledByteCodesVMCount()--;
+    } else {
+        m_isPruningCompiledByteCodes = false;
+    }
 
     // remove gc event callback
     if (ThreadLocal::isInited()) {
@@ -324,11 +442,20 @@ VMInstance::~VMInstance()
 
     clearCachesRelatedWithContext();
 #if defined(ENABLE_ICU)
-    ucal_close(m_calendar);
+    if (m_calendar) {
+        ucal_close(m_calendar.value());
+    }
 #endif
 
 #if defined(ENABLE_CODE_CACHE)
     delete m_codeCache;
+#endif
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    if (m_regexpMatchBuffer) {
+        std::allocator<unsigned>().deallocate(m_regexpMatchBuffer.value(), m_regexpMatchBufferCapacity);
+        m_regexpMatchBuffer.reset();
+        m_regexpMatchBufferCapacity = 0;
+    }
 #endif
 }
 
@@ -339,9 +466,11 @@ VMInstance::VMInstance(const char* locale, const char* timezone, const char* bas
     , m_inIdleMode(false)
     , m_didSomePrototypeObjectDefineIndexedProperty(false)
     , m_config((size_t)ConfigFlag::Default)
+    , m_iteratorRecordPoolSize(0)
     , m_lastGCMarkStartTickCount(fastTickCount())
     , m_compiledByteCodeSize(0)
     , m_maxCompiledByteCodeSize(SCRIPT_FUNCTION_OBJECT_BYTECODE_SIZE_MAX)
+    , m_isPruningCompiledByteCodes(false)
 #if defined(ENABLE_COMPRESSIBLE_STRING)
     , m_lastCompressibleStringsTestTime(0)
     , m_compressibleStringsUncomressedBufferSize(0)
@@ -364,16 +493,26 @@ VMInstance::VMInstance(const char* locale, const char* timezone, const char* bas
 #ifdef ENABLE_ICU
     , m_calendar(nullptr)
 #endif
-    , m_cachedUTC(nullptr)
     , m_jobQueue(nullptr)
 #if defined(ENABLE_CODE_CACHE)
     , m_codeCache(nullptr)
 #endif
+#if defined(ENABLE_THREADING)
+    , m_pendingAsyncWaiterCount(0)
+    , m_asyncWaitersStopping(false)
+#endif
+    , m_int32StringCacheObjects(nullptr)
+    , m_int32StringCacheKeys(nullptr)
+    , m_doubleStringCacheObjects(nullptr)
+    , m_doubleStringCacheKeys(nullptr)
 {
     GC_REGISTER_FINALIZER_NO_ORDER(this, [](void* obj, void*) {
         VMInstance* self = (VMInstance*)obj;
         self->~VMInstance(); }, nullptr, nullptr, nullptr);
 
+#if defined(ENABLE_THREADING)
+    ThreadLocal::asyncWaiterVMInstances().push_back(this);
+#endif
     m_staticStrings.initStaticStrings();
 
     m_toStringRecursionPreventer = new ToStringRecursionPreventer();
@@ -381,6 +520,21 @@ VMInstance::VMInstance(const char* locale, const char* timezone, const char* bas
     m_regexpCache = new (GC) RegExpCacheMap();
     m_regexpOptionStringCache = (ASCIIString**)GC_MALLOC(256 * sizeof(ASCIIString*));
     memset(m_regexpOptionStringCache, 0, 256 * sizeof(ASCIIString*));
+
+    m_smallStringCache.init();
+    m_atomicStringLookupCache.init();
+
+    m_int32StringCacheObjects = (String**)GC_MALLOC(int32StringCacheSize * sizeof(String*));
+    memset(m_int32StringCacheObjects, 0, int32StringCacheSize * sizeof(String*));
+
+    m_int32StringCacheKeys = (int32_t*)GC_MALLOC_ATOMIC(int32StringCacheSize * sizeof(int32_t));
+    memset(m_int32StringCacheKeys, 0, int32StringCacheSize * sizeof(int32_t));
+
+    m_doubleStringCacheObjects = (String**)GC_MALLOC(doubleStringCacheSize * sizeof(String*));
+    memset(m_doubleStringCacheObjects, 0, doubleStringCacheSize * sizeof(String*));
+
+    m_doubleStringCacheKeys = (uint64_t*)GC_MALLOC_ATOMIC(doubleStringCacheSize * sizeof(uint64_t));
+    memset(m_doubleStringCacheKeys, 0, doubleStringCacheSize * sizeof(uint64_t));
 
 #if defined(ENABLE_ICU)
     m_calendar = nullptr;
@@ -398,7 +552,8 @@ VMInstance::VMInstance(const char* locale, const char* timezone, const char* bas
         m_locale = getenv("LOCALE");
     } else {
 #if defined(ENABLE_RUNTIME_ICU_BINDER)
-        m_locale = RuntimeICUBinder::ICU::findSystemLocale();
+        m_locale = RuntimeICUBinder::ICU::findSystemLocale(false);
+        m_localeNeedsICU = m_locale.empty();
 #else
         m_locale = uloc_getDefault();
 #endif
@@ -422,25 +577,37 @@ VMInstance::VMInstance(const char* locale, const char* timezone, const char* bas
     ExecutionState stateForInit;
 
     m_defaultStructureForObject = new ObjectStructureWithTransition(ObjectStructureItemTightVector(), false, false, false, false);
+    // A Proxy can resolve a property through its target or a trap.
+    // Give it a distinct shape so it cannot hit ordinary property caches.
+    m_proxyObjectStructure = new ObjectStructureWithTransition(ObjectStructureItemTightVector(), false, false, false, false);
 
-    m_defaultStructureForFunctionObject = m_defaultStructureForObject->addProperty(m_staticStrings.prototype,
-                                                                                   ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(&functionPrototypeNativeGetterSetterData));
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    // Transition descriptors store cage offsets; static native accessor data
+    // must enter the cage too. The default shapes retain these four copies.
+    auto* functionPrototypeAccessor = new ObjectPropertyNativeGetterSetterData(functionPrototypeNativeGetterSetterData);
+    auto* builtinFunctionPrototypeAccessor = new ObjectPropertyNativeGetterSetterData(builtinFunctionPrototypeNativeGetterSetterData);
+    auto* stringLengthAccessor = new ObjectPropertyNativeGetterSetterData(stringLengthGetterSetterData);
+    auto* regexpLastIndexAccessor = new ObjectPropertyNativeGetterSetterData(regexpLastIndexGetterSetterData);
+#else
+    auto* functionPrototypeAccessor = &functionPrototypeNativeGetterSetterData;
+    auto* builtinFunctionPrototypeAccessor = &builtinFunctionPrototypeNativeGetterSetterData;
+    auto* stringLengthAccessor = &stringLengthGetterSetterData;
+    auto* regexpLastIndexAccessor = &regexpLastIndexGetterSetterData;
+#endif
 
-    m_defaultStructureForFunctionObject = m_defaultStructureForFunctionObject->addProperty(m_staticStrings.length,
-                                                                                           ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::ConfigurablePresent));
-
+    m_defaultStructureForFunctionObject = m_defaultStructureForObject->addProperty(m_staticStrings.length,
+                                                                                   ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::ConfigurablePresent));
     m_defaultStructureForFunctionObject = m_defaultStructureForFunctionObject->addProperty(m_staticStrings.name,
                                                                                            ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::ConfigurablePresent));
+    m_defaultStructureForFunctionObject = m_defaultStructureForFunctionObject->addProperty(m_staticStrings.prototype,
+                                                                                           ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(functionPrototypeAccessor));
 
-    m_defaultStructureForBuiltinFunctionObject = m_defaultStructureForObject->addProperty(m_staticStrings.prototype,
-                                                                                          ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(&builtinFunctionPrototypeNativeGetterSetterData));
-
-    m_defaultStructureForBuiltinFunctionObject = m_defaultStructureForBuiltinFunctionObject->addProperty(m_staticStrings.length,
-                                                                                                         ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::ConfigurablePresent));
-
-
+    m_defaultStructureForBuiltinFunctionObject = m_defaultStructureForObject->addProperty(m_staticStrings.length,
+                                                                                          ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::ConfigurablePresent));
     m_defaultStructureForBuiltinFunctionObject = m_defaultStructureForBuiltinFunctionObject->addProperty(m_staticStrings.name,
                                                                                                          ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::ConfigurablePresent));
+    m_defaultStructureForBuiltinFunctionObject = m_defaultStructureForBuiltinFunctionObject->addProperty(m_staticStrings.prototype,
+                                                                                                         ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(builtinFunctionPrototypeAccessor));
 
     m_defaultStructureForNotConstructorFunctionObject = m_defaultStructureForObject->addProperty(m_staticStrings.length,
                                                                                                  ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::ConfigurablePresent));
@@ -462,7 +629,7 @@ VMInstance::VMInstance(const char* locale, const char* timezone, const char* bas
                                                                                                    ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::ConfigurablePresent));
 
     m_defaultStructureForClassConstructorFunctionObject = m_defaultStructureForClassConstructorFunctionObject->addProperty(m_staticStrings.prototype,
-                                                                                                                           ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(&builtinFunctionPrototypeNativeGetterSetterData));
+                                                                                                                           ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(builtinFunctionPrototypeAccessor));
 
     m_defaultStructureForClassConstructorFunctionObjectWithName = m_defaultStructureForObject->addProperty(m_staticStrings.length,
                                                                                                            ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::ConfigurablePresent));
@@ -471,21 +638,27 @@ VMInstance::VMInstance(const char* locale, const char* timezone, const char* bas
                                                                                                                                            ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::ConfigurablePresent));
 
     m_defaultStructureForClassConstructorFunctionObjectWithName = m_defaultStructureForClassConstructorFunctionObjectWithName->addProperty(m_staticStrings.prototype,
-                                                                                                                                           ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(&builtinFunctionPrototypeNativeGetterSetterData));
+                                                                                                                                           ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(builtinFunctionPrototypeAccessor));
 
+    m_defaultStructureForWrappedFunctionObject = m_defaultStructureForObject->addProperty(m_staticStrings.length,
+                                                                                          ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::ConfigurablePresent));
+    m_defaultStructureForWrappedFunctionObject = m_defaultStructureForWrappedFunctionObject->addProperty(m_staticStrings.name,
+                                                                                                         ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::ConfigurablePresent));
 
-    m_defaultStructureForStringObject = m_defaultStructureForObject->addProperty(m_staticStrings.length, ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(&stringLengthGetterSetterData));
+    m_defaultStructureForStringObject = m_defaultStructureForObject->addProperty(m_staticStrings.length, ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(stringLengthAccessor));
 
     m_defaultStructureForRegExpObject = m_defaultStructureForObject->addProperty(m_staticStrings.lastIndex,
-                                                                                 ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(&regexpLastIndexGetterSetterData));
+                                                                                 ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(regexpLastIndexAccessor));
 
     m_defaultStructureForMappedArgumentsObject = m_defaultStructureForObject->addProperty(m_staticStrings.length, ObjectStructurePropertyDescriptor::createDataDescriptor((ObjectStructurePropertyDescriptor::PresentAttribute)(ObjectStructurePropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent)));
-    m_defaultStructureForMappedArgumentsObject = m_defaultStructureForMappedArgumentsObject->addProperty(ObjectStructurePropertyName(stateForInit, globalSymbols().iterator), ObjectStructurePropertyDescriptor::createDataDescriptor((ObjectStructurePropertyDescriptor::PresentAttribute)(ObjectStructurePropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent)));
     m_defaultStructureForMappedArgumentsObject = m_defaultStructureForMappedArgumentsObject->addProperty(m_staticStrings.callee, ObjectStructurePropertyDescriptor::createDataDescriptor((ObjectStructurePropertyDescriptor::PresentAttribute)(ObjectStructurePropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent)));
+    m_defaultStructureForMappedArgumentsObject = m_defaultStructureForMappedArgumentsObject->addProperty(ObjectStructurePropertyName(stateForInit, globalSymbols().iterator), ObjectStructurePropertyDescriptor::createDataDescriptor((ObjectStructurePropertyDescriptor::PresentAttribute)(ObjectStructurePropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent)));
+    m_defaultStructureForMappedArgumentsObject->markReferencedByInlineCache();
 
     m_defaultStructureForUnmappedArgumentsObject = m_defaultStructureForObject->addProperty(m_staticStrings.length, ObjectStructurePropertyDescriptor::createDataDescriptor((ObjectStructurePropertyDescriptor::PresentAttribute)(ObjectStructurePropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent)));
-    m_defaultStructureForUnmappedArgumentsObject = m_defaultStructureForUnmappedArgumentsObject->addProperty(ObjectStructurePropertyName(stateForInit, globalSymbols().iterator), ObjectStructurePropertyDescriptor::createDataDescriptor((ObjectStructurePropertyDescriptor::PresentAttribute)(ObjectStructurePropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent)));
     m_defaultStructureForUnmappedArgumentsObject = m_defaultStructureForUnmappedArgumentsObject->addProperty(m_staticStrings.callee, ObjectStructurePropertyDescriptor::createAccessorDescriptor((ObjectStructurePropertyDescriptor::PresentAttribute)(ObjectStructurePropertyDescriptor::NotPresent)));
+    m_defaultStructureForUnmappedArgumentsObject = m_defaultStructureForUnmappedArgumentsObject->addProperty(ObjectStructurePropertyName(stateForInit, globalSymbols().iterator), ObjectStructurePropertyDescriptor::createDataDescriptor((ObjectStructurePropertyDescriptor::PresentAttribute)(ObjectStructurePropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent)));
+    m_defaultStructureForUnmappedArgumentsObject->markReferencedByInlineCache();
 
     m_defaultPrivateMemberStructure = new ObjectPrivateMemberStructure();
 
@@ -501,6 +674,17 @@ VMInstance::VMInstance(const char* locale, const char* timezone, const char* bas
 }
 
 #if defined(ENABLE_ICU)
+
+#if defined(ENABLE_RUNTIME_ICU_BINDER)
+void VMInstance::ensureLocale()
+{
+    m_locale = uloc_getDefault();
+    if (m_locale.length() >= 6 && m_locale.find("_POSIX") == m_locale.length() - 6) {
+        m_locale.resize(m_locale.length() - 6);
+    }
+    m_localeNeedsICU = false;
+}
+#endif
 
 #if defined(ENABLE_RUNTIME_ICU_BINDER)
 static std::string findTimezone()
@@ -527,13 +711,23 @@ static std::string findTimezone()
 #else
 static std::string findTimezone()
 {
-    auto tz = icu::TimeZone::detectHostTimeZone();
-    icu::UnicodeString id;
-    tz->getID(id);
-    delete tz;
-    std::string r;
-    id.toUTF8String(r);
-    return r;
+    UChar result[256];
+    UErrorCode status = U_ZERO_ERROR;
+    int32_t len = ucal_getHostTimeZone(result, sizeof(result) / sizeof(UChar), &status);
+    if (U_SUCCESS(status)) {
+        std::string u8Result;
+        for (int32_t i = 0; i < len; i++) {
+            u8Result.push_back(result[i]);
+        }
+        return u8Result;
+    }
+
+    // fallback
+    time_t t;
+    tm lt;
+    t = time(NULL);
+    localtime_r(&t, &lt);
+    return lt.tm_zone;
 }
 #endif
 
@@ -613,6 +807,15 @@ void VMInstance::ensureTzname()
     if (m_tzname[0].size()) {
         return;
     }
+#if defined(OS_BAREMETAL)
+    // No ::tzset()/::tzname on these targets in general -- go through the
+    // embedder-provided PlatformRef hook instead (see
+    // docs/porting/RTOS_PORTING_GUIDE.md). A port whose libc genuinely has
+    // a working ::tzset()/::tzname can just forward to it from its own
+    // PlatformRef::tzName() implementation.
+    m_tzname[0] = Global::platform()->tzName(0);
+    m_tzname[1] = Global::platform()->tzName(1);
+#else
     tzset();
 #if defined(OS_WINDOWS)
     m_tzname[0] = ::_tzname[0];
@@ -621,17 +824,16 @@ void VMInstance::ensureTzname()
     m_tzname[0] = ::tzname[0];
     m_tzname[1] = ::tzname[1];
 #endif
+#endif
 }
 #endif
 
-DateObject* VMInstance::cachedUTC(ExecutionState& state)
+JSONStructureCache* VMInstance::jsonStructureCache()
 {
-    if (m_cachedUTC == nullptr) {
-        DateObject* obj = new DateObject(state);
-        obj->setPrototype(state, Value(Value::Null));
-        m_cachedUTC = obj;
+    if (!m_jsonStructureCache) {
+        m_jsonStructureCache = new JSONStructureCache();
     }
-    return m_cachedUTC;
+    return m_jsonStructureCache.value();
 }
 
 void VMInstance::addObjectStructureToRootSet(ObjectStructure* structure)
@@ -652,19 +854,35 @@ public:
     {
     }
 
-    virtual std::pair<size_t, Optional<const ObjectStructureItem*>> findProperty(const ObjectStructurePropertyName& s) override
+    virtual ObjectStructureFindResult findProperty(const ObjectStructurePropertyName& s) override
     {
         return std::make_pair(0, nullptr);
     }
 
-    virtual const ObjectStructureItem& readProperty(size_t idx) override
+    virtual ObjectStructureFindResult findIndexProperty(uint32_t) override
     {
-        return m_properties[idx];
+        return std::make_pair(SIZE_MAX, Optional<const ObjectStructurePropertyDescriptor*>());
     }
 
-    virtual const ObjectStructureItem* properties() const override
+    virtual const ObjectStructurePropertyDescriptor& propertyDescriptor(size_t valueIndex) const override
     {
-        return m_properties;
+        return m_properties[valueIndex].m_descriptor;
+    }
+
+    virtual bool isIndexProperty(size_t) const override
+    {
+        return false;
+    }
+
+    virtual uint32_t indexPropertyName(size_t) const override
+    {
+        ASSERT_NOT_REACHED();
+        return Value::InvalidIndexPropertyValue;
+    }
+
+    virtual ObjectStructurePropertyNameResult nonIndexPropertyName(size_t valueIndex) const override
+    {
+        return m_properties[valueIndex].m_propertyName;
     }
 
     virtual size_t propertyCount() const override
@@ -672,7 +890,17 @@ public:
         return m_propertyCount;
     }
 
+    virtual size_t namedPropertyCount() const override
+    {
+        return m_propertyCount;
+    }
+
     virtual ObjectStructure* addProperty(const ObjectStructurePropertyName& name, const ObjectStructurePropertyDescriptor& desc) override
+    {
+        return nullptr;
+    }
+
+    virtual ObjectStructure* addIndexProperty(uint32_t, const ObjectStructurePropertyDescriptor&) override
     {
         return nullptr;
     }
@@ -715,6 +943,7 @@ Optional<ObjectStructure*> VMInstance::findRootedObjectStructure(ObjectStructure
 void VMInstance::clearCachesRelatedWithContext()
 {
     m_regexpCache->clear();
+    m_jsonStructureCache = nullptr;
     globalSymbolRegistry().clear();
 #if defined(ENABLE_CODE_CACHE)
     // CodeCache should be cleared here because CodeCache holds a lock of cache directory
@@ -724,6 +953,36 @@ void VMInstance::clearCachesRelatedWithContext()
     if (ThreadLocal::isInited()) {
         bf_clear_cache(ThreadLocal::bfContext());
     }
+}
+
+void VMInstance::collectGarbageForArrayBufferAllocation(size_t byteLength)
+{
+    if (!byteLength || GC_is_disabled() || GC_get_disable_automatic_collection()) {
+        return;
+    }
+
+    // Unmapped pages remain reusable heap capacity. Returning them to the OS
+    // must not lower the allocation budget and cause more collections.
+    const size_t heapSize = GC_get_heap_size() + GC_get_unmapped_bytes();
+    const size_t budget = std::max(heapSize / (size_t)GC_get_free_space_divisor(), (size_t)1);
+    const GC_word gcNo = GC_get_gc_no();
+    if (m_arrayBufferBytesSinceGC >= budget) {
+        // Account for native storage independently of the managed heap. One
+        // collection suffices; the next buffer's size does not justify repeats.
+        GC_gcollect_and_unmap();
+    } else if (GC_get_bytes_since_gc() >= budget) {
+        // Let the collector decide whether managed allocation warrants GC,
+        // preserving its adjusted allocation and incremental-work policies.
+        GC_collect_a_little();
+    }
+    if (GC_get_gc_no() != gcNo) {
+        GC_invoke_finalizers();
+    }
+}
+
+void VMInstance::accountArrayBufferAllocation(size_t byteLength)
+{
+    m_arrayBufferBytesSinceGC += std::min(byteLength, std::numeric_limits<size_t>::max() - m_arrayBufferBytesSinceGC);
 }
 
 void VMInstance::enterIdleMode()
@@ -756,6 +1015,9 @@ void VMInstance::enterIdleMode()
     if (m_config & (size_t)VMInstance::ConfigFlag::UnloadReloadableStringsEnterIdle) {
         auto& currentAllocatedReloadableStrings = reloadableStrings();
         const size_t& currentAllocatedReloadableStringsCount = currentAllocatedReloadableStrings.size();
+        for (ReloadableSourceString* source : reloadableSourceStrings()) {
+            source->unload();
+        }
 
         for (size_t i = 0; i < currentAllocatedReloadableStringsCount; i++) {
             if (!currentAllocatedReloadableStrings[i]->isUnloaded()) {
@@ -768,24 +1030,54 @@ void VMInstance::enterIdleMode()
     m_inIdleMode = false;
 }
 
-void VMInstance::somePrototypeObjectDefineIndexedProperty(ExecutionState& state)
+void VMInstance::somePrototypeObjectDefineIndexedProperty(ExecutionState& state, Object* dirtyPrototypeObject, bool mayHaveInheritingObjects)
 {
+    ASSERT(dirtyPrototypeObject->isEverSetAsPrototypeObject());
     m_didSomePrototypeObjectDefineIndexedProperty = true;
-    std::vector<ArrayObject*> allOfArray;
+    dirtyPrototypeObject->ensureRareData()->m_isIndexedPropertyDirtyAsPrototype = true;
+
+    // marking the object is enough when nothing inherits from it yet: no
+    // existing array can hold it in its chain, and any array created later
+    // consults the chain itself. only an object that was already a prototype
+    // can have live fast-mode arrays under it, and that costs a heap walk
+    if (mayHaveInheritingObjects) {
+        convertArraysWithDirtyPrototypeChainIntoNonFastMode(state);
+    }
+}
+
+void VMInstance::prototypeChainOfObjectBecameDirty(ExecutionState& state, Object* object)
+{
+    if (object->isArrayObject()) {
+        object->asArrayObject()->convertIntoNonFastMode(state);
+    }
+    // whatever inherits through this object lost the invariant as well
+    if (UNLIKELY(object->isEverSetAsPrototypeObject())) {
+        convertArraysWithDirtyPrototypeChainIntoNonFastMode(state);
+    }
+}
+
+void VMInstance::convertArraysWithDirtyPrototypeChainIntoNonFastMode(ExecutionState& state)
+{
+    // only the arrays that actually inherit from a dirty object lose fast mode;
+    // one on a clean chain -- a null-prototype spread array, or anything below
+    // an untouched Array.prototype -- keeps it
+    std::vector<ArrayObject*> affectedArrays;
     Escargot::HeapObjectIteratorCallback callback =
-        [&allOfArray](Escargot::ExecutionState& state, void* obj) {
+        [&affectedArrays](Escargot::ExecutionState& state, void* obj) {
             Escargot::ArrayObject* arr = (Escargot::ArrayObject*)obj;
-            allOfArray.push_back(arr);
+            if (arr->isFastModeArray() && Object::prototypeChainMayHaveIndexedProperty(arr->rawInternalPrototypeObject())) {
+                affectedArrays.push_back(arr);
+            }
         };
     Escargot::ArrayObject::iterateArrays(state, callback);
 
     GC_disable();
-    Vector<ArrayObject*, GCUtil::gc_malloc_allocator<ArrayObject*>> allOfArrayRooted;
-    allOfArrayRooted.assign(allOfArray.data(), allOfArray.data() + allOfArray.size());
+    Vector<ArrayObject*, GCUtil::gc_malloc_allocator<ArrayObject*>> affectedArraysRooted;
+    affectedArraysRooted.assign(affectedArrays.data(), affectedArrays.data() + affectedArrays.size());
     GC_enable();
 
-    for (size_t i = 0; i < allOfArrayRooted.size(); i++) {
-        allOfArrayRooted[i]->convertIntoNonFastMode(state);
+    for (size_t i = 0; i < affectedArraysRooted.size(); i++) {
+        affectedArraysRooted[i]->convertIntoNonFastMode(state);
     }
 }
 
@@ -814,6 +1106,16 @@ bool VMInstance::hasPendingJobFromAnotherThread()
 #endif
 }
 
+bool VMInstance::hasCompletedJobFromAnotherThread()
+{
+#if defined(ENABLE_THREADING)
+    std::unique_lock<std::mutex> ul(m_asyncWaiterDataMutex);
+    return m_pendingAsyncWaiterCount != 0;
+#else
+    return false;
+#endif
+}
+
 bool VMInstance::waitEventFromAnotherThread(unsigned timeoutInMillisecond)
 {
 #if defined(ENABLE_THREADING)
@@ -833,31 +1135,65 @@ bool VMInstance::waitEventFromAnotherThread(unsigned timeoutInMillisecond)
 #endif
 }
 
+#if defined(ENABLE_THREADING)
+void VMInstance::cancelAsyncWaiters()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_asyncWaiterDataMutex);
+        m_asyncWaitersStopping = true;
+    }
+    // Only the owning JS thread modifies the vector. Workers update completion
+    // fields under m_asyncWaiterDataMutex, and never erase entries.
+    for (auto& item : m_asyncWaiterData) {
+        auto waiterItem = std::get<2>(item);
+        std::lock_guard<std::mutex> lock(waiterItem->m_waiter->m_mutex);
+        waiterItem->m_cancelled = true;
+        waiterItem->m_conditionVariable.notify_one();
+    }
+    // A worker may be publishing completion: join without either mutex held.
+    for (auto& item : m_asyncWaiterData) {
+        if (std::get<4>(item)->joinable()) {
+            std::get<4>(item)->join();
+        }
+    }
+    std::lock_guard<std::mutex> lock(m_asyncWaiterDataMutex);
+    m_asyncWaiterData.clear();
+    m_pendingAsyncWaiterCount = 0;
+}
+#endif
+
 void VMInstance::executePendingJobFromAnotherThread()
 {
 #if defined(ENABLE_THREADING)
-    std::unique_lock<std::mutex> ul(m_asyncWaiterDataMutex);
-    for (size_t i = 0; i < m_asyncWaiterData.size(); i++) {
-        if (std::get<2>(m_asyncWaiterData[i]) == nullptr) {
-            Context* context = std::get<0>(m_asyncWaiterData[i]);
-            SandBox sb(context);
-            sb.run([](ExecutionState& state, void* d) -> Value {
-                AsyncWaiterDataItem* data = reinterpret_cast<AsyncWaiterDataItem*>(d);
-                PromiseObject* promise = std::get<1>(*data)->asPromiseObject();
-                if (std::get<3>(*data)) {
-                    promise->fulfill(state, state.context()->staticStrings().lazyOk().string());
-                } else {
-                    promise->fulfill(state, state.context()->staticStrings().lazyTimedOut().string());
-                }
-                return promise;
-            },
-                   &m_asyncWaiterData[i]);
-            std::get<4>(m_asyncWaiterData[i])->join();
-            m_asyncWaiterData.erase(i);
-            i--;
+    AsyncWaiterData completed;
+    {
+        std::lock_guard<std::mutex> lock(m_asyncWaiterDataMutex);
+        for (size_t i = 0; i < m_asyncWaiterData.size(); i++) {
+            if (std::get<5>(m_asyncWaiterData[i])) {
+                completed.push_back(std::move(m_asyncWaiterData[i]));
+                m_asyncWaiterData.erase(m_asyncWaiterData.begin() + i--);
+            }
         }
+        m_pendingAsyncWaiterCount = 0;
     }
-    m_pendingAsyncWaiterCount = 0;
+    for (auto& item : completed) {
+        // A platform notification can query the VM. Join outside its mutex,
+        // keeping context and promise rooted until the worker exits.
+        std::get<4>(item)->join();
+        Context* context = std::get<0>(item);
+        SandBox sb(context);
+        sb.run([](ExecutionState& state, void* d) -> Value {
+            AsyncWaiterDataItem* data = reinterpret_cast<AsyncWaiterDataItem*>(d);
+            PromiseObject* promise = std::get<1>(*data)->asPromiseObject();
+            if (std::get<3>(*data)) {
+                promise->fulfill(state, state.context()->staticStrings().lazyOk().string());
+            } else {
+                promise->fulfill(state, state.context()->staticStrings().lazyTimedOut().string());
+            }
+            return promise;
+        },
+               &item);
+    }
 #endif
 }
 
@@ -957,6 +1293,18 @@ const Vector<String*, GCUtil::gc_malloc_allocator<String*>>& VMInstance::intlLis
     return m_intlAvailableLocales;
 }
 
+const Vector<String*, GCUtil::gc_malloc_allocator<String*>>& VMInstance::intlDurationFormatAvailableLocales()
+{
+    ensureIntlSupportedLocales();
+    return m_intlAvailableLocales;
+}
+
+const Vector<String*, GCUtil::gc_malloc_allocator<String*>>& VMInstance::intlSegmenterAvailableLocales()
+{
+    ensureIntlSupportedLocales();
+    return m_intlAvailableLocales;
+}
+
 const Vector<String*, GCUtil::gc_malloc_allocator<String*>>& VMInstance::caseMappingAvailableLocales()
 {
     if (m_caseMappingAvailableLocales.size() == 0) {
@@ -1001,4 +1349,5 @@ const Vector<String*, GCUtil::gc_malloc_allocator<String*>>& VMInstance::intlPlu
     return m_intlPluralRulesAvailableLocales;
 }
 #endif
+
 } // namespace Escargot

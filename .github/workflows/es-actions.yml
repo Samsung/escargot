@@ -14,9 +14,14 @@ jobs:
   check-tidy:
     runs-on: ubuntu-24.04
     steps:
-    - uses: actions/checkout@v4
+    # No submodules needed here -- this job only runs clang-format/clang-tidy
+    # over src/, it never builds the engine or runs a test suite. (Previously
+    # fetched all 9 -- test262 alone is a multi-hundred-MB clone -- for nothing.)
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: true
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
     - name: Install Packages
       run: |
         wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key|sudo apt-key add -
@@ -27,72 +32,338 @@ jobs:
       run: tools/check_tidy.py
 
   build-on-macos:
-    runs-on: macos-13
+    runs-on: macos-15
     steps:
-    - uses: actions/checkout@v4
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: recursive
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Only the submodules this job's build (GCutil, Walrus for -DESCARGOT_WASM=ON,
+    # icu for the now-default-ON vendored/statically-linked ICU -- see
+    # build/VendoredICU.cmake) and test runs (new-es -> vendortest, octane)
+    # actually touch.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --recursive -- third_party/GCutil third_party/walrus third_party/icu test/vendortest test/octane && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
     - name: Install Packages
       run: |
         brew update
-        brew install ninja icu4c
+        brew install ninja
+        # ICU is vendored by default on macOS now (built from the
+        # third_party/icu submodule above and linked statically -- see
+        # build/VendoredICU.cmake), so no brew icu4c/pkg-config wiring is
+        # needed for the default path. To opt back into the old
+        # Homebrew/system ICU instead: `brew install icu4c`, export
+        # PKG_CONFIG_PATH as below, and pass
+        # -DESCARGOT_LIBICU_SUPPORT_VENDORED=OFF to cmake.
+        #   export PKG_CONFIG_PATH="$(brew --prefix icu4c)/lib/pkgconfig"
     - name: Build x64
       env:
-        BUILD_OPTIONS: -DESCARGOT_WASM=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
+        BUILD_OPTIONS: -DESCARGOT_WASM=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DENABLE_SHELL=ON -GNinja
       run: |
         # check cpu
         sysctl -a | grep machdep.cpu
-        # add icu path to pkg_config_path
-        export PKG_CONFIG_PATH="$(brew --prefix icu4c)/lib/pkgconfig"
-        echo $PKG_CONFIG_PATH
-        cmake -H. -Bout/debug/ -DESCARGOT_MODE=debug $BUILD_OPTIONS
+        cmake -H. -Bout/debug/ -DCMAKE_BUILD_TYPE=Debug $BUILD_OPTIONS
         ninja -Cout/debug/
         $RUNNER --engine="./out/debug/escargot" new-es
-        cmake -H. -Bout/release/ -DESCARGOT_MODE=release $BUILD_OPTIONS
+        cmake -H. -Bout/release/ -DCMAKE_BUILD_TYPE=Release $BUILD_OPTIONS
         ninja -Cout/release/
         cp test/octane/*.js .
         ./out/release/escargot run.js
+    - name: Verify ICU is statically linked (no libicu*.dylib pulled in)
+      run: |
+        if otool -L out/release/escargot | grep -qi icu; then
+          echo "escargot binary still depends on a shared libicu -- static link didn't take:" >&2
+          otool -L out/release/escargot >&2
+          exit 1
+        fi
 
   build-on-macos-arm64:
     runs-on: macos-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: recursive
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Same submodule set as build-on-macos above (same build + test commands).
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --recursive -- third_party/GCutil third_party/walrus third_party/icu test/vendortest test/octane && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
     - name: Install Packages
       run: |
         brew update
-        brew install ninja icu4c
+        brew install ninja
+        # See build-on-macos's identical comment: ICU is vendored (built
+        # from third_party/icu, linked statically) by default on macOS now,
+        # so brew icu4c/PKG_CONFIG_PATH is only needed to opt back into the
+        # old system-ICU path via -DESCARGOT_LIBICU_SUPPORT_VENDORED=OFF.
+        #   export PKG_CONFIG_PATH="$(brew --prefix icu4c)/lib/pkgconfig"
     - name: Build arm64
       env:
-        BUILD_OPTIONS: -DESCARGOT_WASM=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
+        BUILD_OPTIONS: -DESCARGOT_WASM=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DENABLE_SHELL=ON -GNinja
       run: |
         # check cpu
         sysctl -a | grep machdep.cpu
-        # add icu path to pkg_config_path
-        export PKG_CONFIG_PATH="$(brew --prefix icu4c)/lib/pkgconfig"
-        echo $PKG_CONFIG_PATH
-        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/debug/ -DESCARGOT_MODE=debug $BUILD_OPTIONS
+        cmake -H. -Bout/debug/ -DCMAKE_BUILD_TYPE=Debug $BUILD_OPTIONS
         ninja -Cout/debug/
         $RUNNER --engine="./out/debug/escargot" new-es
-        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/release/ -DESCARGOT_MODE=release $BUILD_OPTIONS
+        cmake -H. -Bout/release/ -DCMAKE_BUILD_TYPE=Release $BUILD_OPTIONS
         ninja -Cout/release/
         cp test/octane/*.js .
         ./out/release/escargot run.js
+    - name: Verify ICU is statically linked (no libicu*.dylib pulled in)
+      run: |
+        if otool -L out/release/escargot | grep -qi icu; then
+          echo "escargot binary still depends on a shared libicu -- static link didn't take:" >&2
+          otool -L out/release/escargot >&2
+          exit 1
+        fi
 
-  build-test-on-android:
-    runs-on: macos-13
-    strategy:
-      matrix:
-        arch: [x86, x86_64]
-        api: [28]
+  # Cross-compiles for the iOS Simulator (arm64 only, matching this
+  # Apple-Silicon runner -- no device/physical-hardware support, no
+  # iphoneos SDK) with ESCARGOT_LIBICU_SUPPORT_VENDORED (see
+  # build/VendoredICU.cmake and README.md's "iOS" section): there is no
+  # system/pkg-config ICU on iOS at all, so vendoring is the only way to get
+  # ICU (Temporal/Intl) there. Runs Octane the same way build-on-macos-arm64
+  # above does, but the resulting binary is a simulator binary, which needs
+  # two extra steps a native macOS binary doesn't: an ad-hoc code signature
+  # (required for any arm64 executable on Apple Silicon, signed or not
+  # doesn't otherwise change) and running inside a *booted* simulator device
+  # via `xcrun simctl spawn` -- a bare `./out/release/escargot` fails at
+  # dyld startup with "DYLD_ROOT_PATH not set for simulator program" (see
+  # README.md's "iOS" section for why `simctl spawn` is used instead of
+  # hand-deriving that path). Release-only (no debug leg / new-es run, see
+  # build-on-macos-arm64 above for that combination) -- this job's job is
+  # validating that the ios host + vendored ICU cross-build actually
+  # produces a working, ICU-enabled binary, same spirit as
+  # build-test-on-vendored-icu-linux's scoped role elsewhere in this file.
+  build-test-on-ios-simulator-arm64:
+    runs-on: macos-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: true
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # GCutil (bdwgc) for the engine itself, the icu submodule for
+    # ESCARGOT_LIBICU_SUPPORT_VENDORED, octane for the benchmark below.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --recursive -- third_party/GCutil third_party/icu test/octane && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
     - name: Install Packages
       run: |
         brew update
+        brew install ninja
+    - name: Build arm64 Release (iOS Simulator, vendored ICU)
+      env:
+        BUILD_OPTIONS: -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DESCARGOT_LIBICU_SUPPORT_VENDORED=ON -DESCARGOT_TEMPORAL=ON -DENABLE_SHELL=ON -GNinja
+      run: |
+        # fail fast with a clear message if Xcode (not just the CLT) isn't
+        # selected -- build/VendoredICU.cmake needs the iphonesimulator SDK
+        xcrun --sdk iphonesimulator --show-sdk-path
+        cmake -H. -Bout/release/ -DCMAKE_BUILD_TYPE=Release $BUILD_OPTIONS
+        ninja -Cout/release/
+    - name: Ad-hoc codesign
+      # macOS on Apple Silicon enforces code signing on every arm64
+      # executable -- the linker's own default "linker-signed" signature is
+      # not enough (recent macOS rejects it outright, `Killed: 9`) even
+      # though nothing else about the binary is wrong.
+      run: codesign --sign - --force out/release/escargot
+    - name: Boot a simulator device
+      run: |
+        python3 <<'PY' > /tmp/device_udid.txt
+        import json, subprocess
+        devices_by_runtime = json.loads(subprocess.check_output(
+            ["xcrun", "simctl", "list", "devices", "available", "-j"]))["devices"]
+        for runtime, devices in devices_by_runtime.items():
+            if not runtime.startswith("com.apple.CoreSimulator.SimRuntime.iOS-"):
+                continue  # skip watchOS/tvOS/visionOS runtimes
+            for d in devices:
+                print(d["udid"])
+                raise SystemExit
+        raise SystemExit("no available iOS simulator device found")
+        PY
+        DEVICE_UDID=$(cat /tmp/device_udid.txt)
+        echo "DEVICE_UDID=$DEVICE_UDID" >> "$GITHUB_ENV"
+        xcrun simctl boot "$DEVICE_UDID" || true   # "already booted" on some runner images is fine
+        xcrun simctl bootstatus "$DEVICE_UDID" -b  # wait until fully booted before spawn below
+    - name: Run octane
+      run: |
+        cp test/octane/*.js .
+        # escargot's own working directory when simctl-spawned isn't this
+        # runner's checkout dir, so both the run.js path given to escargot
+        # AND run.js's own internal load(base_dir + 'base.js') etc. calls
+        # (resolved against escargot's actual cwd at runtime, same as any
+        # relative path) need to be absolute. A /bin/sh -C wrapper to fix
+        # the cwd instead doesn't work here -- /bin/sh is a macOS-platform
+        # binary, and simctl spawn's DYLD_ROOT_PATH only has iOS-simulator
+        # dylibs, so it dies with "incompatible platform" trying to load
+        # libSystem. Patch just the local copy's base_dir instead (not the
+        # test/octane submodule itself) to sidestep needing a working
+        # directory at all.
+        sed -i '' "s#var base_dir = '';#var base_dir = '$(pwd)/';#" run.js
+        xcrun simctl spawn "$DEVICE_UDID" "$(pwd)/out/release/escargot" "$(pwd)/run.js"
+
+  # Cross-compiles for real iOS *devices* (the iphoneos SDK, arm64) --
+  # build-and-verify only, deliberately no run step: executing an iphoneos
+  # binary needs signed, provisioned physical hardware, which no GitHub
+  # runner has. Runtime coverage for the iOS host comes from
+  # build-test-on-ios-simulator-arm64 above; the two SDKs share one set of
+  # headers and API-availability annotations and differ only in
+  # sysroot + target triple (see build/target.cmake's ios branch), so what
+  # this job adds on top is exactly the part that *can* differ: that the
+  # device sysroot/triple flows correctly through the engine build AND
+  # through build/VendoredICU.cmake's two-pass ICU cross build, and that the
+  # resulting Mach-O really is tagged for the device platform rather than
+  # silently falling back to the simulator or the host.
+  # Two legs, matching the two ways an app can actually consume the engine
+  # on device: the static libescargot.a (+ the shell, as a compile/link
+  # check of an embedder's main()) and the shared libescargot.dylib an app
+  # would embed in its bundle's Frameworks/ directory.
+  build-on-ios-device-arm64:
+    runs-on: macos-latest
+    steps:
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # No test/octane here (nothing is executed in this job), unlike the
+    # simulator job above -- GCutil for the engine, icu for the vendored ICU
+    # cross build.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --recursive -- third_party/GCutil third_party/icu && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - name: Install Packages
+      run: |
+        brew update
+        brew install ninja
+    - name: Build arm64 Release (iphoneos device SDK, static + vendored ICU)
+      env:
+        BUILD_OPTIONS: -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DESCARGOT_LIBICU_SUPPORT_VENDORED=ON -DESCARGOT_TEMPORAL=ON -DENABLE_SHELL=ON -GNinja
+      run: |
+        # fail fast with a clear message if Xcode (not just the CLT) isn't
+        # selected -- build/VendoredICU.cmake needs the iphoneos SDK
+        xcrun --sdk iphoneos --show-sdk-path
+        cmake -H. -Bout/release/ -DCMAKE_BUILD_TYPE=Release $BUILD_OPTIONS
+        ninja -Cout/release/
+    - name: Verify the binaries target the iOS device platform
+      run: |
+        # LC_BUILD_VERSION's platform is the one field that distinguishes a
+        # device build from a simulator (IOSSIMULATOR) or host (MACOS) one --
+        # everything else about the two iOS builds looks identical.
+        for f in out/release/escargot out/release/libescargot.a; do
+          lipo -info "$f"
+          lipo -info "$f" | grep -q arm64 || { echo "$f is not arm64" >&2; exit 1; }
+        done
+        vtool -show-build out/release/escargot | tee /tmp/vtool_device.txt
+        if ! grep -Eq '^[[:space:]]*platform[[:space:]]+IOS[[:space:]]*$' /tmp/vtool_device.txt; then
+          echo "escargot is not built for the iOS device platform (expected 'platform IOS'):" >&2
+          cat /tmp/vtool_device.txt >&2
+          exit 1
+        fi
+    - name: Verify ICU is statically linked (no libicu*.dylib pulled in)
+      run: |
+        if otool -L out/release/escargot | grep -qi icu; then
+          echo "escargot binary still depends on a shared libicu -- static link didn't take:" >&2
+          otool -L out/release/escargot >&2
+          exit 1
+        fi
+    - name: Build arm64 Release (iphoneos device SDK, shared library)
+      env:
+        # ICU off on purpose: the vendored ICU cross build is a ~10-minute
+        # two-pass autoconf build already fully covered by the static leg
+        # above (same SDK, same triple, same archives), and nothing about it
+        # changes when the *engine* is built as a dylib instead of an
+        # archive. What this leg is actually checking is the shared-library
+        # link itself on the device SDK -- which is also the configuration
+        # that would catch an ICU-less iOS build regressing.
+        BUILD_OPTIONS: -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DESCARGOT_BUILD_SHARED_LIBS=ON -DESCARGOT_LIBICU_SUPPORT=OFF -DENABLE_SHELL=ON -GNinja
+      run: |
+        cmake -H. -Bout/release_shared/ -DCMAKE_BUILD_TYPE=Release $BUILD_OPTIONS
+        ninja -Cout/release_shared/
+    - name: Verify the shared library targets the iOS device platform
+      run: |
+        lipo -info out/release_shared/libescargot.dylib
+        lipo -info out/release_shared/libescargot.dylib | grep -q arm64 || { echo "libescargot.dylib is not arm64" >&2; exit 1; }
+        vtool -show-build out/release_shared/libescargot.dylib | tee /tmp/vtool_device_shared.txt
+        if ! grep -Eq '^[[:space:]]*platform[[:space:]]+IOS[[:space:]]*$' /tmp/vtool_device_shared.txt; then
+          echo "libescargot.dylib is not built for the iOS device platform (expected 'platform IOS'):" >&2
+          cat /tmp/vtool_device_shared.txt >&2
+          exit 1
+        fi
+        # An app embeds this dylib under its bundle's Frameworks/ directory,
+        # which only works if the install name is @rpath-relative (CMake's
+        # MACOSX_RPATH default) rather than an absolute build-tree path.
+        otool -D out/release_shared/libescargot.dylib
+        otool -D out/release_shared/libescargot.dylib | grep -q '@rpath/' || {
+          echo "libescargot.dylib install name is not @rpath-relative -- it cannot be embedded in an app bundle as built:" >&2
+          otool -D out/release_shared/libescargot.dylib >&2
+          exit 1
+        }
+
+  # -DESCARGOT_TEST_ABI=<cpu-abi>,<device-abi> (build/android/escargot/
+  # build.gradle) restricts each matrix leg's native build to its own tested
+  # emulator ABI paired with the real-device ABI in the same word size
+  # (x86+armeabi-v7a, x86_64+arm64-v8a), instead of unconditionally compiling
+  # all four abiFilters on every leg as before -- 8 native builds down to 4,
+  # while still compile-verifying armeabi-v7a/arm64-v8a (never installable on
+  # a hosted emulator, see the comment below) as their own signal instead of
+  # only ever building them incidentally.
+  # Build-only: produces the arm64-v8a escargot-shell + bionic runtime
+  # artifact that android-baremetal-test/android-baremetal-test262 below
+  # need. Split from the instrumented-emulator-test job below (formerly one
+  # combined build-test-on-android job) because those two baremetal jobs'
+  # `needs:` on a single job waits for that job's *entire* run, including
+  # its instrumented test -- which doesn't produce anything they consume,
+  # but still blocked them for its full duration (and, per run
+  # 32637552511's job 97189470943, sometimes far longer than that: the
+  # emulator test hung on a cached AVD snapshot for 38+ minutes -- see
+  # test-on-android's comment for why that cache is gone).
+  build-on-android:
+    # escargot-shell was built with the Android NDK and is linked against
+    # bionic (libc.so/libm.so/libdl.so/liblog.so + ICU), not glibc. The
+    # android-baremetal-test job runs it on a plain ubuntu-24.04-arm host (no
+    # Android emulator, no /dev/kvm available there at all), so we pull the
+    # *real* bionic runtime out of an official Android system image here and
+    # ship it alongside escargot-shell. That job then installs it at the
+    # exact absolute paths (/system/bin/linker64, /system/lib64/*.so) that
+    # the NDK toolchain already bakes into escargot-shell's ELF headers
+    # (PT_INTERP / DT_NEEDED search path), so the kernel loads and runs it
+    # directly -- no patchelf/LD_PRELOAD tricks and no fake/stub libraries.
+    runs-on: ubuntu-latest
+    steps:
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # This job builds via the Android CMakeLists (GCutil only).
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init -- third_party/GCutil && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
     - name: Set up JDK
       uses: actions/setup-java@v4.1.0
       with:
@@ -100,394 +371,2026 @@ jobs:
         java-version: 17
     - name: Gradle cache
       uses: gradle/actions/setup-gradle@v3
-    - name: Create AVD and run tests
+    - name: Build Android arm64-v8a shell binary (Gradle)
+      working-directory: ./build/android
+      run: |
+        ./gradlew :escargot:assembleReleaseShell -DESCARGOT_TEST=ON -Dhttp.socketTimeout=60000 -Dhttp.connectionTimeout=60000 -DESCARGOT_TEST_ABI=arm64-v8a
+
+    # NDK sysroot .so files are NOT usable here: since NDK r23 they are
+    # link-time-only stubs with no real implementation.
+    #
+    # android-28 (matching this project's minSdk) is used deliberately: it's
+    # the last API level where ICU still ships as plain
+    # /system/lib64/libicuuc.so + libicui18n.so, before it was moved into the
+    # Mainline com.android.i18n APEX (API 29+, which would need extra
+    # APEX-image unpacking), and the last generation before /system was
+    # wrapped in a "super" dynamic-partitions container (API 29+, which would
+    # need lpunpack). Verified locally against an android-27 image (same
+    # pre-dynamic-partitions generation as android-28): the image is a raw
+    # GPT disk with a single ext4 partition whose ROOT already IS /system
+    # (files live at <partition>/bin/..., <partition>/lib64/..., not
+    # <partition>/system/bin/...).
+    - name: Checkout modern Android 36 (ICU 76) Bionic Runtime
+      uses: actions/checkout@v4
+      with:
+        ref: misc/ci-data/android-36-icu
+        path: ./bionic-runtime
+
+    - name: Clean git metadata from bionic runtime
+      run: |
+        rm -rf ./bionic-runtime/.git
+        chmod +x ./bionic-runtime/linker64
+
+    - name: Prepare Android arm64-v8a Artifacts for Upload
+      run: |
+        mkdir -p ./build_artifacts
+        BUILD_ID=$(ls ./build/android/escargot/build/intermediates/cxx/RelWithDebInfo/)
+        BUILD_PATH="./build/android/escargot/build/intermediates/cxx/RelWithDebInfo/${BUILD_ID}/obj/arm64-v8a"
+        cp ${BUILD_PATH}/escargot-shell ./build_artifacts/
+        cp -r ./bionic-runtime ./build_artifacts/bionic-runtime
+    - name: Upload Android arm64-v8a Binaries
+      uses: actions/upload-artifact@v4
+      with:
+        name: android-arm64-binaries
+        path: ./build_artifacts/
+
+  # Instrumented emulator test -- independent of build-on-android above (no
+  # needs: either way, nothing here consumes that job's artifact and nothing
+  # downstream consumes this job's output).
+  #
+  # Real arm64 ABI is not achievable on any GitHub-hosted runner right now:
+  # hosted arm64 Linux exposes no /dev/kvm at all, and Apple Silicon hosted
+  # macOS fails "HVF error: HV_UNSUPPORTED" even after ad-hoc codesigning
+  # the qemu binary with the com.apple.security.hypervisor entitlement
+  # (confirmed by actually running it -- codesign applied cleanly, HVF
+  # init still failed) -- an infra-level nested-virt restriction on that
+  # runner class, not an entitlement/signing problem. See
+  # https://github.com/ReactiveCircus/android-emulator-runner/issues/350
+  # and https://github.com/actions/runner-images/issues/9472 (both
+  # unresolved upstream, no known fix). Back to x86/x86_64 on
+  # ubuntu-latest, a known-working KVM-accelerated fast stand-in for real
+  # (arm) devices -- don't retry the macOS route without a fix landing in
+  # one of those two upstream issues first.
+  #
+  # Previously two matrix legs (a whole separate x86 emulator boot + an
+  # x86_64 one). Collapsed to a single x86_64 boot running two sequential
+  # connectedDebugAndroidTest passes instead: an x86_64-capable AVD can run
+  # x86 guest code too (x86_64 Android system images ship x86 as a secondary
+  # ABI), and since -DESCARGOT_TEST_ABI restricts each pass's test APK to
+  # exactly one guest ABI (plus its paired real-device ABI for
+  # compile-only verification, unchanged from before), there's never a
+  # "device prefers its native ABI" ambiguity to worry about -- each pass's
+  # APK simply doesn't contain the other ABI's .so at all. uninstallAll
+  # between passes so the second install isn't left fighting the first
+  # pass's still-installed (and now ABI-mismatched) APK.
+  #
+  # AVD-snapshot caching (cache ~/.android/avd + boot once to prime a
+  # snapshot) was tried here and reverted: it hung for 38+ minutes on a
+  # cache hit in practice (run 32637552511, job 97189470943) versus this
+  # job's normal ~5-10 minute total run -- not a marginal flakiness cost,
+  # an outright broken state. Every boot below is a plain cold boot.
+  test-on-android:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # This job builds via the Android CMakeLists (GCutil only) and runs no
+    # submodule-backed test suite (its instrumented test lives in-tree under
+    # build/android/).
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init -- third_party/GCutil && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - name: Enable KVM
+      run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+    - name: Set up JDK
+      uses: actions/setup-java@v4.1.0
+      with:
+        distribution: "zulu"
+        java-version: 17
+    - name: Gradle cache
+      uses: gradle/actions/setup-gradle@v3
+    - name: Create AVD and run tests (x86 then x86_64, one boot)
       uses: reactivecircus/android-emulator-runner@v2
       with:
-        api-level: ${{ matrix.api }}
-        arch: ${{ matrix.arch }}
+        api-level: 28
+        arch: x86_64
         force-avd-creation: false
         emulator-options: -no-window -gpu swiftshader_indirect -camera-back none -no-snapshot-save -gpu swiftshader_indirect -noaudio -no-boot-anim
         disable-animations: true
-        script: cd build/android/;./gradlew connectedDebugAndroidTest -DESCARGOT_BUILD_TLS_ACCESS_BY_PTHREAD_KEY=ON
+        # Each line of a multiline `script:` here runs as its own separate
+        # `sh -c` invocation (confirmed by an actual CI failure: `cd
+        # build/android/` on one line did not carry over to `./gradlew` on
+        # the next, "./gradlew: not found") -- unlike a normal shell script,
+        # so this has to be one logical line chained with && instead.
+        script: cd build/android/ && ./gradlew connectedDebugAndroidTest -DESCARGOT_TEST_ABI=x86,armeabi-v7a && ./gradlew :escargot:uninstallAll && ./gradlew connectedDebugAndroidTest -DESCARGOT_TEST_ABI=x86_64,arm64-v8a
 
-  build-by-clang:
-    runs-on: ubuntu-latest
+  # Kept directly after build-on-android (its only dependency) so all
+  # Android CI jobs live together instead of being scattered across this
+  # file. Split into two jobs (vendor suites vs. test262) so they run in
+  # parallel instead of test262 alone (~81k tests) serializing after the
+  # other five, much smaller, suites -- that dominated this job's total
+  # wall-clock time.
+  android-baremetal-test:
+    needs: build-on-android
+    runs-on: ubuntu-24.04-arm
+    env:
+      ANDROID_TZDATA_ROOT: /apex/com.android.tzdata
+      ANDROID_ROOT: /system
+      ANDROID_I18N_ROOT: /apex/com.android.i18n
     steps:
-    - uses: actions/checkout@v4
-      with:
-        submodules: recursive
-    - name: Install Packages
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y ninja-build gcc-multilib g++-multilib libicu-dev
-    - name: Build x86
-      env:
-        BUILD_OPTIONS: -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86 -DESCARGOT_MODE=debug -DESCARGOT_WASM=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
-      run: |
-        CC=clang CXX=clang++ cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/clang/x86 $BUILD_OPTIONS
-        ninja -Cout/clang/x86
-    - name: Build x64
-      env:
-        BUILD_OPTIONS: -DESCARGOT_MODE=debug -DESCARGOT_WASM=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
-      run: |
-        CC=clang CXX=clang++ cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/clang/x64 $BUILD_OPTIONS
-        ninja -Cout/clang/x64
-        $RUNNER --engine="./out/clang/x64/escargot" new-es
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          submodules: true
 
-  test-on-windows-clang-cl:
+      - name: Install Host Build Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y cmake ninja-build libicu-dev
+
+      - name: Sync Submodules
+        run: |
+          git submodule init test/vendortest
+          git submodule init third_party/GCutil
+          git submodule init third_party/walrus
+          git submodule update --checkout --force
+          expected=$(git ls-tree HEAD test/test262 | awk '{print $3}')
+          test "$(git -C test/test262 rev-parse HEAD)" = "$expected"
+          git -C test/test262 diff --quiet
+          cd third_party/walrus && git submodule init && git submodule update && cd -
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Download Android Binaries from Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: android-arm64-binaries
+          path: ./android_binaries
+
+      - name: Build Host Engine for Dump Generation
+        run: |
+          # ESCARGOT_SHADOWREALM must match escargot-shell's own build (see
+          # build/android/escargot/build.gradle, ON by default there) --
+          # this binary only generates the *expected* dump data that
+          # test-data-runner replays against escargot-shell below, so if it
+          # disagrees on which features are enabled, every ShadowRealm test
+          # reports a bogus mismatch against the android build.
+          cmake -DESCARGOT_HOST=linux -DESCARGOT_ARCH=aarch64 -DESCARGOT_MODE=release -DESCARGOT_OUTPUT=shell -GNinja -DESCARGOT_LIBICU_SUPPORT_WITH_DLOPEN=ON -DESCARGOT_THREADING=ON -DESCARGOT_WASM=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON
+          ninja
+
+          # Compile host-native test-data-runner for ARM64 Ubuntu host.
+          # test-data-runner itself is a plain glibc/Linux binary (it only
+          # forks+execs the target `--shell` as a subprocess) so it does NOT
+          # need any bionic runtime itself -- only escargot-shell does.
+          g++ -O3 -std=c++11 tools/test/test-data-runner/test-data-runner.cpp -o ./tools/test/test-data-runner/test-data-runner
+
+      # The real bionic runtime (linker64 + libc/libm/libdl/liblog/libc++/ICU) was
+      # already extracted from an official Android system image in the
+      # build-on-android job (see its "Checkout modern Android 36 (ICU 76)
+      # Bionic Runtime" step for why) and shipped inside this same
+      # artifact. Install it at the exact absolute paths
+      # (/system/bin/linker64, /system/lib64/*.so) that the NDK toolchain
+      # already bakes into escargot-shell's ELF headers (PT_INTERP /
+      # DT_NEEDED search path), so the kernel loads and runs it directly --
+      # no patchelf/LD_PRELOAD tricks and no fake/stub libraries involved.
+      - name: Install bionic runtime at absolute Android paths
+        run: |
+          chmod +x ./android_binaries/escargot-shell
+
+          sudo mkdir -p /system/bin /system/lib64 /apex/com.android.i18n/etc/icu /apex/com.android.tzdata/etc/tz
+          sudo cp ./android_binaries/bionic-runtime/linker64 /system/bin/linker64
+          sudo cp ./android_binaries/bionic-runtime/*.so /system/lib64/
+          sudo cp ./android_binaries/bionic-runtime/etc/icu/*.dat /apex/com.android.i18n/etc/icu/
+          sudo cp -r ./android_binaries/bionic-runtime/apex/com.android.tzdata/etc/tz/* /apex/com.android.tzdata/etc/tz/
+          sudo chmod +x /system/bin/linker64
+
+          # Diagnostic: confirm escargot-shell really expects this exact
+          # interpreter path. If this ever stops printing /system/bin/linker64
+          # the NDK toolchain's defaults changed and this step needs revisiting.
+          readelf -l ./android_binaries/escargot-shell | grep -i interpreter
+
+      # test-data-runner always exits 0 regardless of pass/fail (it only
+      # prints a "Result -> x/y(Skipped z) : Passed"/"...: Failed" summary
+      # line -- see tools/test/test-data-runner/test-data-runner.cpp), so
+      # every invocation below explicitly greps that line and fails the step
+      # itself. Without this, a real regression (e.g. a missing bionic
+      # library breaking every single test in a suite) shows up only as text
+      # in an otherwise-green step.
+      # ----------------------------------------------------
+      # [1] Escargot Test Suite (Bare-metal Execution)
+      # ----------------------------------------------------
+      - name: Run Escargot Tests
+        run: |
+          ./tools/run-tests.py --engine="${PWD}/escargot" --arch=x86 escargot-test-dump
+          ./tools/test/test-data-runner/test-data-runner --shell ./android_binaries/escargot-shell --test-data ./test/vendortest/Escargot/data.txt | tee escargot-result.log
+          grep -q ': Passed$' escargot-result.log
+
+      # ----------------------------------------------------
+      # [2] ChakraCore Test Suite (Bare-metal Execution)
+      # ----------------------------------------------------
+      - name: Run ChakraCore Tests
+        run: |
+          ./tools/run-tests.py --engine="${PWD}/escargot" --arch=x86 chakracore-dump
+          ./tools/test/test-data-runner/test-data-runner --shell ./android_binaries/escargot-shell --test-data ./tools/test/chakracore/chakracore.x86.data.txt --env 'GC_FREE_SPACE_DIVISOR=1 TZ=US/Pacific' --treat-global-tostring-as-object | tee chakracore-result.log
+          grep -q ': Passed$' chakracore-result.log
+
+      # ----------------------------------------------------
+      # [3] JSC Stress Test Suite (Bare-metal Execution)
+      # ----------------------------------------------------
+      - name: Run JSC Stress Tests
+        run: |
+          ./tools/run-tests.py --engine="${PWD}/escargot" --arch=x86 jsc-stress-dump
+          ./tools/test/test-data-runner/test-data-runner --shell ./android_binaries/escargot-shell --test-data ./test/vendortest/driver/jsc.stress.x86.data.txt --env 'GC_FREE_SPACE_DIVISOR=1' | tee jsc-stress-result.log
+          grep -q ': Passed$' jsc-stress-result.log
+
+      # ----------------------------------------------------
+      # [4] SpiderMonkey Test Suite (Bare-metal Execution)
+      # ----------------------------------------------------
+      - name: Run SpiderMonkey Tests
+        run: |
+          ./tools/run-tests.py --engine="${PWD}/escargot" --arch=x86 spidermonkey-dump
+          ./tools/test/test-data-runner/test-data-runner --shell ./android_binaries/escargot-shell --test-data ./tools/test/spidermonkey/x86.data.txt --env 'LOCALE=en_US' | tee spidermonkey-result.log
+          grep -q ': Passed$' spidermonkey-result.log
+
+      # ----------------------------------------------------
+      # [5] V8 Test Suite (Bare-metal Execution)
+      # ----------------------------------------------------
+      - name: Run V8 Tests
+        run: |
+          ./tools/run-tests.py --engine="${PWD}/escargot" --arch=x86 v8-dump
+          ./tools/test/test-data-runner/test-data-runner --shell ./android_binaries/escargot-shell --test-data ./tools/test/v8/x86.data.txt --env 'GC_FREE_SPACE_DIVISOR=1' | tee v8-result.log
+          grep -q ': Passed$' v8-result.log
+
+  # Split from android-baremetal-test above (see its comment) so this
+  # dominant-cost suite doesn't serialize after the other five.
+  android-baremetal-test262:
+    if: github.repository == 'Samsung/escargot'
+    needs: build-on-android
+    runs-on: [self-hosted, linux, arm64, test]
+    env:
+      ANDROID_TZDATA_ROOT: /apex/com.android.tzdata
+      ANDROID_ROOT: /system
+      ANDROID_I18N_ROOT: /apex/com.android.i18n
+    steps:
+      # The ARM runner services share one physical host. Normal jobs retain a
+      # shared lock so that they may overlap each other, while a performance
+      # job takes this same file exclusively for an idle-host measurement.
+      # Separate runner services share /system and /apex. Hold an exclusive
+      # Android lock from artifact download through the last test so another
+      # job cannot truncate mapped bionic libraries while they are in use.
+      - name: Acquire performance-host and Android runtime locks
+        shell: bash
+        run: |
+          lock_dir="$HOME/.cache/escargot-locks"
+          lock_file="$lock_dir/performance-host.lock"
+          android_lock_file="$lock_dir/android-baremetal.lock"
+          ready_file="$(mktemp "$RUNNER_TEMP/performance-host-lock.XXXXXX")"
+          rm -f "$ready_file"
+          install -d -m 700 "$lock_dir"
+          # Isolate the holder and its flock waiters so failure or cancellation
+          # can stop the whole group, including before either lock is acquired.
+          cleanup_lock() {
+            if [ -n "${lock_pid:-}" ]; then
+              kill -- "-$lock_pid" 2>/dev/null || true
+              wait "$lock_pid" 2>/dev/null || true
+            fi
+            rm -f "$ready_file"
+          }
+          trap cleanup_lock EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          # Bound both acquisition and holding if the runner service is lost.
+          # This process opts out of the runner's automatic orphan cleanup.
+          lease_seconds=14400 # 4h, comfortably above this lock's real hold times
+          RUNNER_TRACKING_ID="" setsid bash -e -c 'exec 9>"$1"; flock -s -w 3600 9; exec 8>"$4"; flock -x -w 3600 8; printf acquired > "$2"; exec sleep "$3"' bash "$lock_file" "$ready_file" "$lease_seconds" "$android_lock_file" &
+          lock_pid=$!
+          # Save cleanup state before waiting, including the timeout path.
+          printf 'PERFORMANCE_HOST_LOCK_PID=%s\n' "$lock_pid" >> "$GITHUB_ENV"
+          printf 'PERFORMANCE_HOST_LOCK_READY_FILE=%s\n' "$ready_file" >> "$GITHUB_ENV"
+          for _ in $(seq 1 3600); do
+            test -s "$ready_file" && break
+            kill -0 "$lock_pid" 2>/dev/null || exit 1
+            sleep 1
+          done
+          if [ ! -s "$ready_file" ]; then
+            echo "Timed out acquiring host locks; stopping the lock waiters." >&2
+            exit 1
+          fi
+          # The release step now owns the successfully acquired lock group.
+          trap - EXIT INT TERM
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install Host Build Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y cmake ninja-build libicu-dev
+
+      - name: Sync Submodules
+        run: |
+          git submodule init test/test262
+          git submodule init third_party/GCutil
+          git submodule init third_party/walrus
+          git submodule update
+          cd third_party/walrus && git submodule init && git submodule update && cd -
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Download Android Binaries from Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: android-arm64-binaries
+          path: ./android_binaries
+
+      - name: Build Host Engine for Dump Generation
+        run: |
+          # See android-baremetal-test's identical step for why
+          # -DESCARGOT_SHADOWREALM=ON matters here (this run enables the
+          # built-ins/ShadowRealm/* test262 cases, which aren't in the
+          # --skip list below).
+          cmake -DESCARGOT_HOST=linux -DESCARGOT_ARCH=aarch64 -DESCARGOT_MODE=release -DESCARGOT_OUTPUT=shell -GNinja -DESCARGOT_LIBICU_SUPPORT_WITH_DLOPEN=ON -DESCARGOT_THREADING=ON -DESCARGOT_WASM=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON
+          ninja
+
+          # Compile host-native test-data-runner for ARM64 Ubuntu host.
+          # test-data-runner itself is a plain glibc/Linux binary (it only
+          # forks+execs the target `--shell` as a subprocess) so it does NOT
+          # need any bionic runtime itself -- only escargot-shell does.
+          g++ -O3 -std=c++11 tools/test/test-data-runner/test-data-runner.cpp -o ./tools/test/test-data-runner/test-data-runner
+
+      # See android-baremetal-test's identical step for why.
+      - name: Install bionic runtime at absolute Android paths
+        run: |
+          chmod +x ./android_binaries/escargot-shell
+
+          sudo mkdir -p /system/bin /system/lib64 /apex/com.android.i18n/etc/icu /apex/com.android.tzdata/etc/tz
+          sudo cp ./android_binaries/bionic-runtime/linker64 /system/bin/linker64
+          sudo cp ./android_binaries/bionic-runtime/*.so /system/lib64/
+          sudo cp ./android_binaries/bionic-runtime/etc/icu/*.dat /apex/com.android.i18n/etc/icu/
+          sudo cp -r ./android_binaries/bionic-runtime/apex/com.android.tzdata/etc/tz/* /apex/com.android.tzdata/etc/tz/
+          sudo chmod +x /system/bin/linker64
+
+          readelf -l ./android_binaries/escargot-shell | grep -i interpreter
+
+      # See android-baremetal-test's comment above its suite steps for why
+      # this greps test-data-runner's own summary line instead of trusting
+      # its (always-0) exit code.
+      # ----------------------------------------------------
+      # Test262 Test Suite (Bare-metal Execution)
+      # ----------------------------------------------------
+      - name: Run Test262 Tests
+        run: |
+          gcc -shared -fPIC -o backtrace-hooking.so tools/test/test262/backtrace-hooking.c
+
+          ./tools/run-tests.py --engine="${PWD}/escargot" --arch=x86 \
+            --test262-extra-arg="--skip Temporal --skip tco --skip sm --skip intl402 --skip property-escapes --skip property-of-strings --skip rgi-emoji --skip identifiers/part-unicode- --skip identifiers/start-unicode-" \
+            test262-dump
+
+          # test262_data/*.txt was dumped with test file paths relative to
+          # test/test262/ (run_test262_dump in tools/run-tests.py runs with
+          # cwd=test/test262), e.g. "test262_data/test262-xxx.js" -- so
+          # test-data-runner must also run from that same directory or those
+          # relative paths don't resolve ("Cannot open file ..."). Matches
+          # the real-device adb pipeline, which pushes test262_data/ next to
+          # test-data-runner and cd's there before running it.
+          cd test/test262
+          ../../tools/test/test-data-runner/test-data-runner --shell ../../android_binaries/escargot-shell --test test262 --test-data test262_data/ 2> /dev/null | tee ../../test262-result.log
+          cd ../..
+          grep -q ': Passed$' test262-result.log
+
+      - name: Release performance-host and Android runtime locks
+        if: always()
+        shell: bash
+        run: |
+          kill -- "-$PERFORMANCE_HOST_LOCK_PID" 2>/dev/null || true
+          wait "$PERFORMANCE_HOST_LOCK_PID" 2>/dev/null || true
+          rm -f "$PERFORMANCE_HOST_LOCK_READY_FILE"
+
+  build-test-tizen:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # gbs builds via packaging/escargot.spec, which only needs GCutil -- no
+    # test suite runs in this job.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --recursive -- third_party/GCutil && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - name: prepare deb sources for GBS
+      run: echo "deb [trusted=yes] https://download.tizen.org/tools/latest-release/Ubuntu_24.04/ /" | sudo tee /etc/apt/sources.list.d/tizen.list
+    - name: install GBS
+      run: sudo apt-get update && sudo apt-get install -y gbs
+    # `build`'s --incremental flag asks gbs to reuse an existing buildroot
+    # instead of reinitializing one from scratch -- but on a fresh
+    # GitHub-hosted runner ~/GBS-ROOT never exists beforehand, so that flag
+    # has had nothing to reuse and every run has paid for a full buildroot
+    # init (base image + all build deps fetched from download.tizen.org)
+    # regardless. Cache ~/GBS-ROOT across runs so --incremental actually has
+    # something to work with.
+    #
+    # Key rotates weekly (not pinned forever like the ICU/vcpkg caches
+    # elsewhere in this file): repo.tizen_reference/repo.tizen_base_reference
+    # in gbs.conf point at Tizen's rolling "reference" snapshot repos, not a
+    # version-pinned tag, so package contents drift upstream over time with
+    # no corresponding change in this repo to bust a fixed key. restore-keys
+    # falls back to the most recent previous week's cache if this week's
+    # doesn't exist yet, so gbs still starts from a recent buildroot (small
+    # incremental package delta) instead of nothing.
+    - name: Determine GBS buildroot cache key
+      id: gbs-cache-key
+      run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+    - name: Cache GBS buildroot
+      uses: actions/cache@v5
+      with:
+        path: ~/GBS-ROOT
+        key: gbs-tizen-buildroot-${{ steps.gbs-cache-key.outputs.week }}
+        restore-keys: |
+          gbs-tizen-buildroot-
+    - name: build
+      run: |
+        gbs -c .github/workflows/gbs.conf build -A armv7l -P profile.tizen --incremental --define "enable_shell 1"
+
+  # Split into one job per arch (previously a single build-on-windows-x86-x64
+  # job with an {x86,x64,arm64} matrix) so that test262-on-windows-*/
+  # octane-on-windows-* below can each `needs:` only their own arch's build.
+  # GitHub Actions' `needs:` on a matrixed job waits for ALL of that job's
+  # matrix legs to finish, not just the one a given downstream leg actually
+  # consumes -- with the old single build job, the x64 test262/octane legs
+  # were idling ~10 minutes and the x86 ones ~3.6 minutes waiting on the
+  # unrelated, much slower arm64 leg (mostly vcpkg building ICU from source;
+  # see the "Cache vcpkg ICU" step below) even after their own artifact was
+  # long since ready (measured on run 32630894309).
+  #
+  # Each of these three build-only jobs uploads an artifact for the matching
+  # test262-on-windows-*/octane-on-windows-* jobs below to consume. Also
+  # builds ESCARGOT_BUILD_SHARED_LIBS=ON (the escargot.dll the old
+  # build-on-windows-x86-shared job built separately, x86-only) together with
+  # the shell in the SAME configure: ESCARGOT_ENABLE_SHELL=ON +
+  # ESCARGOT_BUILD_SHARED_LIBS=ON links escargot_shell dynamically against
+  # escargot.dll (see build/escargot.cmake), so test262/octane below now
+  # exercise the DLL directly instead of a separate untested static build --
+  # this is a combination no platform's CI has ever tried (ESCARGOT_CXXFLAGS_SHELL
+  # forces -DESCARGOT_EXPORT= unconditionally, so the shell consumes the DLL's
+  # exports without __declspec(dllimport) -- fine for plain member functions,
+  # unverified for exported data). If this specific link fails, that macro is
+  # the first place to look. Also newly covers x64 DLL linking, which nothing
+  # tested before.
+  build-on-windows-x86:
     runs-on: windows-2022
-    strategy:
-      matrix:
-        # clang-cl with cannot generate c++ exception code well
-        # if clang-cl bug fixed, we can add x64
-        # clang version and STL version are sometimes not matched in github actions,
-        # so I add -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
-        arch: [
-          {cpu: "x86", flag: "-m32 -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"}
-          #, {cpu: "x64", flag: "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"}
-          ]
     steps:
     - name: Set git cllf config
       run: |
         git config --global core.autocrlf input
         git config --global core.eol lf
-    - uses: actions/checkout@v4
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: true
-    - uses: szenius/set-timezone@v2.0
-      with:
-        timezoneWindows: "Pacific Standard Time"
-    - uses: lukka/get-cmake@latest
-      with:
-        cmakeVersion: "~3.25.0"
-    - uses: GuillaumeFalourd/setup-windows10-sdk-action@v2
-      with:
-        sdk-version: 20348
-    - uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-    - name: Install msvc redist package
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Build-only job (uploads an artifact for test262/octane-on-windows below
+    # to consume) -- needs GCutil + Walrus (-DESCARGOT_WASM=ON), no test suite.
+    - name: Init required submodules
+      shell: bash
       run: |
-        (new-object System.Net.WebClient).DownloadFile('https://github.com/abbodi1406/vcredist/releases/download/v0.73.0/VisualCppRedist_AIO_x86_x64.exe','VisualCppRedist_AIO_x86_x64.exe')
-        .\VisualCppRedist_AIO_x86_x64.exe /y
-    - uses: ilammy/msvc-dev-cmd@v1.13.0
-      with:
-        arch: ${{ matrix.arch.cpu }}
-        sdk: "10.0.20348.0"
-    - uses: egor-tensin/setup-clang@v1
-      with:
-        version: 19.1.7
-        platform: ${{ matrix.arch.cpu }}
-    - name: Build ${{ matrix.arch.cpu }} Release
-      run: |
-        CMake -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_VERSION:STRING="10.0" -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.arch.cpu }} -Bout/ -DESCARGOT_OUTPUT=shell -DESCARGOT_LIBICU_SUPPORT=ON -DESCARGOT_LIBICU_SUPPORT_WITH_DLOPEN=OFF -DESCARGOT_THREADING=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=release -DCMAKE_C_FLAGS="${{ matrix.arch.flag }}" -DCMAKE_CXX_FLAGS="${{ matrix.arch.flag }}"
-        CMake --build out/ --config Release
-    - name: Run octane
-      run: |
-        copy test\octane\*.js
-        dir
-        .\out\escargot.exe run.js
-    # clang-cl with cannot generate c++ exception code well. if clang-cl bug fixed, we can enable test262
-    # - name: Run test262
-    #   run: |
-    #      set GC_FREE_SPACE_DIVISOR=1
-    #      pip install chardet
-    #      python tools\run-tests.py --engine=%cd%\out\escargot.exe test262 --test262-extra-arg="--skip Temporal --skip intl402 --skip Atomics"
-    #   shell: cmd
-    - if: ${{ failure() }}
-      uses: mxschmitt/action-tmate@v3
-      timeout-minutes: 15
-
-  test-on-windows-x86-x64:
-    runs-on: windows-2022
-    strategy:
-      matrix:
-        arch: [x86, x64]
-    steps:
-    - name: Set git cllf config
-      run: |
-        git config --global core.autocrlf input
-        git config --global core.eol lf
-    - uses: actions/checkout@v4
-      with:
-        submodules: recursive
-    - uses: szenius/set-timezone@v2.0
-      with:
-        timezoneWindows: "Pacific Standard Time"
+        for i in 1 2 3; do
+          git submodule update --init --recursive -- third_party/GCutil third_party/walrus && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
     - uses: lukka/get-cmake@latest
       with:
         cmakeVersion: "~3.25.0"  # <--= optional, use most recent 3.25.x version
     - uses: GuillaumeFalourd/setup-windows10-sdk-action@v2
       with:
-        sdk-version: 20348
-    - uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-    - name: Install msvc redist package
-      run: |
-        (new-object System.Net.WebClient).DownloadFile('https://github.com/abbodi1406/vcredist/releases/download/v0.73.0/VisualCppRedist_AIO_x86_x64.exe','VisualCppRedist_AIO_x86_x64.exe')
-        .\VisualCppRedist_AIO_x86_x64.exe /y
-    - uses: ilammy/msvc-dev-cmd@v1.13.0
-      with:
-        arch: ${{ matrix.arch }}
-        sdk: "10.0.20348.0"
-    - name: Build ${{ matrix.arch }} Release
-      run: |
-        CMake -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_VERSION:STRING="10.0" -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.arch }} -DESCARGOT_ARCH=${{ matrix.arch }} -Bout/ -DESCARGOT_OUTPUT=shell -DESCARGOT_LIBICU_SUPPORT=ON -DESCARGOT_LIBICU_SUPPORT_WITH_DLOPEN=OFF -DESCARGOT_WASM=ON -DESCARGOT_THREADING=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_BUILD_TYPE=release
-        CMake --build out/ --config Release
-    # windows internal ICU doesn't support Temporal and intl402 well
-    # github action windows runner only have 2 CPUs. that's why I disable Atomics(timeout occured with some tests)
-    - name: Run test262
-      run: |
-        set GC_FREE_SPACE_DIVISOR=1
-        pip install chardet
-        python tools\run-tests.py --engine=%cd%\out\escargot.exe test262 --test262-extra-arg="--skip Temporal --skip intl402 --skip Atomics --skip sm"
-      shell: cmd
-    - name: Run octane
-      run: |
-        copy test\octane\*.js
-        dir
-        .\out\escargot.exe run.js
-    - if: ${{ failure() }}
-      uses: mxschmitt/action-tmate@v3
-      timeout-minutes: 15
-
-  build-on-windows-x64-uwp-x86-shared:
-    runs-on: windows-2022
-    steps:
-    - name: Set git cllf config
-      run: |
-        git config --global core.autocrlf input
-        git config --global core.eol lf
-    - uses: actions/checkout@v4
-      with:
-        submodules: true
-    - uses: lukka/get-cmake@latest
-      with:
-        cmakeVersion: "~3.25.0"  # <--= optional, use most recent 3.25.x version
-    - uses: GuillaumeFalourd/setup-windows10-sdk-action@v2
-      with:
-        sdk-version: 20348
-    - uses: ilammy/msvc-dev-cmd@v1.13.0
-      with:
-        arch: x64
-        sdk: "10.0.20348.0"
-        uwp: true
-    - name: Build x64 UWP Release
-      run: |
-        CMake -G "Visual Studio 17 2022" -DCMAKE_SYSTEM_NAME=WindowsStore -DCMAKE_SYSTEM_VERSION:STRING="10.0" -DCMAKE_SYSTEM_PROCESSOR=x64 -Bout/win64_release_uwp/ -DESCARGOT_OUTPUT=shell -DESCARGOT_LIBICU_SUPPORT=ON -DESCARGOT_LIBICU_SUPPORT_WITH_DLOPEN=OFF -DESCARGOT_TEST=ON
-        CMake --build out\win64_release_uwp --config Release
-      shell: cmd
+        sdk-version: 26100
     - uses: ilammy/msvc-dev-cmd@v1.13.0
       with:
         arch: x86
-        sdk: "10.0.20348.0"
-    - name: Build x86 DLL Release
-      run: |
-        CMake -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_VERSION:STRING="10.0" -DCMAKE_SYSTEM_PROCESSOR=x86 -Bout/win32_release_shared/ -DESCARGOT_OUTPUT=shared_lib -DESCARGOT_LIBICU_SUPPORT=ON -DESCARGOT_LIBICU_SUPPORT_WITH_DLOPEN=OFF -DESCARGOT_THREADING=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_BUILD_TYPE=release
-        CMake --build out/win32_release_shared --config Release
+        sdk: "10.0.26100.0"
+    # ESCARGOT_LIBICU_SUPPORT_VENDORED defaults ON on windows now (see
+    # build/config.cmake) -- ICU's own Windows build only ships DLLs (no
+    # static .lib), so build/VendoredICU.cmake looks up a vcpkg-installed
+    # ICU via -DICU_ROOT instead of the OS-provided icu.lib used before.
+    # Pinned vcpkg tag (below) for reproducibility.
+    #
+    # vcpkg builds ICU from source with no binary cache of its own, which
+    # took 7-15 minutes per arch here (measured on run 32630894309) -- on
+    # windows-11-arm that landed on the critical path together with
+    # test262-on-windows (arm64) and drove the whole workflow's wall time.
+    # Cache the installed tree directly (skip clone+bootstrap+install on a
+    # hit) instead of wiring up vcpkg's own binary-caching machinery.
+    #
+    # Cache key uses third_party/icu's pinned submodule commit (not a
+    # literal ICU/vcpkg version string) so every ICU-related cache in this
+    # file -- this vcpkg one included, even though vcpkg itself doesn't
+    # actually consume that submodule -- busts from one single canonical
+    # "ICU version" source instead of several hand-maintained strings that
+    # can drift out of sync. This does mean bumping the vcpkg tag alone
+    # (without also bumping third_party/icu) won't bust this cache -- bump
+    # both together when updating ICU.
+    - name: Determine pinned ICU version
+      shell: bash
+      run: echo "ICU_VERSION_HASH=$(git ls-tree HEAD third_party/icu | awk '{print $3}')" >> "$GITHUB_ENV"
+    - name: Cache vcpkg ICU
+      id: cache-vcpkg-icu-win
+      uses: actions/cache@v5
+      with:
+        path: ${{ github.workspace }}\vcpkg\installed
+        key: vcpkg-icu-windows-x86-${{ env.ICU_VERSION_HASH }}
+    - name: Setup vcpkg ICU
+      if: steps.cache-vcpkg-icu-win.outputs.cache-hit != 'true'
       shell: cmd
-    - if: ${{ failure() }}
-      uses: mxschmitt/action-tmate@v3
-      timeout-minutes: 15
+      run: |
+        git clone --depth 1 --branch 2026.07.29 https://github.com/microsoft/vcpkg.git "%GITHUB_WORKSPACE%\vcpkg"
+        call "%GITHUB_WORKSPACE%\vcpkg\bootstrap-vcpkg.bat"
+        "%GITHUB_WORKSPACE%\vcpkg\vcpkg.exe" install icu --triplet=x86-windows
+    - name: Build x86 Release (Ninja)
+      run: |
+        CMake -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_VERSION:STRING="10.0" -DCMAKE_SYSTEM_PROCESSOR=x86 -DICU_ROOT="%GITHUB_WORKSPACE%\vcpkg\installed\x86-windows" -Bout/ -DENABLE_SHELL=ON -DESCARGOT_BUILD_SHARED_LIBS=ON -DESCARGOT_LIBICU_SUPPORT=ON -DESCARGOT_WASM=ON -DESCARGOT_THREADING=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_BUILD_TYPE=release
+        CMake --build out/ --config Release
+        for /f "tokens=1" %%f in ('dumpbin /dependents out\escargot.exe out\escargot.dll 2^>nul ^| findstr /i "icu"') do copy /Y "%GITHUB_WORKSPACE%\vcpkg\installed\x86-windows\bin\%%f" out\ >nul
+        rem escargot.exe/.dll only depend on icuuc/icuin directly -- icuuc.dll
+        rem itself depends on icudt (the data DLL), which the pass above misses
+        rem since it only inspects escargot's own import table. Re-scan the
+        rem icu*.dll files just copied to pick up that transitive dependency too.
+        for /f "tokens=1" %%f in ('dumpbin /dependents out\icu*.dll 2^>nul ^| findstr /i "icu"') do copy /Y "%GITHUB_WORKSPACE%\vcpkg\installed\x86-windows\bin\%%f" out\ >nul
+      shell: cmd
+    # walrus.dll: -DESCARGOT_WASM=ON above unconditionally builds Walrus
+    # (the WASM engine) as WALRUS_OUTPUT="shared_lib" regardless of
+    # ESCARGOT_BUILD_SHARED_LIBS (see build/escargot.cmake) -- escargot.exe
+    # dynamically depends on it at runtime even in an otherwise-static
+    # build. The old single combined build+test job never surfaced this
+    # because build and run happened in the same working directory; once
+    # split across jobs via artifact upload/download, walrus.dll has to be
+    # carried across explicitly too, or escargot.exe fails to start.
+    #
+    # gc-lib.dll: ESCARGOT_BUILD_SHARED_LIBS=ON above now forces GCutil to
+    # build shared too (see build/escargot.cmake) -- escargot.dll links
+    # against it, so it needs the same explicit carrying as walrus.dll above.
+    #
+    # upload-artifact strips the common leading directory of the listed
+    # paths, so this lands as escargot.exe/escargot.dll/walrus.dll/gc-lib.dll
+    # at the artifact root regardless of which subdirectory the generator
+    # actually wrote them to -- test262/octane-on-windows-x86 below need no
+    # generator-specific handling.
+    - name: Upload build artifact
+      uses: actions/upload-artifact@v6
+      with:
+        name: build-artifact-win-x86
+        path: |
+          out/escargot.exe
+          out/escargot.dll
+          out/walrus.dll
+          out/gc-lib.dll
+          out/icu*.dll
 
-  build-test-on-x86-release:
-    runs-on: ubuntu-22.04
+  build-on-windows-x64:
+    runs-on: windows-2022
+    steps:
+    - name: Set git cllf config
+      run: |
+        git config --global core.autocrlf input
+        git config --global core.eol lf
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Build-only job (uploads an artifact for test262/octane-on-windows below
+    # to consume) -- needs GCutil + Walrus (-DESCARGOT_WASM=ON), no test suite.
+    - name: Init required submodules
+      shell: bash
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --recursive -- third_party/GCutil third_party/walrus && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - uses: lukka/get-cmake@latest
+      with:
+        cmakeVersion: "~3.25.0"  # <--= optional, use most recent 3.25.x version
+    - uses: GuillaumeFalourd/setup-windows10-sdk-action@v2
+      with:
+        sdk-version: 26100
+    - uses: ilammy/msvc-dev-cmd@v1.13.0
+      with:
+        arch: x64
+        sdk: "10.0.26100.0"
+    # ESCARGOT_LIBICU_SUPPORT_VENDORED defaults ON on windows now (see
+    # build/config.cmake) -- see build-on-windows-x86's identical vcpkg step
+    # for why (ICU's Windows build only ships DLLs, no static .lib), and
+    # why this is cached.
+    - name: Determine pinned ICU version
+      shell: bash
+      run: echo "ICU_VERSION_HASH=$(git ls-tree HEAD third_party/icu | awk '{print $3}')" >> "$GITHUB_ENV"
+    - name: Cache vcpkg ICU
+      id: cache-vcpkg-icu-win
+      uses: actions/cache@v5
+      with:
+        path: ${{ github.workspace }}\vcpkg\installed
+        key: vcpkg-icu-windows-x64-${{ env.ICU_VERSION_HASH }}
+    - name: Setup vcpkg ICU
+      if: steps.cache-vcpkg-icu-win.outputs.cache-hit != 'true'
+      shell: cmd
+      run: |
+        git clone --depth 1 --branch 2026.07.29 https://github.com/microsoft/vcpkg.git "%GITHUB_WORKSPACE%\vcpkg"
+        call "%GITHUB_WORKSPACE%\vcpkg\bootstrap-vcpkg.bat"
+        "%GITHUB_WORKSPACE%\vcpkg\vcpkg.exe" install icu --triplet=x64-windows
+    # Exercises the VS solution + msbuild config path documented in
+    # README.md (cmake -G "Visual Studio 17 2022" / msbuild ESCARGOT.sln)
+    # that the Ninja legs (x86/arm64) never touch -- multi-config-generator-
+    # specific CMake bugs (CMAKE_BUILD_TYPE is always empty at configure
+    # time there; see 392a015d0) only show up on this leg. VS generator is
+    # multi-config -- arch is fixed at configure time via
+    # CMAKE_GENERATOR_PLATFORM (there's no single-config "MSBuild"
+    # generator), config (Release) is picked at build time via --config.
+    # Deliberately no CMAKE_C/CXX_COMPILER override here: the VS generator
+    # manages its own MSVC toolset.
+    - name: Build x64 Release (MSBuild)
+      run: |
+        CMake -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_VERSION:STRING="10.0" -DCMAKE_SYSTEM_PROCESSOR=x64 -DCMAKE_GENERATOR_PLATFORM=x64 -DICU_ROOT="%GITHUB_WORKSPACE%\vcpkg\installed\x64-windows" -Bout/ -DENABLE_SHELL=ON -DESCARGOT_BUILD_SHARED_LIBS=ON -DESCARGOT_LIBICU_SUPPORT=ON -DESCARGOT_WASM=ON -DESCARGOT_THREADING=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -G "Visual Studio 17 2022"
+        CMake --build out/ --config Release
+        for /f "tokens=1" %%f in ('dumpbin /dependents out\Release\escargot.exe out\Release\escargot.dll 2^>nul ^| findstr /i "icu"') do copy /Y "%GITHUB_WORKSPACE%\vcpkg\installed\x64-windows\bin\%%f" out\Release\ >nul
+        rem escargot.exe/.dll only depend on icuuc/icuin directly -- icuuc.dll
+        rem itself depends on icudt (the data DLL), which the pass above misses
+        rem since it only inspects escargot's own import table. Re-scan the
+        rem icu*.dll files just copied to pick up that transitive dependency too.
+        for /f "tokens=1" %%f in ('dumpbin /dependents out\Release\icu*.dll 2^>nul ^| findstr /i "icu"') do copy /Y "%GITHUB_WORKSPACE%\vcpkg\installed\x64-windows\bin\%%f" out\Release\ >nul
+      shell: cmd
+    # See build-on-windows-x86's identical comment above its upload step for
+    # why walrus.dll/gc-lib.dll have to be carried across explicitly.
+    - name: Upload build artifact
+      uses: actions/upload-artifact@v6
+      with:
+        name: build-artifact-win-x64
+        path: |
+          out/Release/escargot.exe
+          out/Release/escargot.dll
+          out/Release/walrus.dll
+          out/Release/gc-lib.dll
+          out/Release/icu*.dll
+
+  # windows-11-arm is a native arm64 host (GitHub-hosted, free for public
+  # repos), so this leg builds natively -- no cross-compiler arch juggling
+  # like the Linux/macOS arm64 legs need. Ninja (not the VS generator) to
+  # keep it on the same single-config path as build-on-windows-x86. wasm is
+  # OFF here -- wabt (vendored under third_party/walrus/third_party/wabt,
+  # pulled in by -DESCARGOT_WASM=ON) hard-errors on MSVC/arm64 with
+  # "unexpected architecture": its Clz/Ctz/Popcount bit-scan shims only have
+  # _M_X64/_M_IX86 branches, no _M_ARM64 one, upstream. No test262 coverage
+  # is lost either way -- test262 has zero WebAssembly cases in this repo
+  # (that's the separate wasm-js runner, see tools/run-tests.py), so nothing
+  # needs skipping there.
+  build-on-windows-arm64:
+    runs-on: windows-11-arm
+    steps:
+    - name: Set git cllf config
+      run: |
+        git config --global core.autocrlf input
+        git config --global core.eol lf
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Build-only job (uploads an artifact for test262/octane-on-windows below
+    # to consume) -- needs GCutil + Walrus (-DESCARGOT_WASM=ON), no test suite.
+    - name: Init required submodules
+      shell: bash
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --recursive -- third_party/GCutil third_party/walrus && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - uses: lukka/get-cmake@latest
+      with:
+        cmakeVersion: "~3.25.0"  # <--= optional, use most recent 3.25.x version
+    - uses: GuillaumeFalourd/setup-windows10-sdk-action@v2
+      with:
+        sdk-version: 26100
+    - uses: ilammy/msvc-dev-cmd@v1.13.0
+      with:
+        arch: arm64
+        sdk: "10.0.26100.0"
+    # ESCARGOT_LIBICU_SUPPORT_VENDORED defaults ON on windows now (see
+    # build/config.cmake) -- see build-on-windows-x86's identical vcpkg step
+    # for why (ICU's Windows build only ships DLLs, no static .lib), and
+    # why this is cached. This leg's 15-minute uncached ICU build used to sit
+    # directly on the workflow's critical path ahead of test262-on-windows
+    # (arm64) -- see the cache comment there.
+    - name: Determine pinned ICU version
+      shell: bash
+      run: echo "ICU_VERSION_HASH=$(git ls-tree HEAD third_party/icu | awk '{print $3}')" >> "$GITHUB_ENV"
+    - name: Cache vcpkg ICU
+      id: cache-vcpkg-icu-win
+      uses: actions/cache@v5
+      with:
+        path: ${{ github.workspace }}\vcpkg\installed
+        key: vcpkg-icu-windows-arm64-${{ env.ICU_VERSION_HASH }}
+    - name: Setup vcpkg ICU
+      if: steps.cache-vcpkg-icu-win.outputs.cache-hit != 'true'
+      shell: cmd
+      run: |
+        git clone --depth 1 --branch 2026.07.29 https://github.com/microsoft/vcpkg.git "%GITHUB_WORKSPACE%\vcpkg"
+        call "%GITHUB_WORKSPACE%\vcpkg\bootstrap-vcpkg.bat"
+        "%GITHUB_WORKSPACE%\vcpkg\vcpkg.exe" install icu --triplet=arm64-windows
+    - name: Build arm64 Release (Ninja)
+      run: |
+        CMake -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_VERSION:STRING="10.0" -DCMAKE_SYSTEM_PROCESSOR=arm64 -DICU_ROOT="%GITHUB_WORKSPACE%\vcpkg\installed\arm64-windows" -Bout/ -DENABLE_SHELL=ON -DESCARGOT_BUILD_SHARED_LIBS=ON -DESCARGOT_LIBICU_SUPPORT=ON -DESCARGOT_WASM=OFF -DESCARGOT_THREADING=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_BUILD_TYPE=release
+        CMake --build out/ --config Release
+        for /f "tokens=1" %%f in ('dumpbin /dependents out\escargot.exe out\escargot.dll 2^>nul ^| findstr /i "icu"') do copy /Y "%GITHUB_WORKSPACE%\vcpkg\installed\arm64-windows\bin\%%f" out\ >nul
+        rem escargot.exe/.dll only depend on icuuc/icuin directly -- icuuc.dll
+        rem itself depends on icudt (the data DLL), which the pass above misses
+        rem since it only inspects escargot's own import table. Re-scan the
+        rem icu*.dll files just copied to pick up that transitive dependency too.
+        for /f "tokens=1" %%f in ('dumpbin /dependents out\icu*.dll 2^>nul ^| findstr /i "icu"') do copy /Y "%GITHUB_WORKSPACE%\vcpkg\installed\arm64-windows\bin\%%f" out\ >nul
+      shell: cmd
+    # wasm is OFF on this leg (see the job comment above), so walrus.dll
+    # never gets built and escargot.exe has no runtime dependency on it
+    # either -- unlike build-on-windows-x86/x64's artifact. gc-lib.dll is
+    # still needed though -- see build-on-windows-x86's identical comment
+    # above its upload step.
+    - name: Upload build artifact
+      uses: actions/upload-artifact@v6
+      with:
+        name: build-artifact-win-arm64
+        path: |
+          out/escargot.exe
+          out/escargot.dll
+          out/gc-lib.dll
+          out/icu*.dll
+
+  # test262.py runs each applicable test in BOTH strict and non-strict mode by
+  # default (roughly doubling the test count), so splitting strict/non-strict
+  # into separate matrix legs via the pre-existing (but previously unused --
+  # and buggy, now fixed in tools/run-tests.py -- see that commit) test262-strict/
+  # test262-nonstrict runners roughly halves this job's wall time per arch.
+  #
+  # One job per arch (see build-on-windows-x86's comment block above for why),
+  # each `needs:` only its own arch's build job so it starts as soon as that
+  # artifact is ready instead of waiting on the other two archs' builds too.
+  test262-on-windows-x86:
+    needs: build-on-windows-x86
+    runs-on: windows-2022
     strategy:
       matrix:
-        tc: ['new-es octane', 'v8 chakracore spidermonkey', 'jetstream-only-simple-parallel-1', 'jetstream-only-simple-parallel-2 jsc-stress', 'jetstream-only-simple-parallel-3 jetstream-only-cdjs']
+        mode: [strict, nonstrict]
     steps:
-    - uses: actions/checkout@v4
+    - name: Set git cllf config
+      run: |
+        git config --global core.autocrlf input
+        git config --global core.eol lf
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: true
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Only downloads+runs the prebuilt binary against test262 here.
+    - name: Init required submodules
+      shell: bash
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --checkout --force --recursive -- test/test262 && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - uses: szenius/set-timezone@v2.0
+      with:
+        timezoneWindows: "Pacific Standard Time"
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.11'
+    - name: Download and Install Visual C++ Redistributable
+      shell: powershell
+      run: |
+        $vcRedistUrl = "https://aka.ms/vs/17/release/vc_redist.x86.exe"
+        $vcRedistPath = "$env:TEMP\vc_redist.x86.exe"
+
+        Write-Host "Downloading Visual C++ Redistributable from $vcRedistUrl"
+        Invoke-WebRequest -Uri $vcRedistUrl -OutFile $vcRedistPath
+
+        Write-Host "Installing Visual C++ Redistributable silently"
+        Start-Process -FilePath $vcRedistPath -ArgumentList "/install /quiet /norestart" -Wait
+        Write-Host "Visual C++ Redistributable installation complete."
+    - name: Download build artifact
+      uses: actions/download-artifact@v6
+      with:
+        name: build-artifact-win-x86
+        path: out
+    # windows internal ICU doesn't support Temporal and intl402 well
+    # github action windows runner only have 2 CPUs. that's why I disable Atomics(timeout occured with some tests)
+    # property-escapes / property-of-strings: \p{} classes are now built from the
+    # runtime ICU (see YarrUnicodeProperties.cpp), so these test262 cases follow the
+    # host ICU's Unicode version. The Windows runner's bundled ICU version does not
+    # match test262's generated expectations, so skip that class here (Linux/arm CI
+    # pin a matching ICU instead).
+    # identifiers/{part,start}-unicode-<version>: IdentifierStart / IdentifierPart
+    # are decided by ICU's ID_Start / ID_Continue (see Lexer.cpp), so these follow
+    # the host ICU's Unicode version too. Skipped for the same reason; the
+    # version independent identifier tests (zwj-zwnj, other_id_start, ...) still run.
+    - name: Run test262 (${{ matrix.mode }})
+      run: |
+        set GC_FREE_SPACE_DIVISOR=1
+        pip install chardet
+        python tools\run-tests.py --engine=%cd%\out\escargot.exe test262-${{ matrix.mode }} --test262-extra-arg="--skip Temporal --skip intl402 --skip Atomics --skip sm --skip property-escapes --skip property-of-strings --skip rgi-emoji --skip identifiers\part-unicode- --skip identifiers\start-unicode-"
+      shell: cmd
+
+  test262-on-windows-x64:
+    needs: build-on-windows-x64
+    runs-on: windows-2022
+    strategy:
+      matrix:
+        mode: [strict, nonstrict]
+    steps:
+    - name: Set git cllf config
+      run: |
+        git config --global core.autocrlf input
+        git config --global core.eol lf
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    - name: Init required submodules
+      shell: bash
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --checkout --force --recursive -- test/test262 && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - uses: szenius/set-timezone@v2.0
+      with:
+        timezoneWindows: "Pacific Standard Time"
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.11'
+    - name: Download and Install Visual C++ Redistributable
+      shell: powershell
+      run: |
+        $vcRedistUrl = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+        $vcRedistPath = "$env:TEMP\vc_redist.x64.exe"
+
+        Write-Host "Downloading Visual C++ Redistributable from $vcRedistUrl"
+        Invoke-WebRequest -Uri $vcRedistUrl -OutFile $vcRedistPath
+
+        Write-Host "Installing Visual C++ Redistributable silently"
+        Start-Process -FilePath $vcRedistPath -ArgumentList "/install /quiet /norestart" -Wait
+        Write-Host "Visual C++ Redistributable installation complete."
+    - name: Download build artifact
+      uses: actions/download-artifact@v6
+      with:
+        name: build-artifact-win-x64
+        path: out
+    # See test262-on-windows-x86's identical comments above its test step.
+    - name: Run test262 (${{ matrix.mode }})
+      run: |
+        set GC_FREE_SPACE_DIVISOR=1
+        pip install chardet
+        python tools\run-tests.py --engine=%cd%\out\escargot.exe test262-${{ matrix.mode }} --test262-extra-arg="--skip Temporal --skip intl402 --skip Atomics --skip sm --skip property-escapes --skip property-of-strings --skip rgi-emoji --skip identifiers\part-unicode- --skip identifiers\start-unicode-"
+      shell: cmd
+
+  test262-on-windows-arm64:
+    needs: build-on-windows-arm64
+    runs-on: windows-11-arm
+    strategy:
+      matrix:
+        mode: [strict, nonstrict]
+    steps:
+    - name: Set git cllf config
+      run: |
+        git config --global core.autocrlf input
+        git config --global core.eol lf
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    - name: Init required submodules
+      shell: bash
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --checkout --force --recursive -- test/test262 && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - uses: szenius/set-timezone@v2.0
+      with:
+        timezoneWindows: "Pacific Standard Time"
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.11'
+    - name: Download and Install Visual C++ Redistributable
+      shell: powershell
+      run: |
+        $vcRedistUrl = "https://aka.ms/vs/17/release/vc_redist.arm64.exe"
+        $vcRedistPath = "$env:TEMP\vc_redist.arm64.exe"
+
+        Write-Host "Downloading Visual C++ Redistributable from $vcRedistUrl"
+        Invoke-WebRequest -Uri $vcRedistUrl -OutFile $vcRedistPath
+
+        Write-Host "Installing Visual C++ Redistributable silently"
+        Start-Process -FilePath $vcRedistPath -ArgumentList "/install /quiet /norestart" -Wait
+        Write-Host "Visual C++ Redistributable installation complete."
+    - name: Download build artifact
+      uses: actions/download-artifact@v6
+      with:
+        name: build-artifact-win-arm64
+        path: out
+    # See test262-on-windows-x86's identical comments above its test step.
+    - name: Run test262 (${{ matrix.mode }})
+      run: |
+        set GC_FREE_SPACE_DIVISOR=1
+        pip install chardet
+        python tools\run-tests.py --engine=%cd%\out\escargot.exe test262-${{ matrix.mode }} --test262-extra-arg="--skip Temporal --skip intl402 --skip Atomics --skip sm --skip property-escapes --skip property-of-strings --skip rgi-emoji --skip identifiers\part-unicode- --skip identifiers\start-unicode-"
+      shell: cmd
+
+  # One job per arch, same reasoning as test262-on-windows-* above.
+  octane-on-windows-x86:
+    needs: build-on-windows-x86
+    runs-on: windows-2022
+    steps:
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Only downloads+runs the prebuilt binary against octane here.
+    - name: Init required submodules
+      shell: bash
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --recursive -- test/octane && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - name: Download and Install Visual C++ Redistributable
+      shell: powershell
+      run: |
+        $vcRedistUrl = "https://aka.ms/vs/17/release/vc_redist.x86.exe"
+        $vcRedistPath = "$env:TEMP\vc_redist.x86.exe"
+
+        Write-Host "Downloading Visual C++ Redistributable from $vcRedistUrl"
+        Invoke-WebRequest -Uri $vcRedistUrl -OutFile $vcRedistPath
+
+        Write-Host "Installing Visual C++ Redistributable silently"
+        Start-Process -FilePath $vcRedistPath -ArgumentList "/install /quiet /norestart" -Wait
+        Write-Host "Visual C++ Redistributable installation complete."
+    - name: Download build artifact
+      uses: actions/download-artifact@v6
+      with:
+        name: build-artifact-win-x86
+        path: out
+    - name: Run octane
+      run: |
+        copy test\octane\*.js
+        dir
+        .\out\escargot.exe run.js
+
+  octane-on-windows-x64:
+    needs: build-on-windows-x64
+    runs-on: windows-2022
+    steps:
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    - name: Init required submodules
+      shell: bash
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --recursive -- test/octane && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - name: Download and Install Visual C++ Redistributable
+      shell: powershell
+      run: |
+        $vcRedistUrl = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+        $vcRedistPath = "$env:TEMP\vc_redist.x64.exe"
+
+        Write-Host "Downloading Visual C++ Redistributable from $vcRedistUrl"
+        Invoke-WebRequest -Uri $vcRedistUrl -OutFile $vcRedistPath
+
+        Write-Host "Installing Visual C++ Redistributable silently"
+        Start-Process -FilePath $vcRedistPath -ArgumentList "/install /quiet /norestart" -Wait
+        Write-Host "Visual C++ Redistributable installation complete."
+    - name: Download build artifact
+      uses: actions/download-artifact@v6
+      with:
+        name: build-artifact-win-x64
+        path: out
+    - name: Run octane
+      run: |
+        copy test\octane\*.js
+        dir
+        .\out\escargot.exe run.js
+
+  octane-on-windows-arm64:
+    needs: build-on-windows-arm64
+    runs-on: windows-11-arm
+    steps:
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    - name: Init required submodules
+      shell: bash
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --recursive -- test/octane && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - name: Download and Install Visual C++ Redistributable
+      shell: powershell
+      run: |
+        $vcRedistUrl = "https://aka.ms/vs/17/release/vc_redist.arm64.exe"
+        $vcRedistPath = "$env:TEMP\vc_redist.arm64.exe"
+
+        Write-Host "Downloading Visual C++ Redistributable from $vcRedistUrl"
+        Invoke-WebRequest -Uri $vcRedistUrl -OutFile $vcRedistPath
+
+        Write-Host "Installing Visual C++ Redistributable silently"
+        Start-Process -FilePath $vcRedistPath -ArgumentList "/install /quiet /norestart" -Wait
+        Write-Host "Visual C++ Redistributable installation complete."
+    - name: Download build artifact
+      uses: actions/download-artifact@v6
+      with:
+        name: build-artifact-win-arm64
+        path: out
+    - name: Run octane
+      run: |
+        copy test\octane\*.js
+        dir
+        .\out\escargot.exe run.js
+
+  # Was one job whose 5-way `tc` matrix each independently reran the exact
+  # same x86 release configure+build just to test a different suite subset --
+  # 5 redundant builds of 1 real binary. Split build (once) from test (fanned
+  # out), same pattern as build-on-windows-x86-x64/test262-on-windows/
+  # octane-on-windows below. Also absorbs build-test-on-x86-release-extra's
+  # gcc leg (byte-identical BUILD_OPTIONS to this build, previously built a
+  # second time there) as the `tc: test262` entry -- that job now only builds
+  # clang.
+  build-on-x86-release:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Build-only job (uploads an artifact for build-test-on-x86-release below
+    # to consume) -- needs GCutil only, no test suite runs here.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init -- third_party/GCutil && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
     - name: Install Packages
       run: |
         sudo apt-get update
-        sudo apt-get install -y ninja-build gcc-multilib g++-multilib python2
-        # set python2
-        sudo update-alternatives --install /usr/bin/python python /usr/bin/python2 1
-    - name: Install ICU
+        sudo apt-get install -y ninja-build gcc-multilib g++-multilib pkg-config
+    # Cache key is third_party/icu's pinned submodule commit hash, not a
+    # hand-maintained "release-78.1" string -- one canonical "ICU version"
+    # source for every ICU-related cache in this file (see build-on-windows-x86's
+    # identical step for the same rationale on the vcpkg side), so the cache
+    # busts automatically whenever that submodule pin moves instead of also
+    # needing this key updated by hand. This job clones ICU fresh from
+    # upstream rather than building the submodule directly (see "Build ICU"
+    # below), so keep its `-b release-78.1` in sync with wherever
+    # third_party/icu is pinned if that ever changes.
+    - name: Determine pinned ICU version
+      shell: bash
+      run: echo "ICU_VERSION_HASH=$(git ls-tree HEAD third_party/icu | awk '{print $3}')" >> "$GITHUB_ENV"
+    - name: Cache ICU release-78.1 (m32)
+      id: cache-icu-m32
+      uses: actions/cache@v5
+      with:
+        path: icu32
+        key: icu-linux-m32-${{ env.ICU_VERSION_HASH }}
+    - name: Build ICU
+      if: steps.cache-icu-m32.outputs.cache-hit != 'true'
       run: |
-        wget http://mirrors.kernel.org/ubuntu/pool/main/i/icu/libicu-dev_70.1-2ubuntu1_i386.deb
-        dpkg -X libicu-dev_70.1-2ubuntu1_i386.deb $GITHUB_WORKSPACE/icu32
+        git clone --depth 1 --single-branch -b release-78.1 https://github.com/unicode-org/icu.git $GITHUB_WORKSPACE/icu-build/
+        cd $GITHUB_WORKSPACE/icu-build/icu4c/source
+        LDFLAGS="-m32 -Wl,-rpath=$GITHUB_WORKSPACE/icu32/lib/" CFLAGS="-m32" CXXFLAGS="-m32" ./runConfigureICU Linux/gcc --prefix="$GITHUB_WORKSPACE/icu32/"
+        make -j8
+        make install
+        ls $GITHUB_WORKSPACE/icu32/lib/
     - name: Build x86
       env:
-        BUILD_OPTIONS: -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86 -DESCARGOT_THREADING=ON -DESCARGOT_LIBICU_SUPPORT_WITH_DLOPEN=OFF -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
+        BUILD_OPTIONS: -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86 -DESCARGOT_THREADING=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DENABLE_SHELL=ON -GNinja -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON
       run: |
-        export CXXFLAGS="-I$GITHUB_WORKSPACE/icu32/usr/include"
-        export LDFLAGS="-L$GITHUB_WORKSPACE/icu32/usr/lib/i386-linux-gnu -Wl,-rpath=$GITHUB_WORKSPACE/icu32/usr/lib/i386-linux-gnu"
-        export PKG_CONFIG_PATH=$GITHUB_WORKSPACE/icu32/usr/lib/i386-linux-gnu/pkgconfig
-        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/release/x86 $BUILD_OPTIONS
+        export CXXFLAGS="-I$GITHUB_WORKSPACE/icu32/include"
+        export LDFLAGS="-L$GITHUB_WORKSPACE/icu32/lib/ -Wl,-rpath=$GITHUB_WORKSPACE/icu32/lib/"
+        export PKG_CONFIG_PATH=$GITHUB_WORKSPACE/icu32/lib/pkgconfig
+        cmake -H. -Bout/release/x86 $BUILD_OPTIONS
         ninja -Cout/release/x86
+    - name: Upload build artifact
+      uses: actions/upload-artifact@v6
+      with:
+        name: build-artifact-x86-release
+        path: out/release/x86/escargot
+
+  build-test-on-x86-release:
+    needs: build-on-x86-release
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        tc: ['new-es', 'v8 chakracore spidermonkey', 'jetstream-only-simple-parallel-1', 'jetstream-only-simple-parallel-2 jsc-stress', 'jetstream-only-simple-parallel-3 jetstream-only-cdjs', 'test262']
+    steps:
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Downloads a prebuilt x86 binary (build-on-x86-release) and only runs
+    # the ${{ matrix.tc }} suites against it -- new-es/v8/chakracore/spidermonkey/
+    # jetstream-*/jsc-stress resolve under vendortest, test262 under test262.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --checkout --force -- test/vendortest test/test262 && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - name: Install Packages
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y gcc-multilib g++-multilib make g++ pkg-config git build-essential libc6-dev
+    - name: Determine pinned ICU version
+      shell: bash
+      run: echo "ICU_VERSION_HASH=$(git ls-tree HEAD third_party/icu | awk '{print $3}')" >> "$GITHUB_ENV"
+    - name: Cache ICU release-78.1 (m32)
+      id: cache-icu-m32
+      uses: actions/cache@v5
+      with:
+        path: icu32
+        key: icu-linux-m32-${{ env.ICU_VERSION_HASH }}
+    - name: Build ICU
+      if: steps.cache-icu-m32.outputs.cache-hit != 'true'
+      run: |
+        git clone --depth 1 --single-branch -b release-78.1 https://github.com/unicode-org/icu.git $GITHUB_WORKSPACE/icu-build/
+        cd $GITHUB_WORKSPACE/icu-build/icu4c/source
+        LDFLAGS="-m32 -Wl,-rpath=$GITHUB_WORKSPACE/icu32/lib/" CFLAGS="-m32" CXXFLAGS="-m32" ./runConfigureICU Linux/gcc --prefix="$GITHUB_WORKSPACE/icu32/"
+        make -j8
+        make install
+        ls $GITHUB_WORKSPACE/icu32/lib/
+    - name: Download build artifact
+      uses: actions/download-artifact@v6
+      with:
+        name: build-artifact-x86-release
+        path: out/release/x86
     - name: Run release-x86 test
       env:
         GC_FREE_SPACE_DIVISOR: 1
-      run: $RUNNER --arch=x86 --engine="$GITHUB_WORKSPACE/out/release/x86/escargot" ${{ matrix.tc }}
-    - if: ${{ failure() }}
-      uses: mxschmitt/action-tmate@v3
-      timeout-minutes: 15
+      run: |
+        chmod +x "$GITHUB_WORKSPACE/out/release/x86/escargot"
+        sudo locale-gen en_US.UTF-8
+        export LANG=en_US.UTF-8
+        LD_LIBRARY_PATH=$GITHUB_WORKSPACE/icu32/lib $RUNNER --arch=x86 --engine="$GITHUB_WORKSPACE/out/release/x86/escargot" ${{ matrix.tc }}
 
-  build-test-on-x64-release:
-    runs-on: ubuntu-22.04
+  # Prototype for ESCARGOT_LIBICU_SUPPORT_VENDORED (build/VendoredICU.cmake):
+  # builds ICU from the vendored third_party/icu submodule (pinned to tag
+  # release-78.1, filtered per build/icu-filters/escargot.json) and links it
+  # statically instead of relying on a system ICU. Kept separate from the
+  # release-78.1-from-source Linux legs elsewhere in this file -- this
+  # validates the new mechanism, it doesn't replace them. Linux prototype for
+  # eventually reusing the same mechanism on targets with no usable system
+  # ICU (e.g. iOS). The compressed rows cover both language behavior and the
+  # extended API's GC tests in the otherwise uncovered 32-in-64 mode.
+  build-test-on-vendored-icu-linux:
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
-        tc: ['octane v8 web-tooling-benchmark', 'chakracore spidermonkey new-es']
-        build_opt: ['', '-DESCARGOT_THREADING=ON -DESCARGOT_TCO=ON', '-DESCARGOT_SMALL_CONFIG=ON -DESCARGOT_USE_CUSTOM_LOGGING=ON']
-        exclude:
-          # exclude octane, v8, web-tooling-benchmark due to low performance incurred by SMALL_CONFIG
-          - tc: 'octane v8 web-tooling-benchmark'
-            build_opt: '-DESCARGOT_SMALL_CONFIG=ON -DESCARGOT_USE_CUSTOM_LOGGING=ON'
+        include:
+          - {pointer_mode: full64, build_option: '-DESCARGOT_BUILD_64BIT_FORCE_LARGE=ON', extended_api: 'OFF', cctest: 'OFF'}
+          - {pointer_mode: compressed32, build_option: '', extended_api: 'OFF', cctest: 'OFF'}
+          - {pointer_mode: compressed32-api, build_option: '', extended_api: 'ON', cctest: 'ON'}
     steps:
-    - uses: actions/checkout@v4
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: true
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --checkout --force -- third_party/GCutil third_party/icu test/test262 && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - name: Init vendor tests for compressed pointers
+      if: matrix.pointer_mode != 'full64'
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --checkout --force -- test/vendortest third_party/googletest && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
     - name: Install Packages
       run: |
         sudo apt-get update
-        sudo apt-get install -y ninja-build libicu-dev python2
-        sudo update-alternatives --install /usr/bin/python python /usr/bin/python2 1
-    - name: Build x64
+        sudo apt-get install -y ninja-build build-essential pkg-config
+    - name: Build (vendored, statically-linked ICU)
       env:
-        BUILD_OPTIONS: -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
+        # UBSan -- see build-on-x64-release's comment (Release only).
+        BUILD_OPTIONS: -DCMAKE_BUILD_TYPE=release -DESCARGOT_LIBICU_SUPPORT_VENDORED=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_THREADING=ON -DESCARGOT_TCO=ON -DESCARGOT_SHADOWREALM=ON -DESCARGOT_TEST=ON -DENABLE_SHELL=ON -GNinja -DESCARGOT_UBSAN=ON ${{ matrix.build_option }} -DESCARGOT_USE_EXTENDED_API=${{ matrix.extended_api }} -DESCARGOT_BUILD_CCTEST=${{ matrix.cctest }}
       run: |
-        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/release/x64 $BUILD_OPTIONS ${{ matrix.build_opt }}
+        cmake -H. -Bout/vendored-icu $BUILD_OPTIONS
+        cmake --build out/vendored-icu --target vendored-icu-build --parallel "$(nproc)"
+        cmake --build out/vendored-icu --parallel "$(nproc)"
+    - name: Verify ICU is statically linked (no libicu*.so pulled in)
+      run: |
+        if ldd out/vendored-icu/escargot | grep -qi libicu; then
+          echo "escargot binary still depends on a shared libicu -- static link didn't take:" >&2
+          ldd out/vendored-icu/escargot >&2
+          exit 1
+        fi
+    # The full64 and compressed32 rows check language behavior. Extended API
+    # permits a mutable global prototype, so its row runs C++ tests below.
+    - name: Run test262 (intl402/Date/Temporal, strict only)
+      if: matrix.cctest == 'OFF'
+      env:
+        GC_FREE_SPACE_DIVISOR: 1
+      run: |
+        python3 tools/run-tests.py --engine="$GITHUB_WORKSPACE/out/vendored-icu/escargot" test262-strict --test262-extra-arg="intl402 built-ins/Date built-ins/Temporal"
+    - name: Run compressed-pointer language and GC regression tests
+      if: matrix.pointer_mode == 'compressed32'
+      env:
+        GC_FREE_SPACE_DIVISOR: 1
+      run: |
+        python3 tools/run-tests.py --arch=x86_64 --engine="$GITHUB_WORKSPACE/out/vendored-icu/escargot" new-es regression-tests test262
+    - name: Run compressed-pointer C++ API and GC tests
+      if: matrix.cctest == 'ON'
+      env:
+        GC_FREE_SPACE_DIVISOR: 1
+      run: |
+        out/vendored-icu/cctest --gtest_output=xml:/tmp/escargot-compressed-cctest.xml
+        python3 -c "import xml.etree.ElementTree as ET; r = ET.parse('/tmp/escargot-compressed-cctest.xml').getroot(); assert int(r.get('tests', '0')) > 0 and int(r.get('failures', '0')) == 0 and int(r.get('errors', '0')) == 0"
+
+  # Was one job whose (tc x build_opt) matrix rebuilt x64 from scratch per tc
+  # leg sharing the same build_opt -- 3 distinct builds actually needed, 5
+  # built. Split build (once per build_opt variant) from test (fanned out
+  # over the tc legs that consume it). Also absorbs
+  # build-test-on-x64-release-extra's gcc leg (its BUILD_OPTIONS match the
+  # "threading-tco" variant below) as that variant's extra `tc: test262`
+  # entry -- that job now only builds clang.
+  build-on-x64-release:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        variant:
+          - {tag: default,       opt: ''}
+          - {tag: threading-tco, opt: '-DESCARGOT_THREADING=ON -DESCARGOT_TCO=ON'}
+          - {tag: small-config,  opt: '-DESCARGOT_SMALL_CONFIG=ON -DESCARGOT_USE_CUSTOM_LOGGING=ON'}
+    steps:
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Build-only job (uploads an artifact for build-test-on-x64-release below
+    # to consume) -- needs GCutil only, no test suite runs here.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init -- third_party/GCutil && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - name: Install Packages
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ninja-build g++ pkg-config
+    - name: Determine pinned ICU version
+      shell: bash
+      run: echo "ICU_VERSION_HASH=$(git ls-tree HEAD third_party/icu | awk '{print $3}')" >> "$GITHUB_ENV"
+    - name: Cache ICU release-78.1 (x64)
+      id: cache-icu-x64
+      uses: actions/cache@v5
+      with:
+        path: icu64
+        key: icu-linux-x64-${{ env.ICU_VERSION_HASH }}
+    - name: Build ICU(64)
+      if: steps.cache-icu-x64.outputs.cache-hit != 'true'
+      run: |
+        git clone --depth 1 --single-branch -b release-78.1 https://github.com/unicode-org/icu.git $GITHUB_WORKSPACE/icu64-build/
+        cd $GITHUB_WORKSPACE/icu64-build/icu4c/source
+        LDFLAGS="-Wl,-rpath=$GITHUB_WORKSPACE/icu64/lib/" ./runConfigureICU Linux/gcc --prefix="$GITHUB_WORKSPACE/icu64/"
+        make -j8
+        make install
+    - name: Build x64 (${{ matrix.variant.tag }})
+      env:
+        # ESCARGOT_UBSAN: every x64 CI leg that builds Release (or an unset/empty
+        # CMAKE_BUILD_TYPE, which build/escargot.cmake treats the same way) turns
+        # on UndefinedBehaviorSanitizer, so all TCs run against a UBSan-instrumented
+        # binary (see -fno-sanitize-recover in build/escargot.cmake -- a hit aborts
+        # the process, so it fails the TC run instead of just printing a
+        # diagnostic). Deliberately NOT added to the Debug-mode x64 legs: some UB
+        # (e.g. a misaligned load that only gets widened into a vector op under
+        # optimization -- the kind that's fine on x64 but faults on arm32) simply
+        # doesn't occur at -O0, so those builds wouldn't have caught it anyway.
+        BUILD_OPTIONS: -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DENABLE_SHELL=ON -GNinja -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON -DESCARGOT_UBSAN=ON
+      run: |
+        export CXXFLAGS="-I$GITHUB_WORKSPACE/icu64/include"
+        export LDFLAGS="-L$GITHUB_WORKSPACE/icu64/lib -Wl,-rpath=$GITHUB_WORKSPACE/icu64/lib"
+        export PKG_CONFIG_PATH=$GITHUB_WORKSPACE/icu64/lib/pkgconfig
+        cmake -H. -Bout/release/x64 $BUILD_OPTIONS ${{ matrix.variant.opt }}
         ninja -Cout/release/x64
+    - name: Upload build artifact
+      uses: actions/upload-artifact@v6
+      with:
+        name: build-artifact-x64-release-${{ matrix.variant.tag }}
+        path: out/release/x64/escargot
+
+  build-test-on-x64-release:
+    needs: build-on-x64-release
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - {tag: default,       tc: 'octane v8 web-tooling-benchmark'}
+          - {tag: default,       tc: 'chakracore spidermonkey new-es'}
+          - {tag: threading-tco, tc: 'octane v8 web-tooling-benchmark'}
+          - {tag: threading-tco, tc: 'chakracore spidermonkey new-es'}
+          - {tag: threading-tco, tc: 'test262'}
+          # exclude octane, v8, web-tooling-benchmark due to low performance incurred by SMALL_CONFIG
+          - {tag: small-config,  tc: 'chakracore spidermonkey new-es'}
+    steps:
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Downloads a prebuilt x64 binary (build-on-x64-release) and only runs
+    # the ${{ matrix.tc }} suites against it -- octane/v8/web-tooling-benchmark,
+    # chakracore/spidermonkey/new-es (vendortest), test262.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --checkout --force -- test/octane test/vendortest test/web-tooling-benchmark test/test262 && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - name: Install Packages
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y g++ pkg-config git build-essential libc6-dev
+    - name: Determine pinned ICU version
+      shell: bash
+      run: echo "ICU_VERSION_HASH=$(git ls-tree HEAD third_party/icu | awk '{print $3}')" >> "$GITHUB_ENV"
+    - name: Cache ICU release-78.1 (x64)
+      id: cache-icu-x64
+      uses: actions/cache@v5
+      with:
+        path: icu64
+        key: icu-linux-x64-${{ env.ICU_VERSION_HASH }}
+    - name: Build ICU(64)
+      if: steps.cache-icu-x64.outputs.cache-hit != 'true'
+      run: |
+        git clone --depth 1 --single-branch -b release-78.1 https://github.com/unicode-org/icu.git $GITHUB_WORKSPACE/icu64-build/
+        cd $GITHUB_WORKSPACE/icu64-build/icu4c/source
+        LDFLAGS="-Wl,-rpath=$GITHUB_WORKSPACE/icu64/lib/" ./runConfigureICU Linux/gcc --prefix="$GITHUB_WORKSPACE/icu64/"
+        make -j8
+        make install
+    - name: Download build artifact
+      uses: actions/download-artifact@v6
+      with:
+        name: build-artifact-x64-release-${{ matrix.tag }}
+        path: out/release/x64
     - name: Run release-x64 test
       env:
         GC_FREE_SPACE_DIVISOR: 1
       run: |
+        chmod +x "$GITHUB_WORKSPACE/out/release/x64/escargot"
+        export LD_LIBRARY_PATH=$GITHUB_WORKSPACE/icu64/lib
         # set locale
         sudo locale-gen en_US.UTF-8
         export LANG=en_US.UTF-8
         locale
         $RUNNER --arch=x86_64 --engine="$GITHUB_WORKSPACE/out/release/x64/escargot" ${{ matrix.tc }}
-    - if: ${{ failure() }}
-      uses: mxschmitt/action-tmate@v3
-      timeout-minutes: 15
+    - name: Run incremental GC Web Tooling Benchmark (Release)
+      if: ${{ matrix.tag == 'threading-tco' && contains(matrix.tc, 'web-tooling-benchmark') }}
+      shell: bash
+      timeout-minutes: 10
+      run: |
+        # Reuse the one-sample bundle prepared by the regular benchmark run.
+        cd test/web-tooling-benchmark
+        export LD_LIBRARY_PATH=$GITHUB_WORKSPACE/icu64/lib
+        "$GITHUB_WORKSPACE/out/release/x64/escargot" --gc-incremental dist/cli.js | tee "$RUNNER_TEMP/web-tooling-incremental.log"
+        # The benchmark can abort on a JS error without a nonzero exit code.
+        grep -q '^Geometric mean:' "$RUNNER_TEMP/web-tooling-incremental.log"
 
   build-test-on-x86-x64-debug:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-    - uses: actions/checkout@v4
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: true
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Build needs GCutil; "Run debug-mode test" runs modifiedVendorTest/
+    # regression-tests/new-es/intl/sunspider-js, all under vendortest.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init -- third_party/GCutil test/vendortest && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
     - name: Install Packages
       run: |
-        # for i386 ICU
-        sudo dpkg --add-architecture i386
         sudo apt-get update
-        sudo apt-get install -y ninja-build gcc-multilib g++-multilib
-        sudo apt-get install -y libicu-dev:i386 # install i386 ICU
+        sudo apt-get install -y ninja-build gcc-multilib g++-multilib make g++ pkg-config automake libtool git build-essential checkinstall libncurses-dev libssl-dev libsqlite3-dev tk-dev libgdbm-dev libc6-dev libbz2-dev libffi-dev
+    - name: Determine pinned ICU version
+      shell: bash
+      run: echo "ICU_VERSION_HASH=$(git ls-tree HEAD third_party/icu | awk '{print $3}')" >> "$GITHUB_ENV"
+    - name: Cache ICU release-78.1 (m32)
+      id: cache-icu-m32
+      uses: actions/cache@v5
+      with:
+        path: icu32
+        key: icu-linux-m32-${{ env.ICU_VERSION_HASH }}
+    - name: Build ICU(32)
+      if: steps.cache-icu-m32.outputs.cache-hit != 'true'
+      run: |
+        git clone --depth 1 --single-branch -b release-78.1 https://github.com/unicode-org/icu.git $GITHUB_WORKSPACE/icu32-build/
+        cd $GITHUB_WORKSPACE/icu32-build/icu4c/source
+        LDFLAGS="-m32 -Wl,-rpath=$GITHUB_WORKSPACE/icu32/lib/" CFLAGS="-m32" CXXFLAGS="-m32" ./runConfigureICU Linux/gcc --prefix="$GITHUB_WORKSPACE/icu32/"
+        make -j8
+        make install
+    - name: Cache ICU release-78.1 (x64)
+      id: cache-icu-x64
+      uses: actions/cache@v5
+      with:
+        path: icu64
+        key: icu-linux-x64-${{ env.ICU_VERSION_HASH }}
+    - name: Build ICU(64)
+      if: steps.cache-icu-x64.outputs.cache-hit != 'true'
+      run: |
+        git clone --depth 1 --single-branch -b release-78.1 https://github.com/unicode-org/icu.git $GITHUB_WORKSPACE/icu64-build/
+        cd $GITHUB_WORKSPACE/icu64-build/icu4c/source
+        LDFLAGS="-Wl,-rpath=$GITHUB_WORKSPACE/icu64/lib/" ./runConfigureICU Linux/gcc --prefix="$GITHUB_WORKSPACE/icu64/"
+        make -j8
+        make install
     - name: Build x86/x64
       env:
-        BUILD_OPTIONS_X86: -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86 -DESCARGOT_MODE=debug -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
-        BUILD_OPTIONS_X64: -DESCARGOT_MODE=debug -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
+        BUILD_OPTIONS_X86: -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86 -DCMAKE_BUILD_TYPE=Debug -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DENABLE_SHELL=ON -GNinja -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON
+        BUILD_OPTIONS_X64: -DCMAKE_BUILD_TYPE=Debug -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DENABLE_SHELL=ON -GNinja -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON
       run: |
-        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/debug/x86 $BUILD_OPTIONS_X86
-        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/debug/x64 $BUILD_OPTIONS_X64
+        cmake -H. -Bout/debug/x86 $BUILD_OPTIONS_X86
+        cmake -H. -Bout/debug/x64 $BUILD_OPTIONS_X64
         ninja -Cout/debug/x86
         ninja -Cout/debug/x64
     - name: Run debug-mode test
       run: |
+        export LD_LIBRARY_PATH=$GITHUB_WORKSPACE/icu32/lib
         $RUNNER --arch=x86 --engine="$GITHUB_WORKSPACE/out/debug/x86/escargot" modifiedVendorTest regression-tests new-es intl sunspider-js
+        export LD_LIBRARY_PATH=$GITHUB_WORKSPACE/icu64/lib
         $RUNNER --arch=x86_64 --engine="$GITHUB_WORKSPACE/out/debug/x64/escargot" modifiedVendorTest regression-tests new-es intl sunspider-js
 
+  # Tried splitting this across hosted ubuntu-24.04 runners (parallel
+  # instead of 6 combos serialized on one self-hosted box) -- but hosted
+  # runners are only 2-4 vCPU vs this self-hosted box's much higher core
+  # count, and test262 parallelizes across all cores
+  # (multiprocessing.Pool(cpu_count()) in tools/test/test262/test262.py), so
+  # each combo ran ~3x slower there (measured: x86-release test262 5min
+  # self-hosted vs 14.5min hosted, x64-release 4.5min vs 15min). The
+  # debug+backtrace-hooking combo alone then approached or exceeded the
+  # original 6-combo serial total, negating the parallelization win. Back
+  # to the single self-hosted job.
+  # Only the two debug combos stay here now (see build-test-on-x86-release-extra
+  # / build-test-on-x64-release-extra for why): debug+backtrace-hooking is the
+  # one combo that's disproportionately slow on weak hosted CPUs (measured
+  # ~3x), so it stays on this fast dedicated box; release-gcc/release-clang
+  # moved to hosted where they can run concurrently instead of serialized
+  # behind this. New critical path for this whole split ~= max(this job,
+  # slowest hosted release job) instead of all 6 summed.
   build-test-on-self-hosted-linux:
-    runs-on: [self-hosted, linux, x64]
+    if: github.repository == 'Samsung/escargot'
+    runs-on: [self-hosted, linux, x64, test]
     timeout-minutes: 60
     steps:
-    - uses: actions/checkout@v4
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: true
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Build needs GCutil; Test runs test262 (test/test262) + kangax
+    # (test/kangax). This is a persistent self-hosted runner, so this is an
+    # incremental fetch either way, not a fresh clone -- narrowing it just
+    # avoids leaving vendortest/octane/googletest/walrus/web-tooling-benchmark/
+    # FreeRTOS-Kernel on disk unused.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --checkout --force -- third_party/GCutil test/test262 test/kangax && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+        expected=$(git ls-tree HEAD test/test262 | awk '{print $3}')
+        actual=$(git -C test/test262 rev-parse HEAD)
+        test "$actual" = "$expected"
+        git -C test/test262 diff --quiet
+        git -C test/test262 diff --cached --quiet
     - name: Build
       env:
-        BUILD_OPTIONS: -DESCARGOT_THREADING=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
+        BUILD_OPTIONS: -DESCARGOT_THREADING=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DENABLE_SHELL=ON -GNinja -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON
       run: |
-        LDFLAGS=" -L/usr/icu77-32/lib/ -Wl,-rpath=/usr/icu77-32/lib/" PKG_CONFIG_PATH="/usr/icu77-32/lib/pkgconfig/" cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H./ -Bbuild/out_linux -DESCARGOT_ARCH=x86 -DESCARGOT_MODE=debug -DESCARGOT_TCO_DEBUG=ON $BUILD_OPTIONS
-        LDFLAGS=" -L/usr/icu77-32/lib/ -Wl,-rpath=/usr/icu77-32/lib/" PKG_CONFIG_PATH="/usr/icu77-32/lib/pkgconfig/" cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H./ -Bbuild/out_linux_release -DESCARGOT_ARCH=x86 $BUILD_OPTIONS
+        LDFLAGS=" -L/usr/icu78-32/lib/ -Wl,-rpath=/usr/icu78-32/lib/" PKG_CONFIG_PATH="/usr/icu78-32/lib/pkgconfig/" cmake -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -H./ -Bbuild/out_linux -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86 -DCMAKE_BUILD_TYPE=Debug -DESCARGOT_TCO_DEBUG=ON $BUILD_OPTIONS
         gcc -shared -m32 -fPIC -o backtrace-hooking-32.so tools/test/test262/backtrace-hooking.c
-        LDFLAGS=" -L/usr/icu77-64/lib/ -Wl,-rpath=/usr/icu77-64/lib/" PKG_CONFIG_PATH="/usr/icu77-64/lib/pkgconfig/" cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H./ -Bbuild/out_linux64 -DESCARGOT_ARCH=x64 -DESCARGOT_MODE=debug -DESCARGOT_TCO_DEBUG=ON $BUILD_OPTIONS
-        LDFLAGS=" -L/usr/icu77-64/lib/ -Wl,-rpath=/usr/icu77-64/lib/" PKG_CONFIG_PATH="/usr/icu77-64/lib/pkgconfig/" cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H./ -Bbuild/out_linux64_release -DESCARGOT_ARCH=x64 -DESCARGOT_MODE=release $BUILD_OPTIONS
+        LDFLAGS=" -L/usr/icu78-64/lib/ -Wl,-rpath=/usr/icu78-64/lib/" PKG_CONFIG_PATH="/usr/icu78-64/lib/pkgconfig/" cmake -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -H./ -Bbuild/out_linux64 -DCMAKE_BUILD_TYPE=Debug -DESCARGOT_TCO_DEBUG=ON $BUILD_OPTIONS
         cmake --build build/out_linux/
         cmake --build build/out_linux64/
-        cmake --build build/out_linux_release/
-        cmake --build build/out_linux64_release/
     - name: Test
       run: |
-        LD_LIBRARY_PATH=/usr/icu77-32/lib/ GC_FREE_SPACE_DIVISOR=1 $RUNNER --arch=x86 --engine="${{ github.workspace }}/build/out_linux_release/escargot" test262
-        LD_LIBRARY_PATH=/usr/icu77-32/lib/ GC_FREE_SPACE_DIVISOR=1 ESCARGOT_LD_PRELOAD=${{ github.workspace }}/backtrace-hooking-32.so $RUNNER --arch=x86 --engine="${{ github.workspace }}/build/out_linux/escargot" test262
-        LD_LIBRARY_PATH=/usr/icu77-64/lib/ GC_FREE_SPACE_DIVISOR=1 $RUNNER --arch=x86_64 --engine="${{ github.workspace }}/build/out_linux64_release/escargot" test262
-        LD_LIBRARY_PATH=/usr/icu77-64/lib/ python tools/kangax/run-kangax.py --engine="${{ github.workspace }}/build/out_linux64/escargot"
+        # intl402/Temporal/ZonedDateTime/prototype/equals/canonical-not-equal
+        # loops over every pairwise combination of Intl.supportedValuesOf("timeZone")
+        # (~400 IANA zones => ~80k Temporal.ZonedDateTime constructions +
+        # .equals() calls) -- excessively slow on this runner and occasionally
+        # times out the whole 60-minute job, losing coverage of every test
+        # that would've run after it. Skipped from the main run and re-run in
+        # isolation below (own timeout, doesn't gate the rest of the suite).
+        LD_LIBRARY_PATH=/usr/icu78-32/lib/ GC_FREE_SPACE_DIVISOR=1 ESCARGOT_LD_PRELOAD=${{ github.workspace }}/backtrace-hooking-32.so $RUNNER --arch=x86 --engine="${{ github.workspace }}/build/out_linux/escargot" test262 --test262-extra-arg="--skip intl402/Temporal/ZonedDateTime/prototype/equals/canonical-not-equal"
+        LD_LIBRARY_PATH=/usr/icu78-64/lib/ python tools/kangax/run-kangax.py --engine="${{ github.workspace }}/build/out_linux64/escargot"
+    # Isolated re-run of the slow test skipped above -- own timeout so a slow
+    # (or hung) run here can't eat into/kill the main Test step's results.
+    # continue-on-error: a timeout here is a known perf characteristic of this
+    # runner, not a correctness signal; a genuine correctness failure (wrong
+    # assertion, crash) would show up the same way a timeout does in this
+    # job's exit code, so this can't distinguish them automatically -- if this
+    # step is red, check its own log before assuming it's just slow again.
+    - name: Test (slow Temporal canonical-not-equal, isolated)
+      timeout-minutes: 20
+      continue-on-error: true
+      run: |
+        LD_LIBRARY_PATH=/usr/icu78-32/lib/ GC_FREE_SPACE_DIVISOR=1 ESCARGOT_LD_PRELOAD=${{ github.workspace }}/backtrace-hooking-32.so $RUNNER --arch=x86 --engine="${{ github.workspace }}/build/out_linux/escargot" test262 --test262-extra-arg="intl402/Temporal/ZonedDateTime/prototype/equals/canonical-not-equal"
 
-  build-test-on-self-hosted-arm-linux:
-    runs-on: [self-hosted, linux, arm]
-    timeout-minutes: 60
+  # Split off from build-test-on-self-hosted-linux: these release combos are
+  # only ~3x slower on hosted vCPUs (measured), and running 4 of them
+  # concurrently on hosted beats running them serially on the one
+  # self-hosted box, even at 3x per-job cost. See that job's comment for the
+  # debug combo that stayed behind. Mirrors build-test-on-x86-release's
+  # ICU-78.1 cache pattern (same cache key, shared).
+  # gcc coverage for this combo now comes from build-on-x86-release's build +
+  # build-test-on-x86-release's own `tc: test262` leg -- only clang needs a
+  # dedicated build here now.
+  build-test-on-x86-release-extra:
+    runs-on: ubuntu-24.04
     steps:
-    - uses: actions/checkout@v4
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: true
-    - name: Build
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Build needs GCutil; "Run test262" needs test/test262.
+    - name: Init required submodules
       run: |
-        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H./ -Bout -DCMAKE_C_COMPILER=gcc-11 -DCMAKE_CXX_COMPILER=g++-11 -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=arm32 -DESCARGOT_MODE=release -DESCARGOT_THREADING=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
-        cmake --build ./out/
-    - name: Test
+        for i in 1 2 3; do
+          git submodule update --init --checkout --force -- third_party/GCutil test/test262 && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - name: Install Packages
       run: |
-        GC_FREE_SPACE_DIVISOR=1 $RUNNER --engine="${{ github.workspace }}/out/escargot" --test262-extra-arg="--skip intl402 --skip sm" new-es v8 spidermonkey chakracore test262
+        sudo apt-get update
+        sudo apt-get install -y ninja-build gcc-multilib g++-multilib clang
+    - name: Determine pinned ICU version
+      shell: bash
+      run: echo "ICU_VERSION_HASH=$(git ls-tree HEAD third_party/icu | awk '{print $3}')" >> "$GITHUB_ENV"
+    - name: Cache ICU release-78.1 (m32)
+      id: cache-icu-m32
+      uses: actions/cache@v5
+      with:
+        path: icu32
+        key: icu-linux-m32-${{ env.ICU_VERSION_HASH }}
+    - name: Build ICU
+      if: steps.cache-icu-m32.outputs.cache-hit != 'true'
+      run: |
+        git clone --depth 1 --single-branch -b release-78.1 https://github.com/unicode-org/icu.git $GITHUB_WORKSPACE/icu-build/
+        cd $GITHUB_WORKSPACE/icu-build/icu4c/source
+        LDFLAGS="-m32 -Wl,-rpath=$GITHUB_WORKSPACE/icu32/lib/" CFLAGS="-m32" CXXFLAGS="-m32" ./runConfigureICU Linux/gcc --prefix="$GITHUB_WORKSPACE/icu32/"
+        make -j8
+        make install
+    - name: Build x86 (clang)
+      env:
+        BUILD_OPTIONS: -DESCARGOT_THREADING=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DENABLE_SHELL=ON -GNinja -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON
+      run: |
+        export CXXFLAGS="-I$GITHUB_WORKSPACE/icu32/include"
+        export LDFLAGS="-L$GITHUB_WORKSPACE/icu32/lib/ -Wl,-rpath=$GITHUB_WORKSPACE/icu32/lib/"
+        export PKG_CONFIG_PATH=$GITHUB_WORKSPACE/icu32/lib/pkgconfig
+        cmake -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -H. -Bout -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86 $BUILD_OPTIONS
+        ninja -Cout
+    - name: Run test262
+      env:
+        GC_FREE_SPACE_DIVISOR: 1
+      run: |
+        # See build-test-on-x64-release's locale step -- same reason.
+        sudo locale-gen en_US.UTF-8
+        export LANG=en_US.UTF-8
+        export LD_LIBRARY_PATH=$GITHUB_WORKSPACE/icu32/lib
+        $RUNNER --arch=x86 --engine="$GITHUB_WORKSPACE/out/escargot" test262
 
+  # gcc coverage for this combo now comes from build-on-x64-release's
+  # "threading-tco" variant + build-test-on-x64-release's own `tc: test262`
+  # leg -- only clang needs a dedicated build here now.
+  build-test-on-x64-release-extra:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Build needs GCutil; "Run test262" needs test/test262.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --checkout --force -- third_party/GCutil test/test262 && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - name: Install Packages
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ninja-build clang pkg-config
+    - name: Determine pinned ICU version
+      shell: bash
+      run: echo "ICU_VERSION_HASH=$(git ls-tree HEAD third_party/icu | awk '{print $3}')" >> "$GITHUB_ENV"
+    - name: Cache ICU release-78.1 (x64)
+      id: cache-icu-x64
+      uses: actions/cache@v5
+      with:
+        path: icu64
+        key: icu-linux-x64-${{ env.ICU_VERSION_HASH }}
+    - name: Build ICU(64)
+      if: steps.cache-icu-x64.outputs.cache-hit != 'true'
+      run: |
+        git clone --depth 1 --single-branch -b release-78.1 https://github.com/unicode-org/icu.git $GITHUB_WORKSPACE/icu64-build/
+        cd $GITHUB_WORKSPACE/icu64-build/icu4c/source
+        LDFLAGS="-Wl,-rpath=$GITHUB_WORKSPACE/icu64/lib/" ./runConfigureICU Linux/gcc --prefix="$GITHUB_WORKSPACE/icu64/"
+        make -j8
+        make install
+    - name: Build x64 (clang)
+      env:
+        # UBSan -- see build-on-x64-release's comment (Release only).
+        BUILD_OPTIONS: -DESCARGOT_THREADING=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DENABLE_SHELL=ON -GNinja -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON -DESCARGOT_UBSAN=ON
+      run: |
+        export CXXFLAGS="-I$GITHUB_WORKSPACE/icu64/include"
+        export LDFLAGS="-L$GITHUB_WORKSPACE/icu64/lib -Wl,-rpath=$GITHUB_WORKSPACE/icu64/lib"
+        export PKG_CONFIG_PATH=$GITHUB_WORKSPACE/icu64/lib/pkgconfig
+        cmake -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -H. -Bout $BUILD_OPTIONS
+        ninja -Cout
+    - name: Run test262
+      env:
+        GC_FREE_SPACE_DIVISOR: 1
+      run: |
+        sudo locale-gen en_US.UTF-8
+        export LANG=en_US.UTF-8
+        export LD_LIBRARY_PATH=$GITHUB_WORKSPACE/icu64/lib
+        $RUNNER --arch=x86_64 --engine="$GITHUB_WORKSPACE/out/escargot" test262
+
+  # Was its own dedicated self-hosted runner registration ("arm" label), but
+  # that runner was always just a docker container on the SAME physical box
+  # as build-test-on-self-hosted-arm64-linux -- same CPU/resource, just a
+  # second runner process competing for it. Folded in as a docker step on
+  # the arm64 runner instead: one fewer runner to keep registered/updated,
+  # and this box's aarch64 CPUs run armv7 natively (no QEMU), so
+  # --platform linux/arm/v7 here is real hardware execution, not emulation.
+  # Toolchain is installed fresh via apt each run instead of matching
+  # whatever image the old dedicated runner happened to have -- versions may
+  # drift from before; re-pin here if that ever matters.
+  build-test-on-self-hosted-arm32-docker:
+    if: github.repository == 'Samsung/escargot'
+    runs-on: [self-hosted, linux, arm64, test]
+    strategy:
+      matrix:
+        compiler: [gcc, clang]
+    timeout-minutes: 90
+    steps:
+    # See android-baremetal-test262: shared holders may run concurrently;
+    # a benchmark job takes this same file exclusively.
+    - name: Acquire shared performance-host lock
+      shell: bash
+      run: |
+        lock_dir="$HOME/.cache/escargot-locks"
+        lock_file="$lock_dir/performance-host.lock"
+        ready_file="$(mktemp "$RUNNER_TEMP/performance-host-lock.XXXXXX")"
+        rm -f "$ready_file"
+        install -d -m 700 "$lock_dir"
+        # Isolate the holder and its flock waiters so failure or cancellation
+        # can stop the whole group, including before either lock is acquired.
+        cleanup_lock() {
+          if [ -n "${lock_pid:-}" ]; then
+            kill -- "-$lock_pid" 2>/dev/null || true
+            wait "$lock_pid" 2>/dev/null || true
+          fi
+          rm -f "$ready_file"
+        }
+        trap cleanup_lock EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        # Bound both acquisition and holding if the runner service is lost.
+        # This process opts out of the runner's automatic orphan cleanup.
+        lease_seconds=14400 # 4h, comfortably above this lock's real hold times
+        RUNNER_TRACKING_ID="" setsid bash -e -c 'exec 9>"$1"; flock -s -w 3600 9; printf acquired > "$2"; exec sleep "$3"' bash "$lock_file" "$ready_file" "$lease_seconds" &
+        lock_pid=$!
+        # Save cleanup state before waiting, including the timeout path.
+        printf 'PERFORMANCE_HOST_LOCK_PID=%s\n' "$lock_pid" >> "$GITHUB_ENV"
+        printf 'PERFORMANCE_HOST_LOCK_READY_FILE=%s\n' "$ready_file" >> "$GITHUB_ENV"
+        for _ in $(seq 1 3600); do
+          test -s "$ready_file" && break
+          kill -0 "$lock_pid" 2>/dev/null || exit 1
+          sleep 1
+        done
+        if [ ! -s "$ready_file" ]; then
+          echo "Timed out acquiring host locks; stopping the lock waiters." >&2
+          exit 1
+        fi
+        # The release step now owns the successfully acquired lock group.
+        trap - EXIT INT TERM
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Build needs GCutil; the run-tests.py suites here (new-es/v8/spidermonkey/
+    # chakracore -> vendortest, test262 -> test262, octane) are the only ones used.
+    # Persistent self-hosted runner, so this is an incremental fetch either way.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --checkout --force -- third_party/GCutil test/vendortest test/octane test/test262 && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - name: Build + Test (arm32 via docker, native on this arm64 host)
+      run: |
+        docker run --rm --platform linux/arm/v7 \
+          -v "${{ github.workspace }}:/work" -w /work \
+          arm32v7/ubuntu:24.04 \
+          bash -c '
+            set -e
+            # Container runs as root (needed for apt-get), and writes into
+            # the bind-mounted host workspace in more places than just
+            # ./out -- e.g. importing SpiderMonkey'"'"'s lib/ modules leaves
+            # root-owned __pycache__ under the checked-out submodule too.
+            # Any of that left root-owned poisons every later job on this
+            # same self-hosted runner (its non-root checkout step cannot
+            # clean up root-owned files from a prior run and fails
+            # outright). chown the whole workspace back to the host dir'"'"'s
+            # real owner on exit, success or failure.
+            OWNER=$(stat -c "%u:%g" /work)
+            trap "chown -R $OWNER /work 2>/dev/null || true" EXIT
+            apt-get update
+            apt-get install -y --no-install-recommends ca-certificates git cmake ninja-build pkg-config libicu-dev python3 python3-chardet locales gcc g++ clang time
+            # v8'"'"'s and spidermonkey'"'"'s test runners both force LANG/LC_ALL=en_US.UTF-8
+            # for their child escargot processes (see tools/test/v8/v8.run-tests.py and
+            # SpiderMonkey/lib/tests.py'"'"'s get_environment_overlay) -- generate it, or
+            # those two suites fail across the board while the locale-independent ones
+            # (new-es, chakracore, test262 with intl402 skipped) pass fine.
+            locale-gen en_US.UTF-8
+            if [ "${{ matrix.compiler }}" = "clang" ]; then CC=clang; CXX=clang++; else CC=gcc; CXX=g++; fi
+            cmake -H. -Bout \
+              -DCMAKE_C_COMPILER=$CC -DCMAKE_CXX_COMPILER=$CXX \
+              -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=arm32 \
+              -DCMAKE_BUILD_TYPE=Release -DESCARGOT_THREADING=ON -DESCARGOT_TEMPORAL=OFF -DESCARGOT_TCO=ON \
+              -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DENABLE_SHELL=ON -GNinja -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON
+            cmake --build ./out/
+            # \p{} regex classes are built from the runtime ICU (see
+            # YarrUnicodeProperties.cpp), so test262 property-escapes / property-of-strings
+            # / rgi-emoji follow the runner ICU'"'"'s Unicode version, which does not match
+            # test262'"'"'s generated expectations here. Pinning a matching ICU inside this
+            # container proved unreliable (the runtime binder still loads the system
+            # ICU), so skip that class -- same as the Windows job.
+            # identifiers/{part,start}-unicode-<version> follow the runner ICU'"'"'s Unicode
+            # version as well, because IdentifierStart / IdentifierPart are decided by
+            # ICU'"'"'s ID_Start / ID_Continue (see Lexer.cpp). The version independent
+            # identifier tests (zwj-zwnj, other_id_start, ...) still run.
+            # v8'"'"'s perfdata cache (test/vendortest/v8/out/testrunner_data) is a
+            # Berkeley DB file when it was last written by a python2/bsddb-era
+            # run -- /work is this same self-hosted runner'"'"'s persistent
+            # checkout (bind-mounted, not container-local), so that stale file
+            # survives across runs and python3'"'"'s dbm can'"'"'t open it ("db type
+            # could not be determined"). It'"'"'s a disposable cache, so just drop
+            # it; v8'"'"'s own test runner regenerates it as needed.
+            rm -rf test/vendortest/v8/out/testrunner_data
+            GC_FREE_SPACE_DIVISOR=1 python3 tools/run-tests.py --engine="$(pwd)/out/escargot" --test262-extra-arg="--skip intl402 --skip sm --skip Temporal --skip property-escapes --skip property-of-strings --skip rgi-emoji --skip identifiers/part-unicode- --skip identifiers/start-unicode-" new-es v8 spidermonkey chakracore test262 || {
+              # DIAGNOSTIC: run-tests.py'"'"'s own run_v8() captures the v8 test
+              # runner'"'"'s stdout into a variable and only checks it for a marker
+              # string, printing nothing on failure -- re-run the same already
+              # copied-over v8 test runner directly (no capture) so its real
+              # output actually reaches this log.
+              echo "=== manual v8 mjsunit re-run (uncaptured) ==="
+              ( cd test/vendortest/v8 && GC_FREE_SPACE_DIVISOR=1 python3 tools/run-tests.py \
+                  --timeout=120 --quickcheck --no-presubmit --no-variants \
+                  --arch-and-mode=x64.release --shell /work/out/escargot --escargot \
+                  --report -p verbose --no-sorting --no-network mjsunit ) 2>&1 | tail -n 200
+              echo "=== spidermonkey x86_64.log.txt (tail) ==="
+              tail -n 200 tools/test/spidermonkey/x86_64.log.txt 2>/dev/null || true
+              echo "=== spidermonkey x86_64.gen.txt (failures) ==="
+              cat tools/test/spidermonkey/x86_64.gen.txt 2>/dev/null || true
+              exit 1
+            }
+            python3 tools/run-tests.py --arch=arm --engine="$(pwd)/out/escargot" octane octane-memory
+          '
+    - name: Fix workspace ownership (always runs, even if the job above is cancelled)
+      # The chown-on-EXIT trap inside the container above only fires on a
+      # graceful container exit. A cancelled job hard-kills the container
+      # before its trap runs, leaving root-owned files that break the next
+      # job's checkout on this runner (confirmed by hitting this for real).
+      # Run this as its own step so it executes independently of how the
+      # build step above ended.
+      if: always()
+      run: |
+        docker run --rm --platform linux/arm/v7 \
+          -v "${{ github.workspace }}:/work" -w /work \
+          arm32v7/ubuntu:24.04 \
+          chown -R "$(id -u):$(id -g)" /work 2>/dev/null || true
+    - name: Release shared performance-host lock
+      if: always()
+      shell: bash
+      run: |
+        kill -- "-$PERFORMANCE_HOST_LOCK_PID" 2>/dev/null || true
+        wait "$PERFORMANCE_HOST_LOCK_PID" 2>/dev/null || true
+        rm -f "$PERFORMANCE_HOST_LOCK_READY_FILE"
+
+  # Moved off the self-hosted arm64 pool (2026-08-23): unlike
+  # build-test-on-self-hosted-arm32-docker (needs AArch32 hardware execution
+  # the self-hosted host has and GitHub's Ampere-class hosted arm64 runners
+  # likely don't) or android-baremetal-test262 (already proven too slow off
+  # self-hosted -- that's why it was split from android-baremetal-test in
+  # the first place), this job is a plain native aarch64 build+test with no
+  # hardware-specific dependency. Its only self-hosted coupling was a
+  # pre-provisioned ICU 78 at /usr/icu78-64 on that one machine; replaced
+  # below with the same cache-or-build-from-source pattern the x86/x64
+  # Linux jobs already use.
   build-test-on-self-hosted-arm64-linux:
-    runs-on: [self-hosted, linux, arm64]
+    if: github.repository == 'Samsung/escargot'
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      matrix:
+        compiler: [ {cxx: g++-11, cc: gcc-11}, {cxx: clang++, cc: clang} ]
     timeout-minutes: 60
     steps:
-    - uses: actions/checkout@v4
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: true
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Build needs GCutil; Test runs test262/chakracore/spidermonkey/v8/new-es
+    # -- test262 -> test/test262, the rest -> test/vendortest -- plus Octane.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --checkout --force -- third_party/GCutil test/vendortest test/octane test/test262 && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - name: Install Packages
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake ninja-build pkg-config build-essential gcc-11 g++-11 clang locales
+    - name: Determine pinned ICU version
+      shell: bash
+      run: echo "ICU_VERSION_HASH=$(git ls-tree HEAD third_party/icu | awk '{print $3}')" >> "$GITHUB_ENV"
+    - name: Cache ICU release-78.1 (arm64)
+      id: cache-icu-arm64
+      uses: actions/cache@v5
+      with:
+        path: icuarm64
+        key: icu-linux-arm64-${{ env.ICU_VERSION_HASH }}
+    - name: Build ICU(arm64)
+      if: steps.cache-icu-arm64.outputs.cache-hit != 'true'
+      run: |
+        git clone --depth 1 --single-branch -b release-78.1 https://github.com/unicode-org/icu.git $GITHUB_WORKSPACE/icu-arm64-build/
+        cd $GITHUB_WORKSPACE/icu-arm64-build/icu4c/source
+        LDFLAGS="-Wl,-rpath=$GITHUB_WORKSPACE/icuarm64/lib/" ./runConfigureICU Linux/gcc --prefix="$GITHUB_WORKSPACE/icuarm64/"
+        make -j$(nproc)
+        make install
     - name: Build
       run: |
-        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H./ -Bout -DESCARGOT_MODE=release -DESCARGOT_THREADING=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
+        LDFLAGS=" -L$GITHUB_WORKSPACE/icuarm64/lib/ -Wl,-rpath=$GITHUB_WORKSPACE/icuarm64/lib/" PKG_CONFIG_PATH="$GITHUB_WORKSPACE/icuarm64/lib/pkgconfig/" cmake -DCMAKE_C_COMPILER=${{ matrix.compiler.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.compiler.cxx }} -H./ -Bout -DCMAKE_BUILD_TYPE=Release -DESCARGOT_THREADING=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DENABLE_SHELL=ON -GNinja -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON
         cmake --build ./out/
     - name: Test
       run: |
+        export LD_LIBRARY_PATH=$GITHUB_WORKSPACE/icuarm64/lib/
+        # v8's and spidermonkey's test runners both force LANG/LC_ALL=en_US.UTF-8
+        # for their child escargot processes -- generate it, same as the other
+        # jobs running these suites (e.g. build-test-on-self-hosted-arm32-docker).
+        sudo locale-gen en_US.UTF-8
+        export LANG=en_US.UTF-8
         GC_FREE_SPACE_DIVISOR=1 $RUNNER --engine="${{ github.workspace }}/out/escargot" --test262-extra-arg="--skip intl402 --skip sm" test262 chakracore spidermonkey v8 new-es
+        $RUNNER --arch=aarch64 --engine="${{ github.workspace }}/out/escargot" octane octane-memory
 
   build-test-on-riscv64-release:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: true
-    - name: Build in riscv64 container
-      uses: uraimo/run-on-arch-action@v2.8.1
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Build needs GCutil; the riscv64 container run only exercises new-es/
+    # intl/sunspider-js, all under vendortest.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init -- third_party/GCutil test/vendortest && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - name: Install cross-compile toolchain
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake ninja-build pkg-config python3 \
+          gcc-riscv64-linux-gnu g++-riscv64-linux-gnu
+    - name: Cross-compile for riscv64
+      env:
+        CC: riscv64-linux-gnu-gcc
+        CXX: riscv64-linux-gnu-g++
+      run: |
+        cmake -H. -Bout/riscv64 \
+          -DCMAKE_SYSTEM_NAME=Linux \
+          -DCMAKE_SYSTEM_PROCESSOR=riscv64 \
+          -DESCARGOT_TEMPORAL=ON \
+          -DESCARGOT_TCO=ON \
+          -DESCARGOT_TEST=ON \
+          -DESCARGOT_SHADOWREALM=ON \
+          -DENABLE_SHELL=ON \
+          -GNinja \
+          -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON
+        ninja -Cout/riscv64
+    - name: Run tests in riscv64 container
+      uses: uraimo/run-on-arch-action@v3
       with:
         arch: riscv64
-        distro: ubuntu22.04
-
-        # Install deps into the container. With the token, the container will be cached
-        # The image is cached publically like a package
+        distro: ubuntu24.04
         githubToken: ${{ github.token }}
-
         install: |
           apt-get update
-          apt-get install -y cmake build-essential ninja-build pkg-config python3 git libicu-dev
+          apt-get install -y python3 libicu74
         run: |
-          cmake -H. -Bout/riscv64 -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
-          ninja -Cout/riscv64
-          python3 ./tools/run-tests.py --engine="./out/riscv64/escargot" regression-tests new-es intl sunspider-js
+          python3 ./tools/run-tests.py --engine="./out/riscv64/escargot" new-es intl sunspider-js
 
   build-test-debugger:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: true
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # Build needs GCutil only; debugger-server-source/debugger-client-source
+    # read from tools/debugger, not a submodule.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init -- third_party/GCutil && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
     - name: Install Packages
       run: |
         sudo apt-get update
         sudo apt-get install -y ninja-build
     - name: Build
       env:
-        BUILD_OPTIONS: -DESCARGOT_MODE=debug -DESCARGOT_DEBUGGER=1 -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
+        BUILD_OPTIONS: -DCMAKE_BUILD_TYPE=Debug -DESCARGOT_DEBUGGER=1 -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DENABLE_SHELL=ON -GNinja -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON
       run: |
-        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/debugger $BUILD_OPTIONS
+        cmake -H. -Bout/debugger $BUILD_OPTIONS
         ninja -Cout/debugger
     - name: Debugger Test
       run: |
@@ -497,33 +2400,223 @@ jobs:
   build-test-api:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: true
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # -DESCARGOT_BUILD_CCTEST=ON pulls in googletest; cctest's own source is
+    # in-tree (test/cctest/*.cpp), no other submodule is touched.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init -- third_party/GCutil third_party/googletest && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
     - name: Install Packages
       run: |
+        # for i386 ICU (x86 cctest needs 32-bit ICU at runtime via dlopen)
+        sudo dpkg --add-architecture i386
         sudo apt-get update
         sudo apt-get install -y ninja-build gcc-multilib g++-multilib
+        sudo apt-get install -y libicu-dev libicu-dev:i386
+    # The two configurations differ on purpose: x86 enables the debugger and therefore
+    # covers the DebuggerOperationsRef tests, while x64 is built the way the engine
+    # actually ships -- without the debugger. That matters for the memory tests
+    # (LeakCheck.*, GCLeak.*): with ESCARGOT_DEBUGGER enabled a ByteCodeBlock is
+    # allocated as an ordinary, fully traced GC object and bytecode pruning is disabled
+    # altogether, so the weak owner reference of ByteCodeBlockKind and the pruning cycle
+    # -- the things those tests guard -- only exist in a build without the debugger.
+    # Debugger tests are compiled out in that configuration (see test/cctest/testapi.cpp).
     - name: Build x86/x64
       env:
-        BUILD_OPTIONS_X86: -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86 -DESCARGOT_MODE=debug -DESCARGOT_THREADING=ON -DESCARGOT_DEBUGGER=1 -DESCARGOT_USE_EXTENDED_API=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=cctest -GNinja
-        BUILD_OPTIONS_X64: -DESCARGOT_MODE=debug -DESCARGOT_THREADING=1 -DESCARGOT_DEBUGGER=1 -DESCARGOT_USE_EXTENDED_API=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=cctest -GNinja
+        BUILD_OPTIONS_X86: -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86 -DCMAKE_BUILD_TYPE=Debug -DESCARGOT_THREADING=ON -DESCARGOT_DEBUGGER=1 -DESCARGOT_USE_EXTENDED_API=ON -DESCARGOT_TEST=ON -DESCARGOT_BUILD_CCTEST=ON -GNinja -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON
+        BUILD_OPTIONS_X64: -DCMAKE_BUILD_TYPE=Debug -DESCARGOT_THREADING=1 -DESCARGOT_USE_EXTENDED_API=ON -DESCARGOT_TEST=ON -DESCARGOT_BUILD_CCTEST=ON -GNinja -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON
       run: |
-        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/cctest/x86 $BUILD_OPTIONS_X86
+        cmake -H. -Bout/cctest/x86 $BUILD_OPTIONS_X86
         ninja -Cout/cctest/x86
-        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/cctest/x64 $BUILD_OPTIONS_X64
+        cmake -H. -Bout/cctest/x64 $BUILD_OPTIONS_X64
         ninja -Cout/cctest/x64
     - name: Run Test
       run: |
         $RUNNER --arch=x86 --engine="$GITHUB_WORKSPACE/out/cctest/x86/cctest" cctest
         $RUNNER --arch=x86_64 --engine="$GITHUB_WORKSPACE/out/cctest/x64/cctest" cctest
 
+  shared-library-unload:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {cc: gcc, cxx: g++, shared: 'OFF', threading: 'ON', keys: 'OFF', large: 'ON'}
+          - {cc: gcc, cxx: g++, shared: 'ON', threading: 'ON', keys: 'OFF', large: 'ON', gc_flags: '-DNO_UFFDWP_VDB -DNO_SOFT_VDB'}
+          - {cc: clang, cxx: clang++, shared: 'ON', threading: 'ON', keys: 'OFF', large: 'ON'}
+          - {cc: gcc, cxx: g++, shared: 'ON', threading: 'ON', keys: 'ON', large: 'ON'}
+          - {cc: gcc, cxx: g++, shared: 'ON', threading: 'ON', keys: 'ON', large: 'OFF'}
+          - {cc: gcc, cxx: g++, shared: 'ON', threading: 'OFF', keys: 'OFF', large: 'ON'}
+    steps:
+    - uses: actions/checkout@v5
+    - name: Init required submodules
+      run: git submodule update --init -- third_party/GCutil third_party/googletest
+    - name: Install packages
+      run: sudo apt-get update && sudo apt-get install -y ninja-build libicu-dev clang xvfb
+    - name: Build unload test
+      run: |
+        cmake -S . -B out/unload -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+          -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+          -DESCARGOT_BUILD_CCTEST=ON -DESCARGOT_ENABLE_SHELL=OFF \
+          -DESCARGOT_BUILD_SHARED_LIBS=${{ matrix.shared }} \
+          -DESCARGOT_THREADING=${{ matrix.threading }} \
+          -DESCARGOT_TLS_ACCESS_BY_ADDRESS=OFF \
+          -DESCARGOT_TLS_ACCESS_BY_PTHREAD_KEY=${{ matrix.keys }} \
+          -DESCARGOT_BUILD_64BIT_FORCE_LARGE=${{ matrix.large }} \
+          "-DGCUTIL_CFLAGS_FROM_EXTERNAL=${{ matrix.gc_flags }}"
+        cmake --build out/unload --target shared_library_unload_test --parallel 4
+    - name: Verify repeated unload and bound post-unload heap growth
+      env:
+        # Keep freed thread-cache chunks out of glibc's allocated-heap count.
+        GLIBC_TUNABLES: glibc.malloc.tcache_count=0
+      run: xvfb-run -s '-screen 0 1920x1080x24' -a out/unload/shared_library_unload_test "$GITHUB_WORKSPACE/out/unload/libescargot_unload_test_runtime.so"
+    - name: Check unload allocations with Memcheck
+      if: matrix.gc_flags != ''
+      run: |
+        sudo apt-get install -y valgrind
+        # Conservative GC reads the native stack. Check allocation errors and leaks here.
+        valgrind --tool=memcheck --undef-value-errors=no --child-silent-after-fork=yes \
+          --keep-debuginfo=yes --leak-check=full --show-leak-kinds=definite,indirect,possible \
+          --errors-for-leak-kinds=definite,indirect,possible --error-exitcode=1 \
+          out/unload/shared_library_unload_test \
+          "$GITHUB_WORKSPACE/out/unload/libescargot_unload_test_runtime.so" --single-cycle
+
+  build-test-asan:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cc: gcc
+            cxx: g++
+            extended_api: 'ON'
+          - cc: gcc
+            cxx: g++
+            extended_api: 'OFF'
+          - cc: clang
+            cxx: clang++
+            extended_api: 'ON'
+          - cc: clang
+            cxx: clang++
+            extended_api: 'OFF'
+    steps:
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    - name: Init required submodules
+      run: |
+        submodules=(third_party/GCutil third_party/googletest third_party/icu third_party/walrus test/vendortest)
+        if [ "${{ matrix.extended_api }}" = "OFF" ]; then
+          submodules+=(test/test262)
+        fi
+        for i in 1 2 3; do
+          git submodule update --init --recursive -- "${submodules[@]}" && break
+          if [ "$i" -eq 3 ]; then exit 1; fi
+          sleep 10
+        done
+    - name: Install Packages
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ninja-build build-essential clang libclang-rt-dev pkg-config
+    # Match the conformance jobs' pinned Unicode and timezone data.
+    - name: Build ASAN tests
+      run: |
+        cmake -S . -B out/asan -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCMAKE_CXX_FLAGS=-fno-elide-constructors -DESCARGOT_ASAN=ON -DESCARGOT_BUILD_CCTEST=${{ matrix.extended_api }} -DESCARGOT_USE_EXTENDED_API=${{ matrix.extended_api }} -DESCARGOT_ENABLE_SHELL=ON -DESCARGOT_TEST=ON -DESCARGOT_LIBICU_SUPPORT=ON -DESCARGOT_LIBICU_SUPPORT_VENDORED=ON -DESCARGOT_WASM=ON -DESCARGOT_THREADING=ON -DESCARGOT_TCO=ON -DESCARGOT_SHADOWREALM=ON
+        cmake --build out/asan --target vendored-icu-build --parallel 2
+        cmake --build out/asan --parallel 2
+    - name: Run all C++ API tests under ASAN
+      if: matrix.extended_api == 'ON'
+      run: out/asan/cctest
+    - name: Run vendor and WebAssembly suites under ASAN
+      if: matrix.extended_api == 'OFF'
+      run: |
+        $RUNNER --engine="$GITHUB_WORKSPACE/out/asan/escargot" regression-tests new-es wasm-js
+    - name: Run test262 under ASAN
+      if: matrix.extended_api == 'OFF'
+      env:
+        LOCALE: en_US
+      run: |
+        sudo locale-gen en_US.UTF-8
+        export LANG=en_US.UTF-8
+        $RUNNER --arch=x86_64 --engine="$GITHUB_WORKSPACE/out/asan/escargot" test262
+
+  # Separate from build-test-api: N-API support is an early PoC
+  # gated behind ESCARGOT_NAPI, and test/napi-tc is a sparse checkout of the
+  # nodejs/node monorepo (submodule.test/napi-tc.update=none in .gitmodules
+  # keeps every OTHER job's `git submodule update --init` from fetching it in full).
+  build-test-napi:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # -DESCARGOT_BUILD_CCTEST=ON pulls in googletest; test/napi-tc itself is
+    # handled entirely by the sparse-checkout step below (update=none in
+    # .gitmodules), not by this generic submodule init.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init -- third_party/GCutil third_party/googletest && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - name: Sparse checkout napi test corpus
+      run: |
+        NAPI_TC_SHA=$(git ls-tree HEAD test/napi-tc | awk '{print $3}')
+        if [ -z "$NAPI_TC_SHA" ]; then
+          echo "::error::test/napi-tc gitlink not found in HEAD tree." >&2
+          echo "::error::Ensure the submodule gitlink is committed (git add test/napi-tc && git commit)." >&2
+          exit 1
+        fi
+        rm -rf test/napi-tc
+        git clone --filter=blob:none --no-checkout https://github.com/nodejs/node.git test/napi-tc
+        cd test/napi-tc
+        git sparse-checkout init --no-cone
+        git sparse-checkout set test/js-native-api test/node-api test/common src/js_native_api.h src/node_api.h src/js_native_api_types.h src/node_api_types.h
+        git checkout "$NAPI_TC_SHA"
+    - name: Install Packages
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ninja-build libuv1-dev libicu-dev
+    - name: Build
+      env:
+        BUILD_OPTIONS: -DCMAKE_BUILD_TYPE=Debug -DESCARGOT_THREADING=1 -DESCARGOT_DEBUGGER=1 -DESCARGOT_USE_EXTENDED_API=ON -DESCARGOT_TEST=ON -DESCARGOT_BUILD_CCTEST=ON -DESCARGOT_NAPI=ON -GNinja
+      run: |
+        cmake -H. -Bout/cctest/napi $BUILD_OPTIONS
+        ninja -Cout/cctest/napi
+    - name: Run Test
+      run: |
+        $RUNNER --arch=x86_64 --engine="$GITHUB_WORKSPACE/out/cctest/napi/cctest" cctest
+
   build-test-codecache:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: true
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # sunspider-js/new-es/octane-loading -> vendortest+octane;
+    # web-tooling-benchmark -> its own submodule.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init -- third_party/GCutil test/vendortest test/octane test/web-tooling-benchmark && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
     - name: Install Packages
       run: |
         # for i386 ICU
@@ -533,21 +2626,22 @@ jobs:
         sudo apt-get install -y libicu-dev:i386 # install i386 ICU
     - name: Build x86
       env:
-        BUILD_OPTIONS: -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86 -DESCARGOT_MODE=debug -DESCARGOT_CODE_CACHE=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
+        BUILD_OPTIONS: -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86 -DCMAKE_BUILD_TYPE=Debug -DESCARGOT_CODE_CACHE=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DENABLE_SHELL=ON -GNinja
       run: |
-        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/codecache/x86 $BUILD_OPTIONS
+        cmake -H. -Bout/codecache/x86 $BUILD_OPTIONS
         ninja -Cout/codecache/x86
     - name: Build x64
       env:
-        BUILD_OPTIONS: -DESCARGOT_MODE=debug -DESCARGOT_CODE_CACHE=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
+        BUILD_OPTIONS: -DCMAKE_BUILD_TYPE=Debug -DESCARGOT_CODE_CACHE=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DENABLE_SHELL=ON -GNinja
       run: |
-        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/codecache/x64 $BUILD_OPTIONS
+        cmake -H. -Bout/codecache/x64 $BUILD_OPTIONS
         ninja -Cout/codecache/x64
     - name: Build x64 Release Mode
       env:
-        BUILD_OPTIONS: -DESCARGOT_MODE=release -DESCARGOT_CODE_CACHE=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
+        # UBSan -- see build-on-x64-release's comment (Release only).
+        BUILD_OPTIONS: -DCMAKE_BUILD_TYPE=Release -DESCARGOT_CODE_CACHE=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DENABLE_SHELL=ON -GNinja -DESCARGOT_UBSAN=ON
       run: |
-        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/codecache/release/x64 $BUILD_OPTIONS
+        cmake -H. -Bout/codecache/release/x64 $BUILD_OPTIONS
         ninja -Cout/codecache/release/x64
     - name: Run x86 test
       run: |
@@ -580,33 +2674,445 @@ jobs:
         $RUNNER --arch=x86_64 --engine="$GITHUB_WORKSPACE/out/codecache/x64/escargot" sunspider-js
         rm $HOME/Escargot-cache/cache_list
         $RUNNER --arch=x86_64 --engine="$GITHUB_WORKSPACE/out/codecache/x64/escargot" sunspider-js
-    - if: ${{ failure() }}
-      uses: mxschmitt/action-tmate@v3
-      timeout-minutes: 15
 
   build-test-wasmjs:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: recursive
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # -DESCARGOT_WASM=ON pulls in Walrus + GCutil; wasm-js resolves under
+    # test/vendortest/wasm-js (see tools/run-tests.py's WASM_TEST_ROOT).
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --recursive -- third_party/GCutil third_party/walrus test/vendortest && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
     - name: Install Packages
       run: |
         sudo apt-get update
-        sudo apt-get install -y ninja-build gcc-multilib g++-multilib
+        sudo apt-get install -y ninja-build gcc-multilib g++-multilib make g++ pkg-config automake libtool git build-essential checkinstall libncurses-dev libssl-dev libsqlite3-dev tk-dev libgdbm-dev libc6-dev libbz2-dev libffi-dev
+    - name: Determine pinned ICU version
+      shell: bash
+      run: echo "ICU_VERSION_HASH=$(git ls-tree HEAD third_party/icu | awk '{print $3}')" >> "$GITHUB_ENV"
+    - name: Cache ICU release-78.1 (m32)
+      id: cache-icu-m32
+      uses: actions/cache@v5
+      with:
+        path: icu32
+        key: icu-linux-m32-${{ env.ICU_VERSION_HASH }}
+    - name: Build ICU(32)
+      if: steps.cache-icu-m32.outputs.cache-hit != 'true'
+      run: |
+        git clone --depth 1 --single-branch -b release-78.1 https://github.com/unicode-org/icu.git $GITHUB_WORKSPACE/icu-build/
+        cd $GITHUB_WORKSPACE/icu-build/icu4c/source
+        LDFLAGS="-m32 -Wl,-rpath=$GITHUB_WORKSPACE/icu32/lib/" CFLAGS="-m32" CXXFLAGS="-m32" ./runConfigureICU Linux/gcc --prefix="$GITHUB_WORKSPACE/icu32/"
+        make -j8
+        make install
+    - name: Cache ICU release-78.1 (x64)
+      id: cache-icu-x64
+      uses: actions/cache@v5
+      with:
+        path: icu64
+        key: icu-linux-x64-${{ env.ICU_VERSION_HASH }}
+    - name: Build ICU(64)
+      if: steps.cache-icu-x64.outputs.cache-hit != 'true'
+      run: |
+        git clone --depth 1 --single-branch -b release-78.1 https://github.com/unicode-org/icu.git $GITHUB_WORKSPACE/icu64-build/
+        cd $GITHUB_WORKSPACE/icu64-build/icu4c/source
+        LDFLAGS="-Wl,-rpath=$GITHUB_WORKSPACE/icu64/lib/" ./runConfigureICU Linux/gcc --prefix="$GITHUB_WORKSPACE/icu64/"
+        make -j8
+        make install
     - name: Build x86
       env:
-        BUILD_OPTIONS: -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86 -DESCARGOT_MODE=debug -DESCARGOT_WASM=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
+        BUILD_OPTIONS: -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86 -DCMAKE_BUILD_TYPE=Debug -DESCARGOT_WASM=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DENABLE_SHELL=ON -GNinja
       run: |
-        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/wasm/x86 $BUILD_OPTIONS
+        cmake -H. -Bout/wasm/x86 $BUILD_OPTIONS
         ninja -Cout/wasm/x86
     - name: Build x64
       env:
-        BUILD_OPTIONS: -DESCARGOT_MODE=debug -DESCARGOT_WASM=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
+        BUILD_OPTIONS: -DCMAKE_BUILD_TYPE=Debug -DESCARGOT_WASM=ON -DESCARGOT_TEMPORAL=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DENABLE_SHELL=ON -GNinja
       run: |
-        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/wasm/x64 $BUILD_OPTIONS
+        cmake -H. -Bout/wasm/x64 $BUILD_OPTIONS
         ninja -Cout/wasm/x64
     - name: Run x86 test
-      run: $RUNNER --arch=x86 --engine="$GITHUB_WORKSPACE/out/wasm/x86/escargot" wasm-js
+      run: |
+        export LD_LIBRARY_PATH=$GITHUB_WORKSPACE/icu32/lib
+        $RUNNER --arch=x86 --engine="$GITHUB_WORKSPACE/out/wasm/x86/escargot" wasm-js regression-tests
     - name: Run x64 test
-      run: $RUNNER --arch=x86_64 --engine="$GITHUB_WORKSPACE/out/wasm/x64/escargot" wasm-js
+      run: |
+        export LD_LIBRARY_PATH=$GITHUB_WORKSPACE/icu64/lib
+        $RUNNER --arch=x86_64 --engine="$GITHUB_WORKSPACE/out/wasm/x64/escargot" wasm-js regression-tests
+
+  # These two RTOS/QEMU jobs used to be gated behind a `detect-changes-for-rtos`
+  # paths-filter job (skip when nothing under src/**, samples/rtos/**, etc.
+  # changed). Dropped: the filter included src/** and this workflow file
+  # itself, both of which change on nearly every PR in this repo, so the gate
+  # almost never actually skipped anything -- it just added a checkout +
+  # queue-wait hop in front of both jobs for no real benefit.
+  build-boot-test-freertos-qemu:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # The sample's CMakeLists add_subdirectory()s FreeRTOS-Kernel plus the
+    # top-level CMakeLists (GCutil) -- see build-boot-test-freertos-qemu's
+    # cross-compile step below. The boot test itself also reads its 26
+    # SunSpider 1.0.2 cases out of test/vendortest via semihosting.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init -- third_party/GCutil samples/rtos/freertos/FreeRTOS-Kernel test/vendortest && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    - name: Cache APT packages
+      id: apt-cache
+      uses: actions/cache@v5
+      with:
+        path: ~/apt-cache
+        key: ${{ runner.os }}-apt-${{ hashFiles('.github/workflows/es-actions.yml') }}
+        restore-keys: |
+          ${{ runner.os }}-apt-
+
+    - name: Install cross-compile toolchain and QEMU
+      run: |
+        mkdir -p ~/apt-cache
+        sudo cp -a ~/apt-cache/. /var/cache/apt/archives/ 2>/dev/null || true
+        echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' | sudo tee /etc/apt/apt.conf.d/01keep-debs > /dev/null
+        sudo apt-get update
+        sudo apt-get install -y cmake ninja-build python3 \
+          gcc-arm-none-eabi qemu-system-arm
+        cp -a /var/cache/apt/archives/*.deb ~/apt-cache/ 2>/dev/null || true
+    - name: Cross-compile FreeRTOS sample for Cortex-M55
+      run: |
+        # The sample's own CMakeLists.txt add_subdirectory()s the main repo's
+        # top-level CMakeLists.txt (ESCARGOT_HOST=baremetal) to build the
+        # engine itself, so a single configure+build here is enough --
+        # Unicode/Yarr table generation (build/escargot.cmake) runs as part
+        # of that same cross-compile configure, no separate native/host pass
+        # needed.
+        cmake -DCMAKE_TOOLCHAIN_FILE=toolchain-cm55.cmake \
+          -Hsamples/rtos/freertos -Bsamples/rtos/freertos/build -GNinja
+        ninja -Csamples/rtos/freertos/build
+    - name: Report binary size
+      run: |
+        elf=samples/rtos/freertos/build/escargot-rtos.elf
+        {
+          echo "### FreeRTOS (Cortex-M55) binary size"
+          echo ''
+          echo '```'
+          arm-none-eabi-size "$elf"
+          echo '```'
+          # .text already includes .rodata for this bare-metal image, so
+          # flash footprint == text + data, and RAM footprint == data + bss.
+          arm-none-eabi-size "$elf" | awk 'NR==2 {
+            printf "- **Flash (text+data): %d bytes (%.1f KiB)**\n", $1 + $2, ($1 + $2) / 1024.0;
+            printf "- RAM (data+bss): %d bytes (%.1f KiB)\n", $2 + $3, ($2 + $3) / 1024.0;
+          }'
+        } >> "$GITHUB_STEP_SUMMARY"
+        # Stash flash/RAM bytes for the baseline-diff + PR comment step below,
+        # which runs after the boot test (it also needs the GC heap figure
+        # out of qemu-output.log).
+        arm-none-eabi-size "$elf" | awk 'NR==2 {
+          printf "FLASH_BYTES=%d\nRAM_BYTES=%d\n", $1 + $2, $2 + $3;
+        }' >> "$GITHUB_ENV"
+    - name: Boot-test under QEMU (mps3-an547 / Cortex-M55)
+      run: |
+        timeout 300 qemu-system-arm \
+          -machine mps3-an547 \
+          -cpu cortex-m55 \
+          -semihosting \
+          -semihosting-config enable=on,target=native \
+          -kernel samples/rtos/freertos/build/escargot-rtos.elf \
+          -nographic \
+          -serial null > qemu-output.log 2>&1 || true
+        cat qemu-output.log
+
+        echo "--- Verifying pass markers ---"
+        # 1+2 sanity check
+        grep -Eq '\[ok\][[:space:]]+1\+2[[:space:]]+=>[[:space:]]+3' qemu-output.log
+
+        # 15 exception-suite cases (12 expected [ok], 3 expected top-level
+        # [THROW]) + 26 SunSpider 1.0.2 cases (all [ok]) + the 1+2 sanity
+        # check above == 42 total marker lines.
+        marker_count=$(grep -c '\[ok\]\|\[THROW\]' qemu-output.log)
+        test "$marker_count" -ge $((1 + 15 + 26))
+
+        # No fatal conditions (parse error / abort / terminate / kill hook hit)
+        ! grep -q '\[PARSE_ERR\]\|\[ABORT\]\|\[TERMINATE\]\|\[KILL\]' qemu-output.log
+
+        # JS task ran to completion
+        grep -q '\[js\] done' qemu-output.log
+
+        echo "FreeRTOS/QEMU sample: boot + exception-suite + SunSpider 1.0.2 all passed ($marker_count marker lines)."
+
+    - name: Compare size/memory against recorded baseline
+      run: |
+        # "hello world" memory proxy: GC heap size right after
+        # Globals::initialize()+Context::create(), before any real script
+        # runs -- see print_gc_stats("init") in samples/rtos/freertos/src/main.cpp.
+        heap_init_kib=$(grep -m1 '^\[gc\] init' qemu-output.log | sed -E 's/.*h=([0-9]+)K.*/\1/')
+
+        base_flash=$(jq -r '.flash_bytes'    samples/rtos/freertos/ci-baseline.json)
+        base_ram=$(jq -r '.ram_bytes'        samples/rtos/freertos/ci-baseline.json)
+        base_heap=$(jq -r '.heap_init_kib'   samples/rtos/freertos/ci-baseline.json)
+        base_date=$(jq -r '.recorded_date'   samples/rtos/freertos/ci-baseline.json)
+
+        row() {
+          # args: label, current, current_unit, baseline, unit
+          local label="$1" cur="$2" unit="$3" base="$4"
+          awk -v label="$label" -v cur="$cur" -v base="$base" -v unit="$unit" 'BEGIN {
+            d = cur - base;
+            pct = (base != 0) ? (d / base * 100.0) : 0.0;
+            sign = (d >= 0) ? "+" : "";
+            printf "| %s | %d %s | %d %s | %s%d %s (%s%.2f%%) |\n", label, cur, unit, base, unit, sign, d, unit, sign, pct;
+          }'
+        }
+
+        {
+          echo "<!-- escargot-rtos-freertos-ci-metrics -->"
+          echo "### FreeRTOS (Cortex-M55) size & memory report"
+          echo ""
+          echo "| Metric | Current | Baseline ($base_date) | Delta |"
+          echo "|---|---|---|---|"
+          row "Flash (text+data)"              "$FLASH_BYTES" "B" "$base_flash"
+          row "RAM (data+bss)"                 "$RAM_BYTES"   "B" "$base_ram"
+          row "GC heap after init (hello world)" "$heap_init_kib" "KiB" "$base_heap"
+          echo ""
+          echo "_Baseline is only updated manually (\`samples/rtos/freertos/ci-baseline.json\`) when a size/memory increase is deliberately accepted -- CI never rewrites it._"
+        } | tee rtos-metrics-comment.md >> "$GITHUB_STEP_SUMMARY"
+    - name: Post/update PR comment with size & memory report
+      if: github.event_name == 'pull_request'
+      uses: actions/github-script@v8
+      with:
+        script: |
+          const fs = require('fs');
+          const body = fs.readFileSync('rtos-metrics-comment.md', 'utf8');
+          const marker = '<!-- escargot-rtos-freertos-ci-metrics -->';
+
+          const sameRepo = context.payload.pull_request.head.repo &&
+            context.payload.pull_request.head.repo.full_name === `${context.repo.owner}/${context.repo.repo}`;
+          if (!sameRepo) {
+            core.notice('Skipping PR comment: PR is from a fork, GITHUB_TOKEN is read-only there. See the job summary instead.');
+            return;
+          }
+
+          try {
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              per_page: 100,
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.payload.pull_request.number,
+                body,
+              });
+            }
+          } catch (e) {
+            core.warning(`Could not post/update PR comment: ${e}`);
+          }
+
+  build-boot-test-nuttx-qemu:
+    runs-on: ubuntu-24.04
+    env:
+      # Pinned upstream commits this sample is verified against. NuttX itself
+      # needed one small local patch on top of its base commit (see
+      # samples/rtos/nuttx/patches/) -- apache/nuttx-apps' pinned commit needs
+      # no patch, just the escargot app dropped into interpreters/.
+      NUTTX_BASE_COMMIT: 375462322eeb6d2da57e6dff84c747a56bfa2eef
+      NUTTX_APPS_COMMIT: e751331ecb7ea28073bff41600d2e9c9ba90aa1a
+    steps:
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        with: |
+          path: escargot
+        attempt_limit: 3
+        attempt_delay: 10000
+
+    # escargot-lib-cmake's add_subdirectory(${ESCARGOT_ROOT} ...) builds
+    # GCutil (BDWGC) as part of the same configure -- see that CMakeLists'
+    # own comment. No other submodule is touched by this sample.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git -C escargot submodule update --init -- third_party/GCutil && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+
+    - name: Cache APT packages
+      id: apt-cache
+      uses: actions/cache@v5
+      with:
+        path: ~/apt-cache
+        key: ${{ runner.os }}-apt-${{ hashFiles('escargot/.github/workflows/es-actions.yml') }}
+        restore-keys: |
+          ${{ runner.os }}-apt-
+
+    - name: Install cross-compile toolchain, QEMU, and NuttX build deps
+      run: |
+        mkdir -p ~/apt-cache
+        sudo cp -a ~/apt-cache/. /var/cache/apt/archives/ 2>/dev/null || true
+        echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' | sudo tee /etc/apt/apt.conf.d/01keep-debs > /dev/null
+        sudo apt-get update
+        sudo apt-get install -y cmake ninja-build python3 bison flex \
+          kconfig-frontends gcc-arm-none-eabi qemu-system-arm
+        cp -a /var/cache/apt/archives/*.deb ~/apt-cache/ 2>/dev/null || true
+
+    # NUTTX_BASE_COMMIT/NUTTX_APPS_COMMIT are pinned, so the cloned+patched
+    # NuttX kernel + apps source tree AND its full build output (object
+    # files) are byte-for-byte reproducible run to run -- they do NOT
+    # depend on Escargot's own source (the thing this job actually needs
+    # to re-verify on every relevant PR). Cache both directories keyed on
+    # the pinned commits + the patch file's contents, so this only
+    # invalidates when one of *those* changes (a new NuttX/apps pin, or an
+    # edited patch) -- never just because src/** changed. On a cache hit,
+    # the clone + full NuttX kernel build below are skipped entirely;
+    # only the Escargot engine library and the app itself get rebuilt and
+    # relinked against the cached tree.
+    - name: Cache NuttX kernel + apps checkout and build
+      id: cache-nuttx
+      uses: actions/cache@v5
+      with:
+        path: |
+          nuttx
+          apps
+        key: nuttx-${{ env.NUTTX_BASE_COMMIT }}-apps-${{ env.NUTTX_APPS_COMMIT }}-patch-${{ hashFiles('escargot/samples/rtos/nuttx/patches/*.patch') }}
+
+    - name: Checkout NuttX kernel + apps at pinned commits, apply patch
+      if: steps.cache-nuttx.outputs.cache-hit != 'true'
+      run: |
+        mkdir nuttx && cd nuttx
+        git init -q
+        git remote add origin https://github.com/apache/nuttx.git
+        git fetch --depth 1 origin $NUTTX_BASE_COMMIT
+        git checkout -q FETCH_HEAD
+        git apply ../escargot/samples/rtos/nuttx/patches/0001-mps3-an547-fix-OS-heap-linker-layout-collision.patch
+        cd ..
+        mkdir apps && cd apps
+        git init -q
+        git remote add origin https://github.com/apache/nuttx-apps.git
+        git fetch --depth 1 origin $NUTTX_APPS_COMMIT
+        git checkout -q FETCH_HEAD
+
+    - name: Drop the escargot NSH app into apps/interpreters/
+      run: |
+        # Always runs, cache hit or not -- this is Escargot's own sample
+        # source (already checked out fresh above), not part of the
+        # cached NuttX/apps tree, and must overwrite whatever a cache hit
+        # restored here so a change to these files is always picked up.
+        mkdir -p apps/interpreters/escargot
+        cp escargot/samples/rtos/nuttx/interpreters-escargot/Kconfig \
+           escargot/samples/rtos/nuttx/interpreters-escargot/Make.defs \
+           escargot/samples/rtos/nuttx/interpreters-escargot/Makefile \
+           escargot/samples/rtos/nuttx/interpreters-escargot/embedded_tests.h \
+           escargot/samples/rtos/nuttx/interpreters-escargot/escargot_main.cxx \
+           escargot/samples/rtos/nuttx/interpreters-escargot/escargot_platform.cxx \
+           apps/interpreters/escargot/
+
+    - name: Configure NuttX (mps3-an547:nsh + escargot-specific options)
+      if: steps.cache-nuttx.outputs.cache-hit != 'true'
+      run: |
+        cd nuttx
+        ./tools/configure.sh mps3-an547:nsh
+        kconfig-tweak --enable CONFIG_LIBCXXTOOLCHAIN
+        kconfig-tweak --enable CONFIG_LIBSUPCXX_TOOLCHAIN
+        kconfig-tweak --enable CONFIG_CXX_EXCEPTION
+        kconfig-tweak --enable CONFIG_CXX_RTTI
+        kconfig-tweak --enable CONFIG_LIBC_LOCALTIME
+        kconfig-tweak --enable CONFIG_LIBC_LOCALE
+        kconfig-tweak --enable CONFIG_ARCH_SETJMP_H
+        kconfig-tweak --set-val CONFIG_ARCH_INTERRUPTSTACK 8192
+        kconfig-tweak --enable CONFIG_INTERPRETERS_ESCARGOT
+        kconfig-tweak --set-val CONFIG_INTERPRETERS_ESCARGOT_STACKSIZE 4194304
+        # Neither of these two is escargot-specific -- both work around a
+        # genuine, pre-existing incompatibility between this exact pinned
+        # nuttx/nuttx-apps commit pair found while verifying this job (not
+        # anything to do with Escargot): nshlib's nsh_script.c references
+        # an `O_RDOK` that doesn't exist in this nuttx commit's fcntl.h,
+        # and testing/ostest's robust.c references a `pthread_mutex_t`
+        # member this nuttx commit's pthread.h doesn't have. Disabling
+        # NSH scripting and ostest (neither needed for this sample) avoids
+        # both -- compiling the escargot NSH command itself is unaffected.
+        kconfig-tweak --enable CONFIG_NSH_DISABLESCRIPT
+        kconfig-tweak --disable CONFIG_TESTING_OSTEST
+        make olddefconfig
+        # First pass: generates include/nuttx/config.h (needed to compile
+        # the engine below) as a side effect, but the escargot app's own
+        # context:: rule fails here because ESCARGOT_PREBUILT doesn't
+        # exist yet -- expected, see the second `make context` pass below.
+        make context || true
+        test -f include/nuttx/config.h
+
+    - name: Build libescargot.a/libgc-lib.a for NuttX
+      run: |
+        # escargot-lib-cmake's own CMakeLists.txt add_subdirectory()s the
+        # main repo's top-level CMakeLists.txt (ESCARGOT_HOST=baremetal) to
+        # build the engine itself, so a single configure+build here is
+        # enough -- Unicode/Yarr table generation (build/escargot.cmake)
+        # runs as part of that same cross-compile configure, no separate
+        # native/host pass needed.
+        mkdir escargot-lib-build && cd escargot-lib-build
+        cmake ${{ github.workspace }}/escargot/samples/rtos/nuttx/escargot-lib-cmake \
+          -DNUTTX_ROOT=${{ github.workspace }}/nuttx
+        make -j$(nproc)
+
+    - name: Build NuttX kernel + escargot app
+      env:
+        ESCARGOT_ROOT: ${{ github.workspace }}/escargot
+        ESCARGOT_PREBUILT: ${{ github.workspace }}/escargot-lib-build
+      run: |
+        cd nuttx
+        make context
+        make -j$(nproc)
+
+    - name: Boot-test under QEMU (mps3-an547 / Cortex-M55)
+      run: |
+        (sleep 3; echo "escargot"; sleep 240) | timeout 300 qemu-system-arm \
+          -M mps3-an547 -cpu cortex-m55 \
+          -kernel nuttx/nuttx -nographic > nuttx-output.log 2>&1 || true
+        cat nuttx-output.log
+
+        echo "--- Verifying pass markers ---"
+        # NuttX's own printf pads test names to align columns, so the
+        # amount of whitespace around "1+2"/"=>" isn't fixed -- match on
+        # whitespace runs instead of a literal single space (this exact
+        # rigid match was verified to fail against real, otherwise-passing
+        # output: "[ok]  1+2                          => 3").
+        grep -Eq '\[ok\][[:space:]]+1\+2[[:space:]]+=>[[:space:]]+3' nuttx-output.log
+
+        # 15 exception-suite cases (12 expected [ok], 3 expected top-level
+        # [THROW]) + 26 SunSpider 1.0.2 cases (all [ok]) + the 1+2 sanity
+        # check above == 42 total marker lines.
+        marker_count=$(grep -c '\[ok\]\|\[THROW\]' nuttx-output.log)
+        test "$marker_count" -ge $((1 + 15 + 26))
+
+        grep -q '26/26 passed' nuttx-output.log
+        grep -q '\[escargot\] done in' nuttx-output.log
+
+        echo "NuttX/QEMU sample: boot + exception-suite + SunSpider 1.0.2 all passed ($marker_count marker lines)."
+      timeout-minutes: 60

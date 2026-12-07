@@ -54,6 +54,7 @@ struct ObjectPropertyNativeGetterSetterData : public gc {
 
 class ObjectStructurePropertyDescriptor : public gc {
     MAKE_STACK_ALLOCATED();
+    friend class CompressibleObjectStructurePropertyDescriptor;
 
 public:
     enum PresentAttribute {
@@ -147,7 +148,11 @@ public:
 
     size_t rawValue() const
     {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        return (m_descriptorData.m_data & 1) ? m_descriptorData.m_data : reinterpret_cast<size_t>(m_descriptorData.nativeGetterSetterData());
+#else
         return m_descriptorData.m_data;
+#endif
     }
 
     enum ObjectStructurePropertyDescriptorMode {
@@ -157,10 +162,14 @@ public:
     };
 
     struct ObjectStructurePropertyDescriptorData {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        uint32_t m_data;
+#else
         union {
             size_t m_data;
             ObjectPropertyNativeGetterSetterData* m_nativeGetterSetterData;
         };
+#endif
 
         ObjectStructurePropertyDescriptorData(PresentAttribute attribute, ObjectStructurePropertyDescriptorMode mode)
         {
@@ -176,13 +185,22 @@ public:
 
         explicit ObjectStructurePropertyDescriptorData(ObjectPropertyNativeGetterSetterData* nativeGetterSetterData)
         {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+            ASSERT(reinterpret_cast<uintptr_t>(nativeGetterSetterData) - ThreadLocal::cageBase() <= UINT32_MAX);
+            m_data = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(nativeGetterSetterData));
+#else
             m_nativeGetterSetterData = nativeGetterSetterData;
+#endif
         }
 
         ObjectPropertyNativeGetterSetterData* nativeGetterSetterData() const
         {
             ASSERT((m_data & 1) == 0);
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+            return reinterpret_cast<ObjectPropertyNativeGetterSetterData*>(ThreadLocal::cageBase() + m_data);
+#else
             return m_nativeGetterSetterData;
+#endif
         }
 
         bool presentAttribute(PresentAttribute a) const
@@ -190,16 +208,23 @@ public:
             if (LIKELY(m_data & 1)) {
                 return a & m_data;
             } else {
-                return m_nativeGetterSetterData->m_presentAttributes & a;
+                return nativeGetterSetterData()->m_presentAttributes & a;
             }
         }
 
-        PresentAttribute presentAttributes() const
+        // Not a pure PresentAttribute: m_data always carries the inline-tag
+        // bit (bit 0) and sometimes the mode bit (bit 6) alongside the real
+        // flag bits, so the combined value is never one of the declared
+        // enumerators (UBSan's enum-load check flags it). Every caller only
+        // ever masks this against a single known PresentAttribute flag, so
+        // the extra bits are harmless -- return the raw bits as size_t
+        // instead of mislabeling them as the enum type.
+        size_t presentAttributes() const
         {
             if (LIKELY(m_data & 1)) {
-                return (PresentAttribute)m_data;
+                return m_data;
             } else {
-                return (PresentAttribute)m_nativeGetterSetterData->m_presentAttributes;
+                return nativeGetterSetterData()->m_presentAttributes;
             }
         }
         ObjectStructurePropertyDescriptorMode mode() const
@@ -223,6 +248,15 @@ public:
     }
 
 private:
+    explicit ObjectStructurePropertyDescriptor(size_t rawValue)
+        : m_descriptorData(NotPresent, PlainDataMode)
+    {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        ASSERT((rawValue & 1) || rawValue - ThreadLocal::cageBase() <= UINT32_MAX);
+#endif
+        m_descriptorData.m_data = rawValue;
+    }
+
     ObjectStructurePropertyDescriptor(PresentAttribute attribute, ObjectStructurePropertyDescriptorMode mode)
         : m_descriptorData(attribute, mode)
     {

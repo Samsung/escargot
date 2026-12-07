@@ -52,30 +52,83 @@ public:
     }
 };
 
-class TypedArrayObject : public ArrayBufferView {
+class TypedArrayObject final : public ArrayBufferView {
 public:
-    virtual bool isTypedArrayObject() const override
+    TypedArrayObject()
+        : ArrayBufferView()
+        , m_type(TypedArrayType::Int8)
     {
-        return true;
+    }
+    explicit TypedArrayObject(ExecutionState& state, TypedArrayType type);
+    TypedArrayObject(ExecutionState& state, Object* proto, TypedArrayType type);
+    static TypedArrayObject* allocateTypedArray(ExecutionState& state, Object* newTarget, TypedArrayType type, size_t length = std::numeric_limits<size_t>::max());
+
+    TypedArrayType typedArrayType() const
+    {
+        return m_type;
     }
 
-    virtual TypedArrayType typedArrayType()
-    {
-        RELEASE_ASSERT_NOT_REACHED();
-    }
+    String* typedArrayName(ExecutionState& state);
+    virtual size_t elementSize() override;
+    using Object::getIndexedProperty;
+    using Object::setIndexedProperty;
+    virtual ObjectGetResult getIndexedProperty(ExecutionState& state, const Value& property, const Value& receiver) override;
+    virtual bool setIndexedProperty(ExecutionState& state, const Value& property, const Value& value, const Value& receiver) override;
+    virtual Value getIndexedPropertyValue(ExecutionState& state, const Value& property, const Value& receiver) override;
+    NEVER_INLINE Value getDirectTypedArrayElement(ExecutionState& state, uint32_t index);
+    ALWAYS_INLINE void setDirectTypedArrayElement(ExecutionState& state, uint32_t index, const Value& value);
+    // Requires value.isNumber() and a non-BigInt element type; never throws.
+    NEVER_INLINE void setDirectTypedArrayElementNumeric(ExecutionState& state, uint32_t index, const Value& value);
 
-    virtual String* typedArrayName(ExecutionState& state)
-    {
-        RELEASE_ASSERT_NOT_REACHED();
-    }
+    /* Same as the two above, but with the element type as a template argument, so the switch on
+       TypedArrayType folds away and the element size becomes a compile-time constant. Callers
+       must have already checked that m_type equals `type`. */
+    template <TypedArrayType type>
+    Value getDirectTypedArrayElementOfType(ExecutionState& state, uint32_t index);
+    template <TypedArrayType type>
+    void setDirectTypedArrayElementNumericOfType(ExecutionState& state, uint32_t index, const Value& value);
 
     virtual bool hasOwnEnumeration() const override
     {
         return true;
     }
 
+    // https://tc39.es/ecma262/#sec-isvalidintegerindex
+    bool isValidIntegerIndex(ExecutionState& state, double index)
+    {
+        // If IsDetachedBuffer(O.[[ViewedArrayBuffer]]) is true, return false.
+        if (buffer()->isDetachedBuffer()) {
+            return false;
+        }
+        // 2. If index is not an integral Number, return false.
+        if (std::trunc(index) != index) {
+            return false;
+        }
+        // If index is -0𝔽 or index < -0𝔽, return false.
+        if ((index == 0 && std::signbit(index)) || index < -0.0) {
+            return false;
+        }
+        // Let taRecord be MakeTypedArrayWithBufferWitnessRecord(O, unordered).
+        // NOTE: Bounds checking is not a synchronizing operation when O's backing buffer is a growable SharedArrayBuffer.
+        // If IsTypedArrayOutOfBounds(taRecord) is true, return false.
+        // Let length be TypedArrayLength(taRecord).
+        double length = arrayLength();
+        // If ℝ(index) ≥ length, return false.
+        if (index >= length) {
+            return false;
+        }
+        // Return true.
+        return true;
+    }
+
     virtual ObjectHasPropertyResult hasProperty(ExecutionState& state, const ObjectPropertyName& P) override;
     virtual ObjectGetResult getOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override;
+
+    virtual bool hasIndexedPropertyOutsideStructure() const override
+    {
+        return true;
+    }
+
     virtual bool defineOwnProperty(ExecutionState& state, const ObjectPropertyName& P, const ObjectPropertyDescriptor& desc) override;
     virtual bool deleteOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override;
     virtual ObjectGetResult get(ExecutionState& state, const ObjectPropertyName& P, const Value& receiver) override;
@@ -84,57 +137,16 @@ public:
     virtual void sort(ExecutionState& state, uint64_t length, const std::function<bool(const Value& a, const Value& b)>& comp) override;
     virtual void toSorted(ExecutionState& state, Object* target, uint64_t length, const std::function<bool(const Value& a, const Value& b)>& comp) override;
 
-    static ArrayBuffer* validateTypedArray(ExecutionState& state, const Value& O);
+    static ArrayBuffer* validateTypedArray(ExecutionState& state, const Value& O, bool checkDetachedError = true);
 
-protected:
-    explicit TypedArrayObject(ExecutionState& state, Object* proto)
-        : ArrayBufferView(state, proto)
-    {
-    }
-
+private:
+    TypedArrayType m_type;
     // https://www.ecma-international.org/ecma-262/10.0/#sec-integerindexedelementget
     inline ObjectGetResult integerIndexedElementGet(ExecutionState& state, double index);
     // https://www.ecma-international.org/ecma-262/10.0/#sec-integerindexedelementset
     inline bool integerIndexedElementSet(ExecutionState& state, double index, const Value& value);
 };
 
-#define DECLARE_TYPEDARRAY(TYPE, type, siz, nativeType)                                                                                            \
-    class TYPE##ArrayObject : public TypedArrayObject {                                                                                            \
-    public:                                                                                                                                        \
-        explicit TYPE##ArrayObject(ExecutionState& state)                                                                                          \
-            : TYPE##ArrayObject(state, state.context()->globalObject()->type##ArrayPrototype())                                                    \
-        {                                                                                                                                          \
-        }                                                                                                                                          \
-        explicit TYPE##ArrayObject(ExecutionState& state, Object* proto)                                                                           \
-            : TypedArrayObject(state, proto)                                                                                                       \
-        {                                                                                                                                          \
-        }                                                                                                                                          \
-        static TypedArrayObject* allocateTypedArray(ExecutionState& state, Object* newTarget, size_t length = std::numeric_limits<size_t>::max()); \
-        virtual TypedArrayType typedArrayType() override                                                                                           \
-        {                                                                                                                                          \
-            return TypedArrayType::TYPE;                                                                                                           \
-        }                                                                                                                                          \
-        virtual String* typedArrayName(ExecutionState& state) override                                                                             \
-        {                                                                                                                                          \
-            return state.context()->staticStrings().TYPE##Array.string();                                                                          \
-        }                                                                                                                                          \
-        virtual size_t elementSize() override                                                                                                      \
-        {                                                                                                                                          \
-            return siz;                                                                                                                            \
-        }                                                                                                                                          \
-        virtual ObjectGetResult getIndexedProperty(ExecutionState& state, const Value& property, const Value& receiver) override;                  \
-        virtual bool setIndexedProperty(ExecutionState& state, const Value& property, const Value& value, const Value& receiver) override;         \
-        virtual Value getIndexedPropertyValue(ExecutionState& state, const Value& property, const Value& receiver) override;                       \
-                                                                                                                                                   \
-    private:                                                                                                                                       \
-        template <const bool isLittleEndian = true>                                                                                                \
-        inline Value getDirectValueFromBuffer(ExecutionState& state, size_t byteindex);                                                            \
-        template <const bool isLittleEndian = true>                                                                                                \
-        inline void setDirectValueInBuffer(ExecutionState& state, size_t byteindex, const Value& val);                                             \
-    };
-
-FOR_EACH_TYPEDARRAY_TYPES(DECLARE_TYPEDARRAY)
-#undef DECLARE_TYPEDARRAY
 } // namespace Escargot
 
 #endif

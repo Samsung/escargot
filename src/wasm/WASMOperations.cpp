@@ -59,12 +59,6 @@ static own wasm_trap_t* callbackHostFunction(void* env, const wasm_val_vec_t* ar
     // Let jsArguments be << >>
     Value* jsArguments = ALLOCA(sizeof(Value) * argSize, Value);
 
-    // For each arg of arguments,
-    for (size_t i = 0; i < argSize; i++) {
-        // Append ! ToJSValue(arg) to jsArguments.
-        jsArguments[i] = WASMValueConverter::toJSValue(state, args->data[i]);
-    }
-
     // Let ret be ? Call(func, undefined, jsArguments).
     SandBox sb(funcEnv->realm);
 
@@ -72,14 +66,69 @@ static own wasm_trap_t* callbackHostFunction(void* env, const wasm_val_vec_t* ar
         Object* func;
         size_t argSize;
         Value* arguments;
+        wasm_val_vec_t* results;
+        const wasm_valtype_vec_t* res;
+        const wasm_valtype_vec_t* params;
+        const wasm_val_vec_t* wasmArguments;
     } callBackData;
     callBackData.func = func;
     callBackData.argSize = argSize;
     callBackData.arguments = jsArguments;
+    callBackData.results = results;
+    callBackData.res = res;
+    callBackData.params = params;
+    callBackData.wasmArguments = args;
 
     auto result = sb.run([](ExecutionState& state, void* data) -> Value {
         CallBackData* callBackData = (CallBackData*)data;
-        return Object::call(state, callBackData->func, Value(), callBackData->argSize, callBackData->arguments);
+        state.context()->wasmCache()->refreshGrownMemoryBuffers(state);
+        // Keep type checks and conversions inside the sandbox so a TypeError
+        // follows the normal host-exception propagation path back through wasm.
+        for (const wasm_valtype_vec_t* types : { callBackData->params, callBackData->res }) {
+            for (size_t i = 0; i < types->size; i++) {
+                if (!WASMValueConverter::isJSCompatibleType(wasm_valtype_kind(types->data[i]))) {
+                    ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::WASM_FuncCallError);
+                }
+            }
+        }
+        for (size_t i = 0; i < callBackData->argSize; i++) {
+            callBackData->arguments[i] = WASMValueConverter::toJSValue(state, callBackData->wasmArguments->data[i]);
+        }
+        Value ret = Object::call(state, callBackData->func, Value(), callBackData->argSize, callBackData->arguments);
+
+        size_t resultsSize = callBackData->res->size;
+        if (resultsSize == 0) {
+            return Value();
+        }
+
+        // Each populated result must own its reference even if a later result
+        // conversion throws: Walrus releases partially filled vectors too.
+        auto convertResult = [&](const Value& value, wasm_valkind_t kind) {
+            wasm_val_t result = WASMValueConverter::toWebAssemblyValue(state, value, kind);
+            if ((result.kind == WASM_FUNCREF || result.kind == WASM_ANYREF) && result.of.ref) {
+                result.of.ref = wasm_ref_copy(result.of.ref);
+            }
+            return result;
+        };
+
+        if (resultsSize == 1) {
+            callBackData->results->data[0] = convertResult(ret, wasm_valtype_kind(callBackData->res->data[0]));
+        } else {
+            Value method = Object::getMethod(state, ret, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().iterator));
+            if (method.isUndefined()) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::WASM_FuncCallError);
+            }
+
+            ValueVectorWithInlineStorage values = IteratorObject::iterableToList(state, ret, method);
+            if (values.size() != resultsSize) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::WASM_FuncCallError);
+            }
+
+            for (size_t i = 0; i < resultsSize; i++) {
+                callBackData->results->data[i] = convertResult(values[i], wasm_valtype_kind(callBackData->res->data[i]));
+            }
+        }
+        return Value();
     },
                          &callBackData);
 
@@ -87,45 +136,12 @@ static own wasm_trap_t* callbackHostFunction(void* env, const wasm_val_vec_t* ar
     // If result.[[Type]] is throw, then trigger a WebAssembly trap, and propagate result.[[Value]] to the enclosing JavaScript.
     // Otherwise, return result.[[Value]].
     if (UNLIKELY(!result.error.isEmpty())) {
+        state.context()->wasmCache()->setPendingHostFunctionError(result.error);
         std::string errMessage = result.error.toStringWithoutException(state)->toNonGCUTF8StringData();
         // throw a WASM exception
         wasm_trap_trigger(errMessage.data(), errMessage.length());
         ASSERT_NOT_REACHED();
         return nullptr;
-    }
-
-    // Let resultsSize be results?s size.
-    size_t resultsSize = res->size;
-    if (resultsSize == 0) {
-        // If resultsSize is 0, return << >>
-        return nullptr;
-    }
-
-    Value ret = result.result;
-    if (resultsSize == 1) {
-        // Otherwise, if resultsSize is 1, return << ToWebAssemblyValue(ret, results[0]) >>
-        results->data[0] = WASMValueConverter::toWebAssemblyValue(state, ret, wasm_valtype_kind(res->data[0]));
-    } else {
-        // Otherwise,
-        // Let method be ? GetMethod(ret, @@iterator).
-        Value method = Object::getMethod(state, ret, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().iterator));
-        // If method is undefined, throw a TypeError.
-        if (method.isUndefined()) {
-            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::WASM_FuncCallError);
-        }
-
-        // Let values be ? IterableToList(ret, method).
-        ValueVectorWithInlineStorage values = IteratorObject::iterableToList(state, ret, method);
-        // If values's size is not resultsSize, throw a TypeError exception.
-        if (values.size() != resultsSize) {
-            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::WASM_FuncCallError);
-        }
-
-        // For each value and resultType in values and results, paired linearly,
-        // Append ToWebAssemblyValue(value, resultType) to wasmValues.
-        for (size_t i = 0; i < resultsSize; i++) {
-            results->data[i] = WASMValueConverter::toWebAssemblyValue(state, values[i], wasm_valtype_kind(res->data[i]));
-        }
     }
 
     return nullptr;
@@ -167,8 +183,10 @@ static Value wasmInstantiateModule(ExecutionState& state, Value thisValue, size_
 
     // Instantiate the core of a WebAssembly module module with imports, and let instance be the result.
     own wasm_trap_t* trap = nullptr;
+    state.context()->wasmCache()->clearPendingHostFunctionError();
     own wasm_instance_t* instance = wasm_instance_new(ThreadLocal::wasmStore(), module, &imports, &trap);
     wasm_extern_vec_delete(&imports);
+    state.context()->wasmCache()->refreshGrownMemoryBuffers(state);
 
     if (!instance) {
         own wasm_name_t message;
@@ -176,6 +194,14 @@ static Value wasmInstantiateModule(ExecutionState& state, Value thisValue, size_
         ESCARGOT_LOG_ERROR("[WASM Message] %s\n", message.data);
         wasm_name_delete(&message);
         wasm_trap_delete(trap);
+
+        if (state.context()->wasmCache()->pendingHostFunctionError().hasValue()) {
+            Value hostError = state.context()->wasmCache()->pendingHostFunctionError().value();
+            state.context()->wasmCache()->clearPendingHostFunctionError();
+            state.context()->throwException(state, hostError);
+            return Value();
+        }
+
         ErrorObject::throwBuiltinError(state, ErrorCode::WASMLinkError, ErrorObject::Messages::WASM_InstantiateModuleError);
     }
 
@@ -191,8 +217,8 @@ static Value wasmInstantiateModule(ExecutionState& state, Value thisValue, size_
 
     // Let result be the WebAssemblyInstantiatedSource value <<[ "module" -> module, "instance" -> instance ]>>.
     Object* result = new Object(state);
-    result->defineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().module), ObjectPropertyDescriptor(moduleObject, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
-    result->defineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().instance), ObjectPropertyDescriptor(instanceObject, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
+    result->defineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().lazyWASMModule()), ObjectPropertyDescriptor(moduleObject, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
+    result->defineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().lazyWASMInstance()), ObjectPropertyDescriptor(instanceObject, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
 
     return result;
 }
@@ -222,7 +248,7 @@ Value WASMOperations::compileModule(ExecutionState& state, Value thisValue, size
     Value source = argv[0];
     // source should be ArrayBufferObject
     if (!source.isPointerValue() || !source.asPointerValue()->isArrayBufferObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().WebAssembly.string(), false, state.context()->staticStrings().compile.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyWASMCapitalWebAssembly().string(), false, state.context()->staticStrings().compile.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
     }
 
     ArrayBufferObject* srcBuffer = source.asPointerValue()->asArrayBufferObject();
@@ -271,9 +297,11 @@ Object* WASMOperations::createExportsObject(ExecutionState& state, wasm_module_t
 
     own wasm_exporttype_vec_t export_types;
     wasm_module_exports(module, &export_types);
+    std::unique_ptr<wasm_exporttype_vec_t, decltype(&wasm_exporttype_vec_delete)> exportTypesOwner(&export_types, wasm_exporttype_vec_delete);
 
     own wasm_extern_vec_t exports;
     wasm_instance_exports(instance, &exports);
+    std::unique_ptr<wasm_extern_vec_t, decltype(&wasm_extern_vec_delete)> exportsOwner(&exports, wasm_extern_vec_delete);
     ASSERT(export_types.size == exports.size);
 
     for (size_t i = 0; i < export_types.size; i++) {
@@ -336,19 +364,25 @@ Object* WASMOperations::createExportsObject(ExecutionState& state, wasm_module_t
             value = Value(table);
             break;
         }
+        case WASM_EXTERN_TAG: {
+            value = WASMTagObject::createTagObject(state, wasm_extern_as_tag(externval));
+            break;
+        }
         default: {
             ASSERT_NOT_REACHED();
             break;
         }
         }
 
+        // The wrapper factory consumed this owning C API handle, including on
+        // cache hits. The vector still owns its backing storage and leftovers.
+        exports.data[i] = nullptr;
+
         // Let status be ! CreateDataProperty(exportsObject, name, value).
         exportsObject->defineOwnProperty(state, ObjectPropertyName(state, nameValue), ObjectPropertyDescriptor(value, ObjectPropertyDescriptor::AllPresent));
     }
     // Perform ! SetIntegrityLevel(exportsObject, "frozen").
     Object::setIntegrityLevel(state, exportsObject, false);
-
-    wasm_exporttype_vec_delete(&export_types);
 
     // Return exportsObject.
     return exportsObject;
@@ -509,6 +543,14 @@ void WASMOperations::readImportsOfModule(ExecutionState& state, wasm_module_t* m
             imports->data[i] = wasm_table_as_extern(tableaddr);
             break;
         }
+        case WASM_EXTERN_TAG: {
+            if (!v.isObject() || !v.asObject()->isWASMTagObject()) {
+                throwLinkError = true;
+                break;
+            }
+            imports->data[i] = wasm_tag_as_extern(wasm_tag_copy(v.asObject()->asWASMTagObject()->tag()));
+            break;
+        }
         default: {
             ASSERT_NOT_REACHED();
             break;
@@ -545,8 +587,10 @@ Value WASMOperations::instantiateCoreModule(ExecutionState& state, Value thisVal
 
     // Instantiate the core of a WebAssembly module module with imports, and let instance be the result.
     own wasm_trap_t* trap = nullptr;
+    state.context()->wasmCache()->clearPendingHostFunctionError();
     own wasm_instance_t* instance = wasm_instance_new(ThreadLocal::wasmStore(), module, &imports, &trap);
     wasm_extern_vec_delete(&imports);
+    state.context()->wasmCache()->refreshGrownMemoryBuffers(state);
 
     if (!instance) {
         own wasm_name_t message;
@@ -554,6 +598,14 @@ Value WASMOperations::instantiateCoreModule(ExecutionState& state, Value thisVal
         ESCARGOT_LOG_ERROR("[WASM Message] %s\n", message.data);
         wasm_name_delete(&message);
         wasm_trap_delete(trap);
+
+        if (state.context()->wasmCache()->pendingHostFunctionError().hasValue()) {
+            Value hostError = state.context()->wasmCache()->pendingHostFunctionError().value();
+            state.context()->wasmCache()->clearPendingHostFunctionError();
+            state.context()->throwException(state, hostError);
+            return Value();
+        }
+
         ErrorObject::throwBuiltinError(state, ErrorCode::WASMLinkError, ErrorObject::Messages::WASM_InstantiateModuleError);
     }
 

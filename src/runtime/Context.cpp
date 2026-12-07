@@ -74,6 +74,7 @@ Context::Context(VMInstance* instance)
     , m_defaultStructureForBoundFunctionObject(instance->m_defaultStructureForBoundFunctionObject)
     , m_defaultStructureForClassConstructorFunctionObject(instance->m_defaultStructureForClassConstructorFunctionObject)
     , m_defaultStructureForClassConstructorFunctionObjectWithName(instance->m_defaultStructureForClassConstructorFunctionObjectWithName)
+    , m_defaultStructureForWrappedFunctionObject(instance->m_defaultStructureForWrappedFunctionObject)
     , m_defaultStructureForStringObject(instance->m_defaultStructureForStringObject)
     , m_defaultStructureForRegExpObject(instance->m_defaultStructureForRegExpObject)
     , m_defaultStructureForMappedArgumentsObject(instance->m_defaultStructureForMappedArgumentsObject)
@@ -86,6 +87,7 @@ Context::Context(VMInstance* instance)
     , m_securityPolicyCheckCallbackPublic(nullptr)
 #ifdef ESCARGOT_DEBUGGER
     , m_debugger(nullptr)
+    , m_stoppingOnExceptionInProgress(false)
 #endif /* ESCARGOT_DEBUGGER */
 {
     ExecutionState stateForInit(this);
@@ -157,14 +159,14 @@ ASTAllocator& Context::astAllocator()
 
 #ifdef ESCARGOT_DEBUGGER
 
-bool Context::initDebuggerRemote(const char* options)
+bool Context::initDebugger(const char* options)
 {
     if (debuggerEnabled()) {
         // debugger cannot be re-initialized
         return false;
     }
 
-    Debugger::createDebuggerRemote(options, this);
+    Debugger::createDebugger(options, this);
     return m_debugger != nullptr;
 }
 
@@ -231,6 +233,16 @@ void Context::pumpDebuggerEvents()
         return Value();
     },
            m_debugger);
+}
+
+bool Context::isStoppingOnExceptionInProgress() const
+{
+    return m_stoppingOnExceptionInProgress;
+}
+
+void Context::setStoppingOnExceptionInProgress(const bool isInProgress)
+{
+    m_stoppingOnExceptionInProgress = isInProgress;
 }
 
 #endif /* ESCARGOT_DEBUGGER */

@@ -24,6 +24,8 @@
 
 namespace Escargot {
 
+struct KeyedCollectionHashIndex;
+
 class WeakSetObject : public DerivedObject {
 public:
     struct WeakSetObjectDataItem : public gc {
@@ -57,8 +59,20 @@ public:
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
 
+    const WeakSetObjectData& storage()
+    {
+        return m_storage.vector();
+    }
+
 private:
-    WeakSetObjectData m_storage;
+    // returns index into m_storage or SIZE_MAX; builds the hash index once the
+    // storage outgrows KeyedCollectionHashIndex::buildThreshold
+    size_t findKeyIndex(PointerValue* key);
+    void addToHashIndex(size_t storageIndex);
+    void buildOrRebuildHashIndex();
+
+    CompressibleHeapVectorOwner<WeakSetObjectData, WeakSetObjectDataItem*> m_storage;
+    CompressibleHeapPointer<KeyedCollectionHashIndex> m_hashIndex;
 };
 } // namespace Escargot
 #endif

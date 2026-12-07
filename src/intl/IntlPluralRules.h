@@ -36,7 +36,8 @@ public:
         return true;
     }
 
-    String* resolvePlural(double number);
+    String* resolvePlural(ExecutionState& state, double number);
+    String* resolvePluralRange(ExecutionState& state, double x, double y);
 
     String* locale() const
     {
@@ -48,29 +49,64 @@ public:
         return m_type;
     }
 
+    String* notation() const
+    {
+        return m_notation;
+    }
+
+    String* compactDisplay() const
+    {
+        return m_compactDisplay;
+    }
+
     double minimumIntegerDigits() const
     {
         return m_minimumIntegerDigits;
     }
 
-    double minimumFractionDigits() const
+    double roundingIncrement() const
+    {
+        return m_roundingIncrement;
+    }
+
+    Value minimumFractionDigits() const
     {
         return m_minimumFractionDigits;
     }
 
-    double maximumFractionDigits() const
+    Value maximumFractionDigits() const
     {
         return m_maximumFractionDigits;
     }
 
-    Optional<double> minimumSignificantDigits() const
+    Value minimumSignificantDigits() const
     {
         return m_minimumSignificantDigits;
     }
 
-    Optional<double> maximumSignificantDigits() const
+    Value maximumSignificantDigits() const
     {
         return m_maximumSignificantDigits;
+    }
+
+    String* roundingMode() const
+    {
+        return m_roundingMode;
+    }
+
+    String* trailingZeroDisplay() const
+    {
+        return m_trailingZeroDisplay;
+    }
+
+    Intl::RoundingType roundingType() const
+    {
+        return m_roundingType;
+    }
+
+    Intl::RoundingPriority computedRoundingPriority() const
+    {
+        return m_computedRoundingPriority;
     }
 
     UPluralRules* icuPluralRules() const
@@ -78,25 +114,30 @@ public:
         return m_icuPluralRules;
     }
 
-    UNumberFormat* icuNumberFormat() const
-    {
-        return m_icuNumberFormat;
-    }
-
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
 
 protected:
-    String* m_locale;
-    String* m_type;
+    CompressibleHeapPointer<String> m_locale;
+    CompressibleHeapPointer<String> m_type;
+    CompressibleHeapPointer<String> m_notation;
+    CompressibleHeapPointer<String> m_compactDisplay;
     double m_minimumIntegerDigits;
-    double m_minimumFractionDigits;
-    double m_maximumFractionDigits;
-    Optional<double> m_minimumSignificantDigits;
-    Optional<double> m_maximumSignificantDigits;
+    double m_roundingIncrement;
+    HeapValue m_minimumFractionDigits; // double or undefined
+    HeapValue m_maximumFractionDigits; // double or undefined
+    HeapValue m_minimumSignificantDigits; // double or undefined
+    HeapValue m_maximumSignificantDigits; // double or undefined
+
+    CompressibleHeapPointer<String> m_roundingMode;
+    CompressibleHeapPointer<String> m_trailingZeroDisplay;
+
+    Intl::RoundingType m_roundingType;
+    Intl::RoundingPriority m_computedRoundingPriority;
 
     UPluralRules* m_icuPluralRules;
-    UNumberFormat* m_icuNumberFormat;
+    UNumberFormatter* m_icuNumberFormat;
+    Optional<UNumberRangeFormatter*> m_icuNumberRangeFormat;
 };
 
 } // namespace Escargot

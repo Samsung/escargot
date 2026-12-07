@@ -19,6 +19,7 @@
 
 #include "Escargot.h"
 #include "ErrorObject.h"
+#include "heap/Heap.h"
 #include "Context.h"
 #include "SandBox.h"
 #include "NativeFunctionObject.h"
@@ -27,6 +28,21 @@
 #endif
 
 namespace Escargot {
+
+void* ErrorObject::operator new(size_t size)
+{
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::ErrorObject))) {
+        GC_word bitmap[(sizeof(ErrorObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        Object::fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(ErrorObject, m_stackTraceData) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::ErrorObject, size, bitmap, sizeof(ErrorObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::ErrorObject, size);
+#else
+    return GC_MALLOC(size);
+#endif
+}
 
 ErrorObject* ErrorObject::createError(ExecutionState& state, ErrorCode code, String* errorMessage, bool fillStackInfo)
 {
@@ -110,6 +126,9 @@ ErrorObject* ErrorObject::createBuiltinError(ExecutionState& state, ErrorCode co
     case ErrorCode::AggregateError:
         return new AggregateErrorObject(state, state.context()->globalObject()->aggregateErrorPrototype(), errorMessage, fillStackInfo);
         break;
+    case ErrorCode::SuppressedError:
+        return new SuppressedErrorObject(state, state.context()->globalObject()->suppressedErrorPrototype(), errorMessage, fillStackInfo);
+        break;
 #if defined(ENABLE_WASM)
     case ErrorCode::WASMCompileError:
         return new WASMCompileErrorObject(state, state.context()->globalObject()->wasmCompileErrorPrototype(), errorMessage, fillStackInfo);
@@ -134,29 +153,54 @@ void ErrorObject::throwBuiltinError(ExecutionState& state, ErrorCode code, Strin
     state.throwException(Value(ErrorObject::createError(state, code, errorMessage, false)));
 }
 
+void ErrorObject::throwBuiltinError(ExecutionState& state, ErrorCode code, const char* templateString, String* templateDataString1, String* templateDataString2)
+{
+    size_t len = strlen(templateString);
+    std::basic_string<char16_t> buf;
+    buf.resize(len);
+    for (size_t i = 0; i < len; i++) {
+        buf[i] = templateString[i];
+    }
+    UTF16StringDataNonGCStd str(buf.data(), len);
+
+    size_t idx;
+    if ((idx = str.find(u"%s")) != SIZE_MAX) {
+        auto replacer1 = templateDataString1->toUTF16StringData();
+        str.replace(str.begin() + idx, str.begin() + idx + 2, replacer1.data());
+        idx += replacer1.length();
+        if ((idx = str.find(u"%s", idx)) != SIZE_MAX) {
+            auto replacer2 = templateDataString2->toUTF16StringData();
+            str.replace(str.begin() + idx, str.begin() + idx + 2, replacer2.data());
+        }
+    }
+
+    String* errorMessage = new UTF16String(str.data(), str.length());
+    state.throwException(Value(ErrorObject::createError(state, code, errorMessage, false)));
+}
+
 static Value builtinErrorObjectStackInfoGet(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    if (!(LIKELY(thisValue.isPointerValue() && thisValue.asPointerValue()->isErrorObject()))) {
+    if (!(LIKELY(thisValue.isObject() && thisValue.asObject()->isErrorObject()))) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "get Error.prototype.stack called on incompatible receiver");
     }
 
-    ErrorObject* obj = thisValue.asObject()->asErrorObject();
-    if (!obj->stackTraceData()) {
+    return thisValue.asObject()->asErrorObject()->stackString(state);
+}
+
+String* ErrorObject::stackString(ExecutionState& state, bool includeException)
+{
+    if (!stackTraceData()) {
         return String::emptyString();
     }
 
-    auto stackTraceData = obj->stackTraceData().value();
+    auto* trace = stackTraceData().value();
     StringBuilder builder;
-    stackTraceData->buildStackTrace(state.context(), builder);
+    trace->buildStackTrace(state.context(), builder, includeException);
     return builder.finalize();
 }
 
 static Value builtinErrorObjectStackInfoSet(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    if (!(LIKELY(thisValue.isPointerValue() && thisValue.asPointerValue()->isErrorObject()))) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "set Error.prototype.stack called on incompatible receiver");
-    }
-
     // Do nothing
     return Value();
 }
@@ -238,6 +282,20 @@ EvalErrorObject::EvalErrorObject(ExecutionState& state, Object* proto, String* e
 AggregateErrorObject::AggregateErrorObject(ExecutionState& state, Object* proto, String* errorMessage, bool fillStackInfo, bool triggerCallback)
     : ErrorObject(state, proto, errorMessage, fillStackInfo, triggerCallback)
 {
+}
+
+SuppressedErrorObject::SuppressedErrorObject(ExecutionState& state, Object* proto, String* errorMessage, bool fillStackInfo, bool triggerCallback, Value error, Value suppressed)
+    : ErrorObject(state, proto, errorMessage, fillStackInfo, triggerCallback)
+{
+    // test/built-ins/NativeErrors/SuppressedError/order-of-args-evaluation.js
+    if (!hasOwnProperty(state, state.context()->staticStrings().message)) {
+        defineOwnPropertyThrowsException(state, state.context()->staticStrings().message,
+                                         ObjectPropertyDescriptor(errorMessage, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent)));
+    }
+    defineOwnPropertyThrowsException(state, state.context()->staticStrings().error,
+                                     ObjectPropertyDescriptor(error, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent)));
+    defineOwnPropertyThrowsException(state, state.context()->staticStrings().suppressed,
+                                     ObjectPropertyDescriptor(suppressed, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent)));
 }
 
 #if defined(ENABLE_WASM)

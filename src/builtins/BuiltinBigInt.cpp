@@ -47,7 +47,8 @@ static Value builtinBigIntConstructor(ExecutionState& state, Value thisValue, si
             ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "The value you input to BigInt constructor is not integer");
         }
         double numValue = prim.asNumber();
-        if ((numValue > (double)std::numeric_limits<int64_t>::max()) || (numValue < (double)std::numeric_limits<int64_t>::min())) {
+        constexpr double int64Limit = 0x1p63;
+        if (numValue >= int64Limit || numValue < -int64Limit) {
             // handle overflowed integer number
             bf_t r;
             bf_init(ThreadLocal::bfContext(), &r);
@@ -74,6 +75,16 @@ static Value builtinBigIntAsUintN(ExecutionState& state, Value thisValue, size_t
     }
     // Let bigint be ? ToBigInt(bigint).
     BigInt* bigint = argv[1].toBigInt(state);
+    // `bits` may be as large as 2^53-1, which neither fits the mask nor the libbf
+    // exponent type. No BigInt is wider than maxBitLength bits, so such a mask
+    // covers the whole value: a non-negative one is already its own result, while
+    // a negative one would need `bits` bits that cannot be represented.
+    if (UNLIKELY(bits > BigInt::maxBitLength)) {
+        if (bigint->isNegative()) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, ErrorObject::Messages::BigIntTooLarge);
+        }
+        return bigint;
+    }
     // Return a BigInt representing bigint modulo 2bits.
     bf_t mask, r;
     bf_init(ThreadLocal::bfContext(), &mask);
@@ -96,6 +107,11 @@ static Value builtinBigIntAsIntN(ExecutionState& state, Value thisValue, size_t 
     }
     // Let bigint be ? ToBigInt(bigint).
     BigInt* bigint = argv[1].toBigInt(state);
+    // see builtinBigIntAsUintN() above. Here the sign is kept as well, so a mask
+    // wider than any representable BigInt leaves the value untouched.
+    if (UNLIKELY(bits > BigInt::maxBitLength)) {
+        return bigint;
+    }
     // Return a BigInt representing bigint modulo 2bits.
     bf_t mask, r;
     bf_init(ThreadLocal::bfContext(), &mask);
@@ -181,7 +197,7 @@ static Value builtinBigIntToLocaleString(ExecutionState& state, Value thisValue,
         }
     }
     ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().BigInt.string(), true, state.context()->staticStrings().toLocaleString.string(), ErrorObject::Messages::GlobalObject_ToLocaleStringNotCallable);
-    RELEASE_ASSERT_NOT_REACHED();
+    ASSERT_UNREACHABLE();
     return Value();
 #endif
 }

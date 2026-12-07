@@ -24,6 +24,7 @@
 #include "runtime/Global.h"
 #include "runtime/Platform.h"
 #include "runtime/SharedArrayBufferObject.h"
+#include "heap/Heap.h"
 #include "runtime/TypedArrayInlines.h"
 
 namespace Escargot {
@@ -106,8 +107,29 @@ SharedArrayBufferObject* SharedArrayBufferObject::allocateSharedArrayBuffer(Exec
     return new SharedArrayBufferObject(state, proto, byteLength);
 }
 
+SharedArrayBufferObject* SharedArrayBufferObject::allocateExternalSharedArrayBuffer(ExecutionState& state, void* dataBlock, size_t byteLength)
+{
+    // The allocation limit applies to engine-owned storage, not external memory.
+    // creating a fixed length memory buffer from memaddr.
+    // NOTE) deleter do nothing, dataBlock will be freed in external module
+    SharedDataBlockInfo* sharedInfo = new SharedDataBlockInfo(dataBlock, byteLength,
+                                                              [](void* data, size_t length, void* deleterData) {});
+
+    return new SharedArrayBufferObject(state, state.context()->globalObject()->sharedArrayBufferPrototype(), sharedInfo);
+}
+
 void* SharedArrayBufferObject::operator new(size_t size)
 {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::SharedArrayBufferObject))) {
+        GC_word bitmap[(sizeof(SharedArrayBufferObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(SharedArrayBufferObject, m_observerItems) / 4);
+        GC_set_bit(bitmap, offsetof(SharedArrayBufferObject, m_backingStore) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::SharedArrayBufferObject, size, bitmap, sizeof(SharedArrayBufferObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::SharedArrayBufferObject, size);
+#else
     static MAY_THREAD_LOCAL bool typeInited = false;
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
@@ -119,12 +141,13 @@ void* SharedArrayBufferObject::operator new(size_t size)
         typeInited = true;
     }
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+#endif
 }
 
 void SharedArrayBufferObject::fillData(const uint8_t* newData, size_t length)
 {
 #if defined(HAVE_BUILTIN_ATOMIC_FUNCTIONS)
-    uint8_t* rawBytes = ALLOCA(8, uint8_t);
+    uint8_t* rawBytes = ALLOCA_ATOMIC(8, uint8_t);
     uint8_t* rawTarget = data();
     for (size_t i = 0; i < length; i++) {
         __atomic_load(newData + i, rawBytes, __ATOMIC_SEQ_CST);
@@ -144,7 +167,7 @@ Value SharedArrayBufferObject::getValueFromBuffer(ExecutionState& state, size_t 
 
     uint8_t* rawStart = data() + byteindex;
 #if defined(HAVE_BUILTIN_ATOMIC_FUNCTIONS)
-    uint8_t* rawBytes = ALLOCA(8, uint8_t);
+    uint8_t* rawBytes = ALLOCA_ATOMIC(8, uint8_t);
 
     switch (type) {
     case TypedArrayType::Int8:
@@ -189,7 +212,7 @@ Value SharedArrayBufferObject::getValueFromBuffer(ExecutionState& state, size_t 
     if (LIKELY(isLittleEndian)) {
         return TypedArrayHelper::rawBytesToNumber(state, type, rawBytes);
     } else {
-        uint8_t* rawBytes2 = ALLOCA(8, uint8_t);
+        uint8_t* rawBytes2 = ALLOCA_ATOMIC(8, uint8_t);
         for (size_t i = 0; i < elemSize; i++) {
             rawBytes2[elemSize - i - 1] = rawBytes[i];
         }
@@ -200,7 +223,7 @@ Value SharedArrayBufferObject::getValueFromBuffer(ExecutionState& state, size_t 
     if (LIKELY(isLittleEndian)) {
         return TypedArrayHelper::rawBytesToNumber(state, type, rawStart);
     } else {
-        uint8_t* rawBytes = ALLOCA(8, uint8_t);
+        uint8_t* rawBytes = ALLOCA_ATOMIC(8, uint8_t);
         for (size_t i = 0; i < elemSize; i++) {
             rawBytes[elemSize - i - 1] = rawStart[i];
         }
@@ -216,10 +239,10 @@ void SharedArrayBufferObject::setValueInBuffer(ExecutionState& state, size_t byt
     ASSERT(byteindex + elemSize <= byteLength());
 
     uint8_t* rawStart = data() + byteindex;
-    uint8_t* rawBytes = ALLOCA(8, uint8_t);
+    uint8_t* rawBytes = ALLOCA_ATOMIC(8, uint8_t);
     TypedArrayHelper::numberToRawBytes(state, type, val, rawBytes);
 #if defined(HAVE_BUILTIN_ATOMIC_FUNCTIONS)
-    uint8_t* rawBytes2 = ALLOCA(8, uint8_t);
+    uint8_t* rawBytes2 = ALLOCA_ATOMIC(8, uint8_t);
     if (LIKELY(isLittleEndian)) {
         rawBytes2 = rawBytes;
     } else {
@@ -277,6 +300,12 @@ void SharedArrayBufferObject::setValueInBuffer(ExecutionState& state, size_t byt
         }
     }
 #endif
+}
+
+size_t SharedArrayBufferObject::byteLengthRMW(size_t newByteLength)
+{
+    ASSERT(m_backingStore.hasValue());
+    return m_backingStore->byteLengthRMW(newByteLength);
 }
 } // namespace Escargot
 

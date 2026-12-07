@@ -28,17 +28,16 @@
 #include "runtime/ExtendedNativeFunctionObject.h"
 #include "runtime/ArrayObject.h"
 #include "runtime/ArrayBufferObject.h"
+#include "runtime/SharedArrayBufferObject.h"
 #include "runtime/BackingStore.h"
 #include "runtime/PromiseObject.h"
 #include "runtime/Job.h"
+#include "runtime/IteratorObject.h"
 #include "wasm/WASMObject.h"
 #include "wasm/ExportedFunctionObject.h"
 #include "wasm/WASMValueConverter.h"
 #include "wasm/WASMOperations.h"
-
-// represent ownership of each object
-// object marked with 'own' should be deleted in the current context
-#define own
+#include "BuiltinWASMUtilInl.h"
 
 namespace Escargot {
 
@@ -83,37 +82,12 @@ static std::pair<bool, Value> wasmGetValueFromObjectProperty(ExecutionState& sta
     return std::make_pair(false, Value());
 }
 
-static String* wasmStringValueOfExternType(ExecutionState& state, wasm_externkind_t kind)
-{
-    const StaticStrings* strings = &state.context()->staticStrings();
-
-    String* result = nullptr;
-    switch (kind) {
-    case WASM_EXTERN_FUNC:
-        result = strings->function.string();
-        break;
-    case WASM_EXTERN_TABLE:
-        result = strings->table.string();
-        break;
-    case WASM_EXTERN_MEMORY:
-        result = strings->memory.string();
-        break;
-    case WASM_EXTERN_GLOBAL:
-        result = strings->global.string();
-        break;
-    default:
-        ASSERT_NOT_REACHED();
-        break;
-    }
-    return result;
-}
-
 // WebAssembly
 static Value builtinWASMValidate(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     Value source = argv[0];
     if (!source.isPointerValue() || (!source.asPointerValue()->isTypedArrayObject() && !source.asPointerValue()->isArrayBufferObject())) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().WebAssembly.string(), false, state.context()->staticStrings().validate.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyWASMCapitalWebAssembly().string(), false, state.context()->staticStrings().lazyWASMValidate().string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
     }
 
     ArrayBufferObject* srcBuffer = WASMOperations::copyStableBufferBytes(state, source).asPointerValue()->asArrayBufferObject();
@@ -196,7 +170,7 @@ static Value builtinWASMModuleConstructor(ExecutionState& state, Value thisValue
 {
     // if NewTarget is undefined, throw a TypeError
     if (!newTarget.hasValue()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().WebAssembly.string(), false, state.context()->staticStrings().Module.string(), ErrorObject::Messages::Not_Invoked_With_New);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyWASMCapitalWebAssembly().string(), false, state.context()->staticStrings().Module.string(), ErrorObject::Messages::Not_Invoked_With_New);
     }
 
     Value source = WASMOperations::copyStableBufferBytes(state, argv[0]);
@@ -206,15 +180,15 @@ static Value builtinWASMModuleConstructor(ExecutionState& state, Value thisValue
 
 static Value builtinWASMModuleCustomSections(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    const StaticStrings* strings = &state.context()->staticStrings();
+    StaticStrings* strings = &state.context()->staticStrings();
 
     if (argc < 2) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssemblyDotModule.string(), false, strings->customSections.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssemblyDotModule().string(), false, strings->lazyWASMCustomSections().string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
     }
 
     Value moduleValue = argv[0];
     if (!moduleValue.isObject() || !moduleValue.asObject()->isWASMModuleObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssemblyDotModule.string(), false, strings->customSections.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssemblyDotModule().string(), false, strings->lazyWASMCustomSections().string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
     }
 
     // TODO wasm-c-api do not support custom sections
@@ -232,103 +206,16 @@ static Value builtinWASMModuleCustomSections(ExecutionState& state, Value thisVa
     return Value();
 }
 
-static Value builtinWASMModuleExports(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
-{
-    const StaticStrings* strings = &state.context()->staticStrings();
-
-    Value moduleValue = argv[0];
-    if (!moduleValue.isObject() || !moduleValue.asObject()->isWASMModuleObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssemblyDotModule.string(), false, strings->exports.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
-    }
-
-    // Let module be moduleObject.[[Module]].
-    wasm_module_t* module = moduleValue.asObject()->asWASMModuleObject()->module();
-
-    own wasm_exporttype_vec_t export_types;
-    wasm_module_exports(module, &export_types);
-
-    // Let exports be << >>.
-    // set default array length as export_types.size
-    ArrayObject* exports = new ArrayObject(state, (uint64_t)export_types.size);
-
-    for (size_t i = 0; i < export_types.size; i++) {
-        // For each (name, type) of module_exports(module),
-        const wasm_name_t* name = wasm_exporttype_name(export_types.data[i]);
-        wasm_externkind_t type = wasm_externtype_kind(wasm_exporttype_type(export_types.data[i]));
-
-        String* nameValue = String::fromASCII(name->data, name->size);
-        // Let kind be the string value of the extern type type.
-        String* kindValue = wasmStringValueOfExternType(state, type);
-
-        // Let obj be ?[ "name" ? name, "kind" ? kind ]?.
-        Object* obj = new Object(state);
-        obj->defineOwnProperty(state, ObjectPropertyName(strings->name), ObjectPropertyDescriptor(nameValue, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
-        obj->defineOwnProperty(state, ObjectPropertyName(strings->kind), ObjectPropertyDescriptor(kindValue, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
-
-        // Append obj to exports.
-        exports->setIndexedProperty(state, Value(i), Value(obj), exports);
-    }
-
-    wasm_exporttype_vec_delete(&export_types);
-    // Return exports.
-    return exports;
-}
-
-static Value builtinWASMModuleImports(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
-{
-    const StaticStrings* strings = &state.context()->staticStrings();
-
-    Value moduleValue = argv[0];
-    if (!moduleValue.isObject() || !moduleValue.asObject()->isWASMModuleObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssemblyDotModule.string(), false, strings->imports.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
-    }
-
-    // Let module be moduleObject.[[Module]].
-    wasm_module_t* module = moduleValue.asObject()->asWASMModuleObject()->module();
-
-    own wasm_importtype_vec_t import_types;
-    wasm_module_imports(module, &import_types);
-
-    // Let imports be << >>
-    // set default array length as import_types.size
-    ArrayObject* imports = new ArrayObject(state, (uint64_t)import_types.size);
-
-    for (size_t i = 0; i < import_types.size; i++) {
-        // For each (moduleName, name, type) of module_imports(module),
-        const wasm_name_t* moduleName = wasm_importtype_module(import_types.data[i]);
-        const wasm_name_t* name = wasm_importtype_name(import_types.data[i]);
-        wasm_externkind_t type = wasm_externtype_kind(wasm_importtype_type(import_types.data[i]));
-
-        String* moduleNameValue = String::fromASCII(moduleName->data, moduleName->size);
-        String* nameValue = String::fromASCII(name->data, name->size);
-        // Let kind be the string value of the extern type type.
-        String* kindValue = wasmStringValueOfExternType(state, type);
-
-        // Let obj be ?[ "module" ? moduleName, "name" ? name, "kind" ? kind ]?.
-        Object* obj = new Object(state);
-        obj->defineOwnProperty(state, ObjectPropertyName(strings->module), ObjectPropertyDescriptor(moduleNameValue, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
-        obj->defineOwnProperty(state, ObjectPropertyName(strings->name), ObjectPropertyDescriptor(nameValue, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
-        obj->defineOwnProperty(state, ObjectPropertyName(strings->kind), ObjectPropertyDescriptor(kindValue, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
-
-        // Append obj to imports.
-        imports->setIndexedProperty(state, Value(i), Value(obj), imports);
-    }
-
-    wasm_importtype_vec_delete(&import_types);
-    // Return imports.
-    return imports;
-}
-
 // WebAssembly.Instance
 static Value builtinWASMInstanceConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     // if NewTarget is undefined, throw a TypeError
     if (!newTarget.hasValue()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().WebAssembly.string(), false, state.context()->staticStrings().Instance.string(), ErrorObject::Messages::Not_Invoked_With_New);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyWASMCapitalWebAssembly().string(), false, state.context()->staticStrings().lazyWASMCapitalInstance().string(), ErrorObject::Messages::Not_Invoked_With_New);
     }
 
     if (!argv[0].isObject() || !argv[0].asObject()->isWASMModuleObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().WebAssemblyDotModule.string(), false, state.context()->staticStrings().constructor.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyWASMCapitalWebAssemblyDotModule().string(), false, state.context()->staticStrings().constructor.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
     }
 
     // Let module be module.[[Module]].
@@ -342,8 +229,10 @@ static Value builtinWASMInstanceConstructor(ExecutionState& state, Value thisVal
 
     // Instantiate the core of a WebAssembly module module with imports, and let instance be the result.
     own wasm_trap_t* trap = nullptr;
+    state.context()->wasmCache()->clearPendingHostFunctionError();
     own wasm_instance_t* instance = wasm_instance_new(ThreadLocal::wasmStore(), module, &imports, &trap);
     wasm_extern_vec_delete(&imports);
+    state.context()->wasmCache()->refreshGrownMemoryBuffers(state);
 
     if (!instance) {
         own wasm_name_t message;
@@ -351,6 +240,14 @@ static Value builtinWASMInstanceConstructor(ExecutionState& state, Value thisVal
         ESCARGOT_LOG_ERROR("[WASM Message] %s\n", message.data);
         wasm_name_delete(&message);
         wasm_trap_delete(trap);
+
+        if (state.context()->wasmCache()->pendingHostFunctionError().hasValue()) {
+            Value hostError = state.context()->wasmCache()->pendingHostFunctionError().value();
+            state.context()->wasmCache()->clearPendingHostFunctionError();
+            state.context()->throwException(state, hostError);
+            return Value();
+        }
+
         ErrorObject::throwBuiltinError(state, ErrorCode::WASMLinkError, ErrorObject::Messages::WASM_InstantiateModuleError);
     }
 
@@ -375,28 +272,30 @@ static Value builtinWASMInstanceConstructor(ExecutionState& state, Value thisVal
 static Value builtinWASMInstanceExportsGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     if (!thisValue.isObject() || !thisValue.asObject()->isWASMInstanceObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().WebAssemblyDotInstance.string(), false, state.context()->staticStrings().exports.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyWASMCapitalWebAssemblyDotInstance().string(), false, state.context()->staticStrings().lazyWASMExports().string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
     }
 
     return thisValue.asObject()->asWASMInstanceObject()->exports();
 }
 
 // WebAssembly.Memory
+
 static Value builtinWASMMemoryConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    const StaticStrings* strings = &state.context()->staticStrings();
+    StaticStrings* strings = &state.context()->staticStrings();
 
     // if NewTarget is undefined, throw a TypeError
     if (!newTarget.hasValue()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssembly.string(), false, strings->Memory.string(), ErrorObject::Messages::Not_Invoked_With_New);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssembly().string(), false, strings->lazyWASMCapitalMemory().string(), ErrorObject::Messages::Not_Invoked_With_New);
     }
 
+    bool isShared = false;
     Value desc = argv[0];
 
     // check and get 'initial' property from the first argument
-    Value initValue = wasmGetValueFromObjectProperty(state, desc, strings->initial, strings->valueOf).second;
+    Value initValue = wasmGetValueFromObjectProperty(state, desc, strings->lazyWASMInitial(), strings->valueOf).second;
     if (UNLIKELY(!initValue.isUInt32())) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssembly.string(), false, strings->Memory.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssembly().string(), false, strings->lazyWASMCapitalMemory().string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
     }
     uint32_t initial = initValue.asUInt32();
 
@@ -405,18 +304,23 @@ static Value builtinWASMMemoryConstructor(ExecutionState& state, Value thisValue
     ASSERT(desc.isObject());
     uint32_t maximum = wasm_limits_max_default;
     {
-        auto maxResult = wasmGetValueFromObjectProperty(state, desc, strings->maximum, strings->valueOf);
+        auto maxResult = wasmGetValueFromObjectProperty(state, desc, strings->lazyWASMMaximum(), strings->valueOf);
+        auto sharedResult = wasmGetValueFromObjectProperty(state, desc, strings->lazyWASMShared(), AtomicString());
+        isShared = sharedResult.first ? sharedResult.second.toBoolean() : false;
+
         if (maxResult.first) {
             Value maxValue = maxResult.second;
             if (!maxValue.isUInt32()) {
-                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssembly.string(), false, strings->Memory.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssembly().string(), false, strings->lazyWASMCapitalMemory().string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
             }
             maximum = maxValue.asUInt32();
+        } else if (isShared) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssembly().string(), false, strings->lazyWASMCapitalMemory().string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
         }
     }
 
     if (maximum < initial) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->WebAssembly.string(), false, strings->Memory.string(), ErrorObject::Messages::GlobalObject_RangeError);
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->lazyWASMCapitalWebAssembly().string(), false, strings->lazyWASMCapitalMemory().string(), ErrorObject::Messages::GlobalObject_RangeError);
     }
 
     // Let memtype be { min initial, max maximum }
@@ -424,20 +328,23 @@ static Value builtinWASMMemoryConstructor(ExecutionState& state, Value thisValue
     own wasm_memorytype_t* memtype = wasm_memorytype_new(&limits);
 
     // Let (store, memaddr) be mem_alloc(store, memtype). If allocation fails, throw a RangeError exception.
-    own wasm_memory_t* memaddr = wasm_memory_new(ThreadLocal::wasmStore(), memtype);
+    own wasm_memory_t* memaddr = nullptr;
+    if (isShared) {
+        memaddr = wasm_shared_memory_new(ThreadLocal::wasmStore(), memtype);
+    } else {
+        memaddr = wasm_memory_new(ThreadLocal::wasmStore(), memtype);
+    }
     wasm_memorytype_delete(memtype);
-
-    wasm_ref_t* memref = wasm_memory_as_ref(memaddr);
+    if (!memaddr) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->lazyWASMCapitalWebAssembly().string(), false, strings->lazyWASMCapitalMemory().string(), ErrorObject::Messages::GlobalObject_RangeError);
+    }
 
     // Let map be the surrounding agent's associated Memory object cache.
+    // Assert: map[memaddr] doesn’t exist.
+    ASSERT(!state.context()->wasmCache()->findMemory(wasm_memory_as_ref(memaddr)));
 
-    // Create a memory buffer from memaddr
-    ArrayBufferObject* buffer = new ArrayBufferObject(state);
-    // Note) wasm_memory_data with zero size returns null pointer
-    // predefined temporal address is allocated for this case
-    void* dataBlock = initial == 0 ? WASMEmptyBlockAddress : wasm_memory_data(memaddr);
-    BackingStore* backingStore = BackingStore::createNonSharedBackingStore(dataBlock, wasm_memory_data_size(memaddr), [](void* data, size_t length, void* deleterData) {}, nullptr);
-    buffer->attachBuffer(backingStore);
+    // Let buffer be the result of creating a fixed length memory buffer from memaddr.
+    ArrayBuffer* buffer = WASMMemoryObject::createFixedLengthMemoryBuffer(state, memaddr, isShared);
 
     // Let proto be ? GetPrototypeFromConstructor(newTarget, "%WebAssemblyMemoryPrototype%").
     Object* proto = Object::getPrototypeFromConstructor(state, newTarget.value(), [](ExecutionState& state, Context* constructorRealm) -> Object* {
@@ -449,29 +356,28 @@ static Value builtinWASMMemoryConstructor(ExecutionState& state, Value thisValue
     WASMMemoryObject* memoryObj = new WASMMemoryObject(state, proto, memaddr, buffer);
 
     // Set map[memaddr] to memory.
-    state.context()->wasmCache()->appendMemory(memref, memoryObj);
+    state.context()->wasmCache()->appendMemory(wasm_memory_as_ref(memaddr), memoryObj);
 
     return memoryObj;
 }
 
 static Value builtinWASMMemoryGrow(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    const StaticStrings* strings = &state.context()->staticStrings();
+    StaticStrings* strings = &state.context()->staticStrings();
 
     if (!thisValue.isObject() || !thisValue.asObject()->isWASMMemoryObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssemblyDotMemory.string(), false, strings->grow.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssemblyDotMemory().string(), false, strings->grow.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
     }
 
     Value deltaValue = wasmGetValueFromMaybeObject(state, argv[0], strings->valueOf);
     if (UNLIKELY(!deltaValue.isUInt32())) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssemblyDotMemory.string(), false, strings->grow.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssemblyDotMemory().string(), false, strings->grow.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
     }
 
     wasm_memory_pages_t delta = deltaValue.asUInt32();
 
     // Let memaddr be this.[[Memory]].
-    WASMMemoryObject* memoryObj = thisValue.asObject()->asWASMMemoryObject();
-    wasm_memory_t* memaddr = memoryObj->memory();
+    wasm_memory_t* memaddr = thisValue.asObject()->asWASMMemoryObject()->memory();
 
     // Let ret be the mem_size(store, memaddr).
     // wasm_memory_pages_t maps to uint32_t
@@ -481,28 +387,17 @@ static Value builtinWASMMemoryGrow(ExecutionState& state, Value thisValue, size_
     bool success = wasm_memory_grow(memaddr, delta);
     if (!success) {
         // If store is error, throw a RangeError exception.
-        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->WebAssemblyDotMemory.string(), false, strings->grow.string(), ErrorObject::Messages::GlobalObject_RangeError);
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->lazyWASMCapitalWebAssemblyDotMemory().string(), false, strings->grow.string(), ErrorObject::Messages::GlobalObject_RangeError);
     }
 
+    // Refresh the memory buffer of memaddr.
     // Let map be the surrounding agent's associated Memory object cache.
     // Assert: map[memaddr] exists.
     ASSERT(state.context()->wasmCache()->findMemory(wasm_memory_as_ref(memaddr)));
 
-    // Perform ! DetachArrayBuffer(memory.[[BufferObject]], "WebAssembly.Memory").
-    memoryObj->buffer()->detachArrayBuffer();
-
-    // Let buffer be a the result of creating a memory buffer from memaddr.
-    ArrayBufferObject* buffer = new ArrayBufferObject(state);
-    // Note) wasm_memory_data with zero size returns null pointer
-    // predefined temporal address is allocated for this case
-    size_t dataSize = wasm_memory_data_size(memaddr);
-    void* dataBlock = dataSize == 0 ? WASMEmptyBlockAddress : wasm_memory_data(memaddr);
-
-    BackingStore* backingStore = BackingStore::createNonSharedBackingStore(dataBlock, dataSize, [](void* data, size_t length, void* deleterData) {}, nullptr);
-    buffer->attachBuffer(backingStore);
-
-    // Set memory.[[BufferObject]] to buffer.
-    memoryObj->setBuffer(buffer);
+    // Let memory be map[memaddr].
+    WASMMemoryObject* memoryObj = state.context()->wasmCache()->findMemory(wasm_memory_as_ref(memaddr));
+    memoryObj->refreshBuffer(state);
 
     // Return ret.
     return Value(ret);
@@ -511,26 +406,31 @@ static Value builtinWASMMemoryGrow(ExecutionState& state, Value thisValue, size_
 static Value builtinWASMMemoryBufferGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     if (!thisValue.isObject() || !thisValue.asObject()->isWASMMemoryObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().WebAssemblyDotMemory.string(), false, state.context()->staticStrings().buffer.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyWASMCapitalWebAssemblyDotMemory().string(), false, state.context()->staticStrings().buffer.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
     }
 
     WASMMemoryObject* memoryObj = thisValue.asObject()->asWASMMemoryObject();
-    if (UNLIKELY(wasm_memory_data_size(memoryObj->memory()) != memoryObj->buffer()->byteLength())) {
-        // FIXME data block of memory has been changed by previous memory.grow operation, but not yet reflected
-        // So, we update the buffer here to reflect modifications on data block and its size.
-        // TODO Actually, this change should be applied immediately after memory.grow operation
-        memoryObj->buffer()->detachArrayBuffer();
+    wasm_memory_t* memaddr = memoryObj->memory();
 
-        ArrayBufferObject* buffer = new ArrayBufferObject(state);
-        size_t dataSize = wasm_memory_data_size(memoryObj->memory());
-        void* dataBlock = dataSize == 0 ? WASMEmptyBlockAddress : wasm_memory_data(memoryObj->memory());
+    if (memoryObj->buffer()->isSharedArrayBufferObject()) {
+        // Let map be the surrounding agent's associated Memory object cache.
+        // Assert: map[memaddr] exists.
+        ASSERT(state.context()->wasmCache()->findMemory(wasm_memory_as_ref(memaddr)));
 
-        BackingStore* backingStore = BackingStore::createNonSharedBackingStore(dataBlock, dataSize, [](void* data, size_t length, void* deleterData) {}, nullptr);
-        buffer->attachBuffer(backingStore);
+        // Let newMemory be map[memaddr].
+        WASMMemoryObject* newMemory = state.context()->wasmCache()->findMemory(wasm_memory_as_ref(memaddr));
+        // Let newBufferObject be newMemory.[[BufferObject]].
+        ArrayBuffer* newBufferObject = newMemory->buffer();
 
-        memoryObj->setBuffer(buffer);
+        // Set this.[[BufferObject]] to newBufferObject.
+        memoryObj->setBuffer(newBufferObject);
+
+        // Return newBufferObject.
+        ASSERT(wasm_memory_data_size(memoryObj->memory()) == memoryObj->buffer()->byteLength());
+        return newBufferObject;
     }
 
+    // Return this.[[BufferObject]].
     ASSERT(wasm_memory_data_size(memoryObj->memory()) == memoryObj->buffer()->byteLength());
     return memoryObj->buffer();
 }
@@ -538,28 +438,28 @@ static Value builtinWASMMemoryBufferGetter(ExecutionState& state, Value thisValu
 // WebAssembly.Table
 static Value builtinWASMTableConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    const StaticStrings* strings = &state.context()->staticStrings();
+    StaticStrings* strings = &state.context()->staticStrings();
 
     // if NewTarget is undefined, throw a TypeError
     if (!newTarget.hasValue()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssembly.string(), false, strings->Table.string(), ErrorObject::Messages::Not_Invoked_With_New);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssembly().string(), false, strings->lazyWASMCapitalTable().string(), ErrorObject::Messages::Not_Invoked_With_New);
     }
 
     Value desc = argv[0];
 
     // Let elementType be ToValueType(descriptor["element"]).
-    wasm_valkind_t elementType = WASMValueConverter::toValueType(state, wasmGetValueFromObjectProperty(state, desc, strings->element, strings->toString).second);
+    wasm_valkind_t elementType = WASMValueConverter::toValueType(state, wasmGetValueFromObjectProperty(state, desc, strings->lazyWASMElement(), strings->toString).second);
     // If elementType is not a reftype,
     if (UNLIKELY(elementType != WASM_FUNCREF && elementType != WASM_ANYREF)) {
         // Throw a TypeError exception.
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssembly.string(), false, strings->Table.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssembly().string(), false, strings->lazyWASMCapitalTable().string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
     }
 
     // check and get 'initial' property from the first argument
     ASSERT(desc.isObject());
-    Value initValue = wasmGetValueFromObjectProperty(state, desc, strings->initial, strings->valueOf).second;
+    Value initValue = wasmGetValueFromObjectProperty(state, desc, strings->lazyWASMInitial(), strings->valueOf).second;
     if (UNLIKELY(!initValue.isUInt32())) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssembly.string(), false, strings->Table.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssembly().string(), false, strings->lazyWASMCapitalTable().string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
     }
     uint32_t initial = initValue.asUInt32();
 
@@ -568,18 +468,18 @@ static Value builtinWASMTableConstructor(ExecutionState& state, Value thisValue,
     ASSERT(desc.isObject());
     uint32_t maximum = wasm_limits_max_default;
     {
-        auto maxResult = wasmGetValueFromObjectProperty(state, desc, strings->maximum, strings->valueOf);
+        auto maxResult = wasmGetValueFromObjectProperty(state, desc, strings->lazyWASMMaximum(), strings->valueOf);
         if (maxResult.first) {
             Value maxValue = maxResult.second;
             if (!maxValue.isUInt32()) {
-                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssembly.string(), false, strings->Memory.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssembly().string(), false, strings->lazyWASMCapitalMemory().string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
             }
             maximum = maxValue.asUInt32();
         }
     }
 
     if (maximum < initial) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->WebAssembly.string(), false, strings->Table.string(), ErrorObject::Messages::GlobalObject_RangeError);
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->lazyWASMCapitalWebAssembly().string(), false, strings->lazyWASMCapitalTable().string(), ErrorObject::Messages::GlobalObject_RangeError);
     }
 
     // If value is missing,
@@ -626,15 +526,15 @@ static Value builtinWASMTableConstructor(ExecutionState& state, Value thisValue,
 
 static Value builtinWASMTableGrow(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    const StaticStrings* strings = &state.context()->staticStrings();
+    StaticStrings* strings = &state.context()->staticStrings();
 
     if (!thisValue.isObject() || !thisValue.asObject()->isWASMTableObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssemblyDotTable.string(), false, strings->grow.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssemblyDotTable().string(), false, strings->grow.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
     }
 
     Value deltaValue = wasmGetValueFromMaybeObject(state, argv[0], strings->valueOf);
     if (UNLIKELY(!deltaValue.isUInt32())) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssemblyDotTable.string(), false, strings->grow.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssemblyDotTable().string(), false, strings->grow.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
     }
 
     wasm_table_size_t delta = deltaValue.asUInt32();
@@ -648,6 +548,9 @@ static Value builtinWASMTableGrow(ExecutionState& state, Value thisValue, size_t
     own wasm_tabletype_t* tabletype = wasm_table_type(tableaddr);
     wasm_valkind_t elementType = wasm_valtype_kind(wasm_tabletype_element(tabletype));
     wasm_tabletype_delete(tabletype);
+    if (!WASMValueConverter::isJSCompatibleType(elementType)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::WASM_FuncCallError);
+    }
     ASSERT(elementType == WASM_ANYREF || elementType == WASM_FUNCREF);
 
     wasm_ref_t* ref = nullptr;
@@ -668,7 +571,7 @@ static Value builtinWASMTableGrow(ExecutionState& state, Value thisValue, size_t
     bool result = wasm_table_grow(tableaddr, delta, ref);
     // If result is error, throw a RangeError exception.
     if (!result) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->WebAssemblyDotTable.string(), false, strings->grow.string(), ErrorObject::Messages::GlobalObject_RangeError);
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->lazyWASMCapitalWebAssemblyDotTable().string(), false, strings->grow.string(), ErrorObject::Messages::GlobalObject_RangeError);
     }
 
     // Return initialSize,
@@ -677,62 +580,59 @@ static Value builtinWASMTableGrow(ExecutionState& state, Value thisValue, size_t
 
 static Value builtinWASMTableGet(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    const StaticStrings* strings = &state.context()->staticStrings();
+    StaticStrings* strings = &state.context()->staticStrings();
 
     if (!thisValue.isObject() || !thisValue.asObject()->isWASMTableObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssemblyDotTable.string(), false, strings->get.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssemblyDotTable().string(), false, strings->get.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
     }
 
     Value indexValue = wasmGetValueFromMaybeObject(state, argv[0], strings->valueOf);
     if (UNLIKELY(!indexValue.isUInt32())) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssemblyDotTable.string(), false, strings->get.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssemblyDotTable().string(), false, strings->get.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
     }
     wasm_table_size_t index = indexValue.asUInt32();
 
     // Let tableaddr be this.[[Table]].
     wasm_table_t* tableaddr = thisValue.asObject()->asWASMTableObject()->table();
 
-    // If result is error, throw a RangeError exception.
-    if (UNLIKELY(index >= wasm_table_size(tableaddr))) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->WebAssemblyDotTable.string(), false, strings->get.string(), ErrorObject::Messages::GlobalObject_RangeError);
-    }
-    // Let result be table_read(store, tableaddr, index).
-    own wasm_ref_t* result = wasm_table_get(tableaddr, index);
-
     own wasm_tabletype_t* tabletype = wasm_table_type(tableaddr);
     wasm_valkind_t elementType = wasm_valtype_kind(wasm_tabletype_element(tabletype));
     wasm_tabletype_delete(tabletype);
+    if (!WASMValueConverter::isJSCompatibleType(elementType)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::WASM_FuncCallError);
+    }
+
+    // If result is error, throw a RangeError exception.
+    if (UNLIKELY(index >= wasm_table_size(tableaddr))) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->lazyWASMCapitalWebAssemblyDotTable().string(), false, strings->get.string(), ErrorObject::Messages::GlobalObject_RangeError);
+    }
+    // Let result be table_read(store, tableaddr, index).
+    std::unique_ptr<wasm_ref_t, decltype(&wasm_ref_delete)> result(wasm_table_get(tableaddr, index), wasm_ref_delete);
 
     // Return ToJSValue(result).
     wasm_val_t resultVal;
     if (elementType == WASM_ANYREF) {
         resultVal.kind = WASM_ANYREF;
-        resultVal.of.ref = result;
+        resultVal.of.ref = result.get();
     } else {
         ASSERT(elementType == WASM_FUNCREF);
         resultVal.kind = WASM_FUNCREF;
-        resultVal.of.ref = result;
+        resultVal.of.ref = result.get();
     }
-    Value resultValue = WASMValueConverter::toJSValue(state, resultVal);
-    if (result && !WASMCacheMap::isOtherExternAddr(result)) {
-        // result could be nullptr (ref.null)
-        wasm_ref_delete(result);
-    }
-
-    return resultValue;
+    return WASMValueConverter::toJSValue(state, resultVal);
 }
 
 static Value builtinWASMTableSet(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    const StaticStrings* strings = &state.context()->staticStrings();
+    StaticStrings* strings = &state.context()->staticStrings();
 
     if (!thisValue.isObject() || !thisValue.asObject()->isWASMTableObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssemblyDotTable.string(), false, strings->set.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssemblyDotTable().string(), false, strings->set.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
     }
 
     Value indexValue = wasmGetValueFromMaybeObject(state, argv[0], strings->valueOf);
     if (UNLIKELY(!indexValue.isUInt32())) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssemblyDotTable.string(), false, strings->set.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssemblyDotTable().string(), false, strings->set.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
     }
 
     wasm_table_size_t index = indexValue.asUInt32();
@@ -745,6 +645,9 @@ static Value builtinWASMTableSet(ExecutionState& state, Value thisValue, size_t 
     wasm_valkind_t elementType = wasm_valtype_kind(wasm_tabletype_element(tabletype));
     wasm_tabletype_delete(tabletype);
 
+    if (!WASMValueConverter::isJSCompatibleType(elementType)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::WASM_FuncCallError);
+    }
     ASSERT(elementType == WASM_ANYREF || elementType == WASM_FUNCREF);
 
     wasm_ref_t* ref = nullptr;
@@ -764,7 +667,7 @@ static Value builtinWASMTableSet(ExecutionState& state, Value thisValue, size_t 
     bool result = wasm_table_set(tableaddr, index, ref);
     // If store is error, throw a RangeError exception.
     if (!result) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->WebAssemblyDotTable.string(), false, strings->set.string(), ErrorObject::Messages::GlobalObject_RangeError);
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->lazyWASMCapitalWebAssemblyDotTable().string(), false, strings->set.string(), ErrorObject::Messages::GlobalObject_RangeError);
     }
 
     // Return undefined.
@@ -774,7 +677,7 @@ static Value builtinWASMTableSet(ExecutionState& state, Value thisValue, size_t 
 static Value builtinWASMTableLengthGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     if (!thisValue.isObject() || !thisValue.asObject()->isWASMTableObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().WebAssemblyDotTable.string(), false, state.context()->staticStrings().length.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyWASMCapitalWebAssemblyDotTable().string(), false, state.context()->staticStrings().length.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
     }
 
     // Let tableaddr be this.[[Table]].
@@ -784,14 +687,53 @@ static Value builtinWASMTableLengthGetter(ExecutionState& state, Value thisValue
     return Value(wasm_table_size(tableaddr));
 }
 
+// WebAssembly.Tag
+static Value builtinWASMTagConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    StaticStrings* strings = &state.context()->staticStrings();
+    if (!newTarget.hasValue()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssembly().string(), false, strings->lazyWASMCapitalTag().string(), ErrorObject::Messages::Not_Invoked_With_New);
+    }
+    if (!argc || !argv[0].isObject()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+    }
+    Value parameters = argv[0].asObject()->get(state, strings->lazyWASMParameters()).value(state, argv[0]);
+    if (!parameters.isObject()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+    }
+    auto values = IteratorObject::iterableToList(state, parameters);
+    std::vector<wasm_valkind_t> kinds;
+    for (const Value& value : values) {
+        kinds.push_back(WASMValueConverter::toValueType(state, Value(value.toString(state))));
+    }
+    Object* proto = Object::getPrototypeFromConstructor(state, newTarget.value(), [](ExecutionState& state, Context* realm) -> Object* {
+        return realm->globalObject()->wasmTagPrototype();
+    });
+    wasm_valtype_vec_t params, results;
+    wasm_valtype_vec_new_uninitialized(&params, kinds.size());
+    for (size_t i = 0; i < kinds.size(); i++) {
+        params.data[i] = wasm_valtype_new(kinds[i]);
+    }
+    wasm_valtype_vec_new_empty(&results);
+    wasm_tagtype_t* type = wasm_tagtype_new(wasm_functype_new(&params, &results));
+    wasm_tag_t* tag = wasm_tag_new(ThreadLocal::wasmStore(), type);
+    wasm_tagtype_delete(type);
+    if (!tag) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, ErrorObject::Messages::GlobalObject_RangeError);
+    }
+    WASMTagObject* object = new WASMTagObject(state, proto, tag);
+    state.context()->wasmCache()->appendTag(wasm_tag_as_ref(tag), object);
+    return object;
+}
+
 // WebAssembly.Global
 static Value builtinWASMGlobalConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    const StaticStrings* strings = &state.context()->staticStrings();
+    StaticStrings* strings = &state.context()->staticStrings();
 
     // if NewTarget is undefined, throw a TypeError
     if (!newTarget.hasValue()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssembly.string(), false, strings->Global.string(), ErrorObject::Messages::Not_Invoked_With_New);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssembly().string(), false, strings->lazyWASMCapitalGlobal().string(), ErrorObject::Messages::Not_Invoked_With_New);
     }
 
     Value desc = argv[0];
@@ -807,9 +749,9 @@ static Value builtinWASMGlobalConstructor(ExecutionState& state, Value thisValue
     // Let valuetype be ToValueType(descriptor["value"]).
     wasm_valkind_t valuetype = WASMValueConverter::toValueType(state, wasmGetValueFromObjectProperty(state, desc, strings->value, strings->toString).second);
     // If valuetype is v128,
-    if (valuetype == WASM_V128) {
+    if (!WASMValueConverter::isJSCompatibleType(valuetype)) {
         // Throw a TypeError exception.
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->WebAssembly.string(), false, strings->Global.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssembly().string(), false, strings->lazyWASMCapitalGlobal().string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
     }
 
     wasm_val_t value;
@@ -850,7 +792,7 @@ static Value builtinWASMGlobalConstructor(ExecutionState& state, Value thisValue
 static Value builtinWASMGlobalValueGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     if (!thisValue.isObject() || !thisValue.asObject()->isWASMGlobalObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().WebAssemblyDotGlobal.string(), false, state.context()->staticStrings().value.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyWASMCapitalWebAssemblyDotGlobal().string(), false, state.context()->staticStrings().value.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
     }
 
     Value value = thisValue.asObject()->asWASMGlobalObject()->getGlobalValue(state);
@@ -860,11 +802,11 @@ static Value builtinWASMGlobalValueGetter(ExecutionState& state, Value thisValue
 static Value builtinWASMGlobalValueSetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     if (!thisValue.isObject() || !thisValue.asObject()->isWASMGlobalObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().WebAssemblyDotGlobal.string(), false, state.context()->staticStrings().value.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyWASMCapitalWebAssemblyDotGlobal().string(), false, state.context()->staticStrings().value.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
     }
 
     if (argc == 0) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().WebAssemblyDotGlobal.string(), false, state.context()->staticStrings().value.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyWASMCapitalWebAssemblyDotGlobal().string(), false, state.context()->staticStrings().value.string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
     }
 
     // Let globaladdr be this.[[Global]].
@@ -878,7 +820,7 @@ static Value builtinWASMGlobalValueSetter(ExecutionState& state, Value thisValue
 
     // If mut is const, throw a TypeError.
     if (mut == WASM_CONST) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().WebAssemblyDotGlobal.string(), false, state.context()->staticStrings().value.string(), ErrorObject::Messages::WASM_SetToGlobalConstValue);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyWASMCapitalWebAssemblyDotGlobal().string(), false, state.context()->staticStrings().value.string(), ErrorObject::Messages::WASM_SetToGlobalConstValue);
     }
 
     // Let value be ToWebAssemblyValue(the given value, valuetype).
@@ -921,7 +863,7 @@ void GlobalObject::initializeWebAssembly(ExecutionState& state)
                                                                                                     ASSERT(self->isGlobalObject());
                                                                                                     return self->asGlobalObject()->wasm(); }, nullptr);
 
-    defineNativeDataAccessorProperty(state, ObjectPropertyName(state.context()->staticStrings().WebAssembly), nativeData, Value(Value::EmptyValue));
+    defineNativeDataAccessorProperty(state, ObjectPropertyName(state.context()->staticStrings().lazyWASMCapitalWebAssembly()), nativeData, Value(Value::EmptyValue));
 }
 
 void GlobalObject::installWebAssembly(ExecutionState& state)
@@ -936,23 +878,23 @@ void GlobalObject::installWebAssembly(ExecutionState& state)
     wasm->setGlobalIntrinsicObject(state);
     m_wasm = wasm;
 
-    const StaticStrings* strings = &state.context()->staticStrings();
+    StaticStrings* strings = &state.context()->staticStrings();
 
     wasm->defineOwnProperty(state, ObjectPropertyName(state, Value(state.context()->vmInstance()->globalSymbols().toStringTag)),
-                            ObjectPropertyDescriptor(Value(strings->WebAssembly.string()), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
+                            ObjectPropertyDescriptor(Value(strings->lazyWASMCapitalWebAssembly().string()), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
 
 
     // WebAssembly.validate(bufferSource)
-    wasm->defineOwnProperty(state, ObjectPropertyName(strings->validate),
-                            ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->validate, builtinWASMValidate, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
+    wasm->defineOwnProperty(state, ObjectPropertyName(strings->lazyWASMValidate()),
+                            ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->lazyWASMValidate(), builtinWASMValidate, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
 
     // WebAssembly.compile(bufferSource)
     wasm->defineOwnProperty(state, ObjectPropertyName(strings->compile),
                             ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->compile, builtinWASMCompile, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
 
     // WebAssembly.instantiate()
-    wasm->defineOwnProperty(state, ObjectPropertyName(strings->instantiate),
-                            ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->instantiate, builtinWASMInstantiate, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
+    wasm->defineOwnProperty(state, ObjectPropertyName(strings->lazyWASMInstantiate()),
+                            ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->lazyWASMInstantiate(), builtinWASMInstantiate, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
 
 
     // WebAssembly.Module
@@ -965,16 +907,16 @@ void GlobalObject::installWebAssembly(ExecutionState& state)
     m_wasmModulePrototype->defineOwnProperty(state, ObjectPropertyName(strings->constructor), ObjectPropertyDescriptor(wasmModule, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
     m_wasmModulePrototype->defineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().toStringTag),
-                                             ObjectPropertyDescriptor(state.context()->staticStrings().WebAssemblyDotModule.string(), ObjectPropertyDescriptor::ConfigurablePresent));
+                                             ObjectPropertyDescriptor(state.context()->staticStrings().lazyWASMCapitalWebAssemblyDotModule().string(), ObjectPropertyDescriptor::ConfigurablePresent));
 
-    wasmModule->defineOwnProperty(state, ObjectPropertyName(strings->customSections),
-                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->customSections, builtinWASMModuleCustomSections, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
+    wasmModule->defineOwnProperty(state, ObjectPropertyName(strings->lazyWASMCustomSections()),
+                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->lazyWASMCustomSections(), builtinWASMModuleCustomSections, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
 
-    wasmModule->defineOwnProperty(state, ObjectPropertyName(strings->exports),
-                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->exports, builtinWASMModuleExports, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
+    wasmModule->defineOwnProperty(state, ObjectPropertyName(strings->lazyWASMExports()),
+                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->lazyWASMExports(), builtinWASMModuleExports, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
 
-    wasmModule->defineOwnProperty(state, ObjectPropertyName(strings->imports),
-                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->imports, builtinWASMModuleImports, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
+    wasmModule->defineOwnProperty(state, ObjectPropertyName(strings->lazyWASMImports()),
+                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->lazyWASMImports(), builtinWASMModuleImports, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
 
     wasmModule->setFunctionPrototype(state, m_wasmModulePrototype);
     wasm->defineOwnProperty(state, ObjectPropertyName(strings->Module),
@@ -982,7 +924,7 @@ void GlobalObject::installWebAssembly(ExecutionState& state)
 
 
     // WebAssembly.Instance
-    FunctionObject* wasmInstance = new NativeFunctionObject(state, NativeFunctionInfo(strings->Instance, builtinWASMInstanceConstructor, 1), NativeFunctionObject::__ForBuiltinConstructor__);
+    FunctionObject* wasmInstance = new NativeFunctionObject(state, NativeFunctionInfo(strings->lazyWASMCapitalInstance(), builtinWASMInstanceConstructor, 1), NativeFunctionObject::__ForBuiltinConstructor__);
     wasmInstance->setGlobalIntrinsicObject(state);
 
     m_wasmInstancePrototype = new Object(state);
@@ -991,22 +933,22 @@ void GlobalObject::installWebAssembly(ExecutionState& state)
     m_wasmInstancePrototype->defineOwnProperty(state, ObjectPropertyName(strings->constructor), ObjectPropertyDescriptor(wasmInstance, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
     m_wasmInstancePrototype->defineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().toStringTag),
-                                               ObjectPropertyDescriptor(state.context()->staticStrings().WebAssemblyDotInstance.string(), ObjectPropertyDescriptor::ConfigurablePresent));
+                                               ObjectPropertyDescriptor(state.context()->staticStrings().lazyWASMCapitalWebAssemblyDotInstance().string(), ObjectPropertyDescriptor::ConfigurablePresent));
 
     {
         JSGetterSetter gs(
-            new NativeFunctionObject(state, NativeFunctionInfo(strings->getExports, builtinWASMInstanceExportsGetter, 0, NativeFunctionInfo::Strict)), Value(Value::EmptyValue));
+            new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "get exports"), builtinWASMInstanceExportsGetter, 0, NativeFunctionInfo::Strict)), Value(Value::EmptyValue));
         ObjectPropertyDescriptor exportsDesc(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::EnumerablePresent | ObjectPropertyDescriptor::ConfigurablePresent));
-        m_wasmInstancePrototype->defineOwnProperty(state, ObjectPropertyName(strings->exports), exportsDesc);
+        m_wasmInstancePrototype->defineOwnProperty(state, ObjectPropertyName(strings->lazyWASMExports()), exportsDesc);
     }
 
     wasmInstance->setFunctionPrototype(state, m_wasmInstancePrototype);
-    wasm->defineOwnProperty(state, ObjectPropertyName(strings->Instance),
+    wasm->defineOwnProperty(state, ObjectPropertyName(strings->lazyWASMCapitalInstance()),
                             ObjectPropertyDescriptor(wasmInstance, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
 
     // WebAssembly.Memory
-    FunctionObject* wasmMemory = new NativeFunctionObject(state, NativeFunctionInfo(strings->Memory, builtinWASMMemoryConstructor, 1), NativeFunctionObject::__ForBuiltinConstructor__);
+    FunctionObject* wasmMemory = new NativeFunctionObject(state, NativeFunctionInfo(strings->lazyWASMCapitalMemory(), builtinWASMMemoryConstructor, 1), NativeFunctionObject::__ForBuiltinConstructor__);
     wasmMemory->setGlobalIntrinsicObject(state);
 
     m_wasmMemoryPrototype = new Object(state);
@@ -1015,7 +957,7 @@ void GlobalObject::installWebAssembly(ExecutionState& state)
     m_wasmMemoryPrototype->defineOwnProperty(state, ObjectPropertyName(strings->constructor), ObjectPropertyDescriptor(wasmMemory, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
     m_wasmMemoryPrototype->defineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().toStringTag),
-                                             ObjectPropertyDescriptor(state.context()->staticStrings().WebAssemblyDotMemory.string(), ObjectPropertyDescriptor::ConfigurablePresent));
+                                             ObjectPropertyDescriptor(state.context()->staticStrings().lazyWASMCapitalWebAssemblyDotMemory().string(), ObjectPropertyDescriptor::ConfigurablePresent));
 
     m_wasmMemoryPrototype->defineOwnProperty(state, ObjectPropertyName(strings->grow),
                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->grow, builtinWASMMemoryGrow, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
@@ -1028,12 +970,12 @@ void GlobalObject::installWebAssembly(ExecutionState& state)
     }
 
     wasmMemory->setFunctionPrototype(state, m_wasmMemoryPrototype);
-    wasm->defineOwnProperty(state, ObjectPropertyName(strings->Memory),
+    wasm->defineOwnProperty(state, ObjectPropertyName(strings->lazyWASMCapitalMemory()),
                             ObjectPropertyDescriptor(wasmMemory, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
 
     // WebAssembly.Table
-    FunctionObject* wasmTable = new NativeFunctionObject(state, NativeFunctionInfo(strings->Table, builtinWASMTableConstructor, 1), NativeFunctionObject::__ForBuiltinConstructor__);
+    FunctionObject* wasmTable = new NativeFunctionObject(state, NativeFunctionInfo(strings->lazyWASMCapitalTable(), builtinWASMTableConstructor, 1), NativeFunctionObject::__ForBuiltinConstructor__);
     wasmTable->setGlobalIntrinsicObject(state);
 
     m_wasmTablePrototype = new Object(state);
@@ -1042,7 +984,7 @@ void GlobalObject::installWebAssembly(ExecutionState& state)
     m_wasmTablePrototype->defineOwnProperty(state, ObjectPropertyName(strings->constructor), ObjectPropertyDescriptor(wasmTable, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
     m_wasmTablePrototype->defineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().toStringTag),
-                                            ObjectPropertyDescriptor(state.context()->staticStrings().WebAssemblyDotTable.string(), ObjectPropertyDescriptor::ConfigurablePresent));
+                                            ObjectPropertyDescriptor(state.context()->staticStrings().lazyWASMCapitalWebAssemblyDotTable().string(), ObjectPropertyDescriptor::ConfigurablePresent));
 
     m_wasmTablePrototype->defineOwnProperty(state, ObjectPropertyName(strings->grow),
                                             ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->grow, builtinWASMTableGrow, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
@@ -1061,12 +1003,12 @@ void GlobalObject::installWebAssembly(ExecutionState& state)
     }
 
     wasmTable->setFunctionPrototype(state, m_wasmTablePrototype);
-    wasm->defineOwnProperty(state, ObjectPropertyName(strings->Table),
+    wasm->defineOwnProperty(state, ObjectPropertyName(strings->lazyWASMCapitalTable()),
                             ObjectPropertyDescriptor(wasmTable, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
 
     // WebAssembly.Global
-    FunctionObject* wasmGlobal = new NativeFunctionObject(state, NativeFunctionInfo(strings->Global, builtinWASMGlobalConstructor, 1), NativeFunctionObject::__ForBuiltinConstructor__);
+    FunctionObject* wasmGlobal = new NativeFunctionObject(state, NativeFunctionInfo(strings->lazyWASMCapitalGlobal(), builtinWASMGlobalConstructor, 1), NativeFunctionObject::__ForBuiltinConstructor__);
     wasmGlobal->setGlobalIntrinsicObject(state);
 
     m_wasmGlobalPrototype = new Object(state);
@@ -1075,35 +1017,48 @@ void GlobalObject::installWebAssembly(ExecutionState& state)
     m_wasmGlobalPrototype->defineOwnProperty(state, ObjectPropertyName(strings->constructor), ObjectPropertyDescriptor(wasmGlobal, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
     m_wasmGlobalPrototype->defineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().toStringTag),
-                                             ObjectPropertyDescriptor(state.context()->staticStrings().WebAssemblyDotGlobal.string(), ObjectPropertyDescriptor::ConfigurablePresent));
+                                             ObjectPropertyDescriptor(state.context()->staticStrings().lazyWASMCapitalWebAssemblyDotGlobal().string(), ObjectPropertyDescriptor::ConfigurablePresent));
 
     m_wasmGlobalPrototype->defineOwnProperty(state, ObjectPropertyName(strings->valueOf),
                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->valueOf, builtinWASMGlobalValueGetter, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::AllPresent)));
 
     {
         JSGetterSetter gs(
-            new NativeFunctionObject(state, NativeFunctionInfo(strings->getValue, builtinWASMGlobalValueGetter, 0, NativeFunctionInfo::Strict)),
-            new NativeFunctionObject(state, NativeFunctionInfo(strings->setValue, builtinWASMGlobalValueSetter, 1, NativeFunctionInfo::Strict)));
+            new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "get value"), builtinWASMGlobalValueGetter, 0, NativeFunctionInfo::Strict)),
+            new NativeFunctionObject(state, NativeFunctionInfo(strings->lazyWASMSetValue(), builtinWASMGlobalValueSetter, 1, NativeFunctionInfo::Strict)));
         ObjectPropertyDescriptor valueDesc(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::EnumerablePresent | ObjectPropertyDescriptor::ConfigurablePresent));
         m_wasmGlobalPrototype->defineOwnProperty(state, ObjectPropertyName(strings->value), valueDesc);
     }
 
     wasmGlobal->setFunctionPrototype(state, m_wasmGlobalPrototype);
-    wasm->defineOwnProperty(state, ObjectPropertyName(strings->Global),
+    wasm->defineOwnProperty(state, ObjectPropertyName(strings->lazyWASMCapitalGlobal()),
                             ObjectPropertyDescriptor(wasmGlobal, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
 
+    // WebAssembly.Tag
+    FunctionObject* wasmTag = new NativeFunctionObject(state, NativeFunctionInfo(strings->lazyWASMCapitalTag(), builtinWASMTagConstructor, 1), NativeFunctionObject::__ForBuiltinConstructor__);
+    wasmTag->setGlobalIntrinsicObject(state);
+    m_wasmTagPrototype = new Object(state);
+    m_wasmTagPrototype->setGlobalIntrinsicObject(state, true);
+    m_wasmTagPrototype->defineOwnProperty(state, ObjectPropertyName(strings->constructor),
+                                          ObjectPropertyDescriptor(wasmTag, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_wasmTagPrototype->defineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().toStringTag),
+                                          ObjectPropertyDescriptor(strings->lazyWASMCapitalWebAssemblyDotTag().string(), ObjectPropertyDescriptor::ConfigurablePresent));
+    wasmTag->setFunctionPrototype(state, m_wasmTagPrototype);
+    wasm->defineOwnProperty(state, ObjectPropertyName(strings->lazyWASMCapitalTag()),
+                            ObjectPropertyDescriptor(wasmTag, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+
 // WebAssembly.Error
-#define DEFINE_ERROR(errorname, errorName, bname)                                                                                                                                                                                                                                                                                       \
-    FunctionObject* errorname##Error = new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().bname##Error, builtin##errorName##ErrorConstructor, 1), NativeFunctionObject::__ForBuiltinConstructor__);                                                                                                    \
-    errorname##Error->setPrototype(state, m_error);                                                                                                                                                                                                                                                                                     \
-    m_##errorname##ErrorPrototype = new Object(state, m_errorPrototype);                                                                                                                                                                                                                                                                \
-    m_##errorname##ErrorPrototype->setGlobalIntrinsicObject(state, true);                                                                                                                                                                                                                                                               \
-    m_##errorname##ErrorPrototype->defineOwnProperty(state, state.context()->staticStrings().constructor, ObjectPropertyDescriptor(errorname##Error, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent)));                                \
-    m_##errorname##ErrorPrototype->defineOwnProperty(state, state.context()->staticStrings().message, ObjectPropertyDescriptor(String::emptyString(), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent)));                               \
-    m_##errorname##ErrorPrototype->defineOwnProperty(state, state.context()->staticStrings().name, ObjectPropertyDescriptor(state.context()->staticStrings().bname##Error.string(), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent))); \
-    errorname##Error->setFunctionPrototype(state, m_##errorname##ErrorPrototype);                                                                                                                                                                                                                                                       \
-    wasm->defineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().bname##Error),                                                                                                                                                                                                                                   \
+#define DEFINE_ERROR(errorname, errorName, bname)                                                                                                                                                                                                                                                                                                          \
+    FunctionObject* errorname##Error = new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().lazyWASMCapital##bname##Error(), builtin##errorName##ErrorConstructor, 1), NativeFunctionObject::__ForBuiltinConstructor__);                                                                                                    \
+    errorname##Error->setPrototype(state, m_error);                                                                                                                                                                                                                                                                                                        \
+    m_##errorname##ErrorPrototype = new Object(state, m_errorPrototype);                                                                                                                                                                                                                                                                                   \
+    m_##errorname##ErrorPrototype->setGlobalIntrinsicObject(state, true);                                                                                                                                                                                                                                                                                  \
+    m_##errorname##ErrorPrototype->defineOwnProperty(state, state.context()->staticStrings().constructor, ObjectPropertyDescriptor(errorname##Error, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent)));                                                   \
+    m_##errorname##ErrorPrototype->defineOwnProperty(state, state.context()->staticStrings().message, ObjectPropertyDescriptor(String::emptyString(), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent)));                                                  \
+    m_##errorname##ErrorPrototype->defineOwnProperty(state, state.context()->staticStrings().name, ObjectPropertyDescriptor(state.context()->staticStrings().lazyWASMCapital##bname##Error().string(), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent))); \
+    errorname##Error->setFunctionPrototype(state, m_##errorname##ErrorPrototype);                                                                                                                                                                                                                                                                          \
+    wasm->defineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().lazyWASMCapital##bname##Error()),                                                                                                                                                                                                                                   \
                             ObjectPropertyDescriptor(errorname##Error, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent)));
 
     DEFINE_ERROR(wasmCompile, WASMCompile, Compile);
@@ -1111,7 +1066,7 @@ void GlobalObject::installWebAssembly(ExecutionState& state)
     DEFINE_ERROR(wasmRuntime, WASMRuntime, Runtime)
 
 
-    redefineOwnProperty(state, ObjectPropertyName(strings->WebAssembly),
+    redefineOwnProperty(state, ObjectPropertyName(strings->lazyWASMCapitalWebAssembly()),
                         ObjectPropertyDescriptor(wasm, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 }
 } // namespace Escargot

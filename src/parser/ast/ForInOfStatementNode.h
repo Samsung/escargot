@@ -23,6 +23,7 @@
 #include "ExpressionNode.h"
 #include "StatementNode.h"
 #include "TryStatementNode.h"
+#include "VariableDeclarationNode.h"
 
 namespace Escargot {
 
@@ -75,11 +76,21 @@ public:
                 id->generateExpressionByteCode(codeBlock, &newContext, nameRegisters[i]);
             }
 
+            // NOTE: nameRegisters[0..size-1] (the pre-block temporaries holding this
+            // iteration's binding values) are deliberately NOT released here.
+            // pushLexicalBlock() below may allocate an extra register (the
+            // using-disposal accumulator) off the same register stack; releasing
+            // these temporaries first would let that allocation alias one of them,
+            // corrupting the value it still holds (register aliasing -> type
+            // confusion, see issue #1604). They are released later, in the
+            // "after body" half of this function, once nothing can alias them.
+
             newContext.m_lexicalBlockIndex = m_iterationLexicalBlockIndex;
             iterationBlockContext = codeBlock->pushLexicalBlock(&newContext, bi, this);
 
             for (size_t i = 0; i < bi->identifiers().size(); i++) {
                 newContext.addLexicallyDeclaredNames(bi->identifiers()[i].m_name);
+                nameRegisters.push_back(newContext.getRegister());
             }
 
             size_t reverse = bi->identifiers().size() - 1;
@@ -89,6 +100,15 @@ public:
                 newContext.m_isLexicallyDeclaredBindingInitialization = m_hasLexicalDeclarationOnInit;
                 id->generateStoreByteCode(codeBlock, &newContext, nameRegisters[reverse], true);
                 ASSERT(!newContext.m_isLexicallyDeclaredBindingInitialization);
+            }
+
+            for (size_t i = 0; i < bi->identifiers().size(); i++, reverse--) {
+                newContext.addLexicallyDeclaredNames(bi->identifiers()[i].m_name);
+                if (bi->identifiers()[i].m_isUsing) {
+                    codeBlock->pushCode(InitializeDisposable(ByteCodeLOC(m_loc.index), (m_left->type() == VariableDeclaration) && m_left->asVariableDeclaration()->isAwaitUsing(),
+                                                             nameRegisters[i], context->m_disposableRecordRegisterStack->back()),
+                                        context, this->m_loc.index);
+                }
                 newContext.giveUpRegister();
             }
         }
@@ -111,7 +131,6 @@ public:
                 id->generateExpressionByteCode(codeBlock, &newContext, nameRegisters[i]);
             }
 
-            codeBlock->finalizeLexicalBlock(&newContext, iterationBlockContext);
             newContext.m_lexicalBlockIndex = iterationLexicalBlockIndexBefore;
 
             size_t reverse = bi->identifiers().size() - 1;
@@ -121,6 +140,21 @@ public:
                 newContext.m_isLexicallyDeclaredBindingInitialization = m_hasLexicalDeclarationOnInit;
                 id->generateStoreByteCode(codeBlock, &newContext, nameRegisters[reverse], true);
                 ASSERT(!newContext.m_isLexicallyDeclaredBindingInitialization);
+                newContext.giveUpRegister();
+            }
+
+            // These temporaries (above) must be fully released (LIFO) before
+            // finalizeLexicalBlock() runs, since it releases the using-disposal
+            // accumulator register allocated in pushLexicalBlock() -- that
+            // register sits directly underneath them on the register stack, and
+            // giveUpRegister() only ever frees the current top entry.
+            codeBlock->finalizeLexicalBlock(&newContext, iterationBlockContext);
+
+            // Only now is it safe to release the "before body" temporaries kept
+            // reserved at the top of generateBodyByteCode: the using-disposal
+            // accumulator register (if any) that used to sit above them on the
+            // register stack has just been released by finalizeLexicalBlock().
+            for (size_t i = 0; i < bi->identifiers().size(); i++) {
                 newContext.giveUpRegister();
             }
         }
@@ -143,10 +177,14 @@ public:
         if (m_headLexicalBlockIndex != LEXICAL_BLOCK_INDEX_MAX) {
             context->m_lexicalBlockIndex = m_headLexicalBlockIndex;
             InterpretedCodeBlock::BlockInfo* bi = codeBlock->m_codeBlock->blockInfo(m_headLexicalBlockIndex);
-            headBlockContext = codeBlock->pushLexicalBlock(context, bi, this);
+            headBlockContext = codeBlock->pushLexicalBlock(context, bi, this, true, false);
         }
 
         ByteCodeGenerateContext newContext(*context);
+        // The labels of this loop (collected in `context`) must not be inherited by
+        // nested loops generated while emitting the head/body, otherwise an inner loop
+        // would wrongly consume a `continue <label>` that targets this loop. - Issue #1571/#1577
+        newContext.m_currentLoopLabels.clear();
 
         newContext.getRegister(); // ExecutionResult of m_right should not overwrite any reserved value
         if (m_left->type() == ASTNodeType::VariableDeclaration) {
@@ -162,6 +200,7 @@ public:
         TryStatementNode::TryStatementByteCodeContext forOfTryStatementContext;
         ByteCodeRegisterIndex finishCheckRegisterIndex = REGISTER_LIMIT, iteratorRecordRegisterIndex = REGISTER_LIMIT, iteratorObjectRegisterIndex = REGISTER_LIMIT;
         size_t forOfEndCheckRegisterHeadStartPosition = SIZE_MAX;
+        size_t iteratorRecordClearPosition = SIZE_MAX;
         size_t forOfEndCheckRegisterHeadEndPosition = SIZE_MAX;
         size_t forOfEndCheckRegisterBodyEndPosition = SIZE_MAX;
 
@@ -175,7 +214,7 @@ public:
             if (m_headRightLexicalBlockIndex != LEXICAL_BLOCK_INDEX_MAX) {
                 newContext.m_lexicalBlockIndex = m_headRightLexicalBlockIndex;
                 InterpretedCodeBlock::BlockInfo* bi = codeBlock->m_codeBlock->blockInfo(m_headRightLexicalBlockIndex);
-                headRightBlockContext = codeBlock->pushLexicalBlock(&newContext, bi, this);
+                headRightBlockContext = codeBlock->pushLexicalBlock(&newContext, bi, this, true, false);
             }
             size_t rightIdx = m_right->getRegister(codeBlock, &newContext);
             m_right->generateExpressionByteCode(codeBlock, &newContext, rightIdx);
@@ -237,12 +276,19 @@ public:
             forOfEndCheckRegisterHeadStartPosition = codeBlock->currentCodeSize();
             codeBlock->pushCode(LoadLiteral(ByteCodeLOC(m_loc.index), SIZE_MAX, Value(true)), &newContext, this->m_loc.index);
 
+            // the right hand side and the GetIterator below run inside the try, so
+            // an exception from either reaches the finalizer with no record ever
+            // stored. clear the slot first so ReleaseIteratorRecord there sees a
+            // non-pointer instead of whatever the register happened to hold
+            iteratorRecordClearPosition = codeBlock->currentCodeSize();
+            codeBlock->pushCode(LoadLiteral(ByteCodeLOC(m_loc.index), SIZE_MAX, Value()), &newContext, this->m_loc.index);
+
             size_t headRightLexicalBlockIndexBefore = newContext.m_lexicalBlockIndex;
             ByteCodeBlock::ByteCodeLexicalBlockContext headRightBlockContext;
             if (m_headRightLexicalBlockIndex != LEXICAL_BLOCK_INDEX_MAX) {
                 newContext.m_lexicalBlockIndex = m_headRightLexicalBlockIndex;
                 InterpretedCodeBlock::BlockInfo* bi = codeBlock->m_codeBlock->blockInfo(m_headRightLexicalBlockIndex);
-                headRightBlockContext = codeBlock->pushLexicalBlock(&newContext, bi, this);
+                headRightBlockContext = codeBlock->pushLexicalBlock(&newContext, bi, this, true, false);
             }
             size_t rightIdx = m_right->getRegister(codeBlock, &newContext);
             m_right->generateExpressionByteCode(codeBlock, &newContext, rightIdx);
@@ -269,17 +315,23 @@ public:
             ASSERT(newContext.m_registerStack->size() == baseCountBefore);
             continuePosition = codeBlock->currentCodeSize();
 
-            // Let nextResult be ? Call(iteratorRecord.[[NextMethod]], iteratorRecord.[[Iterator]], « »).
-            IteratorOperation::IteratorNextData iteratorNextData;
-            iteratorNextData.m_iteratorRecordRegisterIndex = REGISTER_LIMIT;
-            iteratorNextData.m_valueRegisterIndex = REGISTER_LIMIT;
-            iteratorNextData.m_returnRegisterIndex = newContext.getRegister();
+            // A labelled continue can skip the end of the body. Reset the
+            // completion flag before every step, including the final one.
+            forOfEndCheckRegisterBodyEndPosition = codeBlock->currentCodeSize();
+            codeBlock->pushCode(LoadLiteral(ByteCodeLOC(m_loc.index), SIZE_MAX, Value(true)), &newContext, this->m_loc.index);
 
-            size_t iteratorNextOperationPos = codeBlock->currentCodeSize();
-            codeBlock->pushCode(IteratorOperation(ByteCodeLOC(m_loc.index), iteratorNextData), &newContext, this->m_loc.index);
-
-            // If iteratorKind is async, then set nextResult to ? Await(nextResult).
+            size_t iteratorNextOperationPos;
             if (m_isForAwaitOf) {
+                // Let nextResult be ? Call(iteratorRecord.[[NextMethod]], iteratorRecord.[[Iterator]], « »).
+                IteratorOperation::IteratorNextData iteratorNextData;
+                iteratorNextData.m_iteratorRecordRegisterIndex = REGISTER_LIMIT;
+                iteratorNextData.m_valueRegisterIndex = REGISTER_LIMIT;
+                iteratorNextData.m_returnRegisterIndex = newContext.getRegister();
+
+                iteratorNextOperationPos = codeBlock->currentCodeSize();
+                codeBlock->pushCode(IteratorOperation(ByteCodeLOC(m_loc.index), iteratorNextData), &newContext, this->m_loc.index);
+
+                // If iteratorKind is async, then set nextResult to ? Await(nextResult).
                 size_t tailDataLength = newContext.m_recursiveStatementStack.size() * (sizeof(ByteCodeGenerateContext::RecursiveStatementKind) + sizeof(size_t));
                 ExecutionPause::ExecutionPauseAwaitData data;
                 data.m_awaitIndex = iteratorNextData.m_returnRegisterIndex;
@@ -287,30 +339,37 @@ public:
                 data.m_dstStateIndex = REGISTER_LIMIT;
                 data.m_tailDataLength = tailDataLength;
                 codeBlock->pushCode(ExecutionPause(ByteCodeLOC(m_loc.index), data), &newContext, this->m_loc.index);
+
+                // If Type(nextResult) is not Object, throw a TypeError exception.
+                IteratorOperation::IteratorTestResultIsObjectData iteratorTestResultIsObjectData;
+                iteratorTestResultIsObjectData.m_valueRegisterIndex = iteratorNextData.m_returnRegisterIndex;
+                codeBlock->pushCode(IteratorOperation(ByteCodeLOC(m_loc.index), iteratorTestResultIsObjectData), &newContext, this->m_loc.index);
+
+                // Let done be ? IteratorComplete(nextResult).
+                size_t doneRegister = newContext.getRegister();
+                IteratorOperation::IteratorTestDoneData iteratorTestDoneData;
+                iteratorTestDoneData.m_iteratorRecordOrObjectRegisterIndex = iteratorNextData.m_returnRegisterIndex;
+                iteratorTestDoneData.m_dstRegisterIndex = doneRegister;
+                iteratorTestDoneData.m_isIteratorRecord = false;
+                codeBlock->pushCode(IteratorOperation(ByteCodeLOC(m_loc.index), iteratorTestDoneData), &newContext, this->m_loc.index);
+
+                // If done is true, return NormalCompletion(V).
+                codeBlock->pushCode(JumpIfBoolean(ByteCodeLOC(m_loc.index), false, doneRegister), &newContext, this->m_loc.index);
+                exit2Pos = codeBlock->lastCodePosition<JumpIfBoolean>();
+                newContext.giveUpRegister(); // drop doneRegister
+
+                // Let nextValue be ? IteratorValue(nextResult).
+                IteratorOperation::IteratorValueData iteratorValueData;
+                iteratorValueData.m_srcRegisterIndex = iteratorNextData.m_returnRegisterIndex;
+                iteratorValueData.m_dstRegisterIndex = iteratorNextData.m_returnRegisterIndex;
+                codeBlock->pushCode(IteratorOperation(ByteCodeLOC(m_loc.index), iteratorValueData), &newContext, this->m_loc.index);
+            } else {
+                // Let nextValue be ? IteratorStepValue(iteratorRecord); if the iterator is
+                // done, return NormalCompletion(V). Sync for-of has no await between the
+                // step and the value read, so the whole sequence fuses into one opcode.
+                iteratorNextOperationPos = exit2Pos = codeBlock->currentCodeSize();
+                codeBlock->pushCode(IteratorNextValue(ByteCodeLOC(m_loc.index), REGISTER_LIMIT, newContext.getRegister(), SIZE_MAX), &newContext, this->m_loc.index);
             }
-            // If Type(nextResult) is not Object, throw a TypeError exception.
-            IteratorOperation::IteratorTestResultIsObjectData iteratorTestResultIsObjectData;
-            iteratorTestResultIsObjectData.m_valueRegisterIndex = iteratorNextData.m_returnRegisterIndex;
-            codeBlock->pushCode(IteratorOperation(ByteCodeLOC(m_loc.index), iteratorTestResultIsObjectData), &newContext, this->m_loc.index);
-
-            // Let done be ? IteratorComplete(nextResult).
-            size_t doneRegister = newContext.getRegister();
-            IteratorOperation::IteratorTestDoneData iteratorTestDoneData;
-            iteratorTestDoneData.m_iteratorRecordOrObjectRegisterIndex = iteratorNextData.m_returnRegisterIndex;
-            iteratorTestDoneData.m_dstRegisterIndex = doneRegister;
-            iteratorTestDoneData.m_isIteratorRecord = false;
-            codeBlock->pushCode(IteratorOperation(ByteCodeLOC(m_loc.index), iteratorTestDoneData), &newContext, this->m_loc.index);
-
-            // If done is true, return NormalCompletion(V).
-            codeBlock->pushCode(JumpIfTrue(ByteCodeLOC(m_loc.index), doneRegister), &newContext, this->m_loc.index);
-            exit2Pos = codeBlock->lastCodePosition<JumpIfTrue>();
-            newContext.giveUpRegister(); // drop doneRegister
-
-            // Let nextValue be ? IteratorValue(nextResult).
-            IteratorOperation::IteratorValueData iteratorValueData;
-            iteratorValueData.m_srcRegisterIndex = iteratorNextData.m_returnRegisterIndex;
-            iteratorValueData.m_dstRegisterIndex = iteratorNextData.m_returnRegisterIndex;
-            codeBlock->pushCode(IteratorOperation(ByteCodeLOC(m_loc.index), iteratorValueData), &newContext, this->m_loc.index);
 
             forOfEndCheckRegisterHeadEndPosition = codeBlock->currentCodeSize();
             codeBlock->pushCode(LoadLiteral(ByteCodeLOC(m_loc.index), SIZE_MAX, Value(false)), &newContext, this->m_loc.index);
@@ -332,9 +391,6 @@ public:
 
             generateBodyByteCode(codeBlock, context, newContext);
 
-            forOfEndCheckRegisterBodyEndPosition = codeBlock->currentCodeSize();
-            codeBlock->pushCode(LoadLiteral(ByteCodeLOC(m_loc.index), SIZE_MAX, Value(true)), &newContext, this->m_loc.index);
-
             auto bodyRequiredRegisterFileSizeInValueSize = codeBlock->m_requiredOperandRegisterNumber;
             iteratorRecordRegisterIndex = std::max(headRequiredRegisterFileSizeInValueSize, bodyRequiredRegisterFileSizeInValueSize);
             iteratorObjectRegisterIndex = iteratorRecordRegisterIndex + 1;
@@ -343,27 +399,45 @@ public:
             codeBlock->m_requiredOperandRegisterNumber = std::max({ oldRequiredRegisterFileSizeInValueSize, codeBlock->m_requiredOperandRegisterNumber, (ByteCodeRegisterIndex)(iteratorRecordRegisterIndex + 3) });
 
             codeBlock->peekCode<IteratorOperation>(getIteratorOperationPosition)->m_getIteratorData.m_dstIteratorRecordIndex = iteratorRecordRegisterIndex;
-            codeBlock->peekCode<IteratorOperation>(getIteratorOperationPosition)->m_getIteratorData.m_dstIteratorObjectIndex = iteratorObjectRegisterIndex;
-            codeBlock->peekCode<IteratorOperation>(iteratorNextOperationPos)->m_iteratorNextData.m_iteratorRecordRegisterIndex = iteratorRecordRegisterIndex;
+            // only AsyncIteratorClose below reaches for the iterator object; a sync
+            // for-of closes through IteratorOperation, which does not need it, and
+            // asking for it here would materialize an iterator that a record
+            // iterating an array directly never has to build
+            if (m_isForAwaitOf) {
+                codeBlock->peekCode<IteratorOperation>(getIteratorOperationPosition)->m_getIteratorData.m_dstIteratorObjectIndex = iteratorObjectRegisterIndex;
+                codeBlock->peekCode<IteratorOperation>(iteratorNextOperationPos)->m_iteratorNextData.m_iteratorRecordRegisterIndex = iteratorRecordRegisterIndex;
+            } else {
+                codeBlock->peekCode<IteratorNextValue>(iteratorNextOperationPos)->m_iteratorRecordRegisterIndex = iteratorRecordRegisterIndex;
+            }
         }
 
         size_t blockExitPos = codeBlock->currentCodeSize();
 
         codeBlock->pushCode(Jump(ByteCodeLOC(m_loc.index), continuePosition), &newContext, this->m_loc.index);
         size_t exitPos = codeBlock->currentCodeSize();
-        ASSERT(codeBlock->peekCode<CheckLastEnumerateKey>(continuePosition)->m_orgOpcode == CheckLastEnumerateKeyOpcode || codeBlock->peekCode<IteratorOperation>(continuePosition)->m_orgOpcode == IteratorOperationOpcode);
+        ASSERT(codeBlock->peekCode<ByteCode>(continuePosition)->m_orgOpcode == (m_forIn ? CheckLastEnumerateKeyOpcode : LoadLiteralOpcode));
 
         // we need to add 1 on third parameter because we add try operation manually
         newContext.consumeBreakPositions(codeBlock, exitPos, newContext.tryCatchWithBlockStatementCount());
         newContext.consumeContinuePositions(codeBlock, continuePosition, newContext.tryCatchWithBlockStatementCount());
         newContext.m_positionToContinue = continuePosition;
 
+        // A `continue <label>` whose label targets THIS loop is semantically identical
+        // to an unlabeled `continue`, so resolve it to `continuePosition` here, before the
+        // iterator-cleanup try block of for-of is registered as a complex case. Otherwise
+        // the labeled continue would be morphed into a JumpComplexCase that unwinds the
+        // for-of try (wrongly closing the iterator and corrupting the result register),
+        // which crashed `L: for (const v of [...]) { continue L; }`. - Issue #1571/#1577
+        for (size_t i = 0; i < context->m_currentLoopLabels.size(); i++) {
+            newContext.consumeLabelledContinuePositions(codeBlock, continuePosition, context->m_currentLoopLabels[i], newContext.tryCatchWithBlockStatementCount());
+        }
+
         if (!m_forIn) {
             TryStatementNode::generateTryStatementBodyEndByteCode(codeBlock, &newContext, this, forOfTryStatementContext);
             TryStatementNode::generateTryFinalizerStatementStartByteCode(codeBlock, &newContext, this, forOfTryStatementContext, true);
 
             size_t exceptionThrownCheckStartJumpPos = codeBlock->currentCodeSize();
-            codeBlock->pushCode(JumpIfTrue(ByteCodeLOC(m_loc.index), finishCheckRegisterIndex, SIZE_MAX), &newContext, this->m_loc.index);
+            codeBlock->pushCode(JumpIfBoolean(ByteCodeLOC(m_loc.index), false, finishCheckRegisterIndex, SIZE_MAX), &newContext, this->m_loc.index);
 
             if (m_isForAwaitOf) {
                 // AsyncIteratorClose ( iteratorRecord, completion )
@@ -433,7 +507,7 @@ public:
 
                 // if (throwTest) {
                 size_t tempTestPos = codeBlock->currentCodeSize();
-                codeBlock->pushCode(JumpIfFalse(ByteCodeLOC(m_loc.index), throwTestRegister), &newContext, this->m_loc.index);
+                codeBlock->pushCode(JumpIfBoolean(ByteCodeLOC(m_loc.index), true, throwTestRegister), &newContext, this->m_loc.index);
                 // innerResult = await innerResult;
                 ExecutionPause::ExecutionPauseAwaitData data;
                 data.m_awaitIndex = returnOrInnerResultRegister;
@@ -443,7 +517,7 @@ public:
                 data.m_tailDataLength = tailDataLength;
                 codeBlock->pushCode(ExecutionPause(ByteCodeLOC(m_loc.index), data), &newContext, this->m_loc.index);
                 // }
-                codeBlock->peekCode<JumpIfFalse>(tempTestPos)->m_jumpPosition = codeBlock->currentCodeSize();
+                codeBlock->peekCode<JumpIfBoolean>(tempTestPos)->m_jumpPosition = codeBlock->currentCodeSize();
 
                 // %IteratorOperation(checkOngoingException)%
                 IteratorOperation::IteratorCheckOngoingExceptionOnAsyncIteratorCloseData iteratorCheckOngoingExceptionData;
@@ -451,7 +525,7 @@ public:
 
                 // if (!throwTest || awaitReturnsThrow) {
                 size_t throwTestIsTrueJumpPos = codeBlock->currentCodeSize();
-                codeBlock->pushCode(JumpIfTrue(ByteCodeLOC(m_loc.index), throwTestRegister), &newContext, this->m_loc.index);
+                codeBlock->pushCode(JumpIfBoolean(ByteCodeLOC(m_loc.index), false, throwTestRegister), &newContext, this->m_loc.index);
 
                 // we don't needThrowTestRegister from here
                 codeBlock->pushCode(LoadLiteral(ByteCodeLOC(m_loc.index), throwTestRegister, Value(ExecutionPauser::ResumeState::Throw)), &newContext, this->m_loc.index);
@@ -462,7 +536,7 @@ public:
                 // throw innerResult;
                 codeBlock->pushCode(ThrowOperation(ByteCodeLOC(m_loc.index), returnOrInnerResultRegister), &newContext, this->m_loc.index);
                 // }
-                codeBlock->peekCode<JumpIfFalse>(throwTestIsTrueJumpPos)->m_jumpPosition = codeBlock->currentCodeSize();
+                codeBlock->peekCode<JumpIfBoolean>(throwTestIsTrueJumpPos)->m_jumpPosition = codeBlock->currentCodeSize();
                 codeBlock->peekCode<JumpIfEqual>(awaitNotReturnsThrowPos)->m_jumpPosition = codeBlock->currentCodeSize();
 
                 // %IteratorOperation(TestResultIsObject)%
@@ -482,9 +556,17 @@ public:
                 codeBlock->pushCode(IteratorOperation(ByteCodeLOC(m_loc.index), iteratorCloseData), &newContext, this->m_loc.index);
             }
 
-            codeBlock->peekCode<JumpIfTrue>(exceptionThrownCheckStartJumpPos)->m_jumpPosition = codeBlock->currentCodeSize();
+            codeBlock->peekCode<JumpIfBoolean>(exceptionThrownCheckStartJumpPos)->m_jumpPosition = codeBlock->currentCodeSize();
+            if (!m_isForAwaitOf) {
+                // every way out of the loop passes through this finalizer, and a
+                // `continue` deliberately does not (see the labelled-continue note
+                // above), so the record is dead exactly here. for-await is left
+                // alone: its record is the async wrapper, which the pauser keeps
+                codeBlock->pushCode(ReleaseIteratorRecord(ByteCodeLOC(m_loc.index), iteratorRecordRegisterIndex), &newContext, this->m_loc.index);
+            }
             TryStatementNode::generateTryFinalizerStatementEndByteCode(codeBlock, &newContext, this, forOfTryStatementContext, true);
 
+            codeBlock->peekCode<LoadLiteral>(iteratorRecordClearPosition)->m_registerIndex = iteratorRecordRegisterIndex;
             codeBlock->peekCode<LoadLiteral>(forOfEndCheckRegisterHeadStartPosition)->m_registerIndex = finishCheckRegisterIndex;
             codeBlock->peekCode<LoadLiteral>(forOfEndCheckRegisterHeadEndPosition)->m_registerIndex = finishCheckRegisterIndex;
             codeBlock->peekCode<LoadLiteral>(forOfEndCheckRegisterBodyEndPosition)->m_registerIndex = finishCheckRegisterIndex;
@@ -493,8 +575,10 @@ public:
         codeBlock->peekCode<JumpIfUndefinedOrNull>(exit1Pos)->m_jumpPosition = exitPos;
         if (m_forIn) {
             codeBlock->peekCode<CheckLastEnumerateKey>(exit2Pos)->m_exitPosition = exitPos;
+        } else if (m_isForAwaitOf) {
+            codeBlock->peekCode<JumpIfBoolean>(exit2Pos)->m_jumpPosition = exitPos;
         } else {
-            codeBlock->peekCode<JumpIfTrue>(exit2Pos)->m_jumpPosition = exitPos;
+            codeBlock->peekCode<IteratorNextValue>(exit2Pos)->m_jumpPosition = exitPos;
         }
 
         newContext.propagateInformationTo(*context);

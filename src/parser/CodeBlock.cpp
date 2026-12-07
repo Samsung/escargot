@@ -28,6 +28,11 @@
 
 namespace Escargot {
 
+SourceRange InterpretedCodeBlock::src() const
+{
+    return m_script->source()->range(m_sourceStart, m_sourceEnd);
+}
+
 void* NativeCodeBlock::operator new(size_t size)
 {
     static MAY_THREAD_LOCAL bool typeInited = false;
@@ -43,30 +48,13 @@ void* NativeCodeBlock::operator new(size_t size)
 
 void* InterpretedCodeBlock::operator new(size_t size)
 {
-#ifdef NDEBUG
-    static MAY_THREAD_LOCAL bool typeInited = false;
-    static MAY_THREAD_LOCAL GC_descr descr;
-    if (!typeInited) {
-        GC_word obj_bitmap[GC_BITMAP_SIZE(InterpretedCodeBlock)] = { 0 };
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlock, m_context));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlock, m_script));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlock, m_byteCodeBlock));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlock, m_parent));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlock, m_children));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlock, m_parameterNames));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlock, m_identifierInfos));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlock, m_blockInfos));
-        descr = GC_make_descriptor(obj_bitmap, GC_WORD_LEN(InterpretedCodeBlock));
-        typeInited = true;
-    }
-    return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
-#else
+    // uses a custom GC kind (not a static typed descriptor) so that the mark procedure
+    // can skip tracing m_byteCodeBlock while a bytecode pruning cycle is in progress
     return CustomAllocator<InterpretedCodeBlock>().allocate(1);
-#endif
 }
 
-InterpretedCodeBlockWithRareData::InterpretedCodeBlockWithRareData(Context* ctx, Script* script, StringView src, ASTScopeContext* scopeCtx, bool isEvalCode, bool isEvalCodeInFunction)
-    : InterpretedCodeBlock(ctx, script, src, scopeCtx, isEvalCode, isEvalCodeInFunction)
+InterpretedCodeBlockWithRareData::InterpretedCodeBlockWithRareData(Context* ctx, Script* script, ASTScopeContext* scopeCtx, bool isEvalCode, bool isEvalCodeInFunction)
+    : InterpretedCodeBlock(ctx, script, scopeCtx, isEvalCode, isEvalCodeInFunction)
     , m_rareData(new InterpretedCodeBlockRareData(scopeCtx->m_varNamesMap, scopeCtx->m_classPrivateNames))
 {
     ASSERT(scopeCtx->m_needRareData);
@@ -75,8 +63,8 @@ InterpretedCodeBlockWithRareData::InterpretedCodeBlockWithRareData(Context* ctx,
 #endif /* ESCARGOT_DEBUGGER */
 }
 
-InterpretedCodeBlockWithRareData::InterpretedCodeBlockWithRareData(Context* ctx, Script* script, StringView src, ASTScopeContext* scopeCtx, InterpretedCodeBlock* parentBlock, bool isEvalCode, bool isEvalCodeInFunction)
-    : InterpretedCodeBlock(ctx, script, src, scopeCtx, parentBlock, isEvalCode, isEvalCodeInFunction)
+InterpretedCodeBlockWithRareData::InterpretedCodeBlockWithRareData(Context* ctx, Script* script, ASTScopeContext* scopeCtx, InterpretedCodeBlock* parentBlock, bool isEvalCode, bool isEvalCodeInFunction)
+    : InterpretedCodeBlock(ctx, script, scopeCtx, parentBlock, isEvalCode, isEvalCodeInFunction)
     , m_rareData(new InterpretedCodeBlockRareData(scopeCtx->m_varNamesMap, scopeCtx->m_classPrivateNames))
 {
     ASSERT(scopeCtx->m_needRareData);
@@ -87,27 +75,9 @@ InterpretedCodeBlockWithRareData::InterpretedCodeBlockWithRareData(Context* ctx,
 
 void* InterpretedCodeBlockWithRareData::operator new(size_t size)
 {
-#ifdef NDEBUG
-    static MAY_THREAD_LOCAL bool typeInited = false;
-    static MAY_THREAD_LOCAL GC_descr descr;
-    if (!typeInited) {
-        GC_word obj_bitmap[GC_BITMAP_SIZE(InterpretedCodeBlockWithRareData)] = { 0 };
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_context));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_script));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_byteCodeBlock));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_parent));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_children));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_parameterNames));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_identifierInfos));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_blockInfos));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_rareData));
-        descr = GC_make_descriptor(obj_bitmap, GC_WORD_LEN(InterpretedCodeBlockWithRareData));
-        typeInited = true;
-    }
-    return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
-#else
+    // uses a custom GC kind (not a static typed descriptor) so that the mark procedure
+    // can skip tracing m_byteCodeBlock while a bytecode pruning cycle is in progress
     return CustomAllocator<InterpretedCodeBlockWithRareData>().allocate(1);
-#endif
 }
 
 void* InterpretedCodeBlock::BlockInfo::operator new(size_t size)
@@ -117,7 +87,7 @@ void* InterpretedCodeBlock::BlockInfo::operator new(size_t size)
     if (!typeInited) {
         GC_word obj_bitmap[GC_BITMAP_SIZE(InterpretedCodeBlock::BlockInfo)] = { 0 };
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(InterpretedCodeBlock::BlockInfo, m_identifiers));
-        descr = GC_make_descriptor(obj_bitmap, GC_WORD_LEN(InterpretedCodeBlock));
+        descr = GC_make_descriptor(obj_bitmap, GC_WORD_LEN(InterpretedCodeBlock::BlockInfo));
         typeInited = true;
     }
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
@@ -149,7 +119,7 @@ void InterpretedCodeBlock::initBlockScopeInformation(ASTScopeContext* scopeCtx)
 
     if (UNLIKELY(blockScopes.size() > maxBlockInfosLength)) {
         auto err = new esprima::Error(new ASCIIStringFromExternalMemory("block limit exceeded"));
-        throw *err;
+        throw err;
     }
     m_blockInfosLength = blockScopes.size();
     m_blockInfos = (InterpretedCodeBlock::BlockInfo**)GC_MALLOC(sizeof(InterpretedCodeBlock::BlockInfo*) * m_blockInfosLength);
@@ -175,32 +145,33 @@ void InterpretedCodeBlock::initBlockScopeInformation(ASTScopeContext* scopeCtx)
                 BlockIdentifierInfo idInfo;
                 idInfo.m_needToAllocateOnStack = m_canUseIndexedVariableStorage && !everyVariablesShouldUseHeapStorage;
                 idInfo.m_isMutable = !blockScopes[i]->m_names[j].isConstBinding();
+                idInfo.m_isUsing = blockScopes[i]->m_names[j].isUsingBinding();
                 idInfo.m_indexForIndexedStorage = SIZE_MAX;
                 idInfo.m_name = blockScopes[i]->m_names[j].name();
                 info->identifiers()[j] = idInfo;
             }
         }
 
-        m_blockInfos[i] = info;
+        blockInfos()[i] = info;
     }
 }
 
-InterpretedCodeBlock* InterpretedCodeBlock::createInterpretedCodeBlock(Context* ctx, Script* script, StringView src, ASTScopeContext* scopeCtx, bool isEvalCode, bool isEvalCodeInFunction)
+InterpretedCodeBlock* InterpretedCodeBlock::createInterpretedCodeBlock(Context* ctx, Script* script, ASTScopeContext* scopeCtx, bool isEvalCode, bool isEvalCodeInFunction)
 {
     if (UNLIKELY(scopeCtx->m_needRareData)) {
-        return new InterpretedCodeBlockWithRareData(ctx, script, src, scopeCtx, isEvalCode, isEvalCodeInFunction);
+        return new InterpretedCodeBlockWithRareData(ctx, script, scopeCtx, isEvalCode, isEvalCodeInFunction);
     }
 
-    return new InterpretedCodeBlock(ctx, script, src, scopeCtx, isEvalCode, isEvalCodeInFunction);
+    return new InterpretedCodeBlock(ctx, script, scopeCtx, isEvalCode, isEvalCodeInFunction);
 }
 
-InterpretedCodeBlock* InterpretedCodeBlock::createInterpretedCodeBlock(Context* ctx, Script* script, StringView src, ASTScopeContext* scopeCtx, InterpretedCodeBlock* parentBlock, bool isEvalCode, bool isEvalCodeInFunction)
+InterpretedCodeBlock* InterpretedCodeBlock::createInterpretedCodeBlock(Context* ctx, Script* script, ASTScopeContext* scopeCtx, InterpretedCodeBlock* parentBlock, bool isEvalCode, bool isEvalCodeInFunction)
 {
     if (UNLIKELY(scopeCtx->m_needRareData)) {
-        return new InterpretedCodeBlockWithRareData(ctx, script, src, scopeCtx, parentBlock, isEvalCode, isEvalCodeInFunction);
+        return new InterpretedCodeBlockWithRareData(ctx, script, scopeCtx, parentBlock, isEvalCode, isEvalCodeInFunction);
     }
 
-    return new InterpretedCodeBlock(ctx, script, src, scopeCtx, parentBlock, isEvalCode, isEvalCodeInFunction);
+    return new InterpretedCodeBlock(ctx, script, scopeCtx, parentBlock, isEvalCode, isEvalCodeInFunction);
 }
 
 // create an empty InterpretedCodeBlock
@@ -213,24 +184,28 @@ InterpretedCodeBlock* InterpretedCodeBlock::createInterpretedCodeBlock(Context* 
     return new InterpretedCodeBlock(ctx, script);
 }
 
-InterpretedCodeBlock::InterpretedCodeBlock(Context* ctx, Script* script, StringView src, ASTScopeContext* scopeCtx, bool isEvalCode, bool isEvalCodeInFunction)
+InterpretedCodeBlock::InterpretedCodeBlock(Context* ctx, Script* script, ASTScopeContext* scopeCtx, bool isEvalCode, bool isEvalCodeInFunction)
     : InterpretedCodeBlock(ctx, script)
 {
-    m_src = src;
-    m_functionStart = ExtendedNodeLOC(1, 1, 0);
+    m_sourceStart = 0;
+    m_sourceEnd = script->source()->length();
+    m_functionStartLine = 1;
+    m_functionStartColumn = 1;
 #ifndef NDEBUG
     m_scopeContext = scopeCtx;
 #endif
     recordGlobalParsingInfo(scopeCtx, isEvalCode, isEvalCodeInFunction);
 }
 
-InterpretedCodeBlock::InterpretedCodeBlock(Context* ctx, Script* script, StringView src, ASTScopeContext* scopeCtx, InterpretedCodeBlock* parentBlock, bool isEvalCode, bool isEvalCodeInFunction)
+InterpretedCodeBlock::InterpretedCodeBlock(Context* ctx, Script* script, ASTScopeContext* scopeCtx, InterpretedCodeBlock* parentBlock, bool isEvalCode, bool isEvalCodeInFunction)
     : InterpretedCodeBlock(ctx, script)
 {
-    m_src = StringView(src, scopeCtx->m_functionStartLOC.index, scopeCtx->m_bodyEndLOC.index);
+    m_sourceStart = scopeCtx->m_functionStartLOC.index;
+    m_sourceEnd = scopeCtx->m_bodyEndLOC.index;
     m_parent = parentBlock;
     m_functionName = scopeCtx->m_functionName;
-    m_functionStart = scopeCtx->m_functionStartLOC;
+    m_functionStartLine = scopeCtx->m_functionStartLOC.line;
+    m_functionStartColumn = scopeCtx->m_functionStartLOC.column;
     m_functionLength = scopeCtx->m_functionLength;
     m_parameterCount = scopeCtx->m_parameterCount;
     m_lexicalBlockIndexFunctionLocatedIn = scopeCtx->m_lexicalBlockIndexFunctionLocatedIn;
@@ -243,15 +218,17 @@ InterpretedCodeBlock::InterpretedCodeBlock(Context* ctx, Script* script, StringV
 InterpretedCodeBlock::InterpretedCodeBlock(Context* ctx, Script* script)
     : CodeBlock(ctx)
     , m_script(script)
-    , m_src()
     , m_byteCodeBlock(nullptr)
     , m_parent(nullptr)
     , m_children(nullptr)
+    , m_sourceStart(0)
+    , m_sourceEnd(0)
     , m_blockInfos(nullptr)
     , m_blockInfosLength(0)
     , m_constructedObjectPropertyCount(0)
     , m_functionName()
-    , m_functionStart(SIZE_MAX, SIZE_MAX, SIZE_MAX)
+    , m_functionStartLine(SIZE_MAX)
+    , m_functionStartColumn(SIZE_MAX)
 #if !(defined NDEBUG) || defined ESCARGOT_DEBUGGER
     , m_bodyEndLOC(SIZE_MAX, SIZE_MAX, SIZE_MAX)
 #endif
@@ -262,6 +239,8 @@ InterpretedCodeBlock::InterpretedCodeBlock(Context* ctx, Script* script)
     , m_lexicalBlockStackAllocatedIdentifierMaximumDepth(0)
     , m_functionBodyBlockIndex(0)
     , m_lexicalBlockIndexFunctionLocatedIn(0)
+    , m_pruningCount(0)
+    , m_survivalCount(0)
     , m_isFunctionNameUsedBySelf(false)
     , m_isFunctionNameSaveOnHeap(false)
     , m_isFunctionNameExplicitlyDeclared(false)
@@ -270,6 +249,7 @@ InterpretedCodeBlock::InterpretedCodeBlock(Context* ctx, Script* script)
     , m_canAllocateEnvironmentOnStack(false)
     , m_hasDescendantUsesNonIndexedVariableStorage(false)
     , m_hasEval(false)
+    , m_hasEvalInParameter(false)
     , m_hasWith(false)
     , m_isStrict(false)
     , m_inWith(false)
@@ -283,6 +263,7 @@ InterpretedCodeBlock::InterpretedCodeBlock(Context* ctx, Script* script)
     , m_isFunctionBodyOnlyVirtualArrowFunctionExpression(false)
     , m_isClassConstructor(false)
     , m_isDerivedClassConstructor(false)
+    , m_isImplicitDerivedClassConstructor(false)
     , m_isObjectMethod(false)
     , m_isClassMethod(false)
     , m_isClassStaticMethod(false)
@@ -294,6 +275,7 @@ InterpretedCodeBlock::InterpretedCodeBlock(Context* ctx, Script* script)
     , m_allowSuperCall(false)
     , m_allowSuperProperty(false)
     , m_allowArguments(false)
+    , m_hasExplicitArgumentsDeclaration(false)
     , m_hasDynamicSourceCode(false)
 #if defined(ENABLE_TCO)
     , m_isTailRecursionDisabled(false)
@@ -319,6 +301,7 @@ void InterpretedCodeBlock::recordGlobalParsingInfo(ASTScopeContext* scopeCtx, bo
     m_isAsync = scopeCtx->m_isAsync;
 
     m_hasEval = scopeCtx->m_hasEval;
+    m_hasEvalInParameter = scopeCtx->m_hasEvalInParameter;
     m_hasWith = scopeCtx->m_hasWith;
     m_inWith = scopeCtx->m_inWith;
 
@@ -332,6 +315,7 @@ void InterpretedCodeBlock::recordGlobalParsingInfo(ASTScopeContext* scopeCtx, bo
     m_allowSuperCall = scopeCtx->m_allowSuperCall;
     m_allowSuperProperty = scopeCtx->m_allowSuperProperty;
     m_allowArguments = scopeCtx->m_allowArguments;
+    m_hasExplicitArgumentsDeclaration = scopeCtx->m_hasExplicitArgumentsDeclaration;
 
     const ASTScopeContextNameInfoVector& innerIdentifiers = scopeCtx->m_varNames;
     m_identifierInfos.resize(innerIdentifiers.size());
@@ -355,6 +339,7 @@ void InterpretedCodeBlock::recordFunctionParsingInfo(ASTScopeContext* scopeCtx, 
 {
     m_isStrict = scopeCtx->m_isStrict;
     m_hasEval = scopeCtx->m_hasEval;
+    m_hasEvalInParameter = scopeCtx->m_hasEvalInParameter;
     m_hasWith = scopeCtx->m_hasWith;
     m_inWith = scopeCtx->m_inWith;
     m_hasArrowParameterPlaceHolder = scopeCtx->m_hasArrowParameterPlaceHolder;
@@ -383,6 +368,7 @@ void InterpretedCodeBlock::recordFunctionParsingInfo(ASTScopeContext* scopeCtx, 
     m_allowSuperCall = scopeCtx->m_allowSuperCall;
     m_allowSuperProperty = scopeCtx->m_allowSuperProperty;
     m_allowArguments = scopeCtx->m_allowArguments;
+    m_hasExplicitArgumentsDeclaration = scopeCtx->m_hasExplicitArgumentsDeclaration;
 
     const AtomicStringTightVector& parameterNames = scopeCtx->m_parameters;
     if (parameterNames.size() > 0) {
@@ -392,6 +378,10 @@ void InterpretedCodeBlock::recordFunctionParsingInfo(ASTScopeContext* scopeCtx, 
             m_parameterNames[i] = parameterNames[i];
         }
     }
+
+#ifndef ESCARGOT_DEBUGGER
+    m_parameterUsed = scopeCtx->m_parameterUsed;
+#endif
 
     m_canUseIndexedVariableStorage = !m_hasEval && !m_isEvalCode && !m_hasWith;
     m_canAllocateEnvironmentOnStack = m_canUseIndexedVariableStorage && !m_isGenerator && !m_isAsync;
@@ -418,7 +408,7 @@ void InterpretedCodeBlock::recordFunctionParsingInfo(ASTScopeContext* scopeCtx, 
 void InterpretedCodeBlock::captureArguments(bool needToAllocateOnStack)
 {
     AtomicString arguments = m_context->staticStrings().arguments;
-    ASSERT(!hasParameterName(arguments));
+    ASSERT(!isParameterName(arguments));
     ASSERT(!isGlobalCodeBlock() && !isArrowFunctionExpression() && isKindOfFunction());
 
     if (m_usesArgumentsObject) {
@@ -465,7 +455,7 @@ std::pair<bool, size_t> InterpretedCodeBlock::tryCaptureIdentifiersFromChildCode
     auto r = findNameWithinBlock(blockIndex, name);
 
     if (std::get<0>(r)) {
-        auto& id = m_blockInfos[std::get<1>(r)]->identifiers()[std::get<2>(r)];
+        auto& id = blockInfos()[std::get<1>(r)]->identifiers()[std::get<2>(r)];
         ASSERT(id.m_name == name);
         id.m_needToAllocateOnStack = false;
         return std::make_pair(true, std::get<1>(r));
@@ -496,8 +486,8 @@ void InterpretedCodeBlock::markHeapAllocatedEnvironmentFromHere(LexicalBlockInde
         size_t blockArrayIndex = SIZE_MAX;
         InterpretedCodeBlock::BlockInfo* bi = nullptr;
         for (size_t i = 0; i < c->m_blockInfosLength; i++) {
-            if (c->m_blockInfos[i]->blockIndex() == blockIndex) {
-                bi = c->m_blockInfos[i];
+            if (c->blockInfos()[i]->blockIndex() == blockIndex) {
+                bi = c->blockInfos()[i];
                 blockArrayIndex = i;
                 break;
             }
@@ -507,10 +497,10 @@ void InterpretedCodeBlock::markHeapAllocatedEnvironmentFromHere(LexicalBlockInde
             if (bi->isGenericBlockInfo()) {
                 if (c->m_blockInfosLength == 1) {
                     c->m_blockInfos = BlockInfo::genericBlockInfoArray(false, bi->shouldAllocateEnvironment());
-                    bi = c->m_blockInfos[0];
+                    bi = c->blockInfos()[0];
                 } else {
                     bi = BlockInfo::genericBlockInfo(false, bi->shouldAllocateEnvironment());
-                    c->m_blockInfos[blockArrayIndex] = bi;
+                    c->blockInfos()[blockArrayIndex] = bi;
                 }
             } else {
                 bi->setCanAllocateEnvironmentOnStack(false);
@@ -521,8 +511,8 @@ void InterpretedCodeBlock::markHeapAllocatedEnvironmentFromHere(LexicalBlockInde
             }
 
             for (size_t i = 0; i < c->m_blockInfosLength; i++) {
-                if (c->m_blockInfos[i]->blockIndex() == bi->parentBlockIndex()) {
-                    bi = c->m_blockInfos[i];
+                if (c->blockInfos()[i]->blockIndex() == bi->parentBlockIndex()) {
+                    bi = c->blockInfos()[i];
                     blockArrayIndex = i;
                     break;
                 }
@@ -545,8 +535,8 @@ void InterpretedCodeBlock::computeBlockVariables(LexicalBlockIndex currentBlockI
     InterpretedCodeBlock::BlockInfo* bi = nullptr;
     size_t arrayIndex = SIZE_MAX;
     for (size_t i = 0; i < m_blockInfosLength; i++) {
-        if (m_blockInfos[i]->blockIndex() == currentBlockIndex) {
-            bi = m_blockInfos[i];
+        if (blockInfos()[i]->blockIndex() == currentBlockIndex) {
+            bi = blockInfos()[i];
             arrayIndex = i;
             break;
         }
@@ -570,7 +560,6 @@ void InterpretedCodeBlock::computeBlockVariables(LexicalBlockIndex currentBlockI
         }
     }
 
-    // if there is no heap indexed variable, we can skip allocate env
     bool isThereHeapVariable = false;
     for (size_t i = 0; i < bi->identifiers().size(); i++) {
         if (!bi->identifiers()[i].m_needToAllocateOnStack) {
@@ -578,22 +567,33 @@ void InterpretedCodeBlock::computeBlockVariables(LexicalBlockIndex currentBlockI
         }
     }
 
+    if (m_hasEvalInParameter && isArrowFunctionExpression() && currentBlockIndex == 0) {
+        isThereHeapVariable = true;
+    }
+
     if (bi->isGenericBlockInfo()) {
         if (m_blockInfosLength == 1) {
             m_blockInfos = BlockInfo::genericBlockInfoArray(bi->canAllocateEnvironmentOnStack(), isThereHeapVariable);
         } else {
             bi = BlockInfo::genericBlockInfo(bi->canAllocateEnvironmentOnStack(), isThereHeapVariable);
-            m_blockInfos[arrayIndex] = bi;
+            blockInfos()[arrayIndex] = bi;
         }
     } else {
         bi->setShouldAllocateEnvironment(isThereHeapVariable);
     }
 
     for (size_t i = 0; i < m_blockInfosLength; i++) {
-        if (m_blockInfos[i]->parentBlockIndex() == currentBlockIndex) {
-            computeBlockVariables(m_blockInfos[i]->blockIndex(), currentStackAllocatedVariableIndex, maxStackAllocatedVariableDepth);
+        if (blockInfos()[i]->parentBlockIndex() == currentBlockIndex) {
+            computeBlockVariables(blockInfos()[i]->blockIndex(), currentStackAllocatedVariableIndex, maxStackAllocatedVariableDepth);
         }
     }
+}
+
+// the variable counters are stored in 16-bit fields
+// saturate them above VARIABLE_LIMIT so that the limit check never sees a wrapped count
+static uint16_t saturateVariableCount(size_t count)
+{
+    return static_cast<uint16_t>(std::min(count, static_cast<size_t>(VARIABLE_LIMIT) + 1));
 }
 
 // global block id map
@@ -662,10 +662,10 @@ void InterpretedCodeBlock::computeVariables()
         size_t currentStackAllocatedVariableIndex = 0;
         size_t maxStackAllocatedVariableDepth = 0;
         computeBlockVariables(0, currentStackAllocatedVariableIndex, maxStackAllocatedVariableDepth);
-        m_lexicalBlockStackAllocatedIdentifierMaximumDepth = maxStackAllocatedVariableDepth;
+        m_lexicalBlockStackAllocatedIdentifierMaximumDepth = saturateVariableCount(maxStackAllocatedVariableDepth);
 
-        m_identifierOnStackCount = s;
-        m_identifierOnHeapCount = h;
+        m_identifierOnStackCount = saturateVariableCount(s);
+        m_identifierOnHeapCount = saturateVariableCount(h);
     } else if (isGlobalCodeBlock() && script()->isModule()) {
         size_t s = 1;
         size_t h = 0;
@@ -676,25 +676,25 @@ void InterpretedCodeBlock::computeVariables()
         }
 
         m_identifierOnStackCount = s;
-        m_identifierOnHeapCount = h;
+        m_identifierOnHeapCount = saturateVariableCount(h);
 
         m_lexicalBlockStackAllocatedIdentifierMaximumDepth = 0;
 
         if (!canUseIndexedVariableStorage()) {
             for (size_t i = 0; i < m_blockInfosLength; i++) {
-                if (m_blockInfos[i]->isGenericBlockInfo()) {
+                if (blockInfos()[i]->isGenericBlockInfo()) {
                     if (m_blockInfosLength == 1) {
-                        m_blockInfos = BlockInfo::genericBlockInfoArray(false, m_blockInfos[i]->identifiers().size());
+                        m_blockInfos = BlockInfo::genericBlockInfoArray(false, blockInfos()[i]->identifiers().size());
                     } else {
-                        m_blockInfos[i] = BlockInfo::genericBlockInfo(false, m_blockInfos[i]->identifiers().size());
+                        blockInfos()[i] = BlockInfo::genericBlockInfo(false, blockInfos()[i]->identifiers().size() || needsParameterEnvironment(blockInfos()[i]->blockIndex()));
                     }
-                    ASSERT(!m_blockInfos[i]->identifiers().size());
+                    ASSERT(!blockInfos()[i]->identifiers().size());
                 } else {
-                    m_blockInfos[i]->setCanAllocateEnvironmentOnStack(false);
-                    m_blockInfos[i]->setShouldAllocateEnvironment(m_blockInfos[i]->identifiers().size());
-                    for (size_t j = 0; j < m_blockInfos[i]->identifiers().size(); j++) {
-                        m_blockInfos[i]->identifiers()[j].m_indexForIndexedStorage = SIZE_MAX;
-                        m_blockInfos[i]->identifiers()[j].m_needToAllocateOnStack = false;
+                    blockInfos()[i]->setCanAllocateEnvironmentOnStack(false);
+                    blockInfos()[i]->setShouldAllocateEnvironment(blockInfos()[i]->identifiers().size() || needsParameterEnvironment(blockInfos()[i]->blockIndex()));
+                    for (size_t j = 0; j < blockInfos()[i]->identifiers().size(); j++) {
+                        blockInfos()[i]->identifiers()[j].m_indexForIndexedStorage = SIZE_MAX;
+                        blockInfos()[i]->identifiers()[j].m_needToAllocateOnStack = false;
                     }
                 }
             }
@@ -704,14 +704,14 @@ void InterpretedCodeBlock::computeVariables()
             size_t currentStackAllocatedVariableIndex = 0;
             size_t maxStackAllocatedVariableDepth = 0;
             computeBlockVariables(0, currentStackAllocatedVariableIndex, maxStackAllocatedVariableDepth);
-            m_lexicalBlockStackAllocatedIdentifierMaximumDepth = maxStackAllocatedVariableDepth;
+            m_lexicalBlockStackAllocatedIdentifierMaximumDepth = saturateVariableCount(maxStackAllocatedVariableDepth);
         }
 
         InterpretedCodeBlock::BlockInfo* bi = nullptr;
         size_t arrayIndex = SIZE_MAX;
         for (size_t i = 0; i < m_blockInfosLength; i++) {
-            if (m_blockInfos[i]->blockIndex() == 0) {
-                bi = m_blockInfos[i];
+            if (blockInfos()[i]->blockIndex() == 0) {
+                bi = blockInfos()[i];
                 arrayIndex = i;
                 break;
             }
@@ -728,7 +728,7 @@ void InterpretedCodeBlock::computeVariables()
             if (m_blockInfosLength == 1) {
                 m_blockInfos = BlockInfo::genericBlockInfoArray(bi->canAllocateEnvironmentOnStack(), false);
             } else {
-                m_blockInfos[arrayIndex] = BlockInfo::genericBlockInfo(bi->canAllocateEnvironmentOnStack(), false);
+                blockInfos()[arrayIndex] = BlockInfo::genericBlockInfo(bi->canAllocateEnvironmentOnStack(), false);
             }
         } else {
             bi->setShouldAllocateEnvironment(false);
@@ -763,25 +763,25 @@ void InterpretedCodeBlock::computeVariables()
         }
 
         m_identifierOnStackCount = s;
-        m_identifierOnHeapCount = h;
+        m_identifierOnHeapCount = saturateVariableCount(h);
 
         m_lexicalBlockStackAllocatedIdentifierMaximumDepth = 0;
 
         if (!canUseIndexedVariableStorage()) {
             for (size_t i = 0; i < m_blockInfosLength; i++) {
-                if (m_blockInfos[i]->isGenericBlockInfo()) {
+                if (blockInfos()[i]->isGenericBlockInfo()) {
                     if (m_blockInfosLength == 1) {
-                        m_blockInfos = BlockInfo::genericBlockInfoArray(false, m_blockInfos[i]->identifiers().size());
+                        m_blockInfos = BlockInfo::genericBlockInfoArray(false, blockInfos()[i]->identifiers().size());
                     } else {
-                        m_blockInfos[i] = BlockInfo::genericBlockInfo(false, m_blockInfos[i]->identifiers().size());
+                        blockInfos()[i] = BlockInfo::genericBlockInfo(false, blockInfos()[i]->identifiers().size() || needsParameterEnvironment(blockInfos()[i]->blockIndex()));
                     }
-                    ASSERT(!m_blockInfos[i]->identifiers().size());
+                    ASSERT(!blockInfos()[i]->identifiers().size());
                 } else {
-                    m_blockInfos[i]->setCanAllocateEnvironmentOnStack(false);
-                    m_blockInfos[i]->setShouldAllocateEnvironment(m_blockInfos[i]->identifiers().size());
-                    for (size_t j = 0; j < m_blockInfos[i]->identifiers().size(); j++) {
-                        m_blockInfos[i]->identifiers()[j].m_indexForIndexedStorage = SIZE_MAX;
-                        m_blockInfos[i]->identifiers()[j].m_needToAllocateOnStack = false;
+                    blockInfos()[i]->setCanAllocateEnvironmentOnStack(false);
+                    blockInfos()[i]->setShouldAllocateEnvironment(blockInfos()[i]->identifiers().size() || needsParameterEnvironment(blockInfos()[i]->blockIndex()));
+                    for (size_t j = 0; j < blockInfos()[i]->identifiers().size(); j++) {
+                        blockInfos()[i]->identifiers()[j].m_indexForIndexedStorage = SIZE_MAX;
+                        blockInfos()[i]->identifiers()[j].m_needToAllocateOnStack = false;
                     }
                 }
             }
@@ -791,15 +791,15 @@ void InterpretedCodeBlock::computeVariables()
             size_t currentStackAllocatedVariableIndex = 0;
             size_t maxStackAllocatedVariableDepth = 0;
             computeBlockVariables(0, currentStackAllocatedVariableIndex, maxStackAllocatedVariableDepth);
-            m_lexicalBlockStackAllocatedIdentifierMaximumDepth = maxStackAllocatedVariableDepth;
+            m_lexicalBlockStackAllocatedIdentifierMaximumDepth = saturateVariableCount(maxStackAllocatedVariableDepth);
         }
 
         if (isGlobalCodeBlock()) {
             InterpretedCodeBlock::BlockInfo* bi = nullptr;
             size_t arrayIndex = SIZE_MAX;
             for (size_t i = 0; i < m_blockInfosLength; i++) {
-                if (m_blockInfos[i]->blockIndex() == 0) {
-                    bi = m_blockInfos[i];
+                if (blockInfos()[i]->blockIndex() == 0) {
+                    bi = blockInfos()[i];
                     arrayIndex = i;
                     break;
                 }
@@ -815,10 +815,10 @@ void InterpretedCodeBlock::computeVariables()
             if (bi->isGenericBlockInfo()) {
                 if (m_blockInfosLength == 1) {
                     m_blockInfos = BlockInfo::genericBlockInfoArray(bi->canAllocateEnvironmentOnStack(), false);
-                    bi = m_blockInfos[0];
+                    bi = blockInfos()[0];
                 } else {
                     bi = BlockInfo::genericBlockInfo(bi->canAllocateEnvironmentOnStack(), false);
-                    m_blockInfos[arrayIndex] = bi;
+                    blockInfos()[arrayIndex] = bi;
                 }
             } else {
                 bi->setShouldAllocateEnvironment(false);
@@ -829,12 +829,20 @@ void InterpretedCodeBlock::computeVariables()
 
 bool InterpretedCodeBlock::needsToLoadThisBindingFromEnvironment()
 {
+    // Class field initializers and static blocks are represented as virtual
+    // arrows, but bind their own this instead of inheriting the constructor's.
+    if (isOneExpressionOnlyVirtualArrowFunctionExpression() || isFunctionBodyOnlyVirtualArrowFunctionExpression()) {
+        return false;
+    }
     if (isClassConstructor()) {
         return true;
     }
     if (isArrowFunctionExpression()) {
         InterpretedCodeBlock* cb = m_parent;
         while (cb) {
+            if (cb->isOneExpressionOnlyVirtualArrowFunctionExpression() || cb->isFunctionBodyOnlyVirtualArrowFunctionExpression()) {
+                break;
+            }
             if (cb->isArrowFunctionExpression() || cb->isEvalCode()) {
                 // pass through
             } else if (cb->isClassConstructor()) {
@@ -862,8 +870,8 @@ InterpretedCodeBlock::IndexedIdentifierInfo InterpretedCodeBlock::indexedIdentif
         while (true) {
             InterpretedCodeBlock::BlockInfo* bi = nullptr;
             for (size_t i = 0; i < blk->m_blockInfosLength; i++) {
-                if (blk->m_blockInfos[i]->blockIndex() == blockIndex) {
-                    bi = blk->m_blockInfos[i];
+                if (blk->blockInfos()[i]->blockIndex() == blockIndex) {
+                    bi = blk->blockInfos()[i];
                     break;
                 }
             }
@@ -880,6 +888,7 @@ InterpretedCodeBlock::IndexedIdentifierInfo InterpretedCodeBlock::indexedIdentif
                     }
                     info.m_upperIndex = upperIndex;
                     info.m_isMutable = bi->identifiers()[i].m_isMutable;
+                    info.m_isUsing = bi->identifiers()[i].m_isUsing;
                     info.m_type = IndexedIdentifierInfo::DeclarationType::LexicallyDeclared;
                     info.m_blockIndex = bi->blockIndex();
 
@@ -925,6 +934,8 @@ InterpretedCodeBlock::IndexedIdentifierInfo InterpretedCodeBlock::indexedIdentif
                 info.m_isMutable = blk->m_identifierInfos[index].m_isMutable;
                 info.m_index = blk->m_identifierInfos[index].m_indexForIndexedStorage;
                 info.m_type = IndexedIdentifierInfo::DeclarationType::VarDeclared;
+                // a module keeps its top level bindings in a ModuleEnvironmentRecord instead
+                info.m_isFunctionHeapStorage = !blk->isGlobalCodeBlock();
                 return info;
             }
         }
@@ -998,6 +1009,21 @@ size_t InterpretedCodeBlock::findVarName(const AtomicString& name)
         }
         return SIZE_MAX;
     }
+}
+
+bool InterpretedCodeBlock::hasExplicitArgumentsBinding(LexicalBlockIndex blockIndex)
+{
+    AtomicString name = m_context->staticStrings().arguments;
+    if (std::get<0>(findNameWithinBlock(blockIndex, name))) {
+        return true;
+    }
+
+    if (blockIndex < m_functionBodyBlockIndex) {
+        return isParameterName(name);
+    }
+
+    size_t idx = findVarName(name);
+    return idx != SIZE_MAX && m_identifierInfos[idx].m_isExplicitlyDeclaredOrParameterName;
 }
 
 } // namespace Escargot

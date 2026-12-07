@@ -42,6 +42,8 @@ public:
 #endif /* ESCARGOT_DEBUGGER */
 
         ByteCodeGenerateContext newContext(*context);
+        // Do not let nested loops inherit this loop's labels. - Issue #1571/#1577
+        newContext.m_currentLoopLabels.clear();
 
         size_t doStart = codeBlock->currentCodeSize();
         if (context->shouldCareScriptExecutionResult()) {
@@ -59,13 +61,14 @@ public:
         size_t testPos = codeBlock->currentCodeSize();
         size_t testReg = m_test->getRegister(codeBlock, &newContext);
         m_test->generateExpressionByteCode(codeBlock, &newContext, testReg);
-        codeBlock->pushCode(JumpIfTrue(ByteCodeLOC(m_loc.index), testReg, doStart), &newContext, this->m_loc.index);
+        codeBlock->pushCode(JumpIfBoolean(ByteCodeLOC(m_loc.index), false, testReg, doStart), &newContext, this->m_loc.index);
 
         newContext.giveUpRegister();
         newContext.giveUpRegister();
 
         size_t doEnd = codeBlock->currentCodeSize();
         newContext.consumeContinuePositions(codeBlock, testPos, newContext.tryCatchWithBlockStatementCount());
+
         newContext.consumeBreakPositions(codeBlock, doEnd, newContext.tryCatchWithBlockStatementCount());
         newContext.m_positionToContinue = testPos;
         newContext.propagateInformationTo(*context);

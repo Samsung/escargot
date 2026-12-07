@@ -69,6 +69,10 @@ namespace Escargot {
 
 wasm_val_t WASMValueConverter::defaultValue(ExecutionState& state, wasm_valkind_t type)
 {
+    if (!isJSCompatibleType(type)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::WASM_FuncCallError);
+    }
+
     WASM_INIT_VAL(result);
     switch (type) {
     case WASM_I32: {
@@ -107,6 +111,10 @@ wasm_val_t WASMValueConverter::defaultValue(ExecutionState& state, wasm_valkind_
 
 Value WASMValueConverter::toJSValue(ExecutionState& state, const wasm_val_t& value)
 {
+    if (!isJSCompatibleType(value.kind)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::WASM_FuncCallError);
+    }
+
     Value result;
     switch (value.kind) {
     case WASM_I32: {
@@ -114,11 +122,11 @@ Value WASMValueConverter::toJSValue(ExecutionState& state, const wasm_val_t& val
         break;
     }
     case WASM_F32: {
-        result = Value(Value::DoubleToIntConvertibleTestNeeds, (double)value.of.f32);
+        result = Value::fromExternalDouble(value.of.f32);
         break;
     }
     case WASM_F64: {
-        result = Value(Value::DoubleToIntConvertibleTestNeeds, value.of.f64);
+        result = Value::fromExternalDouble(value.of.f64);
         break;
     }
     case WASM_I64: {
@@ -128,6 +136,8 @@ Value WASMValueConverter::toJSValue(ExecutionState& state, const wasm_val_t& val
     case WASM_ANYREF: {
         if (!value.of.ref) {
             result = Value(Value::Null);
+        } else if (wasm_ref_is_i31(value.of.ref)) {
+            result = Value(wasm_ref_i31_get_s(value.of.ref));
         } else {
             result = state.context()->wasmCache()->findValueByRef(value.of.ref);
         }
@@ -137,8 +147,25 @@ Value WASMValueConverter::toJSValue(ExecutionState& state, const wasm_val_t& val
         if (!value.of.ref) {
             result = Value(Value::Null);
         } else {
-            // FIXME set parameter index as 0, need to be fixed
-            result = ExportedFunctionObject::createExportedFunction(state, wasm_ref_as_func(value.of.ref), 0);
+            if (wasm_ref_is_i31(value.of.ref)) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::WASM_FuncCallError);
+            }
+            // The caller still owns value.of.ref (e.g. Table.get deletes it),
+            // so a new Exported Function must own a copy of it.
+            ExportedFunctionObject* func = state.context()->wasmCache()->findFunction(value.of.ref);
+            if (!func) {
+                // Walrus currently casts wasm_ref_as_func without checking the
+                // runtime kind. Reject known non-functions before that cast.
+                auto* cache = state.context()->wasmCache();
+                if (wasm_ref_as_foreign(value.of.ref) || cache->findMemory(value.of.ref)
+                    || cache->findTable(value.of.ref) || cache->findGlobal(value.of.ref)
+                    || cache->findTag(value.of.ref) || cache->findOther(value.of.ref).first) {
+                    ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::WASM_FuncCallError);
+                }
+                // FIXME set parameter index as 0, need to be fixed
+                func = ExportedFunctionObject::createExportedFunction(state, wasm_func_copy(wasm_ref_as_func(value.of.ref)), 0);
+            }
+            result = func;
         }
         break;
     }
@@ -153,25 +180,25 @@ Value WASMValueConverter::toJSValue(ExecutionState& state, const wasm_val_t& val
 
 wasm_valkind_t WASMValueConverter::toValueType(ExecutionState& state, const Value& valTypeValue)
 {
-    const StaticStrings* strings = &state.context()->staticStrings();
+    StaticStrings* strings = &state.context()->staticStrings();
 
     if (!valTypeValue.isString()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
     }
 
-    if (valTypeValue.asString()->equals(strings->i32.string())) {
+    if (valTypeValue.asString()->equals(strings->lazyWASMI32().string())) {
         return WASM_I32;
-    } else if (valTypeValue.asString()->equals(strings->i64.string())) {
+    } else if (valTypeValue.asString()->equals(strings->lazyWASMI64().string())) {
         return WASM_I64;
-    } else if (valTypeValue.asString()->equals(strings->f32.string())) {
+    } else if (valTypeValue.asString()->equals(strings->lazyWASMF32().string())) {
         return WASM_F32;
-    } else if (valTypeValue.asString()->equals(strings->f64.string())) {
+    } else if (valTypeValue.asString()->equals(strings->lazyWASMF64().string())) {
         return WASM_F64;
-    } else if (valTypeValue.asString()->equals(strings->v128.string())) {
+    } else if (valTypeValue.asString()->equals(strings->lazyWASMV128().string())) {
         return WASM_V128;
-    } else if (valTypeValue.asString()->equals(strings->anyfunc.string())) {
+    } else if (valTypeValue.asString()->equals(strings->lazyWASMAnyfunc().string())) {
         return WASM_FUNCREF;
-    } else if (valTypeValue.asString()->equals(strings->externref.string())) {
+    } else if (valTypeValue.asString()->equals(strings->lazyWASMExternref().string())) {
         return WASM_ANYREF;
     }
 
@@ -181,6 +208,10 @@ wasm_valkind_t WASMValueConverter::toValueType(ExecutionState& state, const Valu
 
 wasm_val_t WASMValueConverter::toWebAssemblyValue(ExecutionState& state, const Value& value, wasm_valkind_t type)
 {
+    if (!isJSCompatibleType(type)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::WASM_FuncCallError);
+    }
+
     WASM_INIT_VAL(result);
     switch (type) {
     case WASM_I32: {

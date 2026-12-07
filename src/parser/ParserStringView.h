@@ -50,6 +50,12 @@ public:
         initBufferAccessData(str->bufferAccessData(), s, e);
     }
 
+    ALWAYS_INLINE ParserStringView(const char* ascii, size_t length)
+        : String()
+    {
+        initBufferAccessData(StringBufferAccessData(true, length, const_cast<char*>(ascii)), 0, length);
+    }
+
     ALWAYS_INLINE ParserStringView()
         : String()
     {
@@ -136,18 +142,6 @@ public:
     virtual UTF8StringDataNonGCStd toNonGCUTF8StringData(int options = StringWriteOption::NoOptions) const override
     {
         return bufferAccessData().toUTF8String<UTF8StringDataNonGCStd>();
-    }
-
-    virtual const LChar* characters8() const override
-    {
-        ASSERT(has8BitContent());
-        return reinterpret_cast<const LChar*>(m_bufferData.bufferAs8Bit);
-    }
-
-    virtual const char16_t* characters16() const override
-    {
-        ASSERT(!has8BitContent());
-        return reinterpret_cast<const char16_t*>(m_bufferData.bufferAs16Bit);
     }
 
     virtual bool isStringView() override

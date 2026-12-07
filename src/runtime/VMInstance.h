@@ -21,9 +21,12 @@
 #define __EscargotVMInstance__
 
 #include "runtime/SandBox.h"
+#include "runtime/Global.h"
 #include "runtime/AtomicString.h"
 #include "runtime/StaticStrings.h"
 #include "runtime/ToStringRecursionPreventer.h"
+#include "runtime/SetAssociativeCache.h"
+#include "runtime/ExecutionState.h"
 
 namespace Escargot {
 
@@ -33,11 +36,14 @@ class JobQueue;
 class Job;
 class Symbol;
 class String;
+class IteratorRecord;
+class JSONStructureCache;
 #if defined(ENABLE_COMPRESSIBLE_STRING)
 class CompressibleString;
 #endif
 #if defined(ENABLE_RELOADABLE_STRING)
 class ReloadableString;
+class ReloadableSourceString;
 #endif
 #if defined(ENABLE_CODE_CACHE)
 class CodeCache;
@@ -47,6 +53,7 @@ class CodeCache;
     F(hasInstance)               \
     F(isConcatSpreadable)        \
     F(iterator)                  \
+    F(asyncIterator)             \
     F(species)                   \
     F(split)                     \
     F(toPrimitive)               \
@@ -56,7 +63,8 @@ class CodeCache;
     F(match)                     \
     F(matchAll)                  \
     F(replace)                   \
-    F(asyncIterator)
+    F(dispose)                   \
+    F(asyncDispose)
 
 struct GlobalSymbols {
 #define DECLARE_GLOBAL_SYMBOLS(name) Symbol* name;
@@ -76,6 +84,7 @@ class VMInstance : public gc {
     friend class VMInstanceRef;
     friend class ScriptParser;
     friend class SandBox;
+    friend class String;
     friend void vmMarkStartCallback(void* data);
     friend void vmReclaimEndCallback(void* data);
 
@@ -111,6 +120,16 @@ public:
     VMInstance(const char* locale = nullptr, const char* timezone = nullptr, const char* baseCacheDir = nullptr);
     ~VMInstance();
 
+    ObjectStructure* proxyObjectStructure()
+    {
+        return m_proxyObjectStructure;
+    }
+
+    ControlFlowRecordPool& controlFlowRecordPool()
+    {
+        return m_controlFlowRecordPool;
+    }
+
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
 
@@ -132,6 +151,16 @@ public:
     void enterIdleMode();
     void clearCachesRelatedWithContext();
 
+    StaticStrings& staticStrings()
+    {
+        return m_staticStrings;
+    }
+
+    AtomicStringMap* atomicStringMap()
+    {
+        return &m_atomicStringMap;
+    }
+
     const GlobalSymbols& globalSymbols()
     {
         return m_globalSymbols;
@@ -145,15 +174,20 @@ public:
 #if defined(ENABLE_ICU)
     const std::string& locale()
     {
+#if defined(ENABLE_RUNTIME_ICU_BINDER)
+        if (UNLIKELY(m_localeNeedsICU)) {
+            ensureLocale();
+        }
+#endif
         return m_locale;
     }
 
     UCalendar* calendar()
     {
-        if (m_calendar == nullptr) {
+        if (!m_calendar) {
             ensureCalendar();
         }
-        return m_calendar;
+        return m_calendar.value();
     }
 
     const std::string& timezoneID()
@@ -169,7 +203,26 @@ public:
         return m_tzname[i];
     }
 
-    DateObject* cachedUTC(ExecutionState& state);
+    // Cache for DateObject's getUTC* accessors. Holds only the resolved int fields for the last
+    // requested UTC time value, not a whole DateObject, so nothing here needs GC tracing.
+    struct CachedUTCDateTimeInfo {
+        int64_t primitiveValueUTC = 0;
+        int year = 0;
+        int month = 0;
+        int mday = 0;
+        int hour = 0;
+        int min = 0;
+        int sec = 0;
+        int millisec = 0;
+        int wday = 0;
+        int gmtoff = 0;
+        bool valid = false;
+    };
+
+    CachedUTCDateTimeInfo& cachedUTCDateTimeInfo()
+    {
+        return m_cachedUTC;
+    }
 
     // object
     // []
@@ -194,15 +247,53 @@ public:
         return m_inIdleMode;
     }
 
+    void collectGarbageForArrayBufferAllocation(size_t byteLength);
+    void accountArrayBufferAllocation(size_t byteLength);
+
+    // whether any object in the heap is dirty as a prototype. a pure
+    // short-circuit: while it is false no prototype chain can answer an array
+    // index, so chain walks can be skipped entirely. the fast-mode invariant
+    // itself is per-array, see Object::prototypeChainMayHaveIndexedProperty
     bool didSomePrototypeObjectDefineIndexedProperty()
     {
         return m_didSomePrototypeObjectDefineIndexedProperty;
     }
 
+    // recycles the IteratorRecord that a for-of or an array destructuring
+    // allocates on every iteration. this engine is tuned for a small heap and
+    // collects often, so a per-iteration allocation costs far more than its
+    // size. only sites that can prove the record is dead hand it back; anything
+    // else simply lets the collector take it, so a missed return is a missed
+    // optimization rather than a dangling record
+    Optional<IteratorRecord*> takePooledIteratorRecord()
+    {
+        if (LIKELY(m_iteratorRecordPoolSize > 0)) {
+            return m_iteratorRecordPool[--m_iteratorRecordPoolSize];
+        }
+        return NullOption;
+    }
+
+    void returnPooledIteratorRecord(IteratorRecord* record)
+    {
+        if (LIKELY(m_iteratorRecordPoolSize < iteratorRecordPoolCapacity)) {
+            m_iteratorRecordPool[m_iteratorRecordPoolSize++] = record;
+        }
+    }
+
     void addObjectStructureToRootSet(ObjectStructure* structure);
     Optional<ObjectStructure*> findRootedObjectStructure(ObjectStructureItem* properties, size_t propertyCount);
+    JSONStructureCache* jsonStructureCache();
 
-    void somePrototypeObjectDefineIndexedProperty(ExecutionState& state);
+    // an object in a prototype chain can now answer an array index. marks it as
+    // dirty and, when something may already inherit from it, drops every
+    // fast-mode array that does
+    void somePrototypeObjectDefineIndexedProperty(ExecutionState& state, Object* dirtyPrototypeObject, bool mayHaveInheritingObjects);
+
+    // `object` was re-parented onto a chain that can answer an array index
+    void prototypeChainOfObjectBecameDirty(ExecutionState& state, Object* object);
+
+    // restores the fast-mode invariant after a prototype chain changed shape
+    void convertArraysWithDirtyPrototypeChainIntoNonFastMode(ExecutionState& state);
 
     JobQueue* jobQueue()
     {
@@ -214,17 +305,28 @@ public:
     SandBox::SandBoxResult executePendingJob();
 
     bool hasPendingJobFromAnotherThread();
+    // Non-blocking: true if a job from another thread (e.g. an Atomics.wait/waitAsync
+    // timeout or notify) has already completed and is ready to be picked up right now.
+    // Unlike waitEventFromAnotherThread(), this never blocks -- use it to check for
+    // already-ready cross-thread work while a same-thread job is being processed, so a
+    // busy same-thread job queue can't starve an already-completed cross-thread event.
+    bool hasCompletedJobFromAnotherThread();
     bool waitEventFromAnotherThread(unsigned timeoutInMillisecond = 0); // zero means infinity
     void executePendingJobFromAnotherThread();
-
-    std::vector<ByteCodeBlock*>& compiledByteCodeBlocks()
-    {
-        return m_compiledByteCodeBlocks;
-    }
 
     size_t& compiledByteCodeSize()
     {
         return m_compiledByteCodeSize;
+    }
+
+    bool isPruningCompiledByteCodes() const
+    {
+        return m_isPruningCompiledByteCodes;
+    }
+
+    bool isFinalized() const
+    {
+        return m_isFinalized;
     }
 
     size_t maxCompiledByteCodeSize()
@@ -254,6 +356,10 @@ public:
     {
         return m_reloadableStrings;
     }
+    std::vector<ReloadableSourceString*>& reloadableSourceStrings()
+    {
+        return m_reloadableSourceStrings;
+    }
 #endif
 
     SandBox* currentSandBox()
@@ -266,6 +372,17 @@ public:
         return m_regexpOptionStringCache;
     }
 
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    size_t regexpMatchBufferCapacity() const
+    {
+        return m_regexpMatchBufferCapacity;
+    }
+
+    unsigned* allocateRegExpMatchBuffer(size_t count);
+    void releaseRegExpMatchBuffer(unsigned* buffer, size_t count);
+    ObjectStructure* regExpResultStructure(bool hasIndices);
+
+#endif
     void setOnDestroyCallback(void (*onVMInstanceDestroy)(VMInstance* instance, void* data), void* data)
     {
         m_onVMInstanceDestroy = onVMInstanceDestroy;
@@ -386,6 +503,8 @@ public:
     const Vector<String*, GCUtil::gc_malloc_allocator<String*>>& intlDisplayNamesAvailableLocales();
     const Vector<String*, GCUtil::gc_malloc_allocator<String*>>& intlListFormatAvailableLocales();
     const Vector<String*, GCUtil::gc_malloc_allocator<String*>>& intlPluralRulesAvailableLocales();
+    const Vector<String*, GCUtil::gc_malloc_allocator<String*>>& intlDurationFormatAvailableLocales();
+    const Vector<String*, GCUtil::gc_malloc_allocator<String*>>& intlSegmenterAvailableLocales();
     const Vector<String*, GCUtil::gc_malloc_allocator<String*>>& caseMappingAvailableLocales();
 #endif
 
@@ -398,8 +517,11 @@ public:
 #endif
 
 #if defined(ENABLE_THREADING)
-    typedef std::tuple<Context*, Object* /* Promise */, void* /* Global::WaiterListItem */, bool /* notified */, std::shared_ptr<std::thread>> AsyncWaiterDataItem;
-    Vector<AsyncWaiterDataItem, GCUtil::gc_malloc_allocator<AsyncWaiterDataItem>>& asyncWaiterData()
+    void cancelAsyncWaiters();
+    bool asyncWaitersStopping() const { return m_asyncWaitersStopping; } // Requires asyncWaiterDataMutex().
+    typedef std::tuple<Context*, Object* /* Promise */, std::shared_ptr<Global::WaiterItem>, bool /* notified */, std::shared_ptr<std::thread>, bool /* completed */> AsyncWaiterDataItem;
+    using AsyncWaiterData = std::vector<AsyncWaiterDataItem, GCUtil::gc_malloc_allocator<AsyncWaiterDataItem>>;
+    AsyncWaiterData& asyncWaiterData()
     {
         return m_asyncWaiterData;
     }
@@ -434,9 +556,18 @@ private:
 
     size_t m_config;
 
+    // see takePooledIteratorRecord. VMInstance is scanned conservatively, so the
+    // pooled records stay reachable while they sit here
+    static const size_t iteratorRecordPoolCapacity = 8;
+    size_t m_iteratorRecordPoolSize;
+    IteratorRecord* m_iteratorRecordPool[iteratorRecordPoolCapacity];
+
     uint64_t m_lastGCMarkStartTickCount;
+    // Native backing stores do not contribute to BDWGC's allocation counter.
+    size_t m_arrayBufferBytesSinceGC{ 0 };
 
     ObjectStructure* m_defaultStructureForObject;
+    ObjectStructure* m_proxyObjectStructure;
     ObjectStructure* m_defaultStructureForFunctionObject;
     ObjectStructure* m_defaultStructureForNotConstructorFunctionObject;
     ObjectStructure* m_defaultStructureForBuiltinFunctionObject;
@@ -444,18 +575,29 @@ private:
     ObjectStructure* m_defaultStructureForBoundFunctionObject;
     ObjectStructure* m_defaultStructureForClassConstructorFunctionObject;
     ObjectStructure* m_defaultStructureForClassConstructorFunctionObjectWithName;
+    ObjectStructure* m_defaultStructureForWrappedFunctionObject;
     ObjectStructure* m_defaultStructureForStringObject;
     ObjectStructure* m_defaultStructureForRegExpObject;
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    Optional<ObjectStructure*> m_regexpResultStructure;
+    Optional<ObjectStructure*> m_regexpResultWithIndicesStructure;
+#endif
     ObjectStructure* m_defaultStructureForMappedArgumentsObject;
     ObjectStructure* m_defaultStructureForUnmappedArgumentsObject;
 
     ObjectPrivateMemberStructure* m_defaultPrivateMemberStructure;
 
     HashSet<ObjectStructure*, ObjectStructureHash, ObjectStructureEqualTo, GCUtil::gc_malloc_allocator<ObjectStructure*>> m_rootedObjectStructure;
+    Optional<JSONStructureCache*> m_jsonStructureCache;
 
-    std::vector<ByteCodeBlock*> m_compiledByteCodeBlocks;
+    // sum of the sizes registered by ByteCodeBlock::accountCompiledByteCodeSize();
+    // each block's registered amount is subtracted back in its disclaim callback
     size_t m_compiledByteCodeSize;
     size_t m_maxCompiledByteCodeSize;
+    // true while a bytecode pruning GC cycle is in progress.
+    // the InterpretedCodeBlock mark procedure skips tracing m_byteCodeBlock
+    // references of this VM while this flag is set
+    bool m_isPruningCompiledByteCodes;
 
 #if defined(ENABLE_COMPRESSIBLE_STRING)
     uint64_t m_lastCompressibleStringsTestTime;
@@ -466,6 +608,7 @@ private:
 #endif
 #if defined(ENABLE_RELOADABLE_STRING)
     std::vector<ReloadableString*> m_reloadableStrings;
+    std::vector<ReloadableSourceString*> m_reloadableSourceStrings;
 #endif
 
     static void gcEventCallback(GC_EventType t, void* data);
@@ -497,17 +640,23 @@ private:
 // date object data
 #ifdef ENABLE_ICU
     std::string m_locale;
-    UCalendar* m_calendar;
+#if defined(ENABLE_RUNTIME_ICU_BINDER)
+    bool m_localeNeedsICU{ false };
+    void ensureLocale();
+#endif
+    Optional<UCalendar*> m_calendar;
     std::string m_timezoneID;
     void ensureTimezoneID();
     void ensureCalendar();
 #endif
     void ensureTzname();
     std::string m_tzname[2];
-    DateObject* m_cachedUTC;
+    CachedUTCDateTimeInfo m_cachedUTC;
 
-    // promise job queue
+    // job queue
     JobQueue* m_jobQueue;
+
+    ControlFlowRecordPool m_controlFlowRecordPool;
 
 #if defined(ENABLE_ICU) && defined(ENABLE_INTL)
     void ensureIntlSupportedLocales();
@@ -523,11 +672,218 @@ private:
 #endif
 
 #if defined(ENABLE_THREADING)
-    Vector<AsyncWaiterDataItem, GCUtil::gc_malloc_allocator<AsyncWaiterDataItem>> m_asyncWaiterData;
+    AsyncWaiterData m_asyncWaiterData;
     std::mutex m_asyncWaiterDataMutex;
     std::atomic_size_t m_pendingAsyncWaiterCount;
+    bool m_asyncWaitersStopping;
 
     std::condition_variable m_waitEventFromAnotherThreadConditionVariable;
+#endif
+
+    static constexpr size_t smallStringCacheSets = 128;
+    static constexpr size_t smallStringCacheStringLength = SLRUSetCache<smallStringCacheSets>::maxKeyLength;
+    typedef SLRUSetCache<smallStringCacheSets> SmallStringCache;
+    typedef SmallStringCache::Metadata SmallStringCacheMetadata;
+
+    SmallStringCache m_smallStringCache;
+
+    // content-keyed cache in front of AtomicStringMap: maps a short Latin1
+    // buffer directly to its already-interned canonical String*, so a fresh
+    // (never-tagged) String instance holding previously-seen content (e.g. a
+    // computed property key rebuilt on every access) can skip the
+    // AtomicStringMap (open-addressing hash set) probe entirely
+    static constexpr size_t atomicStringLookupCacheSets = 128;
+    typedef SLRUSetCache<atomicStringLookupCacheSets> AtomicStringLookupCache;
+
+    AtomicStringLookupCache m_atomicStringLookupCache;
+
+    static constexpr size_t int32StringCacheSets = 128;
+    static constexpr size_t int32StringCacheSize = int32StringCacheSets * 2;
+
+    static constexpr size_t doubleStringCacheSets = 128;
+    static constexpr size_t doubleStringCacheSize = doubleStringCacheSets * 2;
+
+    String** m_int32StringCacheObjects;
+    int32_t* m_int32StringCacheKeys;
+
+    String** m_doubleStringCacheObjects;
+    uint64_t* m_doubleStringCacheKeys;
+
+    inline size_t computeInt32StringCacheHash(int32_t v) const
+    {
+#if defined(__arm__) || defined(__i386__) || (defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 4)
+        return static_cast<size_t>(v);
+#else
+        uint32_t x = static_cast<uint32_t>(v);
+        x ^= x >> 16;
+        x *= 0x7feb352d;
+        x ^= x >> 15;
+        x *= 0x846ca68b;
+        x ^= x >> 16;
+        return x;
+#endif
+    }
+
+    inline size_t computeDoubleStringCacheHash(uint64_t v) const
+    {
+#if defined(__arm__) || defined(__i386__) || (defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 4)
+        uint32_t low = static_cast<uint32_t>(v);
+        uint32_t high = static_cast<uint32_t>(v >> 32);
+        return static_cast<size_t>(low ^ high);
+#else
+        v ^= v >> 33;
+        v *= 0xff51afd7ed558ccdULL;
+        v ^= v >> 33;
+        v *= 0xc4ceb9fe1a85ec53ULL;
+        v ^= v >> 33;
+        return static_cast<size_t>(v);
+#endif
+    }
+
+public:
+    inline Optional<String*> lookupInt32StringCache(int32_t v)
+    {
+        size_t hash = computeInt32StringCacheHash(v);
+        size_t index = hash & (int32StringCacheSets - 1);
+        size_t baseIdx = index * 2;
+
+        // Check Way 0
+        String* str0 = m_int32StringCacheObjects[baseIdx + 0];
+        if (str0 && m_int32StringCacheKeys[baseIdx + 0] == v) {
+            return str0;
+        }
+
+        // Check Way 1
+        String* str1 = m_int32StringCacheObjects[baseIdx + 1];
+        if (str1 && m_int32StringCacheKeys[baseIdx + 1] == v) {
+            // Swap Way 0 and Way 1 (LRU promotion)
+            String* tempStr = m_int32StringCacheObjects[baseIdx + 0];
+            int32_t tempKey = m_int32StringCacheKeys[baseIdx + 0];
+
+            m_int32StringCacheObjects[baseIdx + 0] = str1;
+            m_int32StringCacheKeys[baseIdx + 0] = v;
+
+            m_int32StringCacheObjects[baseIdx + 1] = tempStr;
+            m_int32StringCacheKeys[baseIdx + 1] = tempKey;
+            return str1;
+        }
+
+        return nullptr;
+    }
+
+    inline void insertInt32StringCache(int32_t v, String* resultString)
+    {
+        size_t hash = computeInt32StringCacheHash(v);
+        size_t index = hash & (int32StringCacheSets - 1);
+        size_t baseIdx = index * 2;
+
+        // Evict Way 1 (LRU), move Way 0 to Way 1, and insert new item into Way 0
+        m_int32StringCacheObjects[baseIdx + 1] = m_int32StringCacheObjects[baseIdx + 0];
+        m_int32StringCacheKeys[baseIdx + 1] = m_int32StringCacheKeys[baseIdx + 0];
+
+        m_int32StringCacheObjects[baseIdx + 0] = resultString;
+        m_int32StringCacheKeys[baseIdx + 0] = v;
+    }
+
+    inline Optional<String*> lookupDoubleStringCache(double d)
+    {
+        uint64_t v;
+        memcpy(&v, &d, sizeof(double));
+
+        size_t hash = computeDoubleStringCacheHash(v);
+        size_t index = hash & (doubleStringCacheSets - 1);
+        size_t baseIdx = index * 2;
+
+        // Check Way 0
+        String* str0 = m_doubleStringCacheObjects[baseIdx + 0];
+        if (str0 && m_doubleStringCacheKeys[baseIdx + 0] == v) {
+            return str0;
+        }
+
+        // Check Way 1
+        String* str1 = m_doubleStringCacheObjects[baseIdx + 1];
+        if (str1 && m_doubleStringCacheKeys[baseIdx + 1] == v) {
+            // Swap Way 0 and Way 1 (LRU promotion)
+            String* tempStr = m_doubleStringCacheObjects[baseIdx + 0];
+            uint64_t tempKey = m_doubleStringCacheKeys[baseIdx + 0];
+
+            m_doubleStringCacheObjects[baseIdx + 0] = str1;
+            m_doubleStringCacheKeys[baseIdx + 0] = v;
+
+            m_doubleStringCacheObjects[baseIdx + 1] = tempStr;
+            m_doubleStringCacheKeys[baseIdx + 1] = tempKey;
+            return str1;
+        }
+
+        return nullptr;
+    }
+
+    inline void insertDoubleStringCache(double d, String* resultString)
+    {
+        uint64_t v;
+        memcpy(&v, &d, sizeof(double));
+
+        size_t hash = computeDoubleStringCacheHash(v);
+        size_t index = hash & (doubleStringCacheSets - 1);
+        size_t baseIdx = index * 2;
+
+        // Evict Way 1 (LRU), move Way 0 to Way 1, and insert new item into Way 0
+        m_doubleStringCacheObjects[baseIdx + 1] = m_doubleStringCacheObjects[baseIdx + 0];
+        m_doubleStringCacheKeys[baseIdx + 1] = m_doubleStringCacheKeys[baseIdx + 0];
+
+        m_doubleStringCacheObjects[baseIdx + 0] = resultString;
+        m_doubleStringCacheKeys[baseIdx + 0] = v;
+    }
+
+    inline Optional<String*> lookupShortStringCache(const LChar* src, size_t len)
+    {
+        return m_smallStringCache.lookup(src, len);
+    }
+
+    inline Optional<String*> lookupShortStringCache(const LChar* src, size_t len, size_t hash)
+    {
+        return m_smallStringCache.lookup(src, len, hash);
+    }
+
+    inline void insertShortStringCache(const LChar* src, size_t len, String* resultString)
+    {
+        m_smallStringCache.insertMRU(src, len, resultString);
+    }
+
+    inline void insertShortStringCache(const LChar* src, size_t len, String* resultString, size_t hash)
+    {
+        m_smallStringCache.insertMRU(src, len, resultString, hash);
+    }
+
+    inline void insertShortStringCacheAsProbation(const LChar* src, size_t len, String* resultString)
+    {
+        m_smallStringCache.insertProbation(src, len, resultString);
+    }
+
+    inline void insertShortStringCacheAsProbation(const LChar* src, size_t len, String* resultString, size_t hash)
+    {
+        m_smallStringCache.insertProbation(src, len, resultString, hash);
+    }
+
+    inline Optional<String*> lookupAtomicStringCache(const LChar* src, size_t len)
+    {
+        return m_atomicStringLookupCache.lookup(src, len);
+    }
+
+    inline void insertAtomicStringCache(const LChar* src, size_t len, String* resultString)
+    {
+        // SLRU admission (see SLRUSetCache::insertProbation): content seen
+        // just once (e.g. a one-shot computed key) can't evict an entry
+        // another, actually-repeating, key relies on -- it only earns the
+        // protected slot by being looked up a second time.
+        m_atomicStringLookupCache.insertProbation(src, len, resultString);
+    }
+
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+private:
+    // Free native storage only: no strings or GC-managed objects are retained.
+    Optional<unsigned*> m_regexpMatchBuffer;
+    size_t m_regexpMatchBufferCapacity{ 0 };
 #endif
 };
 } // namespace Escargot

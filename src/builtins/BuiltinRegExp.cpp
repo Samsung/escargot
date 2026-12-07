@@ -17,7 +17,39 @@
  *  USA
  */
 
+/*
+ * Portions adapted from V8 RegExp optimizations.
+ * Copyright 2019 the V8 project authors. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are
+ * met:
+ *
+ *     * Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions and the following disclaimer.
+ *     * Redistributions in binary form must reproduce the above
+ *       copyright notice, this list of conditions and the following
+ *       disclaimer in the documentation and/or other materials provided
+ *       with the distribution.
+ *     * Neither the name of Google Inc. nor the names of its
+ *       contributors may be used to endorse or promote products derived
+ *       from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
 #include "Escargot.h"
+#include "heap/ScopedGCBuffer.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -32,8 +64,10 @@ static Value builtinRegExpConstructor(ExecutionState& state, Value thisValue, si
 {
     Value pattern = argv[0];
     Value flags = argv[1];
-    String* source = pattern.isUndefined() ? String::emptyString() : pattern.toString(state);
-    String* option = flags.isUndefined() ? String::emptyString() : flags.toString(state);
+    // ToString(pattern)/ToString(flags) are deferred: the RegExp-pattern branches below don't need
+    // them, and the spec orders ToString after IsRegExp(pattern) and the Get(pattern, "constructor") check.
+    String* source = nullptr;
+    String* option = nullptr;
 
     // Let patternIsRegExp be IsRegExp(pattern).
     bool patternIsRegExp = argv[0].isObject() && argv[0].asObject()->isRegExp(state);
@@ -66,12 +100,18 @@ static Value builtinRegExpConstructor(ExecutionState& state, Value thisValue, si
         if (flags.isUndefined()) {
             Value F = pattern.asObject()->get(state, ObjectPropertyName(state, state.context()->staticStrings().flags)).value(state, pattern);
             option = F.isUndefined() ? String::emptyString() : F.toString(state);
+        } else {
+            option = flags.toString(state);
         }
+    } else {
+        source = pattern.isUndefined() ? String::emptyString() : pattern.toString(state);
+        option = flags.isUndefined() ? String::emptyString() : flags.toString(state);
     }
 
     Object* proto = Object::getPrototypeFromConstructor(state, newTarget.value(), [](ExecutionState& state, Context* constructorRealm) -> Object* {
         return constructorRealm->globalObject()->regexpPrototype();
     });
+    ASSERT(source && option);
     RegExpObject* regexp = new RegExpObject(state, proto, source, option);
 
     if (newTarget != state.context()->globalObject()->regexp()) {
@@ -82,7 +122,15 @@ static Value builtinRegExpConstructor(ExecutionState& state, Value thisValue, si
     return regexp;
 }
 
-static Value builtinRegExpExec(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+enum class RegExpExecResult {
+    Array,
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    Index,
+    MatchedString,
+#endif
+};
+
+static Value builtinRegExpExecImpl(ExecutionState& state, Value thisValue, Value argument, RegExpExecResult resultKind)
 {
     Object* thisObject = thisValue.toObject(state);
     if (!thisObject->isRegExpObject()) {
@@ -90,7 +138,7 @@ static Value builtinRegExpExec(ExecutionState& state, Value thisValue, size_t ar
     }
     RegExpObject* regexp = thisObject->asRegExpObject();
     unsigned int option = regexp->option();
-    String* str = argv[0].toString(state);
+    String* str = argument.toString(state);
     uint64_t lastIndex = 0;
     if (option & (RegExpObject::Global | RegExpObject::Sticky)) {
         lastIndex = regexp->computedLastIndex(state);
@@ -105,21 +153,24 @@ static Value builtinRegExpExec(ExecutionState& state, Value thisValue, size_t ar
 
     RegexMatchResult result;
     if (regexp->matchNonGlobally(state, str, result, false, lastIndex)) {
-        int e = result.m_matchResults[0][0].m_end;
-        if (option & RegExpObject::Option::Unicode) {
-            char16_t utfRes = (static_cast<size_t>(e) == str->length()) ? 0 : str->charAt(e);
-            const char* buf = reinterpret_cast<const char*>(&utfRes);
-            size_t len = strnlen(buf, 2);
-            size_t eUTF = len == 0 ? str->length() : (str->find(buf, len, 0));
-            if ((int)eUTF > e || e == (int)str->length()) {
-                e = eUTF;
-            }
-        }
-
         if (option & (RegExpObject::Option::Sticky | RegExpObject::Option::Global)) {
-            regexp->setLastIndex(state, Value(e));
+            // Yarr already reports UTF-16 code-unit offsets, including in
+            // Unicode mode. They are also the units required by lastIndex.
+            regexp->setLastIndex(state, Value(result.matchAt(0, 0).m_end));
         }
 
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+        if (resultKind != RegExpExecResult::Array && state.context() == regexp->getFunctionRealm(state) && !regexp->legacyFeaturesEnabled()) {
+            state.context()->regexpLegacyFeatures().invalidate();
+        }
+        if (resultKind == RegExpExecResult::Index) {
+            return Value(result.matchAt(0, 0).m_start);
+        }
+        if (resultKind == RegExpExecResult::MatchedString) {
+            const auto& match = result.matchAt(0, 0);
+            return str->substring(match.m_start, match.m_end, &state);
+        }
+#endif
         return regexp->createRegExpMatchedArray(state, result, str);
     }
 
@@ -130,20 +181,44 @@ static Value builtinRegExpExec(ExecutionState& state, Value thisValue, size_t ar
     return Value(Value::Null);
 }
 
-static Value regExpExec(ExecutionState& state, Object* R, String* S)
+static Value builtinRegExpExec(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    return builtinRegExpExecImpl(state, thisValue, argv[0], RegExpExecResult::Array);
+}
+
+// Adapted from V8's RegExpPrototypeSearchBodyFast and
+// RegExpPrototypeExecBodyWithoutResultFast: search needs only the match index.
+// Global match likewise needs only the complete match, as in V8's
+// RegExpPrototypeMatchBody / RegExpMatchGlobal.
+// Keep the observable exec lookup and lastIndex operations in their original
+// order, and share builtin exec's capture and legacy-state updates.
+// https://github.com/v8/v8/blob/e3e0f1c146fc15721a3e8f539ab412cd70fb1082/src/builtins/regexp-search.tq
+// https://github.com/v8/v8/blob/e3e0f1c146fc15721a3e8f539ab412cd70fb1082/src/builtins/regexp-match.tq
+static Value regExpExec(ExecutionState& state, Object* R, String* S, RegExpExecResult resultKind = RegExpExecResult::Array)
 {
     ASSERT(R->isObject());
     ASSERT(S->isString());
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    // An unmodified RegExp resolves "exec" to the builtin, so skip the lookup.
+    if (RegExpObject::hasPristineBuiltinMethod(state, R, RegExpObject::PrototypeMethod::Exec)) {
+        return builtinRegExpExecImpl(state, R, S, resultKind);
+    }
+#endif
     Value exec = R->get(state, ObjectPropertyName(state.context()->staticStrings().exec)).value(state, R);
     Value arg[1] = { S };
     if (exec.isCallable()) {
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+        if (resultKind != RegExpExecResult::Array && R->isRegExpObject() && exec == state.context()->globalObject()->regexpExecMethod()) {
+            return builtinRegExpExecImpl(state, R, S, resultKind);
+        }
+#endif
         Value result = Object::call(state, exec, R, 1, arg);
         if (result.isNull() || result.isObject()) {
             return result;
         }
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().RegExp.string(), true, state.context()->staticStrings().test.string(), ErrorObject::Messages::GlobalObject_ThisNotObject);
     }
-    return builtinRegExpExec(state, R, 1, arg, nullptr);
+    return builtinRegExpExecImpl(state, R, S, resultKind);
 }
 
 static Value builtinRegExpTest(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
@@ -175,22 +250,7 @@ static Value builtinRegExpToString(ExecutionState& state, Value thisValue, size_
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().RegExp.string(), true, state.context()->staticStrings().toString.string(), ErrorObject::Messages::GlobalObject_ThisNotObject);
     }
 
-    Object* thisObject = thisValue.asObject();
-    StringBuilder builder;
-    String* pattern = RegExpObject::regexpSourceValue(state, thisObject);
-    Value flagsValue = RegExpObject::regexpFlagsValue(state, thisObject);
-
-    builder.appendString("/", &state);
-    builder.appendString(pattern, &state);
-    builder.appendString("/", &state);
-
-    if (!flagsValue.isUndefined()) {
-        builder.appendString(flagsValue.toString(state), &state);
-    } else {
-        builder.appendString("\0", &state);
-    }
-
-    return builder.finalize(&state);
+    return RegExpObject::regexpToString(state, thisValue.asObject());
 }
 
 static Value builtinRegExpCompile(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
@@ -209,8 +269,8 @@ static Value builtinRegExpCompile(ExecutionState& state, Value thisValue, size_t
     bool match = false;
     while (proto) {
         Value c = proto->getOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().constructor)).value(state, proto.value());
-        if (c.isFunction()) {
-            if (c.asFunction()->codeBlock()->context() == calleeContext) {
+        if (c.isFunctionObject()) {
+            if (c.asFunctionObject()->codeBlock()->context() == calleeContext) {
                 match = true;
                 break;
             }
@@ -252,7 +312,11 @@ static Value builtinRegExpSearch(ExecutionState& state, Value thisValue, size_t 
     if (!previousLastIndex.equalsToByTheSameValueAlgorithm(state, Value(0))) {
         rx->setThrowsException(state, ObjectPropertyName(state.context()->staticStrings().lastIndex), Value(0), thisValue);
     }
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    Value result = regExpExec(state, rx, s, RegExpExecResult::Index);
+#else
     Value result = regExpExec(state, rx, s);
+#endif
 
     Value currentLastIndex = rx->get(state, ObjectPropertyName(state.context()->staticStrings().lastIndex)).value(state, thisValue);
     if (!previousLastIndex.equalsToByTheSameValueAlgorithm(state, currentLastIndex)) {
@@ -260,9 +324,13 @@ static Value builtinRegExpSearch(ExecutionState& state, Value thisValue, size_t 
     }
     if (result.isNull()) {
         return Value(-1);
-    } else {
-        return result.asObject()->get(state, ObjectPropertyName(state.context()->staticStrings().index)).value(state, thisValue);
     }
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    if (result.isNumber()) {
+        return result;
+    }
+#endif
+    return result.asObject()->get(state, ObjectPropertyName(state.context()->staticStrings().index)).value(state, result);
 }
 
 // $21.2.5.11 RegExp.prototype[@@split]
@@ -282,8 +350,8 @@ static Value builtinRegExpSplit(ExecutionState& state, Value thisValue, size_t a
     bool unicodeMatching = false;
 
     String* newFlags;
-    // If flags contains "u", let unicodeMatching be true.
-    if (flags->find("u") != SIZE_MAX) {
+    // Both Unicode modes advance over complete code points.
+    if (flags->find("u") != SIZE_MAX || flags->find("v") != SIZE_MAX) {
         unicodeMatching = true;
     }
 
@@ -357,13 +425,13 @@ static Value builtinRegExpSplit(ExecutionState& state, Value thisValue, size_t a
                 q = S->advanceStringIndex(q, unicodeMatching);
             } else {
                 // Else e != p
-                size_t matchStart = z.asObject()->get(state, ObjectPropertyName(state.context()->staticStrings().index)).value(state, z).toNumber(state);
+                size_t matchStart = z.asObject()->get(state, ObjectPropertyName(state.context()->staticStrings().index)).value(state, z).toLength(state);
 
                 if (matchStart >= S->length()) {
                     matchStart = p;
                 }
                 // Let T be a String value equal to the substring of S consisting of the elements at indices p (inclusive) through q (exclusive).
-                String* T = S->substring(p, matchStart);
+                String* T = S->substring(p, matchStart, &state);
                 // Perform CreateDataProperty(A, ToString(lengthA), T).
                 A->defineOwnPropertyThrowsException(state, ObjectPropertyName(state, Value(lengthA).toString(state)), ObjectPropertyDescriptor(T, (ObjectPropertyDescriptor::AllPresent)));
                 // Let lengthA be lengthA + 1.
@@ -402,12 +470,18 @@ static Value builtinRegExpSplit(ExecutionState& state, Value thisValue, size_t a
     }
 
     // Let T be a String value equal to the substring of S consisting of the elements at indices p (inclusive) through size (exclusive).
-    String* T = S->substring(p, size);
+    String* T = S->substring(p, size, &state);
     // Perform CreateDataProperty(A, ToString(lengthA), T ).
     A->defineOwnPropertyThrowsException(state, ObjectPropertyName(state, Value(lengthA).toString(state)), ObjectPropertyDescriptor(T, ObjectPropertyDescriptor::AllPresent));
     // Return A.
     return A;
 }
+
+// Upper bound for the capture count taken from an exec() result in
+// RegExp.prototype[Symbol.replace]. A pattern cannot produce anywhere near this many capture
+// groups, so anything above it only comes from a hand-made exec() result and would just make the
+// replacer argument array unreasonably large.
+static constexpr size_t MAX_CAPTURE_COUNT_IN_REPLACE = 65535;
 
 static Value builtinRegExpReplace(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
@@ -420,6 +494,10 @@ static Value builtinRegExpReplace(ExecutionState& state, Value thisValue, size_t
     Value replaceValue = argv[1];
     size_t lengthStr = str->length();
     bool functionalReplace = replaceValue.isCallable();
+    // Async functions can retain argv in their paused execution state.
+    // Wrapped/native callables do not expose that ownership here.
+    bool canFreeReplacerArgs = functionalReplace && replaceValue.asObject()->isScriptFunctionObject()
+        && !replaceValue.asObject()->isScriptAsyncFunctionObject();
     bool fullUnicode = false;
     String* replacement = String::emptyString();
     size_t nextSourcePosition = 0;
@@ -463,6 +541,16 @@ static Value builtinRegExpReplace(ExecutionState& state, Value thisValue, size_t
         if (nCaptures == SIZE_MAX) {
             nCaptures = 0;
         }
+
+        // nCaptures is later used as `nCaptures + 3` (or `+ 4` with named captures) to size an
+        // ALLOCA'd argument array. A custom exec() can return an arbitrary `length`, so reject
+        // any count that cannot describe a real match. Bounding by the overflow of the sizing
+        // arithmetic alone is not enough: that only wraps on 32-bit, while on 64-bit the same
+        // input stays in range and turns into a multi-gigabyte allocation (ALLOCA falls back to
+        // GC_MALLOC above 512 bytes) that exhausts memory before any write happens.
+        if (nCaptures > MAX_CAPTURE_COUNT_IN_REPLACE) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Invalid capture group count in RegExp replace");
+        }
         String* matched = result->get(state, ObjectPropertyName(state, Value(0))).value(state, result).toString(state);
         size_t matchLength = matched->length();
         size_t position = result->get(state, ObjectPropertyName(state.context()->staticStrings().index)).value(state, result).toInteger(state);
@@ -475,18 +563,21 @@ static Value builtinRegExpReplace(ExecutionState& state, Value thisValue, size_t
         }
         size_t n = 1;
         StringVector captures;
-        Value* replacerArgs = nullptr;
+        Optional<Value*> replacerArgs;
         Value namedCaptures = result->get(state, ObjectPropertyName(state, state.context()->staticStrings().groups)).value(state, result);
         size_t replacerArgsSize = nCaptures + 3;
         if (functionalReplace) {
-            if (namedCaptures.isUndefined()) {
-                replacerArgs = ALLOCA(sizeof(Value) * (nCaptures + 3), Value);
-            } else {
-                replacerArgs = ALLOCA(sizeof(Value) * (nCaptures + 4), Value);
+            if (!namedCaptures.isUndefined()) {
                 replacerArgsSize++;
-                replacerArgs[nCaptures + 3] = namedCaptures;
             }
-            replacerArgs[0] = matched;
+            replacerArgs = ALLOCA(sizeof(Value) * replacerArgsSize, Value);
+        }
+        ScopedGCBuffer replacerArgsOwner(canFreeReplacerArgs && sizeof(Value) * replacerArgsSize >= ALLOCA_STACK_LIMIT ? replacerArgs.unwrap() : nullptr);
+        if (replacerArgs) {
+            if (!namedCaptures.isUndefined()) {
+                replacerArgs.value()[nCaptures + 3] = namedCaptures;
+            }
+            replacerArgs.value()[0] = matched;
         }
         while (n <= nCaptures) {
             Value capN = result->get(state, ObjectPropertyName(state, Value(n))).value(state, result);
@@ -495,16 +586,18 @@ static Value builtinRegExpReplace(ExecutionState& state, Value thisValue, size_t
             } else {
                 captures.push_back(String::emptyString());
             }
-            if (functionalReplace) {
-                replacerArgs[n] = capN;
+            if (replacerArgs) {
+                replacerArgs.value()[n] = capN;
             }
             n++;
         }
         if (functionalReplace) {
-            replacerArgs[nCaptures + 1] = Value((size_t)position);
-            replacerArgs[nCaptures + 2] = Value(str);
+            if (replacerArgs) {
+                replacerArgs.value()[nCaptures + 1] = Value((size_t)position);
+                replacerArgs.value()[nCaptures + 2] = Value(str);
+            }
 
-            replacement = Object::call(state, replaceValue, Value(), replacerArgsSize, replacerArgs).toString(state);
+            replacement = Object::call(state, replaceValue, Value(), replacerArgsSize, replacerArgs.unwrap()).toString(state);
         } else {
             replacement = String::getSubstitution(state, matched, str, position, captures, namedCaptures, replaceValue.toString(state));
         }
@@ -549,7 +642,11 @@ static Value builtinRegExpMatch(ExecutionState& state, Value thisValue, size_t a
     // 21.2.5.6.8.g.i
     while (true) {
         // 21.2.5.6.8.g.i
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+        Value result = regExpExec(state, rx.asObject(), str, RegExpExecResult::MatchedString);
+#else
         Value result = regExpExec(state, rx.asObject(), str);
+#endif
         // 21.2.5.6.8.g.iii
         if (result.isNull()) {
             if (n == 0) {
@@ -558,8 +655,13 @@ static Value builtinRegExpMatch(ExecutionState& state, Value thisValue, size_t a
             return A;
         } else {
             // 21.2.5.6.8.g.iv
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+            Value matchStr = result.isString() ? result : result.asObject()->get(state, ObjectPropertyName(state, Value(0))).value(state, result).toString(state);
+            A->defineOwnProperty(state, ObjectPropertyName(state, Value(n)), ObjectPropertyDescriptor(Value(matchStr), (ObjectPropertyDescriptor::PresentAttribute::AllPresent)));
+#else
             Value matchStr = result.asObject()->get(state, ObjectPropertyName(state, Value(0))).value(state, result).toString(state);
             A->defineOwnProperty(state, ObjectPropertyName(state, Value(n).toString(state)), ObjectPropertyDescriptor(Value(matchStr), (ObjectPropertyDescriptor::PresentAttribute::AllPresent)));
+#endif
             if (matchStr.asString()->length() == 0) {
                 // 21.2.5.6.8.g.iv.5
                 uint64_t thisIndex = rx.asObject()->get(state, ObjectPropertyName(state, state.context()->staticStrings().lastIndex)).value(state, rx).toLength(state);
@@ -587,13 +689,13 @@ static Value builtinRegExpMatchAll(ExecutionState& state, Value thisValue, size_
     Value arguments[] = { thisObj, flags };
     Object* matcher = Object::construct(state, c, 2, arguments).toObject(state);
 
-    size_t lastIndex = thisObj->get(state, ObjectPropertyName(state, state.context()->staticStrings().lastIndex)).value(state, thisObj).toNumber(state);
+    size_t lastIndex = thisObj->get(state, ObjectPropertyName(state, state.context()->staticStrings().lastIndex)).value(state, thisObj).toLength(state);
     matcher->asRegExpObject()->setLastIndex(state, Value(lastIndex));
 
     if (flags->find("g") != SIZE_MAX) {
         global = true;
     }
-    if (flags->find("u") != SIZE_MAX) {
+    if (flags->find("u") != SIZE_MAX || flags->find("v") != SIZE_MAX) {
         unicode = true;
     }
     return new RegExpStringIteratorObject(state, global, unicode, matcher->asRegExpObject(), s);
@@ -734,7 +836,7 @@ static Value builtinRegExpInputSetter(ExecutionState& state, Value thisValue, si
         if (!status.isValid()) {                                                                                                            \
             ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::String_InvalidStringLength);                 \
         }                                                                                                                                   \
-        return new StringView(status.name);                                                                                                 \
+        return status.name();                                                                                                               \
     }
 
 #define DEFINE_LEGACY_DOLLAR_NUMBER_FEATURE_GETTER(number)                                                                                          \
@@ -747,7 +849,7 @@ static Value builtinRegExpInputSetter(ExecutionState& state, Value thisValue, si
         if (!status.isValid()) {                                                                                                                    \
             ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::String_InvalidStringLength);                         \
         }                                                                                                                                           \
-        return (status.dollarCount < number) ? String::emptyString() : new StringView(status.dollars[number - 1]);                                  \
+        return status.dollar(number);                                                                                                               \
     }
 
 REGEXP_LEGACY_FEATURES(DEFINE_LEGACY_FEATURE_GETTER);
@@ -973,7 +1075,7 @@ static Value builtinRegExpEscape(ExecutionState& state, Value thisValue, size_t 
 static Value builtinRegExpStringIteratorNext(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     if (!thisValue.isObject() || !thisValue.asObject()->isRegExpStringIteratorObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().RegExpStringIterator.string(), true, state.context()->staticStrings().next.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyRegExpStringIterator().string(), true, state.context()->staticStrings().next.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
     }
     RegExpStringIteratorObject* iter = thisValue.asObject()->asIteratorObject()->asRegExpStringIteratorObject();
     return iter->next(state);
@@ -1039,35 +1141,35 @@ void GlobalObject::installRegExp(ExecutionState& state)
             new NativeFunctionObject(state, NativeFunctionInfo(strings->get, builtinRegExpInputGetter, 0, NativeFunctionInfo::Strict)),
             new NativeFunctionObject(state, NativeFunctionInfo(strings->set, builtinRegExpInputSetter, 1, NativeFunctionInfo::Strict)));
         m_regexp->directDefineOwnProperty(state, strings->input, ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
-        m_regexp->directDefineOwnProperty(state, strings->$_, ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
+        m_regexp->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "$_"), ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
     }
 
     {
         JSGetterSetter gs(
             new NativeFunctionObject(state, NativeFunctionInfo(strings->get, builtinRegExpLastMatchGetter, 0, NativeFunctionInfo::Strict)), Value(Value::EmptyValue));
-        m_regexp->directDefineOwnProperty(state, strings->lastMatch, ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
-        m_regexp->directDefineOwnProperty(state, strings->$Ampersand, ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
+        m_regexp->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "lastMatch"), ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
+        m_regexp->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "$&"), ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
     }
 
     {
         JSGetterSetter gs(
             new NativeFunctionObject(state, NativeFunctionInfo(strings->get, builtinRegExpLastParenGetter, 0, NativeFunctionInfo::Strict)), Value(Value::EmptyValue));
-        m_regexp->directDefineOwnProperty(state, strings->lastParen, ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
-        m_regexp->directDefineOwnProperty(state, strings->$PlusSign, ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
+        m_regexp->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "lastParen"), ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
+        m_regexp->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "$+"), ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
     }
 
     {
         JSGetterSetter gs(
             new NativeFunctionObject(state, NativeFunctionInfo(strings->get, builtinRegExpLeftContextGetter, 0, NativeFunctionInfo::Strict)), Value(Value::EmptyValue));
-        m_regexp->directDefineOwnProperty(state, strings->leftContext, ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
-        m_regexp->directDefineOwnProperty(state, strings->$GraveAccent, ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
+        m_regexp->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "leftContext"), ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
+        m_regexp->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "$`"), ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
     }
 
     {
         JSGetterSetter gs(
             new NativeFunctionObject(state, NativeFunctionInfo(strings->get, builtinRegExpRightContextGetter, 0, NativeFunctionInfo::Strict)), Value(Value::EmptyValue));
-        m_regexp->directDefineOwnProperty(state, strings->rightContext, ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
-        m_regexp->directDefineOwnProperty(state, strings->$Apostrophe, ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
+        m_regexp->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "rightContext"), ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
+        m_regexp->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "$'"), ObjectPropertyDescriptor(gs, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
     }
 
 #define DEFINE_LEGACY_DOLLAR_NUMBER_ATTR(number)                                                                                                                                                 \
@@ -1091,7 +1193,7 @@ void GlobalObject::installRegExp(ExecutionState& state)
     m_regexpPrototype->setGlobalIntrinsicObject(state, true);
 
     {
-        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(strings->getFlags, builtinRegExpFlagsGetter, 0, NativeFunctionInfo::Strict));
+        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "get flags"), builtinRegExpFlagsGetter, 0, NativeFunctionInfo::Strict));
         JSGetterSetter gs(getter, Value());
         ObjectPropertyDescriptor desc(gs, ObjectPropertyDescriptor::ConfigurablePresent);
         m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(state, strings->flags), desc);
@@ -1099,63 +1201,63 @@ void GlobalObject::installRegExp(ExecutionState& state)
 
 
     {
-        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(strings->getGlobal, builtinRegExpGlobalGetter, 0, NativeFunctionInfo::Strict));
+        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "get global"), builtinRegExpGlobalGetter, 0, NativeFunctionInfo::Strict));
         JSGetterSetter gs(getter, Value());
         ObjectPropertyDescriptor desc(gs, ObjectPropertyDescriptor::ConfigurablePresent);
         m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(state, strings->global), desc);
     }
 
     {
-        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(strings->getDotAll, builtinRegExpDotAllGetter, 0, NativeFunctionInfo::Strict));
+        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "get dotAll"), builtinRegExpDotAllGetter, 0, NativeFunctionInfo::Strict));
         JSGetterSetter gs(getter, Value());
         ObjectPropertyDescriptor desc(gs, ObjectPropertyDescriptor::ConfigurablePresent);
         m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(state, strings->dotAll), desc);
     }
 
     {
-        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(strings->getIgnoreCase, builtinRegExpIgnoreCaseGetter, 0, NativeFunctionInfo::Strict));
+        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "get ignoreCase"), builtinRegExpIgnoreCaseGetter, 0, NativeFunctionInfo::Strict));
         JSGetterSetter gs(getter, Value());
         ObjectPropertyDescriptor desc(gs, ObjectPropertyDescriptor::ConfigurablePresent);
         m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(state, strings->ignoreCase), desc);
     }
 
     {
-        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(strings->getMultiline, builtinRegExpMultiLineGetter, 0, NativeFunctionInfo::Strict));
+        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "get multiline"), builtinRegExpMultiLineGetter, 0, NativeFunctionInfo::Strict));
         JSGetterSetter gs(getter, Value());
         ObjectPropertyDescriptor desc(gs, ObjectPropertyDescriptor::ConfigurablePresent);
         m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(state, strings->multiline), desc);
     }
 
     {
-        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(strings->getHasIndices, builtinRegExpHasIndicesGetter, 0, NativeFunctionInfo::Strict));
+        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "get hasIndices"), builtinRegExpHasIndicesGetter, 0, NativeFunctionInfo::Strict));
         JSGetterSetter gs(getter, Value());
         ObjectPropertyDescriptor desc(gs, ObjectPropertyDescriptor::ConfigurablePresent);
         m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(state, strings->hasIndices), desc);
     }
 
     {
-        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(strings->getSource, builtinRegExpSourceGetter, 0, NativeFunctionInfo::Strict));
+        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "get source"), builtinRegExpSourceGetter, 0, NativeFunctionInfo::Strict));
         JSGetterSetter gs(getter, Value());
         ObjectPropertyDescriptor desc(gs, ObjectPropertyDescriptor::ConfigurablePresent);
         m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(state, strings->source), desc);
     }
 
     {
-        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(strings->getSticky, builtinRegExpStickyGetter, 0, NativeFunctionInfo::Strict));
+        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "get sticky"), builtinRegExpStickyGetter, 0, NativeFunctionInfo::Strict));
         JSGetterSetter gs(getter, Value());
         ObjectPropertyDescriptor desc(gs, ObjectPropertyDescriptor::ConfigurablePresent);
         m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(state, strings->sticky), desc);
     }
 
     {
-        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(strings->getUnicode, builtinRegExpUnicodeGetter, 0, NativeFunctionInfo::Strict));
+        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "get unicode"), builtinRegExpUnicodeGetter, 0, NativeFunctionInfo::Strict));
         JSGetterSetter gs(getter, Value());
         ObjectPropertyDescriptor desc(gs, ObjectPropertyDescriptor::ConfigurablePresent);
         m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(state, strings->unicode), desc);
     }
 
     {
-        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(strings->getUnicodeSets, builtinRegExpUnicodeSetsGetter, 0, NativeFunctionInfo::Strict));
+        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "get unicodeSets"), builtinRegExpUnicodeSetsGetter, 0, NativeFunctionInfo::Strict));
         JSGetterSetter gs(getter, Value());
         ObjectPropertyDescriptor desc(gs, ObjectPropertyDescriptor::ConfigurablePresent);
         m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(state, strings->unicodeSets), desc);
@@ -1170,41 +1272,59 @@ void GlobalObject::installRegExp(ExecutionState& state)
     m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->exec),
                                                ObjectPropertyDescriptor(m_regexpExecMethod, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
     // $21.2.5.13 RegExp.prototype.test
-    m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->test),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->test, builtinRegExpTest, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_regexpPrototype->defineBuiltinFunction(state, strings->test, builtinRegExpTest, 1);
     // $21.2.5.14 RegExp.prototype.toString
-    m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->toString),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->toString, builtinRegExpToString, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_regexpPrototype->defineBuiltinFunction(state, strings->toString, builtinRegExpToString, 0);
     // $B.2.5.1 RegExp.prototype.compile
-    m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->compile),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->compile, builtinRegExpCompile, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_regexpPrototype->defineBuiltinFunction(state, strings->compile, builtinRegExpCompile, 2);
 
     // $21.2.5.9 RegExp.prototype[@@search]
+    m_regexpSearchMethod = new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "[Symbol.search]"), builtinRegExpSearch, 1, NativeFunctionInfo::Strict));
     m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().search),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->symbolSearch, builtinRegExpSearch, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+                                               ObjectPropertyDescriptor(m_regexpSearchMethod, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
     // $21.2.5.11 RegExp.prototype[@@split]
-    m_regexpSplitMethod = new NativeFunctionObject(state, NativeFunctionInfo(strings->symbolSplit, builtinRegExpSplit, 2, NativeFunctionInfo::Strict));
+    m_regexpSplitMethod = new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "[Symbol.split]"), builtinRegExpSplit, 2, NativeFunctionInfo::Strict));
     m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().split),
                                                ObjectPropertyDescriptor(m_regexpSplitMethod, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
     // $21.2.5.8 RegExp.prototype [@@replace]
-    m_regexpReplaceMethod = new NativeFunctionObject(state, NativeFunctionInfo(strings->symbolReplace, builtinRegExpReplace, 2, NativeFunctionInfo::Strict));
+    m_regexpReplaceMethod = new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "[Symbol.replace]"), builtinRegExpReplace, 2, NativeFunctionInfo::Strict));
     m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().replace),
                                                ObjectPropertyDescriptor(m_regexpReplaceMethod, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
     // $21.2.5.6 RegExp.prototype[@@match]
+    m_regexpMatchMethod = new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "[Symbol.match]"), builtinRegExpMatch, 1, NativeFunctionInfo::Strict));
     m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().match),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->symbolMatch, builtinRegExpMatch, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+                                               ObjectPropertyDescriptor(m_regexpMatchMethod, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
+    m_regexpMatchAllMethod = new NativeFunctionObject(state, NativeFunctionInfo(AtomicString::fromLiteral(state, "[Symbol.matchAll]"), builtinRegExpMatchAll, 1, NativeFunctionInfo::Strict));
     m_regexpPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().matchAll),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->symbolMatchAll, builtinRegExpMatchAll, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+                                               ObjectPropertyDescriptor(m_regexpMatchAllMethod, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    // Remember the installed layout so the String builtins can verify that a RegExp
+    // still uses these builtin methods without looking them up on every call.
+    {
+        ObjectStructure* structure = static_cast<RegExpPrototypeObject*>(regexpPrototype())->structure();
+        m_regexpPrototypePristineStructure = structure;
+        auto& symbols = state.context()->vmInstance()->globalSymbols();
+        auto slotOf = [&](const ObjectStructurePropertyName& name) -> uint32_t {
+            size_t index = structure->findProperty(name).first;
+            ASSERT(index != SIZE_MAX && structure->propertyDescriptor(index).isDataProperty());
+            return static_cast<uint32_t>(index);
+        };
+        m_regexpPrototypeMethodSlots.exec = slotOf(ObjectStructurePropertyName(strings->exec));
+        m_regexpPrototypeMethodSlots.match = slotOf(ObjectStructurePropertyName(symbols.match));
+        m_regexpPrototypeMethodSlots.matchAll = slotOf(ObjectStructurePropertyName(symbols.matchAll));
+        m_regexpPrototypeMethodSlots.replace = slotOf(ObjectStructurePropertyName(symbols.replace));
+        m_regexpPrototypeMethodSlots.search = slotOf(ObjectStructurePropertyName(symbols.search));
+        m_regexpPrototypeMethodSlots.split = slotOf(ObjectStructurePropertyName(symbols.split));
+    }
 
     m_regexpStringIteratorPrototype = new PrototypeObject(state, m_iteratorPrototype);
     m_regexpStringIteratorPrototype->setGlobalIntrinsicObject(state, true);
 
-    m_regexpStringIteratorPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().next),
-                                                             ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().next, builtinRegExpStringIteratorNext, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_regexpStringIteratorPrototype->defineBuiltinFunction(state, state.context()->staticStrings().next, builtinRegExpStringIteratorNext, 0);
 
     m_regexpStringIteratorPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().toStringTag),
                                                              ObjectPropertyDescriptor(Value(String::fromASCII("RegExp String Iterator")), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));

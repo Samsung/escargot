@@ -27,10 +27,21 @@ namespace Escargot {
 
 class GlobalObjectProxyObject : public DerivedObject {
 public:
+    void* operator new(size_t size);
+    void* operator new[](size_t size) = delete;
     GlobalObjectProxyObject(ExecutionState& state, GlobalObject* target, GlobalObjectProxyObjectRef::SecurityCheckCallback securityCheckCallback)
         : DerivedObject(state, Object::PrototypeIsNull)
         , m_target(target)
         , m_securityCheckCallback(securityCheckCallback)
+        , m_returnsProperty(false)
+    {
+    }
+
+    GlobalObjectProxyObject(ExecutionState& state, GlobalObject* target, GlobalObjectProxyObjectRef::SecurityCheckWithResult callback)
+        : DerivedObject(state, Object::PrototypeIsNull)
+        , m_target(target)
+        , m_securityCheckWithResult(callback)
+        , m_returnsProperty(true)
     {
     }
 
@@ -54,6 +65,16 @@ public:
     virtual ObjectHasPropertyResult hasProperty(ExecutionState& state, const ObjectPropertyName& propertyName) override;
 
     virtual ObjectGetResult getOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override;
+
+    virtual bool hasIndexedPropertyOutsideStructure() const override
+    {
+        // this object stores nothing of its own -- every access is forwarded to
+        // the target global object, and its [[Prototype]] is the target's, not
+        // the raw slot Object::prototypeChainMayHaveIndexedProperty() walks. so
+        // the chain cannot be inspected through it and it counts as dirty
+        return true;
+    }
+
     virtual bool defineOwnProperty(ExecutionState& state, const ObjectPropertyName& P, const ObjectPropertyDescriptor& desc) override;
     virtual bool deleteOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override;
 
@@ -83,18 +104,31 @@ public:
     }
 
 protected:
-    GlobalObject* m_target;
-    // I use public type directly for performance
-    GlobalObjectProxyObjectRef::SecurityCheckCallback m_securityCheckCallback;
+    CompressibleHeapPointer<GlobalObject> m_target;
 
-    void checkSecurity(ExecutionState& state, GlobalObjectProxyObjectRef::AccessOperationType type, Optional<AtomicString> nonIndexedStringPropertyNameIfExists)
+    // I use public type directly for performance
+    union {
+        GlobalObjectProxyObjectRef::SecurityCheckCallback m_securityCheckCallback;
+        GlobalObjectProxyObjectRef::SecurityCheckWithResult m_securityCheckWithResult;
+    };
+    bool m_returnsProperty;
+
+    Optional<GlobalObjectProxyObject*> checkSecurity(ExecutionState& state, GlobalObjectProxyObjectRef::AccessOperationType type, Optional<AtomicString> name)
     {
-        if (nonIndexedStringPropertyNameIfExists) {
-            m_securityCheckCallback((ExecutionStateRef*)&state, (GlobalObjectProxyObjectRef*)this, (GlobalObjectRef*)m_target, type, OptionalRef<AtomicStringRef>(reinterpret_cast<AtomicStringRef*>(nonIndexedStringPropertyNameIfExists.value().string())));
+        auto key = name ? OptionalRef<AtomicStringRef>(reinterpret_cast<AtomicStringRef*>(name.value().string())) : OptionalRef<AtomicStringRef>();
+        GlobalObject* target = m_target;
+        if (m_returnsProperty) {
+            auto result = m_securityCheckWithResult((ExecutionStateRef*)&state, (GlobalObjectProxyObjectRef*)this, (GlobalObjectRef*)target, type, key);
+            if (result) {
+                ASSERT(type == GlobalObjectProxyObjectRef::Read && name);
+                return reinterpret_cast<GlobalObjectProxyObject*>(result.value());
+            }
         } else {
-            m_securityCheckCallback((ExecutionStateRef*)&state, (GlobalObjectProxyObjectRef*)this, (GlobalObjectRef*)m_target, type, OptionalRef<AtomicStringRef>());
+            m_securityCheckCallback((ExecutionStateRef*)&state, (GlobalObjectProxyObjectRef*)this, (GlobalObjectRef*)target, type, key);
         }
+        return Optional<GlobalObjectProxyObject*>();
     }
+    Optional<GlobalObjectProxyObject*> checkPropertyRead(ExecutionState& state, const ObjectPropertyName& property);
 };
 } // namespace Escargot
 

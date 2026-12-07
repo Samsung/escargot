@@ -70,6 +70,12 @@ public:
     virtual bool deleteOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override;
 
     virtual ObjectGetResult getOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override;
+
+    virtual bool hasIndexedPropertyOutsideStructure() const override
+    {
+        return true;
+    }
+
     virtual bool canUseOwnPropertyKeysFastPath() override
     {
         return false;
@@ -128,8 +134,8 @@ private:
     bool m_isCallable : 1;
     bool m_isConstructible : 1;
 
-    Object* m_target;
-    Object* m_handler;
+    CompressibleHeapPointer<Object> m_target;
+    CompressibleHeapPointer<Object> m_handler;
 };
 } // namespace Escargot
 

@@ -23,6 +23,7 @@
 namespace Escargot {
 
 class Value;
+class PointerValue;
 class String;
 class Symbol;
 class BigInt;
@@ -66,28 +67,32 @@ class SetObject;
 class WeakMapObject;
 class WeakRefObject;
 class WeakSetObject;
+class WrappedFunctionObject;
 class FinalizationRegistryObject;
 class GeneratorObject;
 class AsyncGeneratorObject;
 class AsyncFromSyncIteratorObject;
 class GlobalObjectProxyObject;
-class PointerValue;
+class DisposableStackObject;
+class AsyncDisposableStackObject;
+struct DisposableResourceRecord;
+struct ArrayFromAsyncRecord;
+struct ArrayFromAsyncSyncRecord;
 #if defined(ENABLE_TEMPORAL)
 class TemporalObject;
-class TemporalPlainDateObject;
-class TemporalZonedDateTimeObject;
 class TemporalPlainTimeObject;
-class TemporalPlainDateTimeObject;
-class TemporalInstantObject;
-class TemporalCalendarObject;
-class TemporalDurationObject;
+class TemporalPlainDateObject;
 class TemporalPlainYearMonthObject;
 class TemporalPlainMonthDayObject;
-class TemporalTimeZoneObject;
+class TemporalPlainDateTimeObject;
+class TemporalZonedDateTimeObject;
+class TemporalInstantObject;
+class TemporalDurationObject;
 #endif
 class TypedArrayObject;
 class ModuleNamespaceObject;
 class SharedArrayBufferObject;
+class ShadowRealmObject;
 #if defined(ENABLE_INTL)
 class IntlLocaleObject;
 class IntlPluralRulesObject;
@@ -95,6 +100,10 @@ class IntlDateTimeFormatObject;
 class IntlRelativeTimeFormatObject;
 class IntlDisplayNamesObject;
 class IntlListFormatObject;
+class IntlDurationFormatObject;
+class IntlSegmenterObject;
+class IntlSegmentsObject;
+class IntlSegmentsIteratorObject;
 #endif
 #if defined(ENABLE_WASM)
 class WASMModuleObject;
@@ -102,6 +111,7 @@ class WASMInstanceObject;
 class WASMMemoryObject;
 class WASMTableObject;
 class WASMGlobalObject;
+class WASMTagObject;
 class ExportedFunctionObject;
 #endif
 
@@ -204,6 +214,11 @@ public:
         return hasVTag(g_arrayObjectTag);
     }
 
+    inline bool hasTypedArrayObjectTag() const
+    {
+        return hasVTag(g_typedArrayObjectTag);
+    }
+
     // type check by virtual function call
     virtual bool isFunctionObject() const
     {
@@ -266,6 +281,11 @@ public:
     }
 
     virtual bool isScriptClassConstructorFunctionObject() const
+    {
+        return false;
+    }
+
+    virtual bool isShadowRealmObject() const
     {
         return false;
     }
@@ -345,9 +365,9 @@ public:
         return false;
     }
 
-    virtual bool isTypedArrayObject() const
+    inline bool isTypedArrayObject() const
     {
-        return false;
+        return hasTypedArrayObjectTag();
     }
 
     virtual bool isArrayBuffer() const
@@ -396,6 +416,11 @@ public:
     }
 
     virtual bool isWeakSetObject() const
+    {
+        return false;
+    }
+
+    virtual bool isWrappedFunctionObject() const
     {
         return false;
     }
@@ -500,6 +525,31 @@ public:
         return false;
     }
 
+    virtual bool isDisposableResourceRecord() const
+    {
+        return false;
+    }
+
+    virtual bool isDisposableStackObject() const
+    {
+        return false;
+    }
+
+    virtual bool isAsyncDisposableStackObject() const
+    {
+        return false;
+    }
+
+    virtual bool isArrayFromAsyncRecord() const
+    {
+        return false;
+    }
+
+    virtual bool isArrayFromAsyncSyncRecord() const
+    {
+        return false;
+    }
+
 #if defined(ENABLE_INTL)
     virtual bool isIntlLocaleObject() const
     {
@@ -530,6 +580,26 @@ public:
     {
         return false;
     }
+
+    virtual bool isIntlDurationFormatObject() const
+    {
+        return false;
+    }
+
+    virtual bool isIntlSegmenterObject() const
+    {
+        return false;
+    }
+
+    virtual bool isIntlSegmentsObject() const
+    {
+        return false;
+    }
+
+    virtual bool isIntlSegmentsIteratorObject() const
+    {
+        return false;
+    }
 #endif
 
 #if defined(ENABLE_TEMPORAL)
@@ -538,7 +608,42 @@ public:
         return false;
     }
 
+    virtual bool isTemporalInstantObject() const
+    {
+        return false;
+    }
+
+    virtual bool isTemporalDurationObject() const
+    {
+        return false;
+    }
+
+    virtual bool isTemporalPlainTimeObject() const
+    {
+        return false;
+    }
+
     virtual bool isTemporalPlainDateObject() const
+    {
+        return false;
+    }
+
+    virtual bool isTemporalPlainYearMonthObject() const
+    {
+        return false;
+    }
+
+    virtual bool isTemporalPlainMonthDayObject() const
+    {
+        return false;
+    }
+
+    virtual bool isTemporalPlainDateTimeObject() const
+    {
+        return false;
+    }
+
+    virtual bool isTemporalZonedDateTimeObject() const
     {
         return false;
     }
@@ -565,6 +670,11 @@ public:
         return false;
     }
 
+    virtual bool isWASMTagObject() const
+    {
+        return false;
+    }
+
     virtual bool isWASMGlobalObject() const
     {
         return false;
@@ -576,15 +686,12 @@ public:
     }
 #endif
 
-    virtual bool isCallable() const
-    {
-        return false;
-    }
-
-    virtual bool isConstructor() const
-    {
-        return false;
-    }
+    // NOTE: the callable/constructable protocol -- isCallable(), isConstructor(),
+    // call(), construct(), callConstructor() and canBeTailCallTargetRuntime() --
+    // lives on Object, not here. Only Object-derived types can ever implement it,
+    // so asking a bare PointerValue is meaningless and costs every caller the more
+    // expensive isPointerValue() test (plus a pointer untagging) where the cheaper
+    // isObject()/asObject() pair would do.
 
     virtual void addFinalizer(FinalizerFunction fn, void* data)
     {
@@ -595,10 +702,6 @@ public:
     {
         RELEASE_ASSERT_NOT_REACHED();
     }
-
-#if defined(ENABLE_TCO)
-    bool canBeTailCallTargetRuntime(size_t argc);
-#endif
 
     String* asString()
     {
@@ -703,6 +806,13 @@ public:
         return (ScriptClassConstructorPrototypeObject*)this;
     }
 
+#if defined(ENABLE_SHADOWREALM)
+    ShadowRealmObject* asShadowRealmObject()
+    {
+        ASSERT(isShadowRealmObject());
+        return (ShadowRealmObject*)this;
+    }
+#endif
     StringObject* asStringObject()
     {
         ASSERT(isStringObject());
@@ -823,6 +933,14 @@ public:
         return (WrapForValidIteratorObject*)this;
     }
 
+#if defined(ENABLE_SHADOWREALM)
+    WrappedFunctionObject* asWrappedFunctionObject()
+    {
+        ASSERT(isWrappedFunctionObject());
+        return (WrappedFunctionObject*)this;
+    }
+#endif
+
     GenericIteratorObject* asGenericIteratorObject()
     {
         ASSERT(isGenericIteratorObject());
@@ -889,6 +1007,36 @@ public:
         return (GlobalObjectProxyObject*)this;
     }
 
+    DisposableResourceRecord* asDisposableResourceRecord()
+    {
+        ASSERT(isDisposableResourceRecord());
+        return (DisposableResourceRecord*)this;
+    }
+
+    DisposableStackObject* asDisposableStackObject()
+    {
+        ASSERT(isDisposableStackObject());
+        return (DisposableStackObject*)this;
+    }
+
+    AsyncDisposableStackObject* asAsyncDisposableStackObject()
+    {
+        ASSERT(isAsyncDisposableStackObject());
+        return (AsyncDisposableStackObject*)this;
+    }
+
+    ArrayFromAsyncRecord* asArrayFromAsyncRecord()
+    {
+        ASSERT(isArrayFromAsyncRecord());
+        return (ArrayFromAsyncRecord*)this;
+    }
+
+    ArrayFromAsyncSyncRecord* asArrayFromAsyncSyncRecord()
+    {
+        ASSERT(isArrayFromAsyncSyncRecord());
+        return (ArrayFromAsyncSyncRecord*)this;
+    }
+
 #if defined(ENABLE_THREADING)
     SharedArrayBufferObject* asSharedArrayBufferObject()
     {
@@ -898,7 +1046,7 @@ public:
 #else
     SharedArrayBufferObject* asSharedArrayBufferObject()
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 #endif
 
@@ -938,6 +1086,30 @@ public:
         ASSERT(isIntlListFormatObject());
         return (IntlListFormatObject*)this;
     }
+
+    IntlDurationFormatObject* asIntlDurationFormatObject()
+    {
+        ASSERT(isIntlDurationFormatObject());
+        return (IntlDurationFormatObject*)this;
+    }
+
+    IntlSegmenterObject* asIntlSegmenterObject()
+    {
+        ASSERT(isIntlSegmenterObject());
+        return (IntlSegmenterObject*)this;
+    }
+
+    IntlSegmentsObject* asIntlSegmentsObject()
+    {
+        ASSERT(isIntlSegmentsObject());
+        return (IntlSegmentsObject*)this;
+    }
+
+    IntlSegmentsIteratorObject* asIntlSegmentsIteratorObject()
+    {
+        ASSERT(isIntlSegmentsIteratorObject());
+        return (IntlSegmentsIteratorObject*)this;
+    }
 #endif
 
 #if defined(ENABLE_TEMPORAL)
@@ -947,10 +1119,52 @@ public:
         return (TemporalObject*)this;
     }
 
+    TemporalInstantObject* asTemporalInstantObject()
+    {
+        ASSERT(isTemporalInstantObject());
+        return (TemporalInstantObject*)this;
+    }
+
+    TemporalDurationObject* asTemporalDurationObject()
+    {
+        ASSERT(isTemporalDurationObject());
+        return (TemporalDurationObject*)this;
+    }
+
+    TemporalPlainTimeObject* asTemporalPlainTimeObject()
+    {
+        ASSERT(isTemporalPlainTimeObject());
+        return (TemporalPlainTimeObject*)this;
+    }
+
     TemporalPlainDateObject* asTemporalPlainDateObject()
     {
         ASSERT(isTemporalPlainDateObject());
         return (TemporalPlainDateObject*)this;
+    }
+
+    TemporalPlainYearMonthObject* asTemporalPlainYearMonthObject()
+    {
+        ASSERT(isTemporalPlainYearMonthObject());
+        return (TemporalPlainYearMonthObject*)this;
+    }
+
+    TemporalPlainMonthDayObject* asTemporalPlainMonthDayObject()
+    {
+        ASSERT(isTemporalPlainMonthDayObject());
+        return (TemporalPlainMonthDayObject*)this;
+    }
+
+    TemporalPlainDateTimeObject* asTemporalPlainDateTimeObject()
+    {
+        ASSERT(isTemporalPlainDateTimeObject());
+        return (TemporalPlainDateTimeObject*)this;
+    }
+
+    TemporalZonedDateTimeObject* asTemporalZonedDateTimeObject()
+    {
+        ASSERT(isTemporalZonedDateTimeObject());
+        return (TemporalZonedDateTimeObject*)this;
     }
 #endif
 
@@ -979,6 +1193,12 @@ public:
         return (WASMTableObject*)this;
     }
 
+    WASMTagObject* asWASMTagObject()
+    {
+        ASSERT(isWASMTagObject());
+        return (WASMTagObject*)this;
+    }
+
     WASMGlobalObject* asWASMGlobalObject()
     {
         ASSERT(isWASMGlobalObject());
@@ -994,8 +1214,11 @@ public:
 
     inline size_t getTypeTag() const
     {
-        // return m_typeTag
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        return *(reinterpret_cast<const uint32_t*>(this) + 2);
+#else
         return *((size_t*)(this) + 1);
+#endif
     }
 
 protected:
@@ -1018,15 +1241,12 @@ protected:
         *((size_t*)(this)) = tag;
     }
 
-    virtual Value call(ExecutionState& state, const Value& thisValue, const size_t argc, Value* argv);
-    virtual Value construct(ExecutionState& state, const size_t argc, Value* argv, Object* newTarget);
-    virtual void callConstructor(ExecutionState& state, Object* receiver, const size_t argc, Value* argv, Object* newTarget);
-
     // tag values for fast type check
     // these values actually have unique virtual table address of each object class
     static size_t g_objectTag;
     static size_t g_prototypeObjectTag;
     static size_t g_arrayObjectTag;
+    static size_t g_typedArrayObjectTag;
     static size_t g_arrayPrototypeObjectTag;
     static size_t g_scriptFunctionObjectTag;
     static size_t g_objectRareDataTag;
@@ -1038,6 +1258,11 @@ protected:
     DECLARE_SCRIPTSIMPLEFUNCTION_LIST(DECLARE_SCRIPTSIMPLEFUNCTION_TAGS);
 #undef DECLARE_SCRIPTSIMPLEFUNCTIONOBJECT_TAGS
 };
+
+// getTypeTag() reads the first word following PointerValue's vtable slot.
+// Keep that ABI assumption explicit: concrete JS pointer values below must
+// provide at least one additional word for their structure or type tag.
+COMPILE_ASSERT(sizeof(PointerValue) == sizeof(size_t), "PointerValue must contain only its vtable slot");
 } // namespace Escargot
 
 #endif

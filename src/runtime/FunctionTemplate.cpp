@@ -139,25 +139,32 @@ void FunctionTemplate::setLength(size_t length)
 
 Object* FunctionTemplate::instantiate(Context* ctx)
 {
+    return instantiate(ctx, /* addToContextCache */ true);
+}
+
+Object* FunctionTemplate::instantiate(Context* ctx, bool addToContextCache)
+{
     auto& instantiatedFunctionObjects = ctx->instantiatedFunctionObjects();
-    for (size_t i = 0; i < instantiatedFunctionObjects.size(); i++) {
-        if (instantiatedFunctionObjects[i].first == this) {
-            return instantiatedFunctionObjects[i].second;
+    if (addToContextCache) {
+        for (size_t i = 0; i < instantiatedFunctionObjects.size(); i++) {
+            if (instantiatedFunctionObjects[i].first == this) {
+                return instantiatedFunctionObjects[i].second;
+            }
         }
     }
 
     const size_t functionDefaultPropertyCount = m_isConstructor ? ctx->defaultStructureForFunctionObject()->propertyCount() : ctx->defaultStructureForNotConstructorFunctionObject()->propertyCount();
     if (!m_cachedObjectStructure.m_objectStructure) {
         if (m_isConstructor) {
-            // [prototype, length, name]
+            // [length, name, prototype]
             ASSERT(functionDefaultPropertyCount == 3);
             ObjectStructureItem structureItemVector[3] = {
-                ObjectStructureItem(ctx->staticStrings().prototype,
-                                    ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::WritablePresent)),
                 ObjectStructureItem(ctx->staticStrings().length,
                                     ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::ConfigurablePresent)),
                 ObjectStructureItem(ctx->staticStrings().name,
-                                    ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::ConfigurablePresent))
+                                    ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::ConfigurablePresent)),
+                ObjectStructureItem(ctx->staticStrings().prototype,
+                                    ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::WritablePresent))
 
             };
             m_cachedObjectStructure = constructObjectStructure(ctx, structureItemVector, 3);
@@ -179,19 +186,19 @@ Object* FunctionTemplate::instantiate(Context* ctx)
     ObjectPropertyValueVector objectPropertyValues;
     Object* functionPrototype = nullptr;
     if (m_isConstructor) {
-        // [prototype, length, name]
+        // [length, name, prototype]
         if (!m_prototypeTemplate->has(ctx->staticStrings().constructor.string())) {
             m_prototypeTemplate->set(ctx->staticStrings().constructor.string(), Value(), true, false, true);
         }
 
-        ObjectPropertyValue baseValues[3];
-        baseValues[0] = functionPrototype = m_prototypeTemplate->instantiate(ctx);
-        baseValues[1] = Value(m_argumentCount);
-        baseValues[2] = m_name.string();
+        BasePropertyValue baseValues[3];
+        baseValues[0] = Value(m_argumentCount);
+        baseValues[1] = m_name.string();
+        baseValues[2] = functionPrototype = m_prototypeTemplate->instantiate(ctx);
         constructObjectPropertyValues(ctx, baseValues, 3, objectPropertyValues);
     } else {
         // [length, name]
-        ObjectPropertyValue baseValues[2];
+        BasePropertyValue baseValues[2];
         baseValues[0] = Value(m_argumentCount);
         baseValues[1] = m_name.string();
         constructObjectPropertyValues(ctx, baseValues, 2, objectPropertyValues);
@@ -230,7 +237,9 @@ Object* FunctionTemplate::instantiate(Context* ctx)
                &d);
     }
 
-    instantiatedFunctionObjects.pushBack(std::make_pair(this, result));
+    if (addToContextCache) {
+        instantiatedFunctionObjects.pushBack(std::make_pair(this, result));
+    }
     postProcessing(result);
     return result;
 }

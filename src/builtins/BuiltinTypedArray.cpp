@@ -23,15 +23,18 @@
 #include "runtime/VMInstance.h"
 #include "runtime/Object.h"
 #include "runtime/TypedArrayObject.h"
+#include "runtime/TypedArrayInlines.h"
 #include "runtime/IteratorObject.h"
 #include "runtime/NativeFunctionObject.h"
+#include "util/Base64.h"
+
 
 namespace Escargot {
 
-#define RESOLVE_THIS_BINDING_TO_TYPEDARRAY(NAME, OBJ, BUILT_IN_METHOD)                                                                                                                                                                                 \
-    if (UNLIKELY(!thisValue.isObject() || !thisValue.asObject()->isTypedArrayObject())) {                                                                                                                                                              \
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().OBJ.string(), true, state.context()->staticStrings().BUILT_IN_METHOD.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver); \
-    }                                                                                                                                                                                                                                                  \
+#define RESOLVE_THIS_BINDING_TO_TYPEDARRAY(NAME, OBJ, BUILT_IN_METHOD)                                                                                                                                                          \
+    if (UNLIKELY(!thisValue.isObject() || !thisValue.asObject()->isTypedArrayObject())) {                                                                                                                                       \
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().OBJ.string(), true, String::fromASCII(BUILT_IN_METHOD), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver); \
+    }                                                                                                                                                                                                                           \
     TypedArrayObject* NAME = thisValue.asPointerValue()->asTypedArrayObject();
 
 
@@ -80,12 +83,12 @@ static Value getDefaultTypedArrayConstructor(ExecutionState& state, const TypedA
     case TypedArrayType::BigUint64:
         return glob->bigUint64Array();
     default:
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
     return Value();
 }
 
-static Value TypedArraySpeciesCreate(ExecutionState& state, TypedArrayObject* exemplar, size_t argc, Value* argumentList)
+static TypedArrayObject* typedArraySpeciesCreate(ExecutionState& state, TypedArrayObject* exemplar, size_t argc, Value* argumentList)
 {
     // Let defaultConstructor be the intrinsic object listed in column one of Table 49 for the value of O’s [[TypedArrayName]] internal slot.
     Value defaultConstructor = getDefaultTypedArrayConstructor(state, exemplar->typedArrayType());
@@ -96,10 +99,10 @@ static Value TypedArraySpeciesCreate(ExecutionState& state, TypedArrayObject* ex
     if (argc == 1 && argumentList[0].isNumber() && A.asObject()->asTypedArrayObject()->arrayLength() < argumentList->toNumber(state)) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().TypedArray.string(), false, String::emptyString(), ErrorObject::Messages::GlobalObject_InvalidArrayLength);
     }
-    return A;
+    return A.asObject()->asTypedArrayObject();
 }
 
-static Value TypedArrayCreateSameType(ExecutionState& state, TypedArrayObject* exemplar, size_t argc, Value* argumentList)
+static Value typedArrayCreateSameType(ExecutionState& state, TypedArrayObject* exemplar, size_t argc, Value* argumentList)
 {
     // Let defaultConstructor be the intrinsic object listed in column one of Table 49 for the value of O’s [[TypedArrayName]] internal slot.
     Value defaultConstructor = getDefaultTypedArrayConstructor(state, exemplar->typedArrayType());
@@ -212,14 +215,14 @@ static Value builtinTypedArrayOf(ExecutionState& state, Value thisValue, size_t 
 // https://www.ecma-international.org/ecma-262/10.0/#sec-get-%typedarray%.prototype.buffer
 static Value builtinTypedArrayBufferGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_TYPEDARRAY(buffer, TypedArray, getBuffer);
+    RESOLVE_THIS_BINDING_TO_TYPEDARRAY(buffer, TypedArray, "get buffer");
     return buffer->buffer();
 }
 
 // https://www.ecma-international.org/ecma-262/10.0/#sec-get-%typedarray%.prototype.bytelength
 static Value builtinTypedArrayByteLengthGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_TYPEDARRAY(buffer, TypedArray, getbyteLength);
+    RESOLVE_THIS_BINDING_TO_TYPEDARRAY(buffer, TypedArray, "get byteLength");
     if (buffer->buffer()->isDetachedBuffer()) {
         return Value(0);
     }
@@ -229,7 +232,7 @@ static Value builtinTypedArrayByteLengthGetter(ExecutionState& state, Value this
 // https://www.ecma-international.org/ecma-262/10.0/#sec-get-%typedarray%.prototype.byteoffset
 static Value builtinTypedArrayByteOffsetGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_TYPEDARRAY(buffer, TypedArray, getbyteOffset);
+    RESOLVE_THIS_BINDING_TO_TYPEDARRAY(buffer, TypedArray, "get byteOffset");
     if (buffer->buffer()->isDetachedBuffer()) {
         return Value(0);
     }
@@ -239,7 +242,7 @@ static Value builtinTypedArrayByteOffsetGetter(ExecutionState& state, Value this
 // https://www.ecma-international.org/ecma-262/10.0/#sec-get-%typedarray%.prototype.length
 static Value builtinTypedArrayLengthGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_TYPEDARRAY(buffer, TypedArray, getbyteOffset);
+    RESOLVE_THIS_BINDING_TO_TYPEDARRAY(buffer, TypedArray, "get byteOffset");
     if (buffer->buffer()->isDetachedBuffer()) {
         return Value(0);
     }
@@ -250,6 +253,7 @@ static void initializeTypedArrayFromTypedArray(ExecutionState& state, TypedArray
 {
     ArrayBuffer* srcData = srcArray->buffer();
     srcData->throwTypeErrorIfDetached(state);
+    TypedArrayObject::validateTypedArray(state, srcArray);
 
     size_t elementLength = srcArray->arrayLength();
     size_t srcElementSize = srcArray->elementSize();
@@ -257,15 +261,7 @@ static void initializeTypedArrayFromTypedArray(ExecutionState& state, TypedArray
     size_t elementSize = obj->elementSize();
     uint64_t byteLength = static_cast<uint64_t>(elementSize) * elementLength;
 
-    Value bufferConstructor;
-#if defined(ENABLE_THREADING)
-    if (srcData->isSharedArrayBufferObject())
-        // Let bufferConstructor be %ArrayBuffer%.
-        bufferConstructor = state.context()->globalObject()->arrayBuffer();
-    else
-#endif
-        // Let bufferConstructor be ? SpeciesConstructor(srcData, %ArrayBuffer%).
-        bufferConstructor = srcData->speciesConstructor(state, state.context()->globalObject()->arrayBuffer());
+    Value bufferConstructor = state.context()->globalObject()->arrayBuffer();
 
     ArrayBufferObject* data = nullptr;
     if (obj->typedArrayType() == srcArray->typedArrayType()) {
@@ -321,22 +317,24 @@ static void initializeTypedArrayFromArrayBuffer(ExecutionState& state, TypedArra
     }
 
     buffer->throwTypeErrorIfDetached(state);
-    size_t bufferByteLength = buffer->byteLength();
+    uint64_t bufferByteLength = buffer->byteLength();
 
-    size_t newByteLength = 0;
+    uint64_t newByteLength = 0;
     if (length.isUndefined()) {
-        if ((bufferByteLength % elementSize != 0) || (bufferByteLength < offset)) {
+        if ((bufferByteLength % elementSize != 0 && !buffer->isResizableArrayBuffer()) || (bufferByteLength < offset)) {
             ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().TypedArray.string(), false, String::emptyString(), ErrorObject::Messages::GlobalObject_InvalidArrayBufferOffset);
         }
-        newByteLength = bufferByteLength - offset;
+        newLength = (bufferByteLength - offset) / elementSize;
+        newByteLength = newLength * elementSize;
     } else {
         newByteLength = newLength * elementSize;
-        if (offset + newByteLength > bufferByteLength) {
+
+        if ((bufferByteLength < newByteLength) || (offset > bufferByteLength - newByteLength)) {
             ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().TypedArray.string(), false, String::emptyString(), ErrorObject::Messages::GlobalObject_InvalidArrayBufferOffset);
         }
     }
 
-    obj->setBuffer(buffer, offset, newByteLength, newByteLength / elementSize, length.isUndefined());
+    obj->setBuffer(buffer, offset, newByteLength, newLength, length.isUndefined());
 }
 
 static void initializeTypedArrayFromList(ExecutionState& state, TypedArrayObject* obj, const ValueVectorWithInlineStorage& values)
@@ -375,8 +373,7 @@ static void initializeTypedArrayFromArrayLike(ExecutionState& state, TypedArrayO
     }
 }
 
-template <typename TA>
-static Value builtinTypedArrayConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+static Value builtinConcreteTypedArrayConstructor(ExecutionState& state, size_t argc, Value* argv, Optional<Object*> newTarget, TypedArrayType type)
 {
     // if NewTarget is undefined, throw a TypeError
     if (!newTarget.hasValue()) {
@@ -385,7 +382,7 @@ static Value builtinTypedArrayConstructor(ExecutionState& state, Value thisValue
 
     if (argc == 0) {
         // $22.2.4.1 TypedArray ()
-        return TA::allocateTypedArray(state, newTarget.value(), 0);
+        return TypedArrayObject::allocateTypedArray(state, newTarget.value(), type, 0);
     }
 
     const Value& firstArg = argv[0];
@@ -395,12 +392,12 @@ static Value builtinTypedArrayConstructor(ExecutionState& state, Value thisValue
             ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().TypedArray.string(), false, String::emptyString(), ErrorObject::Messages::GlobalObject_FirstArgumentInvalidLength);
             return Value();
         }
-        return TA::allocateTypedArray(state, newTarget.value(), elemlen);
+        return TypedArrayObject::allocateTypedArray(state, newTarget.value(), type, elemlen);
     }
 
     ASSERT(firstArg.isObject());
     Object* argObj = firstArg.asObject();
-    TypedArrayObject* obj = TA::allocateTypedArray(state, newTarget.value());
+    TypedArrayObject* obj = TypedArrayObject::allocateTypedArray(state, newTarget.value(), type);
 
     if (argObj->isTypedArrayObject()) {
         initializeTypedArrayFromTypedArray(state, obj, argObj->asTypedArrayObject());
@@ -421,7 +418,13 @@ static Value builtinTypedArrayConstructor(ExecutionState& state, Value thisValue
     return obj;
 }
 
-// https://www.ecma-international.org/ecma-262/10.0/#sec-%typedarray%.prototype.copywithin
+template <TypedArrayType type>
+static Value builtinTypedArrayConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    return builtinConcreteTypedArrayConstructor(state, argc, argv, newTarget, type);
+}
+
+// https://tc39.es/ecma262/#sec-%typedarray%.prototype.copywithin
 static Value builtinTypedArrayCopyWithin(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     // validateTypedArray is applied to the this value prior to evaluating the algorithm.
@@ -431,38 +434,75 @@ static Value builtinTypedArrayCopyWithin(ExecutionState& state, Value thisValue,
     // Let len be O.[[ArrayLength]].
     double len = O->arrayLength();
 
-    // Let relativeTarget be ToInteger(target).
-    double relativeTarget = argv[0].toInteger(state);
-    // If relativeTarget < 0, let to be max((len + relativeTarget),0); else let to be min(relativeTarget, len).
-    double to = (relativeTarget < 0.0) ? std::max((len + relativeTarget), 0.0) : std::min(relativeTarget, len);
+    // Let relativeTarget be ? ToIntegerOrInfinity(target).
+    auto relativeTarget = argv[0].toInteger(state);
+    // If relativeTarget = -∞, let targetIndex be 0.
+    double targetIndex;
+    if (std::isinf(relativeTarget) && std::signbit(relativeTarget)) {
+        targetIndex = 0;
+    } else if (relativeTarget < 0) {
+        // Else if relativeTarget < 0, let targetIndex be max(len + relativeTarget, 0).
+        targetIndex = std::max(len + relativeTarget, 0.0);
+    } else {
+        // Else, let targetIndex be min(relativeTarget, len).
+        targetIndex = std::min(relativeTarget, len);
+    }
+    // Let relativeStart be ? ToIntegerOrInfinity(start).
+    auto relativeStart = argv[1].toInteger(state);
+    // If relativeStart = -∞, let startIndex be 0.
+    double startIndex;
+    if (std::isinf(relativeStart) && std::signbit(relativeStart)) {
+        startIndex = 0;
+    } else if (relativeStart < 0) {
+        // Else if relativeStart < 0, let startIndex be max(len + relativeStart, 0).
+        startIndex = std::max(len + relativeStart, 0.0);
+    } else {
+        // Else, let startIndex be min(relativeStart, len).
+        startIndex = std::min(relativeStart, len);
+    }
+    // If end is undefined, let relativeEnd be len; else let relativeEnd be ? ToIntegerOrInfinity(end).
+    double relativeEnd;
+    if (argc < 3 || argv[2].isUndefined()) {
+        relativeEnd = len;
+    } else {
+        relativeEnd = argv[2].toInteger(state);
+    }
 
-    // Let relativeStart be ToInteger(start).
-    double relativeStart = argv[1].toInteger(state);
-    // If relativeStart < 0, let from be max((len + relativeStart),0); else let from be min(relativeStart, len).
-    double from = (relativeStart < 0.0) ? std::max((len + relativeStart), 0.0) : std::min(relativeStart, len);
-
-    // If end is undefined, let relativeEnd be len; else let relativeEnd be ToInteger(end).
-    double relativeEnd = (argc <= 2 || argv[2].isUndefined()) ? len : argv[2].toInteger(state);
-    // If relativeEnd < 0, let final be max((len + relativeEnd),0); else let final be min(relativeEnd, len).
-    double finalEnd = (relativeEnd < 0.0) ? std::max((len + relativeEnd), 0.0) : std::min(relativeEnd, len);
-
-    // Let count be min(final-from, len-to).
-    double count = std::min(finalEnd - from, len - to);
+    double endIndex;
+    // If relativeEnd = -∞, let endIndex be 0.
+    if (std::isinf(relativeEnd) && std::signbit(relativeEnd)) {
+        endIndex = 0;
+    } else if (relativeEnd < 0) {
+        // Else if relativeEnd < 0, let endIndex be max(len + relativeEnd, 0).
+        endIndex = std::max(len + relativeEnd, 0.0);
+    } else {
+        // Else, let endIndex be min(relativeEnd, len).
+        endIndex = std::min(relativeEnd, len);
+    }
+    // Let count be min(endIndex - startIndex, len - targetIndex).
+    auto count = std::min(endIndex - startIndex, len - targetIndex);
     // If count > 0, then
     if (count > 0) {
         // Let buffer be O.[[ViewedArrayBuffer]].
         ArrayBuffer* buffer = O->buffer();
-        // If IsDetachedBuffer(buffer) is true, throw a TypeError exception.
-        buffer->throwTypeErrorIfDetached(state);
+        // Set taRecord to MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
+        // If IsTypedArrayOutOfBounds(taRecord) is true, throw a TypeError exception.
+        TypedArrayObject::validateTypedArray(state, thisValue);
+        // Set len to TypedArrayLength(taRecord).
+        len = O->arrayLength();
+        // Set count to min(count, len - startIndex, len - targetIndex).
+        // NOTE: After buffer resize during argument coercion, len - startIndex or len - targetIndex can be negative.
+        // We must clamp count to non-negative to prevent integer underflow when casting to size_t.
+        count = std::max(0.0, std::min(std::min(count, len - startIndex), len - targetIndex));
         // Let typedArrayName be the String value of O.[[TypedArrayName]].
         // Let elementSize be the Number value of the Element Size value specified in Table 59 for typedArrayName.
         size_t elementSize = O->elementSize();
         // Let byteOffset be O.[[ByteOffset]].
         size_t byteOffset = O->byteOffset();
-        // Let toByteIndex be to × elementSize + byteOffset.
-        size_t toByteIndex = to * elementSize + byteOffset;
-        // Let fromByteIndex be from × elementSize + byteOffset.
-        size_t fromByteIndex = from * elementSize + byteOffset;
+        // Let toByteIndex be (targetIndex × elementSize) + byteOffset.
+        size_t toByteIndex = targetIndex * elementSize + byteOffset;
+        // Let fromByteIndex be (startIndex × elementSize) + byteOffset.
+        size_t fromByteIndex = startIndex * elementSize + byteOffset;
         // Let countBytes be count × elementSize.
         size_t countBytes = count * elementSize;
 
@@ -480,17 +520,17 @@ static Value builtinTypedArrayCopyWithin(ExecutionState& state, Value thisValue,
             direction = 1;
         }
 
-        // Repeat, while countBytes > 0
+        // Repeat, while countBytes > 0,
         while (countBytes > 0) {
-            // Let value be GetValueFromBuffer(buffer, fromByteIndex, "Uint8", true, "Unordered").
+            // Let value be GetValueFromBuffer(buffer, fromByteIndex, uint8, true, unordered).
             Value value = buffer->getValueFromBuffer(state, fromByteIndex, TypedArrayType::Uint8);
-            // Perform SetValueInBuffer(buffer, toByteIndex, "Uint8", value, true, "Unordered").
+            // Perform SetValueInBuffer(buffer, toByteIndex, uint8, value, true, unordered).
             buffer->setValueInBuffer(state, toByteIndex, TypedArrayType::Uint8, value);
             // Set fromByteIndex to fromByteIndex + direction.
             fromByteIndex += direction;
             // Set toByteIndex to toByteIndex + direction.
             toByteIndex += direction;
-            // Decrease countBytes by 1.
+            // Set countBytes to countBytes - 1.
             countBytes--;
         }
     }
@@ -535,7 +575,7 @@ static Value fastTypedArrayIndexSearch(TypedArrayObject* arr, size_t k, size_t l
     };
 
     if (!isForward && byteK >= byteLength) {
-        return Value(-1);
+        byteK = byteLength - elementSize;
     }
 
     if (type == TypedArrayType::BigInt64 || type == TypedArrayType::BigUint64) {
@@ -672,23 +712,27 @@ static Value builtinTypedArrayLastIndexOf(ExecutionState& state, Value thisValue
         n = len - 1;
     }
 
+    // If n = -∞, return -1𝔽.
+    if (n == -std::numeric_limits<double>::infinity()) {
+        return Value(-1);
+    }
+
     // If n ≥ 0, then let k be min(n, len – 1).
-    double doubleK;
+    double k;
     if (n >= 0) {
-        doubleK = (n == -0) ? 0 : std::min(n, len - 1.0);
+        k = (n == -0) ? 0 : std::min(n, len - 1.0);
     } else {
         // Else, n < 0
         // Let k be len + n.
-        doubleK = len + n;
+        k = len + n;
     }
 
-    if (doubleK < 0) {
+    if (k < 0) {
         return Value(-1);
     }
-    int64_t k = (int64_t)doubleK;
     // Reloading `len` because second argument can affect arrayLength
-    len = std::min((size_t)O->arrayLength(), len);
-    return fastTypedArrayIndexSearch<false>(O, k, len, argv[0]);
+    len = O->arrayLength();
+    return fastTypedArrayIndexSearch<false>(O, static_cast<int64_t>(k), len, argv[0]);
 }
 
 static Value builtinTypedArrayIncludes(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
@@ -742,108 +786,176 @@ static Value builtinTypedArrayIncludes(ExecutionState& state, Value thisValue, s
     return Value(false);
 }
 
+// https://tc39.es/ecma262/#sec-settypedarrayfromtypedarray
+static void setTypedArrayFromTypedArray(ExecutionState& state, TypedArrayObject* target, double targetOffset, TypedArrayObject* source)
+{
+    const StaticStrings* strings = &state.context()->staticStrings();
+    // Let targetBuffer be target.[[ViewedArrayBuffer]].
+    auto targetBuffer = target->buffer();
+    // Let targetRecord be MakeTypedArrayWithBufferWitnessRecord(target, seq-cst).
+    // If IsTypedArrayOutOfBounds(targetRecord) is true, throw a TypeError exception.
+    TypedArrayObject::validateTypedArray(state, target);
+    // Let targetLength be TypedArrayLength(targetRecord).
+    double targetLength = target->arrayLength();
+    // Let srcBuffer be source.[[ViewedArrayBuffer]].
+    auto srcBuffer = source->buffer();
+    // Let srcRecord be MakeTypedArrayWithBufferWitnessRecord(source, seq-cst).
+    // If IsTypedArrayOutOfBounds(srcRecord) is true, throw a TypeError exception.
+    TypedArrayObject::validateTypedArray(state, source);
+    // Let srcLength be TypedArrayLength(srcRecord).
+    double srcLength = source->arrayLength();
+    // Let targetType be TypedArrayElementType(target).
+    auto targetType = target->typedArrayType();
+    // Let targetElementSize be TypedArrayElementSize(target).
+    auto targetElementSize = target->elementSize();
+    // Let targetByteOffset be target.[[ByteOffset]].
+    auto targetByteOffset = target->byteOffset();
+    // Let srcType be TypedArrayElementType(source).
+    auto srcType = source->typedArrayType();
+    // Let srcElementSize be TypedArrayElementSize(source).
+    auto srcElementSize = source->elementSize();
+    // Let srcByteOffset be source.[[ByteOffset]].
+    auto srcByteOffset = source->byteOffset();
+    // If targetOffset = +∞, throw a RangeError exception.
+    if (targetOffset == std::numeric_limits<double>::infinity()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->TypedArray.string(), true, strings->set.string(), ErrorObject::Messages::GlobalObject_InvalidArrayLength);
+    }
+    // If srcLength + targetOffset > targetLength, throw a RangeError exception.
+    if (srcLength + targetOffset > targetLength) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->TypedArray.string(), true, strings->set.string(), ErrorObject::Messages::GlobalObject_InvalidArrayLength);
+    }
+    // If target.[[ContentType]] is not source.[[ContentType]], throw a TypeError exception.
+    bool isSrcBigIntArray = srcType == TypedArrayType::BigInt64 || srcType == TypedArrayType::BigUint64;
+    bool isTargetBigIntArray = targetType == TypedArrayType::BigInt64 || targetType == TypedArrayType::BigUint64;
+    if (isTargetBigIntArray != isSrcBigIntArray) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->TypedArray.string(), true, strings->set.string(), "Cannot mix BigIntArray with other Array");
+    }
+    // If IsSharedArrayBuffer(srcBuffer) is true, IsSharedArrayBuffer(targetBuffer) is true,
+    // and srcBuffer.[[ArrayBufferData]] is targetBuffer.[[ArrayBufferData]],
+    // let sameSharedArrayBuffer be true; otherwise, let sameSharedArrayBuffer be false.
+    bool sameSharedArrayBuffer;
+    if (srcBuffer->isSharedArrayBufferObject() && srcBuffer == targetBuffer) {
+        sameSharedArrayBuffer = true;
+    } else {
+        sameSharedArrayBuffer = false;
+    }
+
+    size_t srcByteIndex;
+    // If SameValue(srcBuffer, targetBuffer) is true or sameSharedArrayBuffer is true, then
+    if (srcBuffer == targetBuffer || sameSharedArrayBuffer) {
+        // Let srcByteLength be TypedArrayByteLength(srcRecord).
+        size_t srcByteLength = source->byteLength();
+        // Set srcBuffer to ? CloneArrayBuffer(srcBuffer, srcByteOffset, srcByteLength).
+#if defined(ENABLE_THREADING)
+        srcBuffer = ArrayBufferObject::cloneArrayBuffer(state, srcBuffer, srcByteOffset, srcByteLength,
+                                                        srcBuffer->isSharedArrayBufferObject() ? state.context()->globalObject()->sharedArrayBuffer() : state.context()->globalObject()->arrayBuffer());
+#else
+        srcBuffer = ArrayBufferObject::cloneArrayBuffer(state, srcBuffer, srcByteOffset, srcByteLength, state.context()->globalObject()->arrayBuffer());
+#endif
+        // Let srcByteIndex be 0.
+        srcByteIndex = 0;
+    } else {
+        // Else,
+        // Let srcByteIndex be srcByteOffset.
+        srcByteIndex = srcByteOffset;
+    }
+
+    // Let targetByteIndex be (targetOffset × targetElementSize) + targetByteOffset.
+    double targetByteIndex = (targetOffset * targetElementSize) + targetByteOffset;
+    // Let limit be targetByteIndex + (targetElementSize × srcLength).
+    double limit = targetByteIndex + (targetElementSize * srcLength);
+
+    // If srcType is targetType, then
+    if (srcType == targetType) {
+        // NOTE: The transfer must be performed in a manner that preserves the bit-level encoding of the source data.
+        // Repeat, while targetByteIndex < limit,
+        //   Let value be GetValueFromBuffer(srcBuffer, srcByteIndex, uint8, true, unordered).
+        //   Perform SetValueInBuffer(targetBuffer, targetByteIndex, uint8, value, true, unordered).
+        //   Set srcByteIndex to srcByteIndex + 1.
+        //   Set targetByteIndex to targetByteIndex + 1.
+        memmove(targetBuffer->data() + static_cast<size_t>(targetByteIndex),
+                srcBuffer->data() + srcByteIndex, limit - targetByteIndex);
+
+    } else {
+        // Else,
+        // Repeat, while targetByteIndex < limit,
+        while (targetByteIndex < limit) {
+            // Let value be GetValueFromBuffer(srcBuffer, srcByteIndex, srcType, true, unordered).
+            Value value = srcBuffer->getValueFromBuffer(state, srcByteIndex, srcType);
+            // Perform SetValueInBuffer(targetBuffer, targetByteIndex, targetType, value, true, unordered).
+            targetBuffer->setValueInBuffer(state, targetByteIndex, targetType, value);
+            // Set srcByteIndex to srcByteIndex + srcElementSize.
+            srcByteIndex += srcElementSize;
+            // Set targetByteIndex to targetByteIndex + targetElementSize.
+            targetByteIndex += targetElementSize;
+        }
+    }
+    // Return unused.
+}
+
+// https://tc39.es/ecma262/#sec-settypedarrayfromarraylike
+static void setTypedArrayFromArrayLike(ExecutionState& state, TypedArrayObject* target, double targetOffset, const Value& source)
+{
+    const StaticStrings* strings = &state.context()->staticStrings();
+    // Let targetRecord be MakeTypedArrayWithBufferWitnessRecord(target, seq-cst).
+    // If IsTypedArrayOutOfBounds(targetRecord) is true, throw a TypeError exception.
+    TypedArrayObject::validateTypedArray(state, target);
+    // Let targetLength be TypedArrayLength(targetRecord).
+    auto targetLength = target->arrayLength();
+    // Let src be ? ToObject(source).
+    Object* src = source.toObject(state);
+    // Let srcLength be ? LengthOfArrayLike(src).
+    auto srcLength = src->length(state);
+    // If targetOffset = +∞, throw a RangeError exception.
+    if (targetOffset == std::numeric_limits<double>::infinity()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->TypedArray.string(), true, strings->set.string(), ErrorObject::Messages::GlobalObject_InvalidArrayLength);
+    }
+    // If srcLength + targetOffset > targetLength, throw a RangeError exception.
+    if (srcLength + targetOffset > targetLength) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->TypedArray.string(), true, strings->set.string(), ErrorObject::Messages::GlobalObject_InvalidArrayLength);
+    }
+    // Let k be 0.
+    double k = 0;
+    // Repeat, while k < srcLength,
+    while (k < srcLength) {
+        // Let Pk be ! ToString(𝔽(k)).
+        // Let value be ? Get(src, Pk).
+        Value value = src->getIndexedProperty(state, Value(Value::DoubleToIntConvertibleTestNeeds, k)).value(state, src);
+        // Let targetIndex be 𝔽(targetOffset + k).
+        // Perform ? TypedArraySetElement(target, targetIndex, value).
+        target->setIndexedProperty(state, Value(Value::DoubleToIntConvertibleTestNeeds, k + targetOffset), value);
+        // Set k to k + 1.
+        k++;
+    }
+    // Return unused.
+}
+
 // https://www.ecma-international.org/ecma-262/10.0/#sec-%typedarray%.prototype.set-overloaded-offset
 static Value builtinTypedArraySet(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     const StaticStrings* strings = &state.context()->staticStrings();
-    if (!thisValue.isObject() || !thisValue.asObject()->isTypedArrayObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->TypedArray.string(), true, strings->set.string(), ErrorObject::Messages::GlobalObject_ThisNotTypedArrayObject);
-    }
-
+    // Let target be the this value.
+    // Perform ? RequireInternalSlot(target, [[TypedArrayName]]).
+    // Assert: target has a [[ViewedArrayBuffer]] internal slot.
+    TypedArrayObject::validateTypedArray(state, thisValue, false);
     TypedArrayObject* target = thisValue.asObject()->asTypedArrayObject();
-
-    double targetOffset = 0;
-    if (argc > 1) {
-        targetOffset = argv[1].toInteger(state);
-    }
+    // Let targetOffset be ? ToIntegerOrInfinity(offset).
+    double targetOffset = argc > 1 ? argv[1].toInteger(state) : Value().toInteger(state);
+    // If targetOffset < 0, throw a RangeError exception.
     if (targetOffset < 0) {
         ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->TypedArray.string(), true, strings->set.string(), "Start offset is negative");
     }
-
-    auto typedArrayType = target->typedArrayType();
-    bool isBigIntArray = typedArrayType == TypedArrayType::BigInt64 || typedArrayType == TypedArrayType::BigUint64;
-
-    ArrayBuffer* targetBuffer = target->buffer();
-    targetBuffer->throwTypeErrorIfDetached(state);
-    size_t targetLength = target->arrayLength();
-    size_t targetElementSize = target->elementSize();
-    size_t targetByteOffset = target->byteOffset();
-
-    Object* src = argv[0].toObject(state);
-    if (!src->isTypedArrayObject()) {
-        // 22.2.3.23.1%TypedArray%.prototype.set ( array [ , offset ] )
-        size_t srcLength = src->length(state);
-        if (srcLength + targetOffset > targetLength) {
-            ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->TypedArray.string(), true, strings->set.string(), ErrorObject::Messages::GlobalObject_InvalidArrayLength);
-        }
-
-        size_t k = 0;
-        size_t targetByteIndex = targetOffset * targetElementSize + targetByteOffset;
-        while (k < srcLength) {
-            Value value = src->get(state, ObjectPropertyName(state, Value(k))).value(state, src);
-
-            if (UNLIKELY(isBigIntArray)) {
-                value = value.toBigInt(state);
-            } else {
-                value = Value(Value::DoubleToIntConvertibleTestNeeds, value.toNumber(state));
-            }
-
-            if (LIKELY(!targetBuffer->isDetachedBuffer() && targetByteIndex + targetElementSize <= targetBuffer->byteLength())) {
-                targetBuffer->setValueInBuffer(state, targetByteIndex, target->typedArrayType(), value);
-            }
-
-            k++;
-            targetByteIndex += targetElementSize;
-        }
-
-        return Value();
-    }
-
-    // 22.2.3.23.2%TypedArray%.prototype.set ( typedArray [ , offset ] )
-    ASSERT(src->isTypedArrayObject());
-    TypedArrayObject* srcTypedArray = src->asTypedArrayObject();
-    ArrayBuffer* srcBuffer = srcTypedArray->buffer();
-    srcBuffer->throwTypeErrorIfDetached(state);
-
-    size_t srcElementSize = srcTypedArray->elementSize();
-    size_t srcLength = srcTypedArray->arrayLength();
-    size_t srcByteOffset = srcTypedArray->byteOffset();
-
-    if (srcLength + targetOffset > targetLength) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->TypedArray.string(), true, strings->set.string(), ErrorObject::Messages::GlobalObject_InvalidArrayLength);
-    }
-
-    // If one of srcType and targetType contains the substring "Big" and the other does not, throw a TypeError exception.
-    auto srcTypedArrayType = srcTypedArray->typedArrayType();
-    bool isSrcBigIntArray = srcTypedArrayType == TypedArrayType::BigInt64 || srcTypedArrayType == TypedArrayType::BigUint64;
-    if (isBigIntArray != isSrcBigIntArray) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->TypedArray.string(), true, strings->set.string(), "Cannot mix BigIntArray with other Array");
-    }
-
-    size_t srcByteIndex = srcByteOffset;
-    if (srcBuffer == targetBuffer) {
-        size_t srcByteLength = srcTypedArray->byteLength();
-        srcBuffer = ArrayBufferObject::cloneArrayBuffer(state, targetBuffer, srcByteOffset, srcByteLength, state.context()->globalObject()->arrayBuffer());
-        srcByteIndex = 0;
-    }
-
-    size_t targetByteIndex = targetOffset * targetElementSize + targetByteOffset;
-    size_t limit = targetByteIndex + targetElementSize * srcLength;
-
-    if (srcTypedArray->typedArrayType() == target->typedArrayType()) {
-        memmove(targetBuffer->data() + targetByteIndex,
-                srcBuffer->data() + srcByteIndex, limit - targetByteIndex);
+    // If source is an Object that has a [[TypedArrayName]] internal slot, then
+    if (argv[0].isObject() && argv[0].asObject()->isTypedArrayObject()) {
+        // Perform ? SetTypedArrayFromTypedArray(target, targetOffset, source).
+        auto source = argv[0].asObject()->asTypedArrayObject();
+        setTypedArrayFromTypedArray(state, target, targetOffset, source);
     } else {
-        while (targetByteIndex < limit) {
-            // Let value be GetValueFromBuffer(srcBuffer, srcByteIndex, srcType, true, "Unordered").
-            Value value = srcBuffer->getValueFromBuffer(state, srcByteIndex, srcTypedArray->typedArrayType());
-            // Perform SetValueInBuffer(targetBuffer, targetByteIndex, targetType, value, true, "Unordered").
-            targetBuffer->setValueInBuffer(state, targetByteIndex, target->typedArrayType(), value);
-            srcByteIndex += srcElementSize;
-            targetByteIndex += targetElementSize;
-        }
+        // Else,
+        // Perform ? SetTypedArrayFromArrayLike(target, targetOffset, source).
+        setTypedArrayFromArrayLike(state, target, targetOffset, argv[0]);
     }
-
+    // Return undefined.
     return Value();
 }
 
@@ -961,7 +1073,7 @@ static Value builtinTypedArrayToSorted(ExecutionState& state, Value thisValue, s
     bool defaultSort = (argc == 0) || cmpfn.isUndefined();
 
     Value arg[1] = { Value(len) };
-    TypedArrayObject* A = TypedArrayCreateSameType(state, O, 1, arg).asObject()->asTypedArrayObject();
+    TypedArrayObject* A = typedArrayCreateSameType(state, O, 1, arg).asObject()->asTypedArrayObject();
 
     // [defaultSort, &cmpfn, &state, &buffer]
     O->toSorted(state, A, len, [&](const Value& x, const Value& y) -> bool {
@@ -1009,7 +1121,7 @@ static Value builtinTypedArrayToReversed(ExecutionState& state, Value thisValue,
     size_t length = O->arrayLength();
 
     Value arg[1] = { Value(length) };
-    TypedArrayObject* A = TypedArrayCreateSameType(state, O, 1, arg).asObject()->asTypedArrayObject();
+    TypedArrayObject* A = typedArrayCreateSameType(state, O, 1, arg).asObject()->asTypedArrayObject();
 
     size_t k = 0;
     while (k < length) {
@@ -1021,44 +1133,86 @@ static Value builtinTypedArrayToReversed(ExecutionState& state, Value thisValue,
     return A;
 }
 
-// https://www.ecma-international.org/ecma-262/10.0/#sec-%typedarray%.prototype.slice
-// https://www.ecma-international.org/ecma-262/10.0/#sec-%typedarray%.prototype.subarray
+// https://tc39.es/ecma262/#sec-%typedarray%.prototype.subarray
 static Value builtinTypedArraySubArray(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     // Let O be the this value.
-    RESOLVE_THIS_BINDING_TO_TYPEDARRAY(O, TypedArray, subarray);
-
+    // Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
+    // Assert: O has a [[ViewedArrayBuffer]] internal slot.
+    RESOLVE_THIS_BINDING_TO_TYPEDARRAY(O, TypedArray, "subarray");
     // Let buffer be O.[[ViewedArrayBuffer]].
-    ArrayBuffer* buffer = O->buffer();
-    // Let srcLength be O.[[ArrayLength]].
-    double srcLength = O->arrayLength();
-    // Let relativeBegin be ToInteger(begin).
-    double relativeBegin = argv[0].toInteger(state);
-    // If relativeBegin < 0, let beginIndex be max((srcLength + relativeBegin), 0); else let beginIndex be min(relativeBegin, srcLength).
-    double beginIndex = (relativeBegin < 0) ? std::max((srcLength + relativeBegin), 0.0) : std::min(relativeBegin, srcLength);
-    // If end is undefined, let relativeEnd be srcLength; else, let relativeEnd be ToInteger(end).
-    double relativeEnd = srcLength;
-    if (!argv[1].isUndefined()) {
-        relativeEnd = argv[1].toInteger(state);
+    auto buffer = O->buffer();
+    // Let srcRecord be MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
+    // If IsTypedArrayOutOfBounds(srcRecord) is true, then
+    size_t srcLength;
+    if (O->wasResetByInvalidByteLength()) {
+        // Let srcLength be 0.
+        srcLength = 0;
+    } else {
+        // Else,
+        // Let srcLength be TypedArrayLength(srcRecord).
+        srcLength = O->arrayLength();
     }
-    // If relativeEnd < 0, let endIndex be max((srcLength + relativeEnd), 0); else let endIndex be min(relativeEnd, srcLength).
-    double endIndex = (relativeEnd < 0) ? std::max((srcLength + relativeEnd), 0.0) : std::min(relativeEnd, srcLength);
 
-    // Let newLength be max(endIndex – beginIndex, 0).
-    double newLength = std::max((int)(endIndex - beginIndex), 0);
+    // Let relativeStart be ? ToIntegerOrInfinity(start).
+    double relativeStart = argv[0].toInteger(state);
+    // If relativeStart = -∞, let startIndex be 0.
+    double startIndex;
+    if (relativeStart == -std::numeric_limits<double>::infinity()) {
+        startIndex = 0;
+    } else if (relativeStart < 0) {
+        // Else if relativeStart < 0, let startIndex be max(srcLength + relativeStart, 0).
+        startIndex = std::max(srcLength + relativeStart, 0.0);
+    } else {
+        // Else, let startIndex be min(relativeStart, srcLength).
+        startIndex = std::min(relativeStart, static_cast<double>(srcLength));
+    }
+    // Let elementSize be TypedArrayElementSize(O).
+    auto elementSize = O->elementSize();
+    // Let srcByteOffset be O.[[ByteOffset]].
+    // NOTE we need original byteOffset here
+    size_t srcByteOffset = O->originalByteOffset();
+    // Let beginByteOffset be srcByteOffset + (startIndex × elementSize).
+    double beginByteOffset = srcByteOffset + (startIndex * elementSize);
 
-    // Let constructorName be the String value of O’s [[TypedArrayName]] internal slot.
-    // Let elementSize be the Number value of the Element Size value specified in Table 49 for constructorName.
-    size_t elementSize = O->elementSize();
-    // Let srcByteOffset be the value of O’s [[ByteOffset]] internal slot.
-    size_t srcByteOffset = O->byteOffset();
-    // Let beginByteOffset be srcByteOffset + beginIndex × elementSize.
-    size_t beginByteOffset = srcByteOffset + beginIndex * elementSize;
+    // If O.[[ArrayLength]] is auto and end is undefined, then
+    Value argumentsList[3];
+    size_t argumentsListSize = 3;
+    if (O->isAuto() && argv[1].isUndefined()) {
+        // Let argumentsList be « buffer, 𝔽(beginByteOffset) ».
+        argumentsListSize = 2;
+        argumentsList[0] = buffer;
+        argumentsList[1] = Value(Value::DoubleToIntConvertibleTestNeeds, beginByteOffset);
+    } else {
+        // Else,
+        // If end is undefined, let relativeEnd be srcLength; else let relativeEnd be ? ToIntegerOrInfinity(end).
+        double relativeEnd;
+        if (argv[1].isUndefined()) {
+            relativeEnd = srcLength;
+        } else {
+            relativeEnd = argv[1].toInteger(state);
+        }
+        double endIndex = 0;
+        // If relativeEnd = -∞, let endIndex be 0.
+        if (relativeEnd == -std::numeric_limits<double>::infinity()) {
+            endIndex = 0;
+        } else if (relativeEnd < 0) {
+            // Else if relativeEnd < 0, let endIndex be max(srcLength + relativeEnd, 0).
+            endIndex = std::max(srcLength + relativeEnd, 0.0);
+        } else {
+            // Else, let endIndex be min(relativeEnd, srcLength).
+            endIndex = std::min(relativeEnd, static_cast<double>(srcLength));
+        }
+        // Let newLength be max(endIndex - startIndex, 0).
+        double newLength = std::max(endIndex - startIndex, 0.0);
+        // Let argumentsList be « buffer, 𝔽(beginByteOffset), 𝔽(newLength) ».
+        argumentsList[0] = buffer;
+        argumentsList[1] = Value(Value::DoubleToIntConvertibleTestNeeds, beginByteOffset);
+        argumentsList[2] = Value(Value::DoubleToIntConvertibleTestNeeds, newLength);
+    }
 
-    // Let argumentsList be «buffer, beginByteOffset, newLength».
-    Value args[3] = { buffer, Value(Value::DoubleToIntConvertibleTestNeeds, beginByteOffset), Value(Value::DoubleToIntConvertibleTestNeeds, newLength) };
     // Return ? TypedArraySpeciesCreate(O, argumentsList).
-    return TypedArraySpeciesCreate(state, O, 3, args);
+    return typedArraySpeciesCreate(state, O, argumentsListSize, argumentsList);
 }
 
 static Value builtinTypedArrayEvery(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
@@ -1129,21 +1283,51 @@ static Value builtinTypedArrayFill(ExecutionState& state, Value thisValue, size_
     if (argc > 1) {
         relativeStart = argv[1].toInteger(state);
     }
-    // If relativeStart < 0, let k be max((len + relativeStart),0); else let k be min(relativeStart, len).
-    size_t k = (relativeStart < 0) ? std::max(len + relativeStart, 0.0) : std::min(relativeStart, (double)len);
-    // If end is undefined, let relativeEnd be len; else let relativeEnd be ToInteger(end).
-    double relativeEnd = len;
-    if (argc > 2 && !argv[2].isUndefined()) {
-        relativeEnd = argv[2].toInteger(state);
+    // If relativeStart = -∞, let startIndex be 0.
+    size_t startIndex;
+    if (relativeStart == -std::numeric_limits<double>::infinity()) {
+        startIndex = 0;
+    } else if (relativeStart < 0) {
+        // Else if relativeStart < 0, let startIndex be max(len + relativeStart, 0).
+        startIndex = std::max(len + relativeStart, 0.0);
+    } else {
+        // Else, let startIndex be min(relativeStart, len).
+        startIndex = std::min(relativeStart, static_cast<double>(len));
     }
-    // If relativeEnd < 0, let final be max((len + relativeEnd),0); else let final be min(relativeEnd, len).
-    size_t fin = (relativeEnd < 0) ? std::max(len + relativeEnd, 0.0) : std::min(relativeEnd, (double)len);
+    Value end = argc > 2 ? argv[2] : Value();
+    //  If end is undefined, let relativeEnd be len; else let relativeEnd be ? ToIntegerOrInfinity(end).
+    double relativeEnd;
+    if (end.isUndefined()) {
+        relativeEnd = len;
+    } else {
+        relativeEnd = end.toInteger(state);
+    }
+    size_t endIndex;
+    //  If relativeEnd = -∞, let endIndex be 0.
+    if (relativeEnd == -std::numeric_limits<double>::infinity()) {
+        endIndex = 0;
+    } else if (relativeEnd < 0) {
+        //  Else if relativeEnd < 0, let endIndex be max(len + relativeEnd, 0).
+        endIndex = std::max(len + relativeEnd, 0.0);
+    } else {
+        //  Else, let endIndex be min(relativeEnd, len).
+        endIndex = std::min(relativeEnd, static_cast<double>(len));
+    }
+    //  Set taRecord to MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
+    //  If IsTypedArrayOutOfBounds(taRecord) is true, throw a TypeError exception.
+    TypedArrayObject::validateTypedArray(state, thisValue);
+    //  Set len to TypedArrayLength(taRecord).
+    len = O->arrayLength();
 
-    // If IsDetachedBuffer(O.[[ViewedArrayBuffer]]) is true, throw a TypeError exception.
-    O->buffer()->throwTypeErrorIfDetached(state);
-
-    // Repeat, while k < final
-    while (k < fin) {
+    // Set endIndex to min(endIndex, len).
+    double index = std::min(endIndex, len);
+    // Let k be startIndex.
+    auto k = startIndex;
+    // Repeat, while k < endIndex,
+    while (k < endIndex) {
+        // Let Pk be ! ToString(𝔽(k)).
+        // b. Perform ! Set(O, Pk, value, true).
+        // c. Set k to k + 1.
         O->setIndexedPropertyThrowsException(state, Value(k), value);
         k++;
     }
@@ -1193,7 +1377,7 @@ static Value builtinTypedArrayFilter(ExecutionState& state, Value thisValue, siz
 
     // Let A be ? TypedArraySpeciesCreate(O, « captured »).
     Value arg[1] = { Value(captured) };
-    Value A = TypedArraySpeciesCreate(state, O, 1, arg);
+    Value A = typedArraySpeciesCreate(state, O, 1, arg);
 
     // Let n be 0.
     // For each element e of kept
@@ -1463,7 +1647,7 @@ static Value builtinTypedArrayMap(ExecutionState& state, Value thisValue, size_t
 
     // Let A be ? TypedArraySpeciesCreate(O, « len »).
     Value arg[1] = { Value(len) };
-    Value A = TypedArraySpeciesCreate(state, O, 1, arg);
+    Value A = typedArraySpeciesCreate(state, O, 1, arg);
 
     // Let k be 0.
     size_t k = 0;
@@ -1594,63 +1778,120 @@ static Value builtinTypedArrayReverse(ExecutionState& state, Value thisValue, si
     return O;
 }
 
-// https://www.ecma-international.org/ecma-262/10.0/#sec-%typedarray%.prototype.slice
+// https://tc39.es/ecma262/#sec-%typedarray%.prototype.slice
 static Value builtinTypedArraySlice(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     // Let O be the this value.
-    // Perform ? TypedArrayObject::validateTypedArray(O).
     TypedArrayObject::validateTypedArray(state, thisValue);
+    // Let taRecord be ? ValidateTypedArray(O, seq-cst).
     TypedArrayObject* O = thisValue.asObject()->asTypedArrayObject();
-
-    // Let len be the value of O’s [[ArrayLength]] internal slot.
-    size_t len = O->arrayLength();
-    // Let relativeStart be ToInteger(start).
+    // Let srcArrayLength be TypedArrayLength(taRecord).
+    auto srcArrayLength = O->arrayLength();
+    // Let relativeStart be ? ToIntegerOrInfinity(start).
     double relativeStart = argv[0].toInteger(state);
-    // If relativeStart < 0, let k be max((len + relativeStart),0); else let k be min(relativeStart, len).
-    size_t k = (relativeStart < 0) ? std::max((double)len + relativeStart, 0.0) : std::min(relativeStart, (double)len);
-    // If end is undefined, let relativeEnd be len; else let relativeEnd be ToInteger(end).
-    double relativeEnd = (argv[1].isUndefined()) ? len : argv[1].toInteger(state);
-    // If relativeEnd < 0, let final be max((len + relativeEnd),0); else let final be min(relativeEnd, len).
-    double finalEnd = (relativeEnd < 0) ? std::max((double)len + relativeEnd, 0.0) : std::min(relativeEnd, (double)len);
-    // Let count be max(final – k, 0).
-    size_t count = std::max((double)finalEnd - k, 0.0);
-
-    Value arg[1] = { Value(count) };
-    Value A = TypedArraySpeciesCreate(state, O, 1, arg);
-    TypedArrayObject* target = A.asObject()->asTypedArrayObject();
-
-    // If SameValue(srcType, targetType) is false, then
-    if (O->typedArrayType() != target->typedArrayType()) {
-        size_t n = 0;
-        while (k < finalEnd) {
-            O->buffer()->throwTypeErrorIfDetached(state);
-            Value kValue = O->getIndexedPropertyValue(state, Value(k), O);
-            A.asObject()->setIndexedPropertyThrowsException(state, Value(n), kValue);
-            k++;
-            n++;
-        }
-    } else if (count > 0) {
-        // Else if count > 0,
-        ArrayBuffer* srcBuffer = O->buffer();
-        srcBuffer->throwTypeErrorIfDetached(state);
-        ArrayBuffer* targetBuffer = target->buffer();
-
-        size_t elementSize = O->elementSize();
-        size_t srcByteOffset = O->byteOffset();
-        size_t targetByteIndex = target->byteOffset();
-        size_t srcByteIndex = (size_t)k * elementSize + srcByteOffset;
-        size_t limit = targetByteIndex + count * elementSize;
-
-        while (targetByteIndex < limit) {
-            // Let value be GetValueFromBuffer(srcBuffer, srcByteIndex, "Uint8", true, "Unordered").
-            Value value = srcBuffer->getValueFromBuffer(state, srcByteIndex, TypedArrayType::Uint8);
-            // Perform SetValueInBuffer(targetBuffer, targetByteIndex, "Uint8", value, true, "Unordered").
-            targetBuffer->setValueInBuffer(state, targetByteIndex, TypedArrayType::Uint8, value);
-            srcByteIndex++;
-            targetByteIndex++;
-        }
+    // If relativeStart = -∞, let startIndex be 0.
+    double startIndex;
+    if (relativeStart == -std::numeric_limits<double>::infinity()) {
+        startIndex = 0;
+    } else if (relativeStart < 0) {
+        // Else if relativeStart < 0, let startIndex be max(srcArrayLength + relativeStart, 0).
+        startIndex = std::max(srcArrayLength + relativeStart, 0.0);
+    } else {
+        // Else, let startIndex be min(relativeStart, srcArrayLength).
+        startIndex = std::min(relativeStart, static_cast<double>(srcArrayLength));
     }
 
+    // If end is undefined, let relativeEnd be srcArrayLength; else let relativeEnd be ? ToIntegerOrInfinity(end).
+    double relativeEnd;
+    if (argv[1].isUndefined()) {
+        relativeEnd = srcArrayLength;
+    } else {
+        relativeEnd = argv[1].toInteger(state);
+    }
+    double endIndex;
+    // If relativeEnd = -∞, let endIndex be 0.
+    if (relativeEnd == -std::numeric_limits<double>::infinity()) {
+        endIndex = 0;
+    } else if (relativeEnd < 0) {
+        // Else if relativeEnd < 0, let endIndex be max(srcArrayLength + relativeEnd, 0).
+        endIndex = std::max(srcArrayLength + relativeEnd, 0.0);
+    } else {
+        // Else, let endIndex be min(relativeEnd, srcArrayLength).
+        endIndex = std::min(relativeEnd, static_cast<double>(srcArrayLength));
+    }
+    // Let countBytes be max(endIndex - startIndex, 0).
+    double countBytes = std::max(endIndex - startIndex, 0.0);
+    // Let A be ? TypedArraySpeciesCreate(O, « 𝔽(countBytes) »).
+    // static Value TypedArraySpeciesCreate(ExecutionState& state, TypedArrayObject* exemplar, size_t argc, Value* argumentList)
+    Value argumentList(Value::DoubleToIntConvertibleTestNeeds, countBytes);
+    auto A = typedArraySpeciesCreate(state, O, 1, &argumentList);
+
+    // If countBytes > 0, then
+    if (countBytes > 0) {
+        // Set taRecord to MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
+        // If IsTypedArrayOutOfBounds(taRecord) is true, throw a TypeError exception.
+        TypedArrayObject::validateTypedArray(state, O);
+        // Set endIndex to min(endIndex, TypedArrayLength(taRecord)).
+        endIndex = std::min(endIndex, static_cast<double>(O->arrayLength()));
+        // Set countBytes to max(endIndex - startIndex, 0).
+        countBytes = endIndex - startIndex;
+        if (countBytes < 0) {
+            countBytes = 0;
+        }
+        // Let srcType be TypedArrayElementType(O).
+        auto srcType = O->typedArrayType();
+        // Let targetType be TypedArrayElementType(A).
+        auto targetType = A->typedArrayType();
+        // If srcType is targetType, then
+        if (srcType == targetType) {
+            // NOTE: The transfer must be performed in a manner that preserves the bit-level encoding of the source data.
+            // Let srcBuffer be O.[[ViewedArrayBuffer]].
+            auto srcBuffer = O->buffer();
+            // Let targetBuffer be A.[[ViewedArrayBuffer]].
+            auto targetBuffer = A->buffer();
+            // Let elementSize be TypedArrayElementSize(O).
+            auto elementSize = O->elementSize();
+            // Let srcByteOffset be O.[[ByteOffset]].
+            auto srcByteOffset = O->byteOffset();
+            // Let srcByteIndex be (startIndex × elementSize) + srcByteOffset.
+            auto srcByteIndex = (startIndex * elementSize) + srcByteOffset;
+            // Let targetByteIndex be A.[[ByteOffset]].
+            auto targetByteIndex = A->byteOffset();
+            // Let endByteIndex be targetByteIndex + (countBytes × elementSize).
+            auto endByteIndex = targetByteIndex + (countBytes * elementSize);
+            // Repeat, while targetByteIndex < endByteIndex,
+            while (targetByteIndex < endByteIndex) {
+                // Let value be GetValueFromBuffer(srcBuffer, srcByteIndex, uint8, true, unordered).
+                Value value = srcBuffer->getValueFromBuffer(state, srcByteIndex, TypedArrayType::Uint8);
+                // Perform SetValueInBuffer(targetBuffer, targetByteIndex, uint8, value, true, unordered).
+                targetBuffer->setValueInBuffer(state, targetByteIndex, TypedArrayType::Uint8, value);
+                // Set srcByteIndex to srcByteIndex + 1.
+                srcByteIndex++;
+                // Set targetByteIndex to targetByteIndex + 1.
+                targetByteIndex++;
+            }
+        } else {
+            // Else,
+            // Let n be 0.
+            size_t n = 0;
+            // Let k be startIndex.
+            auto k = startIndex;
+            // Repeat, while k < endIndex,
+            while (k < endIndex) {
+                // Let Pk be ! ToString(𝔽(k)).
+                Value Pk(Value::DoubleToIntConvertibleTestNeeds, k);
+                // Let kValue be ! Get(O, Pk).
+                Value kValue = O->getIndexedPropertyValue(state, Pk, O);
+                // Perform ! Set(A, ! ToString(𝔽(n)), kValue, true).
+                A->setIndexedPropertyThrowsException(state, Value(n), kValue);
+                // Set k to k + 1.
+                k++;
+                // Set n to n + 1.
+                n++;
+            }
+        }
+    }
+    // Return A.
     return A;
 }
 
@@ -1692,15 +1933,20 @@ static Value builtinTypedArrayToLocaleString(ExecutionState& state, Value thisVa
         // Let nextElement be ? Get(array, ! ToString(k)).
         Value nextElement = array->getIndexedPropertyValue(state, Value(k), array);
         // If nextElement is not undefined or null, then
-        ASSERT(!nextElement.isUndefinedOrNull());
-        // Let S be ? ToString(? Invoke(nextElement, "toLocaleString")).
-        Value func = nextElement.toObject(state)->get(state, state.context()->staticStrings().toLocaleString).value(state, nextElement);
-        String* S = Object::call(state, func, nextElement, 0, nullptr).toString(state);
-        // Set R to the string-concatenation of R and S.
-        StringBuilder builder2;
-        builder2.appendString(R, &state);
-        builder2.appendString(S, &state);
-        R = builder2.finalize(&state);
+        if (!nextElement.isUndefinedOrNull()) {
+            // Let S be ? ToString(? Invoke(nextElement, "toLocaleString", « locales, options »)).
+            Value func = nextElement.toObject(state)->get(state, state.context()->staticStrings().toLocaleString).value(state, nextElement);
+            Value callArgv[2] = {
+                argc > 0 ? argv[0] : Value(),
+                argc > 1 ? argv[1] : Value()
+            };
+            String* S = Object::call(state, func, nextElement, 2, callArgv).toString(state);
+            // Set R to the string-concatenation of R and S.
+            StringBuilder builder2;
+            builder2.appendString(R, &state);
+            builder2.appendString(S, &state);
+            R = builder2.finalize(&state);
+        }
         // Increase k by 1.
         k++;
     }
@@ -1730,12 +1976,12 @@ static Value builtinTypedArrayWith(ExecutionState& state, Value thisValue, size_
         numericValue = Value(Value::DoubleToIntConvertibleTestNeeds, argv[1].toNumber(state));
     }
 
-    if (UNLIKELY(std::isinf(actualIndex) || actualIndex < 0 || actualIndex >= len)) {
+    if (UNLIKELY(std::isinf(actualIndex) || actualIndex < 0 || actualIndex >= O->arrayLength())) {
         ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, ErrorObject::Messages::GlobalObject_InvalidArrayBufferOffset);
     }
 
     Value arg[1] = { Value(len) };
-    TypedArrayObject* A = TypedArrayCreateSameType(state, O, 1, arg).asObject()->asTypedArrayObject();
+    TypedArrayObject* A = typedArrayCreateSameType(state, O, 1, arg).asObject()->asTypedArrayObject();
 
     size_t k = 0;
     Value fromValue;
@@ -1805,14 +2051,309 @@ static Value builtinTypedArrayAt(ExecutionState& state, Value thisValue, size_t 
     return obj->getIndexedPropertyValue(state, Value(Value::DoubleToIntConvertibleTestNeeds, relativeStart), thisValue);
 }
 
-template <typename TA, int elementSize>
-FunctionObject* GlobalObject::installTypedArray(ExecutionState& state, AtomicString taName, Object** proto, FunctionObject* typedArrayFunction)
+template <typename T>
+std::tuple<bool, size_t, size_t> decodeHex(T* cursor, size_t srcLength, uint8_t* result, size_t resultLength)
+{
+    uint8_t* resultBegin = result;
+    uint8_t* resultEnd = result + resultLength;
+    T* begin = cursor;
+    T* end = cursor + srcLength;
+    for (; cursor < end; cursor += 2, result += 1) {
+        if (UNLIKELY(resultEnd == result)) {
+            return std::make_tuple(true, cursor - begin, result - resultBegin);
+        }
+        int r1 = parseDigit(*cursor, 16);
+        if (UNLIKELY(r1 == -1)) {
+            return std::make_tuple(false, cursor - begin, result - resultBegin);
+        }
+        int r2 = parseDigit(*(cursor + 1), 16);
+        if (UNLIKELY(r2 == -1)) {
+            return std::make_tuple(false, cursor - begin, result - resultBegin);
+        }
+        *result = (r1 * 16) + r2;
+    }
+    return std::make_tuple(true, cursor - begin, result - resultBegin);
+}
+
+static Value builtinUint8ArrayFromHex(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    if (!argv[0].isString()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Uint8Array.fromHex requires that input be an string");
+    }
+
+    String* string = argv[0].asString();
+    StringBufferAccessData bad = string->bufferAccessData();
+
+    if (bad.length % 2 == 1) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, "Invalid hex input");
+    }
+
+    size_t resultLength = bad.length / 2;
+    TypedArrayObject* obj = new TypedArrayObject(state, TypedArrayType::Uint8);
+    ArrayBufferObject* abo = ArrayBufferObject::allocateArrayBuffer(state, state.context()->globalObject()->arrayBuffer(), resultLength);
+    obj->setBuffer(abo, 0, resultLength, resultLength);
+
+    std::tuple<bool, size_t, size_t> decodeResult;
+    if (bad.has8BitContent) {
+        decodeResult = decodeHex(bad.bufferAs8Bit, bad.length, obj->rawBuffer(), obj->arrayLength());
+    } else {
+        decodeResult = decodeHex(bad.bufferAs16Bit, bad.length, obj->rawBuffer(), obj->arrayLength());
+    }
+
+    if (!std::get<0>(decodeResult)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, "Invalid hex input");
+    }
+
+    return obj;
+}
+
+static Value builtinUint8ArrayFromBase64(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    if (!argv[0].isString()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Uint8Array.fromBase64 requires that input be an string");
+    }
+
+    Alphabet alphabet = Alphabet::Base64;
+    LastChunkHandling lastChunkHandling = LastChunkHandling::Loose;
+
+    String* string = argv[0].asString();
+    Value optionsValue = argc > 1 ? argv[1] : Value();
+    if (!optionsValue.isUndefined()) {
+        if (!optionsValue.isObject()) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Uint8Array.fromBase64 requires that options be an object");
+        }
+
+        ObjectGetResult optionValueGetResult = optionsValue.asObject()->get(state, ObjectPropertyName(state.context()->staticStrings().alphabet));
+        if (optionValueGetResult.hasValue()) {
+            Value optionValue = optionValueGetResult.value(state, optionsValue);
+            if (!optionValue.isString()) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Uint8Array.fromBase64 options value requires string");
+            }
+            if (optionValue.asString()->equals("base64url")) {
+                alphabet = Alphabet::Base64URL;
+            } else if (optionValue.asString()->equals("base64")) {
+            } else {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Invalid value for Uint8Array.fromBase64 options");
+            }
+        }
+
+        optionValueGetResult = optionsValue.asObject()->get(state, ObjectPropertyName(state.context()->staticStrings().lastChunkHandling));
+        if (optionValueGetResult.hasValue()) {
+            Value optionValue = optionValueGetResult.value(state, optionsValue);
+            if (!optionValue.isString()) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Uint8Array.fromBase64 options value requires string");
+            }
+            if (optionValue.asString()->equals("loose")) {
+            } else if (optionValue.asString()->equals("strict")) {
+                lastChunkHandling = LastChunkHandling::Strict;
+            } else if (optionValue.asString()->equals("stop-before-partial")) {
+                lastChunkHandling = LastChunkHandling::StopBeforePartial;
+            } else {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Invalid value for Uint8Array.fromBase64 options");
+            }
+        }
+    }
+
+    auto result = fromBase64(string, nullptr, 0, alphabet, lastChunkHandling);
+    if (UNLIKELY(std::get<0>(result) == FromBase64ShouldThrowError::Yes)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, "Failed to decode Base64 string");
+    }
+
+    TypedArrayObject* obj = new TypedArrayObject(state, TypedArrayType::Uint8);
+    auto& v = std::get<3>(result);
+    ArrayBuffer* abo = ArrayBufferObject::allocateArrayBuffer(state, state.context()->globalObject()->arrayBuffer(), v.size());
+    obj->setBuffer(abo, 0, v.size(), v.size());
+    // v.data() may be null for an empty result (e.g. decoding an empty
+    // base64 string); memcpy's pointer arguments are declared nonnull
+    // even for a 0-length copy, so skip the call entirely in that case.
+    if (v.size() > 0) {
+        memcpy(abo->data(), v.data(), v.size());
+    }
+    return obj;
+}
+
+static Value builtinUint8ArraySetFromHex(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    if (!thisValue.isObject() || !thisValue.asObject()->isTypedArrayObject() || thisValue.asObject()->asTypedArrayObject()->typedArrayType() != TypedArrayType::Uint8) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().Uint8Array.string(), true, state.context()->staticStrings().toBase64.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+    }
+
+    if (!argv[0].isString()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Uint8Array.prototype.setFromHex requires that input be an string");
+    }
+
+    String* string = argv[0].asString();
+    StringBufferAccessData bad = string->bufferAccessData();
+    if (bad.length % 2 == 1) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, "Invalid hex input");
+    }
+
+    TypedArrayObject::validateTypedArray(state, thisValue);
+    auto o = thisValue.asObject()->asTypedArrayObject();
+
+    if (!o->arrayLength()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, "Invalid Uint8Array length");
+    }
+
+    std::tuple<bool, size_t, size_t> decodeResult;
+    if (bad.has8BitContent) {
+        decodeResult = decodeHex(bad.bufferAs8Bit, bad.length, o->rawBuffer(), o->arrayLength());
+    } else {
+        decodeResult = decodeHex(bad.bufferAs16Bit, bad.length, o->rawBuffer(), o->arrayLength());
+    }
+
+    if (!std::get<0>(decodeResult)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, "Invalid hex input");
+    }
+
+    Object* obj = new Object(state);
+
+    obj->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().read), ObjectPropertyDescriptor(Value(std::get<1>(decodeResult)), ObjectPropertyDescriptor::AllPresent));
+    obj->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().written), ObjectPropertyDescriptor(Value(std::get<2>(decodeResult)), ObjectPropertyDescriptor::AllPresent));
+
+    return obj;
+}
+
+static Value builtinUint8ArrayToHex(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    if (!thisValue.isObject() || !thisValue.asObject()->isTypedArrayObject() || thisValue.asObject()->asTypedArrayObject()->typedArrayType() != TypedArrayType::Uint8) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().Uint8Array.string(), true, state.context()->staticStrings().toBase64.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+    }
+
+    TypedArrayObject::validateTypedArray(state, thisValue);
+    auto o = thisValue.asObject()->asTypedArrayObject();
+
+    constexpr char radixDigits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    uint8_t* end = o->rawBuffer() + o->arrayLength();
+    LargeStringBuilder builder;
+    for (uint8_t* cursor = o->rawBuffer(); cursor < end; cursor++) {
+        auto character = *cursor;
+        builder.appendChar(radixDigits[character / 16], &state);
+        builder.appendChar(radixDigits[character % 16], &state);
+    }
+
+    return builder.finalize(&state);
+}
+
+static Value builtinUint8ArraySetFromBase64(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    if (!thisValue.isObject() || !thisValue.asObject()->isTypedArrayObject() || thisValue.asObject()->asTypedArrayObject()->typedArrayType() != TypedArrayType::Uint8) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().Uint8Array.string(), true, state.context()->staticStrings().toBase64.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+    }
+
+    if (!argv[0].isString()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Uint8Array.protype.setFromBase64 requires that input be an string");
+    }
+
+    Alphabet alphabet = Alphabet::Base64;
+    LastChunkHandling lastChunkHandling = LastChunkHandling::Loose;
+
+    String* string = argv[0].asString();
+    Value optionsValue = argc > 1 ? argv[1] : Value();
+    if (!optionsValue.isUndefined()) {
+        if (!optionsValue.isObject()) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Uint8Array.protype.setFromBase64 requires that options be an object");
+        }
+
+        ObjectGetResult optionValueGetResult = optionsValue.asObject()->get(state, ObjectPropertyName(state.context()->staticStrings().alphabet));
+        if (optionValueGetResult.hasValue()) {
+            Value optionValue = optionValueGetResult.value(state, optionsValue);
+            if (!optionValue.isString()) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Uint8Array.protype.setFromBase64 options value requires string");
+            }
+            if (optionValue.asString()->equals("base64url")) {
+                alphabet = Alphabet::Base64URL;
+            } else if (optionValue.asString()->equals("base64")) {
+            } else {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Invalid value for Uint8Array.protype.setFromBase64 options");
+            }
+        }
+
+        optionValueGetResult = optionsValue.asObject()->get(state, ObjectPropertyName(state.context()->staticStrings().lastChunkHandling));
+        if (optionValueGetResult.hasValue()) {
+            Value optionValue = optionValueGetResult.value(state, optionsValue);
+            if (!optionValue.isString()) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Uint8Array.protype.setFromBase64 options value requires string");
+            }
+            if (optionValue.asString()->equals("loose")) {
+            } else if (optionValue.asString()->equals("strict")) {
+                lastChunkHandling = LastChunkHandling::Strict;
+            } else if (optionValue.asString()->equals("stop-before-partial")) {
+                lastChunkHandling = LastChunkHandling::StopBeforePartial;
+            } else {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Invalid value for Uint8Array.protype.setFromBase64 options");
+            }
+        }
+    }
+
+    TypedArrayObject::validateTypedArray(state, thisValue);
+
+    auto o = thisValue.asObject()->asTypedArrayObject();
+    auto result = fromBase64(string, o->rawBuffer(), o->arrayLength(), alphabet, lastChunkHandling);
+    if (UNLIKELY(std::get<0>(result) == FromBase64ShouldThrowError::Yes)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, "Failed to decode Base64 string");
+    }
+
+    Object* obj = new Object(state);
+
+    obj->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().read), ObjectPropertyDescriptor(Value(std::get<1>(result)), ObjectPropertyDescriptor::AllPresent));
+    obj->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().written), ObjectPropertyDescriptor(Value(std::get<2>(result)), ObjectPropertyDescriptor::AllPresent));
+
+    return obj;
+}
+
+static Value builtinUint8ArrayToBase64(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    if (!thisValue.isObject() || !thisValue.asObject()->isTypedArrayObject() || thisValue.asObject()->asTypedArrayObject()->typedArrayType() != TypedArrayType::Uint8) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().Uint8Array.string(), true, state.context()->staticStrings().toBase64.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+    }
+
+    Base64EncodeOption option = (Base64EncodeOption)0;
+    Value optionsValue = argc ? argv[0] : Value();
+    if (!optionsValue.isUndefined()) {
+        if (!optionsValue.isObject()) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Uint8Array.prototype.toBase64 requires that options be an object");
+        }
+
+        ObjectGetResult optionValueGetResult = optionsValue.asObject()->get(state, ObjectPropertyName(state.context()->staticStrings().alphabet));
+        if (optionValueGetResult.hasValue()) {
+            Value optionValue = optionValueGetResult.value(state, optionsValue);
+            if (!optionValue.isString()) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Uint8Array.prototype.toBase64 options value requires string");
+            }
+            if (optionValue.asString()->equals("base64url")) {
+                option = (Base64EncodeOption)((int)option | (int)Base64EncodeOption::URL);
+            } else if (optionValue.asString()->equals("base64")) {
+            } else {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Invalid value for Uint8Array.prototype.toBase64 options");
+            }
+        }
+
+        optionValueGetResult = optionsValue.asObject()->get(state, ObjectPropertyName(state.context()->staticStrings().omitPadding));
+        if (optionValueGetResult.hasValue()) {
+            Value optionValue = optionValueGetResult.value(state, optionsValue);
+            if (optionValue.toBoolean()) {
+                option = (Base64EncodeOption)((int)option | (int)Base64EncodeOption::OmitPadding);
+            }
+        }
+    }
+
+    TypedArrayObject::validateTypedArray(state, thisValue);
+
+    auto ta = thisValue.asObject()->asTypedArrayObject();
+    return base64EncodeToString(ta->rawBuffer(), ta->arrayLength(), option, &state);
+}
+
+template <TypedArrayType type, int elementSize>
+FunctionObject* GlobalObject::installTypedArray(ExecutionState& state, AtomicString taName, CompressibleHeapPointer<Object>* proto, FunctionObject* typedArrayFunction)
+
 {
     const StaticStrings* strings = &state.context()->staticStrings();
-    NativeFunctionObject* taConstructor = new NativeFunctionObject(state, NativeFunctionInfo(taName, builtinTypedArrayConstructor<TA>, 3), NativeFunctionObject::__ForBuiltinConstructor__);
+    NativeFunctionObject* taConstructor = new NativeFunctionObject(state, NativeFunctionInfo(taName, builtinTypedArrayConstructor<type>, 3), NativeFunctionObject::__ForBuiltinConstructor__);
     taConstructor->setGlobalIntrinsicObject(state);
 
-    *proto = m_objectPrototype;
+    Object* basePrototype = m_objectPrototype;
+    *proto = basePrototype;
     Object* taPrototype = new TypedArrayPrototypeObject(state);
     taPrototype->setGlobalIntrinsicObject(state, true);
     taPrototype->setPrototype(state, typedArrayFunction->getFunctionPrototype(state));
@@ -1861,10 +2402,8 @@ void GlobalObject::installTypedArray(ExecutionState& state)
     FunctionObject* typedArrayFunction = new NativeFunctionObject(state, NativeFunctionInfo(strings->TypedArray, builtinTypedArrayConstructor, 0), NativeFunctionObject::__ForBuiltinConstructor__);
     typedArrayFunction->setGlobalIntrinsicObject(state);
 
-    typedArrayFunction->directDefineOwnProperty(state, ObjectPropertyName(strings->from),
-                                                ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->from, builtinTypedArrayFrom, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayFunction->directDefineOwnProperty(state, ObjectPropertyName(strings->of),
-                                                ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->of, builtinTypedArrayOf, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    typedArrayFunction->defineBuiltinFunction(state, strings->from, builtinTypedArrayFrom, 1);
+    typedArrayFunction->defineBuiltinFunction(state, strings->of, builtinTypedArrayOf, 0);
     {
         JSGetterSetter gs(
             new NativeFunctionObject(state, NativeFunctionInfo(strings->getSymbolSpecies, builtinSpeciesGetter, 0, NativeFunctionInfo::Strict)), Value(Value::EmptyValue));
@@ -1876,70 +2415,41 @@ void GlobalObject::installTypedArray(ExecutionState& state)
     // %TypedArray%.prototype
     Object* typedArrayPrototype = typedArrayFunction->getFunctionPrototype(state).asObject();
     typedArrayPrototype->setGlobalIntrinsicObject(state, true);
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->subarray),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->subarray, builtinTypedArraySubArray, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->set),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->set, builtinTypedArraySet, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->some),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->some, builtinTypedArraySome, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->sort),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->sort, builtinTypedArraySort, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->toReversed),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->toReversed, builtinTypedArrayToReversed, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->toSorted),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->toSorted, builtinTypedArrayToSorted, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->copyWithin),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->copyWithin, builtinTypedArrayCopyWithin, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->every),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->every, builtinTypedArrayEvery, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->fill),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->fill, builtinTypedArrayFill, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->filter),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->filter, builtinTypedArrayFilter, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->find),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->find, builtinTypedArrayFind, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->findIndex),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->findIndex, builtinTypedArrayFindIndex, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->findLast),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->findLast, builtinTypedArrayFindLast, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->findLastIndex),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->findLastIndex, builtinTypedArrayFindLastIndex, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->forEach),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->forEach, builtinTypedArrayForEach, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->join),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->join, builtinTypedArrayJoin, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->map),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->map, builtinTypedArrayMap, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->reduce),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->reduce, builtinTypedArrayReduce, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->reduceRight),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->reduceRight, builtinTypedArrayReduceRight, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->reverse),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->reverse, builtinTypedArrayReverse, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->slice),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->slice, builtinTypedArraySlice, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->toLocaleString),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->toLocaleString, builtinTypedArrayToLocaleString, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->with),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->with, builtinTypedArrayWith, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    typedArrayPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "subarray"), builtinTypedArraySubArray, 2);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->set, builtinTypedArraySet, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->some, builtinTypedArraySome, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->sort, builtinTypedArraySort, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->toReversed, builtinTypedArrayToReversed, 0);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->toSorted, builtinTypedArrayToSorted, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->copyWithin, builtinTypedArrayCopyWithin, 2);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->every, builtinTypedArrayEvery, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->fill, builtinTypedArrayFill, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->filter, builtinTypedArrayFilter, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->find, builtinTypedArrayFind, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->findIndex, builtinTypedArrayFindIndex, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->findLast, builtinTypedArrayFindLast, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->findLastIndex, builtinTypedArrayFindLastIndex, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->forEach, builtinTypedArrayForEach, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->join, builtinTypedArrayJoin, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->map, builtinTypedArrayMap, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->reduce, builtinTypedArrayReduce, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->reduceRight, builtinTypedArrayReduceRight, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->reverse, builtinTypedArrayReverse, 0);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->slice, builtinTypedArraySlice, 2);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->toLocaleString, builtinTypedArrayToLocaleString, 0);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->with, builtinTypedArrayWith, 2);
 
     // https://www.ecma-international.org/ecma-262/10.0/#sec-%typedarray%.prototype.tostring
     // The initial value of the %TypedArray%.prototype.toString data property is the same built-in function object as the Array.prototype.toString method
     typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->toString),
                                                  ObjectPropertyDescriptor(m_arrayToString, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->indexOf),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->indexOf, builtinTypedArrayIndexOf, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->lastIndexOf),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->lastIndexOf, builtinTypedArrayLastIndexOf, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->includes),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->includes, builtinTypedArrayIncludes, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->keys),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->keys, builtinTypedArrayKeys, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->entries),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->entries, builtinTypedArrayEntries, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->at),
-                                                 ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->at, builtinTypedArrayAt, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    typedArrayPrototype->defineBuiltinFunction(state, strings->indexOf, builtinTypedArrayIndexOf, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->lastIndexOf, builtinTypedArrayLastIndexOf, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->includes, builtinTypedArrayIncludes, 1);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->keys, builtinTypedArrayKeys, 0);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->entries, builtinTypedArrayEntries, 0);
+    typedArrayPrototype->defineBuiltinFunction(state, strings->at, builtinTypedArrayAt, 1);
 
 
     auto valuesFn = new NativeFunctionObject(state, NativeFunctionInfo(strings->values, builtinTypedArrayValues, 0, NativeFunctionInfo::Strict));
@@ -1987,11 +2497,23 @@ void GlobalObject::installTypedArray(ExecutionState& state)
 
     m_typedArray = typedArrayFunction;
     m_typedArrayPrototype = typedArrayFunction->getFunctionPrototype(state).asObject();
-#define INSTALL_TYPEDARRAY(TYPE, type, siz, nativeType)                                                                                      \
-    m_##type##Array = installTypedArray<TYPE##ArrayObject, siz>(state, strings->TYPE##Array, &m_##type##ArrayPrototype, typedArrayFunction); \
+#define INSTALL_TYPEDARRAY(TYPE, type, siz, nativeType)                                                                                         \
+    m_##type##Array = installTypedArray<TypedArrayType::TYPE, siz>(state, strings->TYPE##Array, &m_##type##ArrayPrototype, typedArrayFunction); \
     m_##type##ArrayPrototype = m_##type##Array->getFunctionPrototype(state).asObject();
 
     FOR_EACH_TYPEDARRAY_TYPES(INSTALL_TYPEDARRAY)
 #undef INSTALL_TYPEDARRAY
+
+    m_uint8Array->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "fromHex"), builtinUint8ArrayFromHex, 1);
+
+    m_uint8Array->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "fromBase64"), builtinUint8ArrayFromBase64, 1);
+
+    m_uint8ArrayPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "toHex"), builtinUint8ArrayToHex, 0);
+
+    m_uint8ArrayPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "setFromHex"), builtinUint8ArraySetFromHex, 1);
+
+    m_uint8ArrayPrototype->defineBuiltinFunction(state, strings->toBase64, builtinUint8ArrayToBase64, 0);
+
+    m_uint8ArrayPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "setFromBase64"), builtinUint8ArraySetFromBase64, 1);
 }
 } // namespace Escargot

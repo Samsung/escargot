@@ -34,18 +34,26 @@ struct WASMContext {
 };
 #endif
 
+struct GC_ms_entry;
 namespace Escargot {
 
 class ASTAllocator;
+class VMInstance;
 class String;
 class Value;
 
 class GCEventListenerSet {
 public:
     typedef void (*OnEventListener)(void* data);
+    // Listener data is not traced by BDWGC. A listener that stores a GC heap
+    // pointer there must remove itself before that object can be reclaimed.
+    typedef GC_ms_entry* (*OnMarkStackEmptyListener)(GC_ms_entry* markStackTop, GC_ms_entry* markStackLimit, void* data);
     typedef std::vector<std::pair<OnEventListener, void*>> EventListenerVector;
 
-    GCEventListenerSet() {}
+    GCEventListenerSet()
+        : m_isFullGC(false)
+    {
+    }
     ~GCEventListenerSet()
     {
         reset();
@@ -55,6 +63,11 @@ public:
     EventListenerVector* ensureMarkEndListeners();
     EventListenerVector* ensureReclaimStartListeners();
     EventListenerVector* ensureReclaimEndListeners();
+    typedef std::vector<std::pair<OnMarkStackEmptyListener, void*>> MarkStackEmptyListenerVector;
+    MarkStackEmptyListenerVector* ensureMarkStackEmptyListeners();
+    bool hasMarkStackEmptyListener(OnMarkStackEmptyListener listener, void* data) const;
+    bool addMarkStackEmptyListener(OnMarkStackEmptyListener listener, void* data);
+    bool removeMarkStackEmptyListener(OnMarkStackEmptyListener listener, void* data);
 
     Optional<EventListenerVector*> markStartListeners() const
     {
@@ -71,9 +84,32 @@ public:
         return m_reclaimStartListeners;
     }
 
+    Optional<MarkStackEmptyListenerVector*> markStackEmptyListeners() const
+    {
+        return m_markStackEmptyListeners;
+    }
+
     Optional<EventListenerVector*> reclaimEndListeners() const
     {
         return m_reclaimEndListeners;
+    }
+
+    // set by the bdwgc start callback (GC_set_start_callback), which bdwgc invokes
+    // only right before a full GC; cleared once by the event dispatcher after
+    // all RECLAIM_END listeners of that cycle have run (see genericGCEventListener)
+    void markFullGC()
+    {
+        m_isFullGC = true;
+    }
+
+    bool isFullGCFlag() const
+    {
+        return m_isFullGC;
+    }
+
+    void clearFullGCFlag()
+    {
+        m_isFullGC = false;
     }
 
     void reset();
@@ -83,6 +119,8 @@ private:
     Optional<EventListenerVector*> m_markEndListeners;
     Optional<EventListenerVector*> m_reclaimStartListeners;
     Optional<EventListenerVector*> m_reclaimEndListeners;
+    Optional<MarkStackEmptyListenerVector*> m_markStackEmptyListeners;
+    bool m_isFullGC;
 };
 
 // ThreadLocal has thread-local values
@@ -96,17 +134,34 @@ class ThreadLocal {
     static size_t g_stackLimitTlsOffset;
 
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    static size_t g_cageBaseTlsOffset;
     static size_t g_emptyStringTlsOffset;
 #endif
+    static size_t g_gcEpochTlsOffset;
 
 #elif defined(ENABLE_TLS_ACCESS_BY_PTHREAD_KEY)
-    static int g_stackLimitKeyOffset;
+    // signed: on glibc TLS_DTV_AT_TP targets (arm, aarch64, riscv) the key slot
+    // lies below the thread pointer, see checkPthreadKey() in ThreadLocal.cpp
+    static ptrdiff_t g_stackLimitKeyOffset;
     static pthread_key_t g_stackLimitKey;
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    static ptrdiff_t g_cageBaseKeyOffset;
+    static pthread_key_t g_cageBaseKey;
+    // the empty string needs a key (and thus a slot) of its own: the word next
+    // to another key's slot belongs to that key's neighbor in libc's key array,
+    // not to us
+    static ptrdiff_t g_emptyStringKeyOffset;
+    static pthread_key_t g_emptyStringKey;
+#endif
+    static ptrdiff_t g_gcEpochKeyOffset;
+    static pthread_key_t g_gcEpochKey;
+    static void initializeTlsKeySlotOffsets();
 #endif
 
     // Global data per thread
     static MAY_THREAD_LOCAL size_t g_stackLimit;
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    static MAY_THREAD_LOCAL uintptr_t g_cageBase;
     static MAY_THREAD_LOCAL String* g_emptyStringInstance;
 #else
     static String* g_emptyStringInstance;
@@ -124,6 +179,12 @@ class ThreadLocal {
 #endif
     // custom data allocated by user through Platform::allocateThreadLocalCustomData
     static MAY_THREAD_LOCAL void* g_customData;
+#if defined(ENABLE_THREADING)
+    // Native storage intentionally does not root VMs in the GC heap.
+    static MAY_THREAD_LOCAL std::vector<VMInstance*>* g_asyncWaiterVMInstances;
+#endif
+    static MAY_THREAD_LOCAL int g_pruningCompiledByteCodesVMCount;
+    static MAY_THREAD_LOCAL size_t g_gcEpoch;
 
 #if defined(ENABLE_TLS_ACCESS_BY_ADDRESS) || defined(ENABLE_TLS_ACCESS_BY_PTHREAD_KEY)
     static ALWAYS_INLINE char* tlsBaseAddress()
@@ -162,7 +223,15 @@ class ThreadLocal {
 #if defined(ENABLE_TLS_ACCESS_BY_ADDRESS)
     static ALWAYS_INLINE char* tlsValueAddress(size_t offset)
     {
-        return tlsBaseAddress() + offset;
+        // On x86-64/x86 Linux, static TLS variables sit *below* the thread
+        // pointer (TLS "Variant II"), so `offset` here is really a wrapped
+        // negative ptrdiff_t. `base + offset` as pointer arithmetic leaves
+        // the bounds of the object `base` points to, which is UB per the
+        // standard even though it lands on the correct address on every
+        // real target (mod 2^64 wraparound) -- do the add as an integer
+        // instead, where unsigned overflow is well-defined. Same codegen
+        // (single `lea`), just not flagged by UBSan's pointer-overflow check.
+        return reinterpret_cast<char*>(reinterpret_cast<uintptr_t>(tlsBaseAddress()) + offset);
     }
 
     static ALWAYS_INLINE size_t readTlsValue(size_t offset)
@@ -179,16 +248,49 @@ class ThreadLocal {
                    : "=r"(value)
                    : "r"(offset));
         return value;
-#elif defined(CPU_ARM32) || defined(CPU_ARM64)
-        return *(reinterpret_cast<size_t*>(tlsBaseAddress() + offset));
+#elif defined(CPU_ARM32) || defined(CPU_ARM64) || defined(CPU_RISCV32) || defined(CPU_RISCV64)
+        // Same plain offset-from-thread-pointer read as ARM: RISC-V Linux uses
+        // the standard ELF "Variant I" TLS ABI (thread pointer in `tp`, TLS
+        // block reached via a fixed offset from it) just like ARM, with no
+        // special addressing-mode instruction needed once tlsBaseAddress()
+        // has resolved the base (see its CPU_RISCV32/CPU_RISCV64 case above).
+        // This case was previously missing here (only tlsBaseAddress() had a
+        // RISC-V branch, not readTlsValue()), so falling through with no
+        // return statement produced undefined behavior whenever
+        // ENABLE_TLS_ACCESS_BY_ADDRESS was compiled in for riscv32/riscv64
+        // (observed as a SIGSEGV in CI once ESCARGOT_TLS_ACCESS_BY_ADDRESS
+        // started defaulting ON for riscv64 too).
+        return *(reinterpret_cast<size_t*>(tlsValueAddress(offset)));
 #endif
     }
 
 #endif
 
 public:
-    static void initialize();
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    static ALWAYS_INLINE uintptr_t cageBase()
+    {
+#if defined(ENABLE_TLS_ACCESS_BY_ADDRESS)
+        return readTlsValue(g_cageBaseTlsOffset);
+#elif defined(ENABLE_TLS_ACCESS_BY_PTHREAD_KEY)
+        auto base = tlsBaseAddress();
+        void** slot = reinterpret_cast<void**>(base + g_cageBaseKeyOffset);
+        return reinterpret_cast<uintptr_t>(*slot);
+#else
+        return g_cageBase;
+#endif
+    }
+#endif
+#if defined(ENABLE_THREADING)
+    static std::vector<VMInstance*>& asyncWaiterVMInstances()
+    {
+        ASSERT(inited);
+        return *g_asyncWaiterVMInstances;
+    }
+#endif
+    static void initialize(uint32_t optionFromGlobal = 0);
     static void finalize();
+    static void destroyRuntimeForSharedLibraryUnload();
     static bool isInited()
     {
         return inited;
@@ -202,7 +304,7 @@ public:
         return reinterpret_cast<String*>(readTlsValue(g_emptyStringTlsOffset));
 #elif defined(ENABLE_TLS_ACCESS_BY_PTHREAD_KEY)
         auto base = tlsBaseAddress();
-        String*** ptr = reinterpret_cast<String***>(base + g_stackLimitKeyOffset + sizeof(size_t));
+        String*** ptr = reinterpret_cast<String***>(base + g_emptyStringKeyOffset);
         return **ptr;
 #else
         return g_emptyStringInstance;
@@ -263,6 +365,26 @@ public:
     {
         ASSERT(inited && !!g_gcEventListenerSet);
         return *g_gcEventListenerSet;
+    }
+
+    static ALWAYS_INLINE int& pruningCompiledByteCodesVMCount()
+    {
+        return g_pruningCompiledByteCodesVMCount;
+    }
+
+    static ALWAYS_INLINE size_t& gcEpoch()
+    {
+        ASSERT(inited);
+#if defined(ENABLE_TLS_ACCESS_BY_ADDRESS)
+        ASSERT(g_gcEpoch == *reinterpret_cast<size_t*>(tlsValueAddress(g_gcEpochTlsOffset)));
+        return *reinterpret_cast<size_t*>(tlsValueAddress(g_gcEpochTlsOffset));
+#elif defined(ENABLE_TLS_ACCESS_BY_PTHREAD_KEY)
+        auto base = tlsBaseAddress();
+        size_t** ptr = reinterpret_cast<size_t**>(base + g_gcEpochKeyOffset);
+        return **ptr;
+#else
+        return g_gcEpoch;
+#endif
     }
 
     static ASTAllocator* astAllocator()

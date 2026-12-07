@@ -17,7 +17,39 @@
  *  USA
  */
 
+/*
+ * Portions adapted from V8 RegExp optimizations.
+ * Copyright 2014, 2017 the V8 project authors. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are
+ * met:
+ *
+ *     * Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions and the following disclaimer.
+ *     * Redistributions in binary form must reproduce the above
+ *       copyright notice, this list of conditions and the following
+ *       disclaimer in the documentation and/or other materials provided
+ *       with the distribution.
+ *     * Neither the name of Google Inc. nor the names of its
+ *       contributors may be used to endorse or promote products derived
+ *       from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
 #include "Escargot.h"
+#include "heap/ScopedGCBuffer.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -69,18 +101,18 @@ static Value builtinStringToString(ExecutionState& state, Value thisValue, size_
         return thisValue.toString(state);
 
     ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().String.string(), true, state.context()->staticStrings().toString.string(), ErrorObject::Messages::GlobalObject_ThisNotString);
-    RELEASE_ASSERT_NOT_REACHED();
+    ASSERT_UNREACHABLE();
 }
 
-#define RESOLVE_THIS_BINDING_TO_STRING(NAME, OBJ, BUILT_IN_METHOD)                                                                                                                                                                            \
-    if (thisValue.isUndefinedOrNull()) {                                                                                                                                                                                                      \
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().OBJ.string(), true, state.context()->staticStrings().BUILT_IN_METHOD.string(), ErrorObject::Messages::GlobalObject_ThisUndefinedOrNull); \
-    }                                                                                                                                                                                                                                         \
+#define RESOLVE_THIS_BINDING_TO_STRING(NAME, OBJ, BUILT_IN_METHOD)                                                                                                                                                     \
+    if (thisValue.isUndefinedOrNull()) {                                                                                                                                                                               \
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().OBJ.string(), true, String::fromASCII(BUILT_IN_METHOD), ErrorObject::Messages::GlobalObject_ThisUndefinedOrNull); \
+    }                                                                                                                                                                                                                  \
     String* NAME = thisValue.toString(state);
 
 static Value builtinStringIndexOf(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, indexOf);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "indexOf");
     String* searchStr = argv[0].toString(state);
 
     Value val;
@@ -112,7 +144,7 @@ static Value builtinStringIndexOf(ExecutionState& state, Value thisValue, size_t
 static Value builtinStringLastIndexOf(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     // Let S be ToString(O).
-    RESOLVE_THIS_BINDING_TO_STRING(S, String, lastIndexOf);
+    RESOLVE_THIS_BINDING_TO_STRING(S, String, "lastIndexOf");
     String* searchStr = argv[0].toString(state);
 
     double numPos;
@@ -140,7 +172,7 @@ static Value builtinStringLastIndexOf(ExecutionState& state, Value thisValue, si
 
 static Value builtinStringLocaleCompare(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_STRING(S, String, localeCompare);
+    RESOLVE_THIS_BINDING_TO_STRING(S, String, "localeCompare");
 #if defined(ENABLE_ICU) && defined(ENABLE_INTL)
     String* That = argv[0].toString(state);
     Value locales, options;
@@ -152,7 +184,9 @@ static Value builtinStringLocaleCompare(ExecutionState& state, Value thisValue, 
         options = argv[2];
     }
 
-    Object* collator = IntlCollator::create(state, state.context(), locales, options);
+    Object* collator = locales.isUndefined() && options.isUndefined()
+        ? state.context()->globalObject()->defaultCollator(state)
+        : IntlCollator::create(state, state.context(), locales, options);
 
     return Value(IntlCollator::compare(state, collator, S, That));
 #else
@@ -163,7 +197,7 @@ static Value builtinStringLocaleCompare(ExecutionState& state, Value thisValue, 
 
 static Value builtinStringSubstring(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, substring);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "substring");
     if (argc == 0) {
         return str;
     } else {
@@ -181,9 +215,9 @@ static Value builtinStringSubstring(ExecutionState& state, Value thisValue, size
         ASSERT(from <= to);
         if (to - from == 1) {
             char16_t c = str->charAt(from);
-            return state.context()->staticStrings().charCodeToString(c);
+            return String::fromCharCode(c, &state);
         }
-        return str->substring(from, to);
+        return str->substring(from, to, &state);
     }
 }
 
@@ -194,8 +228,17 @@ static Value builtinStringMatch(ExecutionState& state, Value thisValue, size_t a
     }
 
     Value regexp = argv[0];
-    if (!regexp.isUndefinedOrNull()) {
-        Value matcher = Object::getMethod(state, regexp, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().match));
+    if (regexp.isObject()) {
+        Value matcher(Value::EmptyValue);
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+        // An unmodified RegExp resolves @@match to the builtin.
+        if (RegExpObject::hasPristineBuiltinMethod(state, regexp.asObject(), RegExpObject::PrototypeMethod::Match)) {
+            matcher = state.context()->globalObject()->regexpMatchMethod();
+        }
+#endif
+        if (matcher.isEmpty()) {
+            matcher = Object::getMethod(state, regexp, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().match));
+        }
         if (!matcher.isUndefined()) {
             Value args[1] = { thisValue };
             return Object::call(state, matcher, regexp, 1, args);
@@ -216,14 +259,23 @@ static Value builtinStringMatchAll(ExecutionState& state, Value thisValue, size_
     }
 
     Value regexp = argv[0];
-    if (!regexp.isUndefinedOrNull()) {
-        if (regexp.isObject() && regexp.asObject()->isRegExpObject()) {
+    if (regexp.isObject()) {
+        if (regexp.asObject()->isRegExpObject()) {
             String* flags = regexp.asObject()->get(state, ObjectPropertyName(state, state.context()->staticStrings().flags)).value(state, regexp).toString(state);
             if (flags->find("g") == SIZE_MAX) {
                 ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().String.string(), true, state.context()->staticStrings().match.string(), ErrorObject::Messages::GlobalObject_ThisUndefinedOrNull);
             }
         }
-        Value matcher = Object::getMethod(state, regexp, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().matchAll));
+        Value matcher(Value::EmptyValue);
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+        // An unmodified RegExp resolves @@matchAll to the builtin.
+        if (RegExpObject::hasPristineBuiltinMethod(state, regexp.asObject(), RegExpObject::PrototypeMethod::MatchAll)) {
+            matcher = state.context()->globalObject()->regexpMatchAllMethod();
+        }
+#endif
+        if (matcher.isEmpty()) {
+            matcher = Object::getMethod(state, regexp, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().matchAll));
+        }
         if (!matcher.isUndefined()) {
             Value args[1] = { thisValue };
             return Object::call(state, matcher, regexp, 1, args);
@@ -248,7 +300,7 @@ static Value builtinStringNormalize(ExecutionState& state, Value thisValue, size
         NFKD
     };
 
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, normalize);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "normalize");
     Value argument = Value();
     if (argc > 0) {
         argument = argv[0];
@@ -318,7 +370,7 @@ static Value builtinStringNormalize(ExecutionState& state, Value thisValue, size
 
 static Value builtinStringRepeat(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, repeat);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "repeat");
     Value argument = argv[0];
     int32_t repeatCount;
     double count = argument.toInteger(state);
@@ -340,11 +392,403 @@ static Value builtinStringRepeat(ExecutionState& state, Value thisValue, size_t 
     return builder.finalize();
 }
 
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+// Sparse replacement slices share one source string and one atomic array.
+// Materialize only when a caller needs contiguous characters.
+class ReplacementSlicesString : public String {
+public:
+    struct Slice {
+        uint32_t begin;
+        uint32_t end;
+        uint32_t outputOffset;
+    };
+
+    ReplacementSlicesString(String* source, Slice* slices, size_t sliceCount, size_t length)
+        : m_source(source)
+        , m_slices(slices)
+        , m_sliceCount(sliceCount)
+    {
+        m_bufferData.hasSpecialImpl = true;
+        m_bufferData.has8BitContent = true;
+        m_bufferData.length = length;
+    }
+
+    void* operator new(size_t size)
+    {
+        static MAY_THREAD_LOCAL bool typeInitialized = false;
+        static MAY_THREAD_LOCAL GC_descr descriptor;
+        if (!typeInitialized) {
+            GC_word bitmap[GC_BITMAP_SIZE(ReplacementSlicesString)] = { 0 };
+            GC_set_bit(bitmap, GC_WORD_OFFSET(ReplacementSlicesString, m_bufferData.buffer));
+            GC_set_bit(bitmap, GC_WORD_OFFSET(ReplacementSlicesString, m_source));
+            GC_set_bit(bitmap, GC_WORD_OFFSET(ReplacementSlicesString, m_slices));
+            descriptor = GC_make_descriptor(bitmap, GC_WORD_LEN(ReplacementSlicesString));
+            typeInitialized = true;
+        }
+        return GC_MALLOC_EXPLICITLY_TYPED(size, descriptor);
+    }
+
+    virtual char16_t charAt(size_t index) const override
+    {
+        ASSERT(index < length());
+        if (!m_source || !m_slices) {
+            return m_bufferData.uncheckedCharAtFor8Bit(index);
+        }
+        const Slice* slices = m_slices.value();
+        size_t low = 0;
+        size_t high = m_sliceCount;
+        while (low + 1 < high) {
+            size_t middle = low + (high - low) / 2;
+            if (slices[middle].outputOffset <= index) {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        return m_source.value()->charAt(slices[low].begin + index - slices[low].outputOffset);
+    }
+
+protected:
+    virtual StringBufferAccessData bufferAccessDataSpecialImpl() override
+    {
+        if (!m_source || !m_slices) {
+            return m_bufferData;
+        }
+        auto input = m_source.value()->bufferAccessData();
+        // Accessing a reloadable source may reenter and materialize this string.
+        if (!m_slices) {
+            return m_bufferData;
+        }
+        ASSERT(input.has8BitContent);
+        LChar* result = static_cast<LChar*>(GC_MALLOC_ATOMIC(length()));
+        if (!m_slices) {
+            GC_FREE(result);
+            return m_bufferData;
+        }
+        const Slice* slices = m_slices.value();
+        for (size_t i = 0; i < m_sliceCount; ++i) {
+            memcpy(result + slices[i].outputOffset, input.bufferAs8Bit + slices[i].begin,
+                   slices[i].end - slices[i].begin);
+        }
+        m_bufferData.buffer = result;
+        m_bufferData.hasSpecialImpl = false;
+        m_source.reset();
+        GC_FREE(m_slices.value());
+        m_slices.reset();
+        return m_bufferData;
+    }
+
+private:
+    Optional<String*> m_source;
+    Optional<Slice*> m_slices;
+    size_t m_sliceCount;
+};
+
+template <typename Character>
+static void copyStringRange(const StringBufferAccessData& input, size_t begin, size_t end, Character* output)
+{
+    size_t count = end - begin;
+    if (!count)
+        return;
+    if (sizeof(*output) == 1 && input.has8BitContent)
+        memcpy(output, input.bufferAs8Bit + begin, count);
+    else if (sizeof(*output) == 2 && !input.has8BitContent)
+        memcpy(output, input.bufferAs16Bit + begin, count * sizeof(char16_t));
+    else {
+        for (size_t i = begin; i < end; ++i)
+            output[i - begin] = input.charAt(i);
+    }
+}
+
+template <typename Character, typename MatchAt>
+static void copyUnmatchedRanges(const StringBufferAccessData& input, size_t matchCount, MatchAt matchAt, Character* output, size_t expectedLength)
+{
+    size_t position = 0;
+    auto copyRange = [&](size_t begin, size_t end) {
+        size_t count = end - begin;
+        if (!count)
+            return;
+        if (sizeof(*output) == 1 && input.has8BitContent)
+            memcpy(output + position, input.bufferAs8Bit + begin, count);
+        else if (sizeof(*output) == 2 && !input.has8BitContent)
+            memcpy(output + position, input.bufferAs16Bit + begin, count * sizeof(char16_t));
+        else {
+            for (size_t i = begin; i < end; ++i)
+                output[position + i - begin] = input.charAt(i);
+        }
+        position += count;
+    };
+    size_t end = 0;
+    for (size_t i = 0; i < matchCount; ++i) {
+        const auto& match = matchAt(i);
+        copyRange(end, match.m_start);
+        end = match.m_end;
+    }
+    copyRange(end, input.length);
+    ASSERT(position == expectedLength);
+}
+
+template <typename Character, typename MatchAt>
+static void copySimpleReplacement(const StringBufferAccessData& input, const StringBufferAccessData& replacement, size_t matchCount, MatchAt matchAt, Character* output, size_t expectedLength)
+{
+    size_t position = 0;
+    size_t previousEnd = 0;
+    for (size_t i = 0; i < matchCount; ++i) {
+        const auto& match = matchAt(i);
+        copyStringRange(input, previousEnd, match.m_start, output + position);
+        position += match.m_start - previousEnd;
+        copyStringRange(replacement, 0, replacement.length, output + position);
+        position += replacement.length;
+        previousEnd = match.m_end;
+    }
+    copyStringRange(input, previousEnd, input.length, output + position);
+    position += input.length - previousEnd;
+    ASSERT(position == expectedLength);
+}
+
+// A constant replacement without substitution tokens needs only the validated
+// match offsets and two input buffers. Size and copy the result directly rather
+// than allocating StringBuilder pieces and roots for every occurrence.
+template <typename MatchAt>
+static String* stringReplaceSimple(ExecutionState& state, String* string, const StringBufferAccessData& replacement, size_t matchCount, MatchAt matchAt)
+{
+    ASSERT(replacement.length && matchCount > 1);
+
+    auto input = string->bufferAccessData();
+    size_t unmatchedLength = input.length;
+    size_t previousEnd = 0;
+    bool latin1 = true;
+    auto checkLatin1 = [&](const StringBufferAccessData& data, size_t begin, size_t end) {
+        if (!data.has8BitContent && latin1) {
+            for (size_t i = begin; i < end; ++i) {
+                if (data.bufferAs16Bit[i] > 0xff) {
+                    latin1 = false;
+                    break;
+                }
+            }
+        }
+    };
+    checkLatin1(replacement, 0, replacement.length);
+    for (size_t i = 0; i < matchCount; ++i) {
+        const auto& match = matchAt(i);
+        ASSERT(match.m_start >= previousEnd && match.m_end >= match.m_start && match.m_end <= input.length);
+        unmatchedLength -= match.m_end - match.m_start;
+        checkLatin1(input, previousEnd, match.m_start);
+        previousEnd = match.m_end;
+    }
+    checkLatin1(input, previousEnd, input.length);
+    // Division checks the product before multiplication, including on ARM32.
+    if (UNLIKELY(replacement.length > (STRING_MAXIMUM_LENGTH - unmatchedLength) / matchCount))
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, ErrorObject::Messages::String_InvalidStringLength);
+    size_t length = unmatchedLength + replacement.length * matchCount;
+    if (latin1) {
+        Latin1StringData data;
+        data.resizeWithUninitializedValues(length);
+        copySimpleReplacement(input, replacement, matchCount, matchAt, data.data(), length);
+        return new Latin1String(std::move(data));
+    }
+    UTF16StringData data;
+    data.resizeWithUninitializedValues(length);
+    copySimpleReplacement(input, replacement, matchCount, matchAt, data.data(), length);
+    return new UTF16String(std::move(data));
+}
+
+// Adapted from V8 StringReplaceGlobalAtomRegExpWithString's empty-replacement
+// copy loop. Reuse the already validated match ranges for any pattern; matching,
+// captures, lastIndex, legacy RegExp state and observable calls stay upstream.
+// https://github.com/v8/v8/blob/e3e0f1c146fc15721a3e8f539ab412cd70fb1082/src/runtime/runtime-regexp.cc
+template <typename MatchAt>
+static String* stringRemoveMatchedRanges(ExecutionState& state, String* string, size_t matchCount, MatchAt matchAt)
+{
+    auto input = string->bufferAccessData();
+    size_t length = input.length;
+    size_t previousEnd = 0;
+    size_t sliceCount = 0;
+    bool latin1 = true;
+    for (size_t i = 0; i < matchCount; ++i) {
+        const auto& match = matchAt(i);
+        ASSERT(match.m_start >= previousEnd && match.m_end >= match.m_start && match.m_end <= input.length);
+        length -= match.m_end - match.m_start;
+        sliceCount += match.m_start > previousEnd;
+        if (!input.has8BitContent && latin1) {
+            for (size_t i = previousEnd; i < match.m_start; ++i) {
+                if (input.bufferAs16Bit[i] > 0xff) {
+                    latin1 = false;
+                    break;
+                }
+            }
+        }
+        previousEnd = match.m_end;
+    }
+    sliceCount += previousEnd < input.length;
+    if (length == input.length)
+        return string;
+    if (!input.has8BitContent && latin1) {
+        for (size_t i = previousEnd; i < input.length; ++i) {
+            if (input.bufferAs16Bit[i] > 0xff) {
+                latin1 = false;
+                break;
+            }
+        }
+    }
+    if (!length)
+        return String::emptyString();
+    if (UNLIKELY(length > STRING_MAXIMUM_LENGTH))
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, ErrorObject::Messages::String_InvalidStringLength);
+
+    // V8 RegExpReplaceGlobalSimpleString composes unmatched substring slices
+    // with StringAdd instead of copying the complete result eagerly.
+    // https://github.com/v8/v8/blob/15.5.35.20/src/builtins/builtins-regexp-gen.cc
+    // Bound metadata size, require twice its cost in avoided buffer bytes, and
+    // avoid keeping a much larger input alive for a small result.
+    constexpr size_t minimumResultLength = 1024;
+    using Slice = ReplacementSlicesString::Slice;
+    const size_t metadataBudget = length / 2;
+    size_t retainedSourceLength = input.length;
+    if (string->hasSpecialImpl() && string->isStringView()) {
+        retainedSourceLength = static_cast<StringView*>(string)->underlyingString()->length();
+    }
+    if (input.has8BitContent && length >= minimumResultLength && length >= retainedSourceLength - length
+        && input.length <= std::numeric_limits<uint32_t>::max()
+        && sizeof(ReplacementSlicesString) <= metadataBudget
+        && sliceCount <= (metadataBudget - sizeof(ReplacementSlicesString)) / sizeof(Slice)) {
+        if (sliceCount == 1) {
+            size_t begin = 0;
+            for (size_t i = 0; i < matchCount; ++i) {
+                const auto& match = matchAt(i);
+                if (begin < match.m_start) {
+                    return string->substring(begin, match.m_start, &state);
+                }
+                begin = match.m_end;
+            }
+            return string->substring(begin, input.length, &state);
+        }
+        Slice* slices = static_cast<Slice*>(GC_MALLOC_ATOMIC(sliceCount * sizeof(Slice)));
+        size_t begin = 0;
+        size_t index = 0;
+        size_t outputOffset = 0;
+        auto appendSlice = [&](size_t end) {
+            if (begin < end) {
+                slices[index++] = { static_cast<uint32_t>(begin), static_cast<uint32_t>(end), static_cast<uint32_t>(outputOffset) };
+                outputOffset += end - begin;
+            }
+        };
+        for (size_t i = 0; i < matchCount; ++i) {
+            const auto& match = matchAt(i);
+            appendSlice(match.m_start);
+            begin = match.m_end;
+        }
+        appendSlice(input.length);
+        ASSERT(index == sliceCount && outputOffset == length);
+        return new ReplacementSlicesString(string, slices, sliceCount, length);
+    }
+    if (latin1) {
+        Latin1StringData data;
+        data.resizeWithUninitializedValues(length);
+        copyUnmatchedRanges(input, matchCount, matchAt, data.data(), length);
+        return new Latin1String(std::move(data));
+    }
+    UTF16StringData data;
+    data.resizeWithUninitializedValues(length);
+    copyUnmatchedRanges(input, matchCount, matchAt, data.data(), length);
+    return new UTF16String(std::move(data));
+}
+
+static ALWAYS_INLINE bool replacementContainsDollar(const StringBufferAccessData& replacement)
+{
+    if (replacement.length <= 1)
+        return replacement.length && replacement.charAt(0) == '$';
+    // Amortize the scanner call on longer byte strings; short replacements
+    // and UTF-16 keep the bounded scalar check.
+    if (replacement.has8BitContent && replacement.length >= 16)
+        return memchr(replacement.bufferAs8Bit, '$', replacement.length);
+    for (size_t i = 0; i < replacement.length; ++i) {
+        if (replacement.charAt(i) == '$')
+            return true;
+    }
+    return false;
+}
+
+// V8's atom replacement path collects literal match offsets together, bypassing
+// per-match interpreter calls and capture-vector allocation. Keep this path
+// restricted to nonempty ASCII source without regexp syntax, case folding or
+// sticky matching. Decoded atoms have a separate eligibility check.
+// https://github.com/v8/v8/blob/e3e0f1c146fc15721a3e8f539ab412cd70fb1082/src/runtime/runtime-regexp.cc
+static bool canReplaceLiteralMatches(RegExpObject* regexp)
+{
+    if (regexp->option() & (RegExpObject::Option::IgnoreCase | RegExpObject::Option::Sticky)) {
+        return false;
+    }
+    auto source = regexp->source()->bufferAccessData();
+    if (!source.length || !source.has8BitContent) {
+        return false;
+    }
+    for (size_t i = 0; i < source.length; ++i) {
+        auto ch = static_cast<unsigned char>(source.bufferAs8Bit[i]);
+        if (ch > 0x7f || strchr("^$\\.*+?()[]{}|/", ch)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// V8's bounded indices cache inspires the retention limit. The buffer
+// also recovers bounded storage released when a large match vector grows;
+// active vectors retain exclusive ownership during reentrant calls.
+// https://github.com/v8/v8/blob/e3e0f1c146fc15721a3e8f539ab412cd70fb1082/src/runtime/runtime-regexp.cc
+static String* stringRemoveLiteralMatches(ExecutionState& state, String* string, RegExpObject* regexp, const StringBufferAccessData& literal)
+{
+    LiteralMatchIndices matches(state.context()->vmInstance());
+    regexp->collectLiteralMatches(state, string, literal, matches);
+    if (matches.empty()) {
+        return string;
+    }
+    const unsigned matchLength = literal.length;
+    return stringRemoveMatchedRanges(state, string, matches.size(), [&](size_t i) -> RegexMatchResult::RegexMatchResultPiece {
+        return { matches[i], matches[i] + matchLength };
+    });
+}
+
+static String* stringReplaceLiteralMatches(ExecutionState& state, String* string, RegExpObject* regexp, String* replaceString, const StringBufferAccessData& literal)
+{
+    LiteralMatchIndices matches(state.context()->vmInstance());
+    regexp->collectLiteralMatches(state, string, literal, matches);
+    if (matches.empty()) {
+        return string;
+    }
+    const unsigned matchLength = literal.length;
+    // One replacement fits in the builder's inline storage. Keep its assembly
+    // path instead of sizing and scanning a separate multi-match copy pass.
+    if (matches.size() == 1) {
+        size_t begin = matches[0];
+        size_t end = begin + matchLength;
+        if (!begin && end == string->length())
+            return replaceString;
+        StringBuilder builder;
+        builder.appendSubString(string, 0, begin, &state);
+        builder.appendString(replaceString, &state);
+        builder.appendSubString(string, end, string->length(), &state);
+        return builder.finalize(&state);
+    }
+    auto matchAt = [&](size_t i) -> RegexMatchResult::RegexMatchResultPiece {
+        return { matches[i], matches[i] + matchLength };
+    };
+    auto replacement = replaceString->bufferAccessData();
+    ASSERT(replacement.length);
+    return stringReplaceSimple(state, string, replacement, matches.size(), matchAt);
+}
+
+#endif
 static Value stringReplaceFastPathHelper(ExecutionState& state, String* string, String* replaceString, RegexMatchResult& result)
 {
     ASSERT(string && replaceString);
 
     auto replaceStringBad = replaceString->bufferAccessData();
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    if (!replaceStringBad.length && result.m_matchResults.size() > result.captureCount())
+        return stringRemoveMatchedRanges(state, string, result.matchCount(), [&](size_t i) -> const RegexMatchResult::RegexMatchResultPiece& { return result.matchAt(i, 0); });
+    bool hasDollar = replacementContainsDollar(replaceStringBad);
+#else
     bool hasDollar = false;
     for (size_t i = 0; i < replaceStringBad.length; i++) {
         if (replaceStringBad.charAt(i) == '$') {
@@ -352,23 +796,33 @@ static Value stringReplaceFastPathHelper(ExecutionState& state, String* string, 
             break;
         }
     }
+#endif
 
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    if (!hasDollar && replaceStringBad.length && result.m_matchResults.size() > result.captureCount()) {
+        const size_t captureCount = result.captureCount();
+        return stringReplaceSimple(state, string, replaceStringBad, result.matchCount(), [&](size_t i) -> const RegexMatchResult::RegexMatchResultPiece& {
+            return result.m_matchResults[i * captureCount];
+        });
+    }
+
+#endif
     StringBuilder builder;
     if (!hasDollar) {
         // flat replace
-        int32_t matchCount = result.m_matchResults.size();
-        builder.appendSubString(string, 0, result.m_matchResults[0][0].m_start, &state);
+        int32_t matchCount = result.matchCount();
+        builder.appendSubString(string, 0, result.matchAt(0, 0).m_start, &state);
         for (int32_t i = 0; i < matchCount; i++) {
             builder.appendString(replaceString, &state);
             if (i < matchCount - 1) {
-                builder.appendSubString(string, result.m_matchResults[i][0].m_end, result.m_matchResults[i + 1][0].m_start, &state);
+                builder.appendSubString(string, result.matchAt(i, 0).m_end, result.matchAt(i + 1, 0).m_start, &state);
             }
         }
-        builder.appendSubString(string, result.m_matchResults[matchCount - 1][0].m_end, string->length(), &state);
+        builder.appendSubString(string, result.matchAt(matchCount - 1, 0).m_end, string->length(), &state);
     } else {
         // dollar replace
-        int32_t matchCount = result.m_matchResults.size();
-        builder.appendSubString(string, 0, result.m_matchResults[0][0].m_start, &state);
+        int32_t matchCount = result.matchCount();
+        builder.appendSubString(string, 0, result.matchAt(0, 0).m_start, &state);
         for (int32_t i = 0; i < matchCount; i++) {
             for (unsigned j = 0; j < replaceStringBad.length; j++) {
                 if (replaceStringBad.charAt(j) == '$' && (j + 1) < replaceStringBad.length) {
@@ -376,11 +830,11 @@ static Value stringReplaceFastPathHelper(ExecutionState& state, String* string, 
                     if (c == '$') {
                         builder.appendChar(replaceStringBad.charAt(j), &state);
                     } else if (c == '&') {
-                        builder.appendSubString(string, result.m_matchResults[i][0].m_start, result.m_matchResults[i][0].m_end, &state);
+                        builder.appendSubString(string, result.matchAt(i, 0).m_start, result.matchAt(i, 0).m_end, &state);
                     } else if (c == '\'') {
-                        builder.appendSubString(string, result.m_matchResults[i][0].m_end, string->length(), &state);
+                        builder.appendSubString(string, result.matchAt(i, 0).m_end, string->length(), &state);
                     } else if (c == '`') {
-                        builder.appendSubString(string, 0, result.m_matchResults[i][0].m_start, &state);
+                        builder.appendSubString(string, 0, result.matchAt(i, 0).m_start, &state);
                     } else if ('0' <= c && c <= '9') {
                         size_t idx = c - '0';
                         bool usePeek = false;
@@ -393,14 +847,14 @@ static Value stringReplaceFastPathHelper(ExecutionState& state, String* string, 
                             }
                         }
 
-                        if (idx < result.m_matchResults[i].size() && idx != 0) {
-                            builder.appendSubString(string, result.m_matchResults[i][idx].m_start, result.m_matchResults[i][idx].m_end, &state);
+                        if (idx < result.captureCount() && idx != 0) {
+                            builder.appendSubString(string, result.matchAt(i, idx).m_start, result.matchAt(i, idx).m_end, &state);
                             if (usePeek)
                                 j++;
                         } else {
                             idx = c - '0';
-                            if (idx < result.m_matchResults[i].size() && idx != 0) {
-                                builder.appendSubString(string, result.m_matchResults[i][idx].m_start, result.m_matchResults[i][idx].m_end, &state);
+                            if (idx < result.captureCount() && idx != 0) {
+                                builder.appendSubString(string, result.matchAt(i, idx).m_start, result.matchAt(i, idx).m_end, &state);
                             } else {
                                 builder.appendChar('$', &state);
                                 builder.appendChar(c, &state);
@@ -416,11 +870,11 @@ static Value stringReplaceFastPathHelper(ExecutionState& state, String* string, 
                 }
             }
             if (i < matchCount - 1) {
-                builder.appendSubString(string, result.m_matchResults[i][0].m_end, result.m_matchResults[i + 1][0].m_start, &state);
+                builder.appendSubString(string, result.matchAt(i, 0).m_end, result.matchAt(i + 1, 0).m_start, &state);
             }
         }
 
-        builder.appendSubString(string, result.m_matchResults[matchCount - 1][0].m_end, string->length(), &state);
+        builder.appendSubString(string, result.matchAt(matchCount - 1, 0).m_end, string->length(), &state);
     }
 
     return builder.finalize(&state);
@@ -435,12 +889,18 @@ static Value builtinStringReplace(ExecutionState& state, Value thisValue, size_t
     Value searchValue = argv[0];
     Value replaceValue = argv[1];
 
-    bool isSearchValueRegExp = searchValue.isPointerValue() && searchValue.asPointerValue()->isRegExpObject();
+    bool isSearchValueRegExp = searchValue.isObject() && searchValue.asObject()->isRegExpObject();
     // we should keep fast-path while performace issue is unresolved
     bool canUseFastPath = searchValue.isString() || (isSearchValueRegExp && searchValue.asPointerValue()->asRegExpObject()->yarrPatern()->m_captureGroupNames.size() == 0);
-    if (!searchValue.isUndefinedOrNull()) {
+    // An unmodified RegExp resolves @@replace and exec to the builtins checked below,
+    // so the fast path applies without looking either of them up.
+    bool isPristineRegExp = false;
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    isPristineRegExp = canUseFastPath && isSearchValueRegExp && RegExpObject::hasPristineBuiltinMethod(state, searchValue.asObject(), RegExpObject::PrototypeMethod::Replace);
+#endif
+    if (searchValue.isObject() && !isPristineRegExp) {
         Value replacer = Object::getMethod(state, searchValue, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().replace));
-        if (canUseFastPath && isSearchValueRegExp && replacer.isPointerValue() && replacer.asPointerValue() == state.context()->globalObject()->regexpReplaceMethod()) {
+        if (canUseFastPath && isSearchValueRegExp && replacer.isObject() && replacer.asObject() == state.context()->globalObject()->regexpReplaceMethod()) {
             auto exec = searchValue.asObject()->get(state, ObjectPropertyName(state.context()->staticStrings().exec));
             if (!exec.hasValue() || exec.value(state, searchValue) != state.context()->globalObject()->regexpExecMethod()) {
                 // this means we cannot use fast path
@@ -452,17 +912,34 @@ static Value builtinStringReplace(ExecutionState& state, Value thisValue, size_t
             if (!replacer.isUndefined()) {
                 Value parameters[2] = { thisValue, replaceValue };
                 return Object::call(state, replacer, searchValue, 2, parameters);
+            } else if (isSearchValueRegExp) {
+                // @@replace was removed from searchValue (e.g. deleted off
+                // RegExp.prototype): per spec this strips all regexp-specific
+                // behavior, including the ToString(regexp) bypass the fast path
+                // below relies on. Fall back to treating searchValue like any
+                // other object (ToString + literal search).
+                canUseFastPath = false;
             }
         }
     }
 
     String* string = thisValue.toString(state);
-    String* searchString = searchValue.toString(state);
     bool functionalReplace = replaceValue.isCallable();
+
+    // The RegExp fast path below stands in for RegExp.prototype[@@replace], which never
+    // performs ToString(searchValue) - doing it here would call a user-visible
+    // RegExp.prototype.toString and, since it escapes the whole pattern source, cost far
+    // more than the match itself for long patterns.
+    // searchString remains empty on the RegExp fast path, which never reads it.
+    Optional<String*> searchString;
+    if (!isSearchValueRegExp || !canUseFastPath) {
+        searchString = searchValue.toString(state);
+    }
+    ASSERT(searchString || (isSearchValueRegExp && canUseFastPath));
 
     if (canUseFastPath) {
         RegexMatchResult result;
-        String* replaceString = nullptr;
+        Optional<String*> replaceString;
 
         if (isSearchValueRegExp) {
             RegExpObject* regexp = searchValue.asPointerValue()->asRegExpObject();
@@ -471,21 +948,41 @@ static Value builtinStringReplace(ExecutionState& state, Value thisValue, size_t
             if (isGlobal) {
                 regexp->setLastIndex(state, Value(0));
             }
-            bool testResult = regexp->matchNonGlobally(state, string, result, false, 0);
-            if (testResult) {
-                if (isGlobal) {
-                    regexp->createRegexMatchResult(state, string, result);
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+            if (isGlobal && replaceValue.isString()) {
+                const bool rawLiteral = canReplaceLiteralMatches(regexp);
+                size_t matchLength = regexp->source()->length();
+                Optional<const char16_t*> parsedLiteral;
+                if (!rawLiteral)
+                    parsedLiteral = regexp->literalMatchCharacters(state, matchLength);
+                if (rawLiteral || parsedLiteral) {
+                    auto replacement = replaceValue.asString()->bufferAccessData();
+                    if (!replacementContainsDollar(replacement)) {
+                        auto literal = rawLiteral ? regexp->source()->bufferAccessData()
+                                                  : StringBufferAccessData(false, matchLength, const_cast<char16_t*>(parsedLiteral.value()));
+                        if (!replacement.length)
+                            return stringRemoveLiteralMatches(state, string, regexp, literal);
+                        return stringReplaceLiteralMatches(state, string, regexp, replaceValue.asString(), literal);
+                    }
                 }
             }
+#endif
+            bool testResult = regexp->matchNonGlobally(state, string, result, false, 0);
+            if (testResult && isGlobal) {
+                regexp->createRegexMatchResult(state, string, result);
+            }
         } else {
-            size_t idx = string->find(searchString);
+            ASSERT(searchString);
+            size_t idx = string->find(searchString.value());
             if (idx != (size_t)-1) {
-                std::vector<RegexMatchResult::RegexMatchResultPiece> piece;
                 RegexMatchResult::RegexMatchResultPiece p;
                 p.m_start = idx;
-                p.m_end = idx + searchString->length();
-                piece.push_back(std::move(p));
-                result.m_matchResults.push_back(std::move(piece));
+                p.m_end = idx + searchString.value()->length();
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+                result.m_matchResults.push_back(p);
+#else
+                result.m_matchResults.push_back({ p });
+#endif
             }
         }
 
@@ -495,51 +992,55 @@ static Value builtinStringReplace(ExecutionState& state, Value thisValue, size_t
         }
 
         // If no occurrences of searchString were found, return string.
-        if (result.m_matchResults.size() == 0) {
+        if (result.matchCount() == 0) {
             return string;
         }
 
         if (functionalReplace) {
-            uint32_t matchCount = result.m_matchResults.size();
+            uint32_t matchCount = result.matchCount();
             Value callee = replaceValue;
+            bool canFreeArguments = callee.asObject()->isScriptFunctionObject() && !callee.asObject()->isScriptAsyncFunctionObject();
 
             StringBuilder builer;
-            builer.appendSubString(string, 0, result.m_matchResults[0][0].m_start);
+            builer.appendSubString(string, 0, result.matchAt(0, 0).m_start);
 
             for (uint32_t i = 0; i < matchCount; i++) {
-                size_t subLen = result.m_matchResults[i].size();
-                Value* arguments;
-                arguments = ALLOCA(sizeof(Value) * (subLen + 2), Value);
+                size_t subLen = result.captureCount();
+                size_t argumentsBytes = sizeof(Value) * (subLen + 2);
+                Value* arguments = ALLOCA(argumentsBytes, Value);
+                ScopedGCBuffer argumentsOwner(canFreeArguments && argumentsBytes >= ALLOCA_STACK_LIMIT ? arguments : nullptr);
                 for (unsigned j = 0; j < (unsigned)subLen; j++) {
-                    if (result.m_matchResults[i][j].m_start == std::numeric_limits<unsigned>::max())
+                    if (result.matchAt(i, j).m_start == std::numeric_limits<unsigned>::max())
                         arguments[j] = Value();
                     else {
                         StringBuilder argStrBuilder;
-                        argStrBuilder.appendSubString(string, result.m_matchResults[i][j].m_start, result.m_matchResults[i][j].m_end);
+                        argStrBuilder.appendSubString(string, result.matchAt(i, j).m_start, result.matchAt(i, j).m_end);
                         arguments[j] = argStrBuilder.finalize(&state);
                     }
                 }
-                arguments[subLen] = Value((int)result.m_matchResults[i][0].m_start);
+                arguments[subLen] = Value((int)result.matchAt(i, 0).m_start);
                 arguments[subLen + 1] = string;
                 // 21.1.3.14 (11) it should be called with this as undefined
                 String* res = Object::call(state, callee, Value(), subLen + 2, arguments).toString(state);
                 builer.appendSubString(res, 0, res->length());
 
                 if (i < matchCount - 1) {
-                    builer.appendSubString(string, result.m_matchResults[i][0].m_end, result.m_matchResults[i + 1][0].m_start);
+                    builer.appendSubString(string, result.matchAt(i, 0).m_end, result.matchAt(i + 1, 0).m_start);
                 }
             }
-            builer.appendSubString(string, result.m_matchResults[matchCount - 1][0].m_end, string->length());
+            builer.appendSubString(string, result.matchAt(matchCount - 1, 0).m_end, string->length());
             return builer.finalize(&state);
         } else {
-            return stringReplaceFastPathHelper(state, string, replaceString, result);
+            ASSERT(replaceString);
+            return stringReplaceFastPathHelper(state, string, replaceString.value(), result);
         }
     } else {
+        ASSERT(searchString);
         if (!functionalReplace) {
             replaceValue = replaceValue.toString(state);
         }
-        size_t pos = string->find(searchString, 0);
-        String* matched = searchString;
+        size_t pos = string->find(searchString.value(), 0);
+        String* matched = searchString.value();
 
         // If no occurrences of searchString were found, return string.
         if (pos == SIZE_MAX) {
@@ -571,8 +1072,7 @@ static Value builtinStringReplaceAll(ExecutionState& state, Value thisValue, siz
     }
     Value searchValue = argv[0];
     Value replaceValue = argv[1];
-    // If searchValue is neither undefined nor null, then
-    if (!searchValue.isUndefinedOrNull()) {
+    if (searchValue.isObject()) {
         // If isRegExp is true, then
         if (searchValue.isObject() && searchValue.asObject()->isRegExp(state)) {
             Value flags = searchValue.asObject()->get(state, ObjectPropertyName(state, state.context()->staticStrings().flags)).value(state, searchValue);
@@ -642,8 +1142,17 @@ static Value builtinStringSearch(ExecutionState& state, Value thisValue, size_t 
     }
 
     Value regexp = argv[0];
-    if (!regexp.isUndefinedOrNull()) {
-        Value searcher = Object::getMethod(state, regexp, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().search));
+    if (regexp.isObject()) {
+        Value searcher(Value::EmptyValue);
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+        // An unmodified RegExp resolves @@search to the builtin.
+        if (RegExpObject::hasPristineBuiltinMethod(state, regexp.asObject(), RegExpObject::PrototypeMethod::Search)) {
+            searcher = state.context()->globalObject()->regexpSearchMethod();
+        }
+#endif
+        if (searcher.isEmpty()) {
+            searcher = Object::getMethod(state, regexp, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().search));
+        }
         if (!searcher.isUndefined()) {
             Value args[1] = { thisValue };
             return Object::call(state, searcher, regexp, 1, args);
@@ -665,17 +1174,21 @@ static Value builtinStringSplit(ExecutionState& state, Value thisValue, size_t a
 
     Value separator = argv[0];
     Value limit = argv[1];
-    bool isSeparatorRegExp = separator.isPointerValue() && separator.asPointerValue()->isRegExpObject();
+    bool isSeparatorRegExp = separator.isObject() && separator.asObject()->isRegExpObject();
 
-    // If separator is neither undefined nor null, then
-    if (!separator.isUndefinedOrNull()) {
+    bool isPristineRegExp = false;
+#if defined(ENABLE_REGEXP_OPTIMIZATIONS)
+    // An unmodified RegExp resolves @@split to the builtin checked below.
+    isPristineRegExp = isSeparatorRegExp && RegExpObject::hasPristineBuiltinMethod(state, separator.asObject(), RegExpObject::PrototypeMethod::Split);
+#endif
+    if (separator.isObject() && !isPristineRegExp) {
         // Let splitter be GetMethod(separator, @@split).
         Value splitter = Object::getMethod(state, separator, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().split));
 
         // --- Optmize path
         // if splitter is builtin RegExp.prototype.split and separator is RegExpObject
         // we can use old method(ES5) below
-        if (isSeparatorRegExp && splitter.isPointerValue() && splitter.asPointerValue() == state.context()->globalObject()->regexpSplitMethod()) {
+        if (isSeparatorRegExp && splitter.isObject() && splitter.asObject() == state.context()->globalObject()->regexpSplitMethod()) {
         } else if (!splitter.isUndefined()) {
             // If splitter is not undefined, then
             // Return Call(splitter, separator, <<O, limit>>).
@@ -735,7 +1248,7 @@ static Value builtinStringSplit(ExecutionState& state, Value thisValue, size_t a
         bool ret = true;
         if (P->isRegExpObject()) {
             RegexMatchResult result;
-            ret = P->asRegExpObject()->matchNonGlobally(state, S, result, false, 0);
+            ret = P->asRegExpObject()->matchNonGlobally(state, S, result, false, 0, false);
         } else {
             Value z = splitMatchUsingStr(S, 0, P->asString());
             if (z.isBoolean()) {
@@ -753,24 +1266,29 @@ static Value builtinStringSplit(ExecutionState& state, Value thisValue, size_t a
     // 13
     if (P->isRegExpObject()) {
         RegExpObject* R = P->asRegExpObject();
+        bool unicodeMatching = R->option() & (RegExpObject::Option::Unicode | RegExpObject::Option::UnicodeSets);
         while (q != s) {
             RegexMatchResult result;
-            bool ret = R->matchNonGlobally(state, S, result, false, (size_t)q);
+            bool ret = R->matchNonGlobally(state, S, result, false, (size_t)q, false);
             if (!ret) {
+                if (R->option() & RegExpObject::Option::Sticky) {
+                    q = S->advanceStringIndex(q, unicodeMatching);
+                    continue;
+                }
                 break;
             }
 
-            if ((size_t)result.m_matchResults[0][0].m_end == p) {
-                q++;
+            if ((size_t)result.matchAt(0, 0).m_end == p) {
+                q = S->advanceStringIndex(q, unicodeMatching);
             } else {
-                if (result.m_matchResults[0][0].m_start >= S->length())
+                if (result.matchAt(0, 0).m_start >= S->length())
                     break;
 
-                String* T = S->substring(p, result.m_matchResults[0][0].m_start);
+                String* T = S->substring(p, result.matchAt(0, 0).m_start, &state);
                 A->defineOwnProperty(state, ObjectPropertyName(state, Value(lengthA++)), ObjectPropertyDescriptor(T, ObjectPropertyDescriptor::AllPresent));
                 if (lengthA == lim)
                     return A;
-                p = result.m_matchResults[0][0].m_end;
+                p = result.matchAt(0, 0).m_end;
                 R->pushBackToRegExpMatchedArray(state, A, lengthA, lim, result, S);
                 if (lengthA == lim)
                     return A;
@@ -790,7 +1308,7 @@ static Value builtinStringSplit(ExecutionState& state, Value thisValue, size_t a
                     if (q >= S->length())
                         break;
 
-                    String* T = S->substring(p, q);
+                    String* T = S->substring(p, q, &state);
                     A->defineOwnProperty(state, ObjectPropertyName(state, Value(lengthA++)), ObjectPropertyDescriptor(T, ObjectPropertyDescriptor::AllPresent));
                     if (lengthA == lim)
                         return A;
@@ -801,14 +1319,14 @@ static Value builtinStringSplit(ExecutionState& state, Value thisValue, size_t a
         }
     }
 
-    String* T = S->substring(p, s);
+    String* T = S->substring(p, s, &state);
     A->defineOwnProperty(state, ObjectPropertyName(state, Value(lengthA)), ObjectPropertyDescriptor(T, ObjectPropertyDescriptor::AllPresent));
     return A;
 }
 
 static Value builtinStringCharCodeAt(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, charCodeAt);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "charCodeAt");
     double position = argv[0].toInteger(state);
     Value ret;
     size_t length = str->length();
@@ -823,7 +1341,7 @@ static Value builtinStringCharCodeAt(ExecutionState& state, Value thisValue, siz
 // https://www.ecma-international.org/ecma-262/6.0/#sec-string.prototype.codepointat
 static Value builtinStringCodePointAt(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, codePointAt);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "codePointAt");
     double position = argv[0].toInteger(state);
     Value ret;
     size_t length = str->length();
@@ -847,7 +1365,7 @@ static Value builtinStringCodePointAt(ExecutionState& state, Value thisValue, si
 
 static Value builtinStringCharAt(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, charAt);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "charAt");
 
     double position = 0;
     if (argc > 0) {
@@ -857,7 +1375,7 @@ static Value builtinStringCharAt(ExecutionState& state, Value thisValue, size_t 
     const auto length = str->length();
     if (LIKELY(0 <= position && position < (int64_t)length)) {
         char16_t c = str->charAt(position);
-        return state.context()->staticStrings().charCodeToString(c);
+        return String::fromCharCode(c, &state);
     } else {
         return String::emptyString();
     }
@@ -867,7 +1385,7 @@ static Value builtinStringFromCharCode(ExecutionState& state, Value thisValue, s
 {
     if (argc == 1) {
         char16_t c = argv[0].toUint32(state) & 0xFFFF;
-        return state.context()->staticStrings().charCodeToString(c);
+        return String::fromCharCode(c, &state);
     }
 
     StringBuilder builder;
@@ -907,7 +1425,7 @@ static Value builtinStringFromCodePoint(ExecutionState& state, Value thisValue, 
 
 static Value builtinStringConcat(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, concat);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "concat");
     for (size_t i = 0; i < argc; i++) {
         String* appendStr = argv[i].toString(state);
         str = RopeString::createRopeString(str, appendStr, &state);
@@ -917,7 +1435,7 @@ static Value builtinStringConcat(ExecutionState& state, Value thisValue, size_t 
 
 static Value builtinStringSlice(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, slice);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "slice");
     size_t len = str->length();
     double start = argv[0].toInteger(state);
     double end = (argv[1].isUndefined()) ? len : argv[1].toInteger(state);
@@ -931,23 +1449,28 @@ static Value builtinStringSlice(ExecutionState& state, Value thisValue, size_t a
 static String* stringToLocaleConvertCase(ExecutionState& state, String* str, String* locale, bool isUpper)
 {
     int32_t len = str->length();
-    char16_t* src = ALLOCA(len * 2, char16_t);
-    if (str->has8BitContent()) {
-        const LChar* buf = str->characters8();
-        for (int32_t i = 0; i < len; i++) {
-            src[i] = buf[i];
+    char16_t* src = ALLOCA_ATOMIC(len * 2, char16_t);
+    {
+        auto accessData = str->bufferAccessData();
+        if (accessData.has8BitContent) {
+            for (int32_t i = 0; i < len; i++) {
+                src[i] = accessData.uncheckedCharAtFor8Bit(i);
+            }
+        } else {
+            memcpy(src, accessData.bufferAs16Bit, len * 2);
         }
-    } else {
-        memcpy(src, str->characters16(), len * 2);
     }
+
+    // ICU needs a null terminated locale id
+    auto localeId = locale->toNonGCUTF8StringData();
 
     UErrorCode status = U_ZERO_ERROR;
     int32_t dest_length = len * 3;
-    char16_t* dest = ALLOCA(dest_length * 2, char16_t);
+    char16_t* dest = ALLOCA_ATOMIC(dest_length * 2, char16_t);
     if (isUpper) {
-        dest_length = u_strToUpper(dest, dest_length, src, len, (const char*)locale->characters8(), &status);
+        dest_length = u_strToUpper(dest, dest_length, src, len, localeId.data(), &status);
     } else {
-        dest_length = u_strToLower(dest, dest_length, src, len, (const char*)locale->characters8(), &status);
+        dest_length = u_strToLower(dest, dest_length, src, len, localeId.data(), &status);
     }
 
     ASSERT(status != U_BUFFER_OVERFLOW_ERROR);
@@ -958,19 +1481,20 @@ static String* stringToLocaleConvertCase(ExecutionState& state, String* str, Str
 
 static Value builtinStringToLowerCase(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, toLowerCase);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "toLowerCase");
     if (str->has8BitContent()) {
         size_t len = str->length();
-        const LChar* from = str->characters8();
         LChar* dest;
         Latin1StringData newStr;
         if (len <= LATIN1_LARGE_INLINE_BUFFER_MAX_SIZE) {
-            dest = ALLOCA(len, LChar);
+            dest = ALLOCA_ATOMIC(len, LChar);
         } else {
             newStr.resizeWithUninitializedValues(len);
             dest = newStr.data();
         }
 
+        auto accessData = str->bufferAccessData();
+        const LChar* from = (const LChar*)accessData.bufferAs8Bit;
         for (size_t i = 0; i < len; i++) {
 #if defined(ENABLE_ICU)
             char32_t u2 = u_tolower(from[i]);
@@ -982,7 +1506,7 @@ static Value builtinStringToLowerCase(ExecutionState& state, Value thisValue, si
         }
 
         if (len <= LATIN1_LARGE_INLINE_BUFFER_MAX_SIZE) {
-            return String::fromLatin1(dest, len);
+            return String::fromLatin1(dest, len, state.context());
         } else {
             return new Latin1String(std::move(newStr));
         }
@@ -992,16 +1516,7 @@ static Value builtinStringToLowerCase(ExecutionState& state, Value thisValue, si
     return stringToLocaleConvertCase(state, str, String::emptyString(), false);
 #else
     size_t len = str->length();
-    UTF16StringData newStr;
-    if (str->has8BitContent()) {
-        const LChar* buf = str->characters8();
-        newStr.resizeWithUninitializedValues(len);
-        for (size_t i = 0; i < len; i++) {
-            newStr[i] = buf[i];
-        }
-    } else {
-        newStr = UTF16StringData(str->characters16(), len);
-    }
+    UTF16StringData newStr = str->toUTF16StringData();
     char16_t* buf = newStr.data();
     for (size_t i = 0; i < len;) {
         char32_t c;
@@ -1023,7 +1538,7 @@ static Value builtinStringToLowerCase(ExecutionState& state, Value thisValue, si
 
 static Value builtinStringToUpperCase(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, toUpperCase);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "toUpperCase");
     if (str->has8BitContent()) {
         Latin1StringData newStr;
         size_t len = str->length();
@@ -1031,7 +1546,8 @@ static Value builtinStringToUpperCase(ExecutionState& state, Value thisValue, si
 
         bool fitTo8Bit = true;
         size_t sharpSCount = 0;
-        const LChar* buf = str->characters8();
+        auto accessData = str->bufferAccessData();
+        const LChar* buf = (const LChar*)accessData.bufferAs8Bit;
         for (size_t i = 0; i < len; i++) {
             LChar ch = buf[i];
             // U+00B5 and U+00FF are mapped to a character beyond U+00FF
@@ -1077,15 +1593,7 @@ static Value builtinStringToUpperCase(ExecutionState& state, Value thisValue, si
     return stringToLocaleConvertCase(state, str, String::emptyString(), true);
 #else
     size_t len = str->length();
-    UTF16StringData newStr;
-    if (str->has8BitContent()) {
-        const LChar* buf = str->characters8();
-        newStr.resizeWithUninitializedValues(len);
-        for (size_t i = 0; i < len; i++) {
-            newStr[i] = buf[i];
-        }
-    } else
-        newStr = UTF16StringData(str->characters16(), len);
+    UTF16StringData newStr = str->toUTF16StringData();
     char16_t* buf = newStr.data();
     for (size_t i = 0; i < len;) {
         char32_t c;
@@ -1108,7 +1616,7 @@ static Value builtinStringToUpperCase(ExecutionState& state, Value thisValue, si
 static Value builtinStringToLocaleLowerCase(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
 #if defined(ENABLE_ICU) && defined(ENABLE_INTL)
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, toLocaleLowerCase);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "toLocaleLowerCase");
     Value locales = argc > 0 ? argv[0] : Value();
     String* locale = Intl::getLocaleForStringLocaleConvertCase(state, locales);
     if (str->has8BitContent() && locale->length() == 0) {
@@ -1124,7 +1632,7 @@ static Value builtinStringToLocaleLowerCase(ExecutionState& state, Value thisVal
 static Value builtinStringToLocaleUpperCase(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
 #if defined(ENABLE_ICU) && defined(ENABLE_INTL)
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, toLocaleUpperCase);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "toLocaleUpperCase");
     Value locales = argc > 0 ? argv[0] : Value();
     String* locale = Intl::getLocaleForStringLocaleConvertCase(state, locales);
     if (str->has8BitContent() && locale->length() == 0) {
@@ -1140,7 +1648,7 @@ static Value builtinStringToLocaleUpperCase(ExecutionState& state, Value thisVal
 static Value builtinStringTrim(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     // Let S be this value.
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, trim);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "trim");
     // Return ? TrimString(S, "start+end").
     return str->trim(String::TrimBoth);
 }
@@ -1148,7 +1656,7 @@ static Value builtinStringTrim(ExecutionState& state, Value thisValue, size_t ar
 static Value builtinStringTrimStart(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     // Let S be this value.
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, trimStart);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "trimStart");
     // Return ? TrimString(S, "start").
     return str->trim(String::TrimStart);
 }
@@ -1156,7 +1664,7 @@ static Value builtinStringTrimStart(ExecutionState& state, Value thisValue, size
 static Value builtinStringTrimEnd(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     // Let S be this value.
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, trimEnd);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "trimEnd");
     // Return ? TrimString(S, "end").
     return str->trim(String::TrimEnd);
 }
@@ -1169,14 +1677,14 @@ static Value builtinStringValueOf(ExecutionState& state, Value thisValue, size_t
         return Value(thisValue.asPointerValue()->asStringObject()->primitiveValue());
     }
     ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_ThisNotString);
-    RELEASE_ASSERT_NOT_REACHED();
+    ASSERT_UNREACHABLE();
 }
 
 static Value builtinStringStartsWith(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     // Let O be ? RequireObjectCoercible(this value).
     // Let S be ? ToString(O).
-    RESOLVE_THIS_BINDING_TO_STRING(S, String, startsWith);
+    RESOLVE_THIS_BINDING_TO_STRING(S, String, "startsWith");
     Value searchString = argv[0];
     // Let isRegExp be ? IsRegExp(searchString).
     // If isRegExp is true, throw a TypeError exception.
@@ -1220,7 +1728,7 @@ static Value builtinStringEndsWith(ExecutionState& state, Value thisValue, size_
 {
     // Let O be ? RequireObjectCoercible(this value).
     // Let S be ? ToString(O).
-    RESOLVE_THIS_BINDING_TO_STRING(S, String, endsWith);
+    RESOLVE_THIS_BINDING_TO_STRING(S, String, "endsWith");
     Value searchString = argv[0];
     // Let isRegExp be ? IsRegExp(searchString).
     // If isRegExp is true, throw a TypeError exception.
@@ -1360,7 +1868,7 @@ static Value stringPad(ExecutionState& state, String* S, size_t argc, Value* arg
 
     // Build the string, than truncate the characters over fillLen
     String* truncatedStringFiller = sb.finalize(&state);
-    truncatedStringFiller = truncatedStringFiller->substring(0, fillLen);
+    truncatedStringFiller = truncatedStringFiller->substring(0, fillLen, &state);
 
     // Return a new String value computed by the concatenation of truncatedStringFiller and S.
     if (isPadStart) {
@@ -1379,7 +1887,7 @@ static Value builtinStringPadStart(ExecutionState& state, Value thisValue, size_
 {
     // Let O be ? RequireObjectCoercible(this value).
     // Let S be ? ToString(O).
-    RESOLVE_THIS_BINDING_TO_STRING(S, String, padStart);
+    RESOLVE_THIS_BINDING_TO_STRING(S, String, "padStart");
     return stringPad(state, S, argc, argv, true);
 }
 
@@ -1389,7 +1897,7 @@ static Value builtinStringPadEnd(ExecutionState& state, Value thisValue, size_t 
 {
     // Let O be ? RequireObjectCoercible(this value).
     // Let S be ? ToString(O).
-    RESOLVE_THIS_BINDING_TO_STRING(S, String, padEnd);
+    RESOLVE_THIS_BINDING_TO_STRING(S, String, "padEnd");
     return stringPad(state, S, argc, argv, false);
 }
 
@@ -1462,7 +1970,7 @@ static String* createHTML(ExecutionState& state, Value string, String* tag, Stri
 
 static Value builtinStringSubstr(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, substr);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "substr");
     if (argc < 1) {
         return str;
     }
@@ -1483,12 +1991,12 @@ static Value builtinStringSubstr(ExecutionState& state, Value thisValue, size_t 
     if (resultLength <= 0)
         return String::emptyString();
 
-    return str->substring(intStart, intStart + resultLength);
+    return str->substring(intStart, intStart + resultLength, &state);
 }
 
 static Value builtinStringAt(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_STRING(str, String, substr);
+    RESOLVE_THIS_BINDING_TO_STRING(str, String, "substr");
     size_t len = str->length();
     double relativeStart = argv[0].toInteger(state);
     if (relativeStart < 0) {
@@ -1497,7 +2005,7 @@ static Value builtinStringAt(ExecutionState& state, Value thisValue, size_t argc
     if (relativeStart < 0 || relativeStart >= len) {
         return Value();
     }
-    return state.context()->staticStrings().charCodeToString(str->charAt(relativeStart));
+    return String::fromCharCode(str->charAt(relativeStart), &state);
 }
 
 #define DEFINE_STRING_ADDITIONAL_HTML_FUNCTION(fnName, P0, P1, P2)                                                                    \
@@ -1552,7 +2060,7 @@ static Value builtinStringIncludes(ExecutionState& state, Value thisValue, size_
 {
     // Let O be ? RequireObjectCoercible(this value).
     // Let S be ? ToString(O).
-    RESOLVE_THIS_BINDING_TO_STRING(S, String, includes);
+    RESOLVE_THIS_BINDING_TO_STRING(S, String, "includes");
     // Let isRegExp be ? IsRegExp(searchString).
     // If isRegExp is true, throw a TypeError exception.
     Value searchString = argv[0];
@@ -1588,7 +2096,7 @@ static Value builtinStringIsWellFormed(ExecutionState& state, Value thisValue, s
 {
     // Let O be ? RequireObjectCoercible(this value).
     // Let S be ? ToString(O).
-    RESOLVE_THIS_BINDING_TO_STRING(S, String, isWellFormed);
+    RESOLVE_THIS_BINDING_TO_STRING(S, String, "isWellFormed");
     // Return IsStringWellFormedUnicode(S)
     return Value(S->isWellFormed());
 }
@@ -1598,7 +2106,7 @@ static Value builtinStringToWellFormed(ExecutionState& state, Value thisValue, s
 {
     // Let O be ? RequireObjectCoercible(this value).
     // Let S be ? ToString(O).
-    RESOLVE_THIS_BINDING_TO_STRING(S, String, toWellFormed);
+    RESOLVE_THIS_BINDING_TO_STRING(S, String, "toWellFormed");
     // Let strLen be the length of S.
     // Let k be 0.
     // Let result be the empty String.
@@ -1616,7 +2124,7 @@ static Value builtinStringToWellFormed(ExecutionState& state, Value thisValue, s
 static Value builtinStringIteratorNext(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     if (!thisValue.isObject() || !thisValue.asObject()->isStringIteratorObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().StringIterator.string(), true, state.context()->staticStrings().next.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyStringIterator().string(), true, state.context()->staticStrings().next.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
     }
     StringIteratorObject* iter = thisValue.asObject()->asIteratorObject()->asStringIteratorObject();
     return iter->next(state);
@@ -1626,7 +2134,7 @@ static Value builtinStringIterator(ExecutionState& state, Value thisValue, size_
 {
     // Let O be ? RequireObjectCoercible(this value).
     // Let S be ? ToString(O).
-    RESOLVE_THIS_BINDING_TO_STRING(S, String, iterator);
+    RESOLVE_THIS_BINDING_TO_STRING(S, String, "iterator");
     // Return CreateStringIterator(S).
     return new StringIteratorObject(state, S);
 }
@@ -1654,90 +2162,64 @@ void GlobalObject::installString(ExecutionState& state)
 
     m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->constructor), ObjectPropertyDescriptor(m_string, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->toString),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->toString, builtinStringToString, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, strings->toString, builtinStringToString, 0);
 
     // $21.1.3.4 String.prototype.concat
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->concat),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->concat, builtinStringConcat, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, strings->concat, builtinStringConcat, 1);
 
     // $21.1.3.8 String.prototype.indexOf
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->indexOf),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->indexOf, builtinStringIndexOf, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, strings->indexOf, builtinStringIndexOf, 1);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->lastIndexOf),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->lastIndexOf, builtinStringLastIndexOf, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, strings->lastIndexOf, builtinStringLastIndexOf, 1);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->localeCompare),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->localeCompare, builtinStringLocaleCompare, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "localeCompare"), builtinStringLocaleCompare, 1);
 
     // $21.1.3.16 String.prototype.slice
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->slice),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->slice, builtinStringSlice, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, strings->slice, builtinStringSlice, 2);
 
     // $21.1.3.19 String.prototype.substring
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->substring),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->substring, builtinStringSubstring, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, strings->substring, builtinStringSubstring, 2);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->substr),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->substr, builtinStringSubstr, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, strings->substr, builtinStringSubstr, 2);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->match),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->match, builtinStringMatch, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, strings->match, builtinStringMatch, 1);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->matchAll),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->matchAll, builtinStringMatchAll, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, strings->matchAll, builtinStringMatchAll, 1);
 
 #if defined(ENABLE_ICU)
     // The length property of the normalize method is 0.
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->normalize),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->normalize, builtinStringNormalize, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "normalize"), builtinStringNormalize, 0);
 #endif // ENABLE_ICU
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->repeat),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->repeat, builtinStringRepeat, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "repeat"), builtinStringRepeat, 1);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->replace),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->replace, builtinStringReplace, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, strings->replace, builtinStringReplace, 2);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->replaceAll),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->replaceAll, builtinStringReplaceAll, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, strings->replaceAll, builtinStringReplaceAll, 2);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->search),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->search, builtinStringSearch, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, strings->search, builtinStringSearch, 1);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->split),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->split, builtinStringSplit, 2, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, strings->split, builtinStringSplit, 2);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->charCodeAt),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->charCodeAt, builtinStringCharCodeAt, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "charCodeAt"), builtinStringCharCodeAt, 1);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->codePointAt),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->codePointAt, builtinStringCodePointAt, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, strings->codePointAt, builtinStringCodePointAt, 1);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->charAt),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->charAt, builtinStringCharAt, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, strings->charAt, builtinStringCharAt, 1);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->toLowerCase),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->toLowerCase, builtinStringToLowerCase, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "toLowerCase"), builtinStringToLowerCase, 0);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->toUpperCase),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->toUpperCase, builtinStringToUpperCase, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "toUpperCase"), builtinStringToUpperCase, 0);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->toLocaleLowerCase),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->toLocaleLowerCase, builtinStringToLocaleLowerCase, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "toLocaleLowerCase"), builtinStringToLocaleLowerCase, 0);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->toLocaleUpperCase),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->toLocaleUpperCase, builtinStringToLocaleUpperCase, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "toLocaleUpperCase"), builtinStringToLocaleUpperCase, 0);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->trim),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->trim, builtinStringTrim, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, strings->trim, builtinStringTrim, 0);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->padStart),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->padStart, builtinStringPadStart, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "padStart"), builtinStringPadStart, 1);
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->padEnd),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->padEnd, builtinStringPadEnd, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "padEnd"), builtinStringPadEnd, 1);
 
     FunctionObject* trimStart = new NativeFunctionObject(state, NativeFunctionInfo(strings->trimStart, builtinStringTrimStart, 0, NativeFunctionInfo::Strict));
     FunctionObject* trimEnd = new NativeFunctionObject(state, NativeFunctionInfo(strings->trimEnd, builtinStringTrimEnd, 0, NativeFunctionInfo::Strict));
@@ -1748,10 +2230,10 @@ void GlobalObject::installString(ExecutionState& state)
     m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->trimEnd),
                                                ObjectPropertyDescriptor(trimEnd, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->trimRight),
+    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(AtomicString::fromLiteral(state, "trimRight")),
                                                ObjectPropertyDescriptor(trimEnd, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
-    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->trimLeft),
+    m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(AtomicString::fromLiteral(state, "trimLeft")),
                                                ObjectPropertyDescriptor(trimStart, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
     // $21.1.3.26 String.prototype.valueOf
@@ -1773,7 +2255,7 @@ void GlobalObject::installString(ExecutionState& state)
                                                                         (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
     m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().iterator),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(AtomicString(state, String::fromASCII("[Symbol.iterator]")), builtinStringIterator, 0, NativeFunctionInfo::Strict)),
+                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->symbolIterator, builtinStringIterator, 0, NativeFunctionInfo::Strict)),
                                                                         (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
     m_stringPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->at),
@@ -1822,22 +2304,18 @@ void GlobalObject::installString(ExecutionState& state)
 
 #undef DEFINE_STRING_ADDITIONAL_HTML_FUNCTION
 
-    m_string->directDefineOwnProperty(state, ObjectPropertyName(strings->fromCharCode),
-                                      ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->fromCharCode, builtinStringFromCharCode, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_string->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "fromCharCode"), builtinStringFromCharCode, 1);
 
-    m_string->directDefineOwnProperty(state, ObjectPropertyName(strings->fromCodePoint),
-                                      ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->fromCodePoint, builtinStringFromCodePoint, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_string->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "fromCodePoint"), builtinStringFromCodePoint, 1);
 
-    m_string->directDefineOwnProperty(state, ObjectPropertyName(strings->raw),
-                                      ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->raw, builtinStringRaw, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_string->defineBuiltinFunction(state, strings->raw, builtinStringRaw, 1);
 
     m_string->setFunctionPrototype(state, m_stringPrototype);
 
     m_stringIteratorPrototype = new PrototypeObject(state, m_iteratorPrototype);
     m_stringIteratorPrototype->setGlobalIntrinsicObject(state, true);
 
-    m_stringIteratorPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().next),
-                                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().next, builtinStringIteratorNext, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_stringIteratorPrototypeNext = m_stringIteratorPrototype->defineBuiltinFunction(state, state.context()->staticStrings().next, builtinStringIteratorNext, 0);
 
     m_stringIteratorPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().toStringTag),
                                                        ObjectPropertyDescriptor(Value(String::fromASCII("String Iterator")), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));

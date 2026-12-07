@@ -23,6 +23,8 @@
 #include "interpreter/ByteCodeBlockData.h"
 #include "interpreter/ByteCodeGenerator.h"
 #include "runtime/ExecutionPauser.h"
+#include "runtime/ObjectStructure.h"
+#include "util/BloomFilter.h"
 
 #ifndef NDEBUG
 #include "parser/CodeBlock.h"
@@ -31,111 +33,184 @@
 namespace Escargot {
 class Node;
 class ObjectStructure;
+class VMInstance;
+class ClassSourceText;
 struct GlobalVariableAccessCacheItem;
 
+/*
+ *  Do NOT rearrange the order of opcodes in the FOR_EACH_BYTECODE_OP(F) macro lightly.
+ *  Any reordering here directly and profoundly impacts physical machine code performance
+ *  due to the following compiler and hardware-level mechanics:
+ *
+ *  1. How the Compiler Compiles C++ Switch-Case Statement:
+ *     GCC and Clang compile the giant switch statement in ByteCodeInterpreter.cpp into an
+ *     Indirect Jump Table (.rodata segment). Crucially, the compiler layouts the physical
+ *     assembly instruction blocks for each "case" handler in the output binary (.text segment)
+ *     STRICTLY sorted in the ascending order of their "enum class Opcode" constant values.
+ *
+ *  2. The Illusion of CPP-Only Shuffling (Why changing .cpp only is useless):
+ *     If you physically cut-and-paste case blocks in ByteCodeInterpreter.cpp but do NOT
+ *     change their declaration order in this header file:
+ *     --> THE COMPILER WILL COMPLETELY IGNORE YOUR CPP-FILE PHYSICAL SHUFFLING!
+ *     The compiler will automatically re-sort the machine-code handlers back to match the
+ *     exact sequence of the enum values defined here. Thus, you must change this header file
+ *     macro to actually force physical machine code layout adjustments.
+ *
+ *  3. L1 Instruction Cache (I-cache) & Spatial Grouping:
+ *     - Relational families of opcodes (e.g., GetObject*IC family, SetObject*IC family, or
+ *       async ExecutionPause/ExecutionResume next to GetParameter) MUST be physically contiguous
+ *       in this macro. This ensures they fit within the same 64-byte L1 cache lines and memory
+ *       pages during execution transitions, completely eliminating I-cache thrashing.
+ *     - Shuffling standard opcodes indiscriminately changes indirect branch targets,
+ *       triggering ARM Branch Target Buffer (BTB) prediction penalties and cache-line misalignments.
+ *
+ *  4. Critical Development Rule (Keep Header & CPP Aligned):
+ *     ALWAYS ensure that the physical C++ case statement order in ByteCodeInterpreter.cpp and the
+ *     declaration order of the FOR_EACH_BYTECODE_OP(F) macro in this header file are kept
+ *     100% perfectly synchronized. Mismatching them can completely break the compiler's
+ *     switch-case indirect jump table optimizations, causing GCC to fall back to slow binary
+ *     search trees and leading to an instant 50% performance drop across all benchmarks!
+ * ======================================================================================
+ */
+
+#define FOR_EACH_SPECIALIZED_TYPEDARRAY_TYPE(F, ...) \
+    F(Uint8, ##__VA_ARGS__)                          \
+    F(Int32, ##__VA_ARGS__)                          \
+    F(Float32, ##__VA_ARGS__)
+
+#define SPECIALIZED_TYPEDARRAY_GET_BYTECODE_OP(name, F) F(Get##name##ArrayObject)
+#define SPECIALIZED_TYPEDARRAY_SET_BYTECODE_OP(name, F) F(Set##name##ArrayObjectOperation)
+
 // <OpcodeName, PushCount, PopCount>
-#define FOR_EACH_BYTECODE_OP(F)                       \
-    F(LoadLiteral)                                    \
-    F(LoadByName)                                     \
-    F(StoreByName)                                    \
-    F(InitializeByName)                               \
-    F(LoadByHeapIndex)                                \
-    F(StoreByHeapIndex)                               \
-    F(InitializeByHeapIndex)                          \
-    F(NewOperation)                                   \
-    F(NewOperationWithSpreadElement)                  \
-    F(BinaryPlus)                                     \
-    F(BinaryMinus)                                    \
-    F(BinaryMultiply)                                 \
-    F(BinaryDivision)                                 \
-    F(BinaryExponentiation)                           \
-    F(BinaryMod)                                      \
-    F(BinaryEqual)                                    \
-    F(BinaryLessThan)                                 \
-    F(BinaryLessThanOrEqual)                          \
-    F(BinaryGreaterThan)                              \
-    F(BinaryGreaterThanOrEqual)                       \
-    F(BinaryStrictEqual)                              \
-    F(BinaryBitwiseAnd)                               \
-    F(BinaryBitwiseOr)                                \
-    F(BinaryBitwiseXor)                               \
-    F(BinaryLeftShift)                                \
-    F(BinarySignedRightShift)                         \
-    F(BinaryUnsignedRightShift)                       \
-    F(BinaryInOperation)                              \
-    F(BinaryInstanceOfOperation)                      \
-    F(CreateObjectPrepare)                            \
-    F(CreateObject)                                   \
-    F(CreateArray)                                    \
-    F(CreateSpreadArrayObject)                        \
-    F(CreateFunction)                                 \
-    F(InitializeClass)                                \
-    F(CreateRestElement)                              \
-    F(SuperReference)                                 \
-    F(ComplexSetObjectOperation)                      \
-    F(ComplexGetObjectOperation)                      \
-    F(LoadThisBinding)                                \
-    F(ObjectDefineOwnPropertyOperation)               \
-    F(ObjectDefineOwnPropertyWithNameOperation)       \
-    F(ArrayDefineOwnPropertyOperation)                \
-    F(ArrayDefineOwnPropertyBySpreadElementOperation) \
-    F(GetObject)                                      \
-    F(SetObjectOperation)                             \
-    F(GetObjectPreComputedCase)                       \
-    F(GetObjectPreComputedCaseSimpleInlineCache)      \
-    F(SetObjectPreComputedCase)                       \
-    F(GetGlobalVariable)                              \
-    F(SetGlobalVariable)                              \
-    F(InitializeGlobalVariable)                       \
-    F(Move)                                           \
-    F(Increment)                                      \
-    F(Decrement)                                      \
-    F(ToNumericIncrement)                             \
-    F(ToNumericDecrement)                             \
-    F(ToNumber)                                       \
-    F(UnaryMinus)                                     \
-    F(UnaryNot)                                       \
-    F(UnaryBitwiseNot)                                \
-    F(UnaryTypeof)                                    \
-    F(UnaryDelete)                                    \
-    F(TemplateOperation)                              \
-    F(Jump)                                           \
-    F(JumpComplexCase)                                \
-    F(JumpIfTrue)                                     \
-    F(JumpIfUndefinedOrNull)                          \
-    F(JumpIfFalse)                                    \
-    F(JumpIfNotFulfilled)                             \
-    F(JumpIfEqual)                                    \
-    F(Call)                                           \
-    F(CallWithReceiver)                               \
-    F(GetParameter)                                   \
-    F(ReturnFunctionSlowCase)                         \
-    F(TryOperation)                                   \
-    F(CloseLexicalEnvironment)                        \
-    F(ThrowOperation)                                 \
-    F(ThrowStaticErrorOperation)                      \
-    F(CreateEnumerateObject)                          \
-    F(GetEnumerateKey)                                \
-    F(CheckLastEnumerateKey)                          \
-    F(MarkEnumerateKey)                               \
-    F(IteratorOperation)                              \
-    F(GetMethod)                                      \
-    F(LoadRegExp)                                     \
-    F(OpenLexicalEnvironment)                         \
-    F(ObjectDefineGetterSetter)                       \
-    F(CallComplexCase)                                \
-    F(BindingRestElement)                             \
-    F(ExecutionResume)                                \
-    F(ExecutionPause)                                 \
-    F(MetaPropertyOperation)                          \
-    F(BlockOperation)                                 \
-    F(ReplaceBlockLexicalEnvironmentOperation)        \
-    F(TaggedTemplateOperation)                        \
-    F(EnsureArgumentsObject)                          \
-    F(BindingCalleeIntoRegister)                      \
-    F(ResolveNameAddress)                             \
-    F(StoreByNameWithAddress)                         \
-    F(FillOpcodeTable)                                \
+#define FOR_EACH_BYTECODE_OP(F)                                                     \
+    F(LoadLiteral)                                                                  \
+    F(LoadByName)                                                                   \
+    F(StoreByName)                                                                  \
+    F(InitializeByName)                                                             \
+    F(LoadByHeapIndex)                                                              \
+    F(StoreByHeapIndex)                                                             \
+    F(InitializeByHeapIndex)                                                        \
+    F(NewOperation)                                                                 \
+    F(NewOperationWithSpreadElement)                                                \
+    F(BinaryPlus)                                                                   \
+    F(BinaryPlusNumber)                                                             \
+    F(BinaryPlusString)                                                             \
+    F(BinaryMinus)                                                                  \
+    F(BinaryMinusNumber)                                                            \
+    F(BinaryMultiply)                                                               \
+    F(BinaryMultiplyNumber)                                                         \
+    F(BinaryDivision)                                                               \
+    F(BinaryExponentiation)                                                         \
+    F(BinaryMod)                                                                    \
+    F(BinaryEqual)                                                                  \
+    F(BinaryLessThan)                                                               \
+    F(BinaryLessThanOrEqual)                                                        \
+    F(BinaryGreaterThan)                                                            \
+    F(BinaryGreaterThanOrEqual)                                                     \
+    F(BinaryStrictEqual)                                                            \
+    F(BinaryBitwiseAnd)                                                             \
+    F(BinaryBitwiseOr)                                                              \
+    F(BinaryBitwiseXor)                                                             \
+    F(BinaryLeftShift)                                                              \
+    F(BinarySignedRightShift)                                                       \
+    F(BinaryUnsignedRightShift)                                                     \
+    F(BinaryInOperation)                                                            \
+    F(BinaryInstanceOfOperation)                                                    \
+    F(BinaryInstanceOfOperationInlineCache)                                         \
+    F(CreateObjectPrepare)                                                          \
+    F(CreateObject)                                                                 \
+    F(CreateOnlyKeyValueObject)                                                     \
+    F(CreateArray)                                                                  \
+    F(CreateSpreadArrayObject)                                                      \
+    F(CreateArrayFromIterable)                                                      \
+    F(ReleaseIteratorRecord)                                                        \
+    F(CreateFunction)                                                               \
+    F(InitializeClass)                                                              \
+    F(CreateRestElement)                                                            \
+    F(SuperReference)                                                               \
+    F(ComplexSetObjectOperation)                                                    \
+    F(ComplexGetObjectOperation)                                                    \
+    F(LoadThisBinding)                                                              \
+    F(ObjectDefineOwnPropertyOperation)                                             \
+    F(ObjectDefineOwnPropertyWithNameOperation)                                     \
+    F(ArrayDefineOwnPropertyOperation)                                              \
+    F(ArrayDefineOwnPropertyBySpreadElementOperation)                               \
+    F(GetObject)                                                                    \
+    F(SetObjectOperation)                                                           \
+    F(GetObjectPreComputedCase)                                                     \
+    F(GetObjectPreComputedCaseSimpleInlineCache2)                                   \
+    F(GetObjectPreComputedCaseSimpleInlineCache)                                    \
+    F(GetObjectPreComputedCaseLength)                                               \
+    F(GetObjectPreComputedCaseComplexInlineCache)                                   \
+    F(SetObjectPreComputedCase)                                                     \
+    F(SetObjectPreComputedCaseSimpleInlineCache)                                    \
+    F(SetObjectPreComputedCaseComplexInlineCache)                                   \
+    F(GetGlobalVariable)                                                            \
+    F(SetGlobalVariable)                                                            \
+    F(InitializeGlobalVariable)                                                     \
+    F(Move)                                                                         \
+    F(Increment)                                                                    \
+    F(Decrement)                                                                    \
+    F(ToNumber)                                                                     \
+    F(ToPropertyKey)                                                                \
+    F(UnaryMinus)                                                                   \
+    F(UnaryNot)                                                                     \
+    F(UnaryBitwiseNot)                                                              \
+    F(UnaryTypeof)                                                                  \
+    F(UnaryDelete)                                                                  \
+    F(TemplateOperation)                                                            \
+    F(Jump)                                                                         \
+    F(JumpComplexCase)                                                              \
+    F(JumpIfBoolean)                                                                \
+    F(JumpIfUndefinedOrNull)                                                        \
+    F(JumpIfNotFulfilled)                                                           \
+    F(JumpIfEqual)                                                                  \
+    F(SwitchOnInt32)                                                                \
+    F(SwitchOnValue)                                                                \
+    F(Call)                                                                         \
+    F(CallWithReceiver)                                                             \
+    F(GetParameter)                                                                 \
+    F(ExecutionResume)                                                              \
+    F(ExecutionPause)                                                               \
+    F(InitializeDisposable)                                                         \
+    F(FinalizeDisposable)                                                           \
+    F(SetExecutionStateInStrictMode)                                                \
+    F(ReturnFunctionSlowCase)                                                       \
+    F(TryOperation)                                                                 \
+    F(CloseLexicalEnvironment)                                                      \
+    F(ThrowOperation)                                                               \
+    F(ThrowStaticErrorOperation)                                                    \
+    F(CreateEnumerateObject)                                                        \
+    F(GetEnumerateKey)                                                              \
+    F(CheckLastEnumerateKey)                                                        \
+    F(MarkEnumerateKey)                                                             \
+    F(IteratorOperation)                                                            \
+    F(IteratorNextValue)                                                            \
+    F(IteratorBindValue)                                                            \
+    F(GetMethod)                                                                    \
+    F(LoadRegExp)                                                                   \
+    F(OpenLexicalEnvironment)                                                       \
+    F(ObjectDefineGetterSetter)                                                     \
+    F(CallComplexCase)                                                              \
+    F(BindingRestElement)                                                           \
+    F(LoadByHeapIndexComplexCase)                                                   \
+    F(MetaPropertyOperation)                                                        \
+    F(BlockOperation)                                                               \
+    F(ReplaceBlockLexicalEnvironmentOperation)                                      \
+    F(TaggedTemplateOperation)                                                      \
+    F(EnsureArgumentsObject)                                                        \
+    F(LoadArgumentsElement)                                                         \
+    F(BindingCalleeIntoRegister)                                                    \
+    F(ResolveNameAddress)                                                           \
+    F(StoreByNameWithAddress)                                                       \
+    F(GetTypedArrayObject)                                                          \
+    FOR_EACH_SPECIALIZED_TYPEDARRAY_TYPE(SPECIALIZED_TYPEDARRAY_GET_BYTECODE_OP, F) \
+    F(SetTypedArrayObjectOperation)                                                 \
+    FOR_EACH_SPECIALIZED_TYPEDARRAY_TYPE(SPECIALIZED_TYPEDARRAY_SET_BYTECODE_OP, F) \
+    F(TypeofIs)                                                                     \
+    F(JumpIfTypeof)                                                                 \
+    F(TypeofGlobalVariable)                                                         \
+    F(FillOpcodeTable)                                                              \
     F(End)
 
 #if defined(ENABLE_TCO)
@@ -169,6 +244,7 @@ enum Opcode {
     // special opcode only used in interpreter
     GetObjectOpcodeSlowCaseOpcode,
     SetObjectOpcodeSlowCaseOpcode,
+    SwitchOnInt32SlowCaseOpcode,
 };
 
 struct OpcodeTable {
@@ -184,14 +260,14 @@ extern OpcodeTable g_opcodeTable;
 
 struct ByteCodeLOC {
     size_t index;
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(ESCARGOT_DEBUGGER)
     size_t line;
     size_t column;
 #endif
 
     explicit ByteCodeLOC(size_t index)
         : index(index)
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(ESCARGOT_DEBUGGER)
         , line(SIZE_MAX)
         , column(SIZE_MAX)
 #endif
@@ -214,7 +290,7 @@ public:
 #else
         : m_opcode(code)
 #endif
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(ESCARGOT_DEBUGGER)
         , m_loc(loc)
         , m_orgOpcode(code)
 #endif
@@ -253,10 +329,12 @@ public:
     Opcode m_opcode;
 #endif
 
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(ESCARGOT_DEBUGGER)
     ByteCodeLOC m_loc;
     Opcode m_orgOpcode;
+#endif
 
+#ifndef NDEBUG
     static void dumpCode(const uint8_t* byteCodeStart, const size_t endPos);
     static size_t dumpJumpPosition(size_t pos);
 #endif
@@ -324,19 +402,24 @@ BYTECODE_SIZE_CHECK_IN_32BIT(MetaPropertyOperation, sizeof(size_t) * 2);
 
 class LoadByName : public ByteCode {
 public:
-    LoadByName(const ByteCodeLOC& loc, const size_t registerIndex, const AtomicString& name)
+    LoadByName(const ByteCodeLOC& loc, const size_t registerIndex, const AtomicString& name, ByteCodeRegisterIndex receiverIndex = REGISTER_LIMIT)
         : ByteCode(Opcode::LoadByNameOpcode, loc)
         , m_registerIndex(registerIndex)
+        , m_receiverIndex(receiverIndex)
         , m_name(name)
     {
     }
     ByteCodeRegisterIndex m_registerIndex;
+    ByteCodeRegisterIndex m_receiverIndex;
     AtomicString m_name;
 
 #ifndef NDEBUG
     void dump()
     {
         printf("load r%u <- %s", m_registerIndex, m_name.string()->toUTF8StringData().data());
+        if (m_receiverIndex != REGISTER_LIMIT) {
+            printf(" (receiver r%u)", m_receiverIndex);
+        }
     }
 #endif
 };
@@ -384,6 +467,8 @@ public:
 
 BYTECODE_SIZE_CHECK_IN_32BIT(InitializeByName, sizeof(size_t) * 3);
 
+// the target binding is known to live in the tail storage of a FunctionEnvironmentRecordOnHeap,
+// so the interpreter reads it without going through EnvironmentRecord::getHeapValueByIndex
 class LoadByHeapIndex : public ByteCode {
 public:
     LoadByHeapIndex(const ByteCodeLOC& loc, const size_t registerIndex, const size_t upperIndex, const size_t index)
@@ -401,6 +486,28 @@ public:
     void dump()
     {
         printf("load r%u <- heap[%u][%u]", m_registerIndex, m_upperIndex, m_index);
+    }
+#endif
+};
+
+// every other environment record kind(block scope with TDZ check, module, ...) comes here
+class LoadByHeapIndexComplexCase : public ByteCode {
+public:
+    LoadByHeapIndexComplexCase(const ByteCodeLOC& loc, const size_t registerIndex, const size_t upperIndex, const size_t index)
+        : ByteCode(Opcode::LoadByHeapIndexComplexCaseOpcode, loc)
+        , m_registerIndex(registerIndex)
+        , m_upperIndex(upperIndex)
+        , m_index(index)
+    {
+    }
+    ByteCodeRegisterIndex m_registerIndex;
+    ByteCodeRegisterIndex m_upperIndex;
+    ByteCodeRegisterIndex m_index;
+
+#ifndef NDEBUG
+    void dump()
+    {
+        printf("load r%u <- heap[%u][%u] (complex)", m_registerIndex, m_upperIndex, m_index);
     }
 #endif
 };
@@ -488,7 +595,7 @@ public:
     };
 
     InitializeClass(const ByteCodeLOC& loc, const size_t classRegisterIndex, const size_t classPrototypeRegisterIndex,
-                    const size_t superClassRegisterIndex, InterpretedCodeBlock* cb, String* src, const Optional<AtomicString>& name)
+                    const size_t superClassRegisterIndex, InterpretedCodeBlock* cb, ClassSourceText* src, const Optional<AtomicString>& name)
         : ByteCode(Opcode::InitializeClassOpcode, loc)
         , m_stage(Stage::CreateClass)
         , m_classConstructorRegisterIndex(classRegisterIndex)
@@ -633,7 +740,7 @@ public:
             ByteCodeRegisterIndex m_classPrototypeRegisterIndex;
             ByteCodeRegisterIndex m_superClassRegisterIndex;
             InterpretedCodeBlock* m_codeBlock;
-            String* m_classSrc;
+            ClassSourceText* m_classSrc;
             String* m_name;
         }; // CreateClass
         struct {
@@ -907,14 +1014,75 @@ DEFINE_BINARY_OPERATION(Exponentiation, "exponentiation operation");
 DEFINE_BINARY_OPERATION(GreaterThan, "greaterthan");
 DEFINE_BINARY_OPERATION(GreaterThanOrEqual, "greaterthan or equal");
 DEFINE_BINARY_OPERATION(InOperation, "in operation");
-DEFINE_BINARY_OPERATION(InstanceOfOperation, "instance of");
+class BinaryInstanceOfOperation : public ByteCode {
+public:
+    enum CacheState : uint8_t {
+        Empty,
+        Ready,
+        Megamorphic,
+    };
+
+    static constexpr size_t MaxHasInstanceChainLength = 12;
+    static constexpr size_t MinCacheFillCount = 2;
+
+    BinaryInstanceOfOperation(const ByteCodeLOC& loc, const size_t registerIndex0, const size_t registerIndex1, const size_t dstRegisterIndex)
+        : ByteCode(Opcode::BinaryInstanceOfOperationOpcode, loc)
+        , m_srcIndex0(registerIndex0)
+        , m_srcIndex1(registerIndex1)
+        , m_dstIndex(dstRegisterIndex)
+        , m_cachedPrototypeIndex(0)
+        , m_cachedHasInstanceChainLength(0)
+        , m_cacheMissCount(0)
+        , m_cacheState(CacheState::Empty)
+        , m_canReadPrototypeDirectly(false)
+    {
+    }
+
+    // ByteCodeGenerator::relocateByteCode reinterprets binary operations as BinaryPlus while
+    // relocating registers. Keep these three fields first and identically laid out.
+    ByteCodeRegisterIndex m_srcIndex0;
+    ByteCodeRegisterIndex m_srcIndex1;
+    ByteCodeRegisterIndex m_dstIndex;
+
+    // ByteCodeBlockData uses malloc and is not scanned by the GC. Non-transition structures
+    // stored here are rooted once through ByteCodeBlock::m_otherLiteralData when the cache fills;
+    // immutable transition nodes need no extra root.
+    ObjectStructure* m_cachedHasInstanceChain[MaxHasInstanceChainLength]{};
+    uint16_t m_cachedPrototypeIndex;
+    uint32_t m_cachedHasInstanceChainLength : 8;
+    uint32_t m_cacheMissCount : 8;
+    uint32_t m_cacheState : 2;
+    uint32_t m_canReadPrototypeDirectly : 1;
+
+#ifndef NDEBUG
+    void dump()
+    {
+        printf("instance of r%u <- r%u , r%u", m_dstIndex, m_srcIndex0, m_srcIndex1);
+    }
+#endif
+};
+
+class BinaryInstanceOfOperationInlineCache : public BinaryInstanceOfOperation {
+public:
+};
+
+COMPILE_ASSERT(sizeof(BinaryInstanceOfOperationInlineCache) == sizeof(BinaryInstanceOfOperation), "");
 DEFINE_BINARY_OPERATION(LeftShift, "left shift");
 DEFINE_BINARY_OPERATION(LessThan, "lessthan");
 DEFINE_BINARY_OPERATION(LessThanOrEqual, "lessthan or equal");
 DEFINE_BINARY_OPERATION(Minus, "minus");
+class BinaryMinusNumber : public BinaryMinus {};
+COMPILE_ASSERT(sizeof(BinaryMinusNumber) == sizeof(BinaryMinus), "");
 DEFINE_BINARY_OPERATION(Mod, "mod");
 DEFINE_BINARY_OPERATION(Multiply, "multiply");
+class BinaryMultiplyNumber : public BinaryMultiply {};
+COMPILE_ASSERT(sizeof(BinaryMultiplyNumber) == sizeof(BinaryMultiply), "");
 DEFINE_BINARY_OPERATION(Plus, "plus");
+// Runtime specializations share the original operands and specialization counter.
+class BinaryPlusNumber : public BinaryPlus {};
+class BinaryPlusString : public BinaryPlus {};
+COMPILE_ASSERT(sizeof(BinaryPlusNumber) == sizeof(BinaryPlus), "");
+COMPILE_ASSERT(sizeof(BinaryPlusString) == sizeof(BinaryPlus), "");
 DEFINE_BINARY_OPERATION(SignedRightShift, "signed right shift");
 DEFINE_BINARY_OPERATION(StrictEqual, "strict equal");
 DEFINE_BINARY_OPERATION(UnsignedRightShift, "unsigned right shift");
@@ -959,21 +1127,40 @@ public:
         Init,
         FillKeyValue,
         DefineGetterSetter,
+        SetPrototype,
     };
 
+    typedef BloomFilter<1024> CreateObjectPropertyFilter;
+    typedef BloomFilter<1024 * 64> CreateObjectBigPropertyFilter;
+
     struct CreateObjectData : public gc {
-        bool m_allPrecomputed;
-        bool m_wasStructureComputed;
-        bool m_canStoreStructureOnCode;
-        VectorWithInlineStorage<6, ObjectStructureItem, GCUtil::gc_malloc_allocator<ObjectStructureItem>> m_properties;
+        bool m_allPrecomputed : 1;
+        bool m_wasStructureComputed : 1;
+        bool m_canStoreStructureOnCode : 1;
+        bool m_needsToUsePropertyFilterOnInterpreter : 1;
+        bool m_needsToUseBigPropertyFilterOnInterpreter : 1;
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        // Registers and async literal records are scanned as native words.
+        // Keep packed keys in a separately traced buffer rather than inline.
+        Vector<ObjectStructureItem, CompressiblePointerAllocator<ObjectStructureItem>> m_properties;
+#else
+        VectorWithInlineStorage<6, ObjectStructureItem, CompressiblePointerAllocator<ObjectStructureItem>> m_properties;
+#endif
         EncodedValueVector m_values;
         Object* m_target;
         CreateObjectPrepare* m_initCode;
+        union {
+            Optional<CreateObjectPropertyFilter*> m_filter;
+            Optional<CreateObjectBigPropertyFilter*> m_bigFilter;
+        };
         CreateObjectData(bool allPrecomputed, bool wasStructureComputed, bool canStoreStructureOnCode,
+                         bool needsToUsePropertyFilterOnInterpreter, bool needsToUseBigPropertyFilterOnInterpreter,
                          size_t reserveSize, Object* target, CreateObjectPrepare* initCode)
             : m_allPrecomputed(allPrecomputed)
             , m_wasStructureComputed(wasStructureComputed)
             , m_canStoreStructureOnCode(canStoreStructureOnCode)
+            , m_needsToUsePropertyFilterOnInterpreter(needsToUsePropertyFilterOnInterpreter)
+            , m_needsToUseBigPropertyFilterOnInterpreter(needsToUseBigPropertyFilterOnInterpreter)
             , m_target(target)
             , m_initCode(initCode)
         {
@@ -984,10 +1171,13 @@ public:
         }
     };
 
-    CreateObjectPrepare(const ByteCodeLOC& loc, const size_t dataRegisterIndex, const size_t objectIndex)
+    CreateObjectPrepare(const ByteCodeLOC& loc, const size_t dataRegisterIndex, const size_t objectIndex, bool needsToUseNameFilterOnIntepreter,
+                        bool needsToUseBigPropertyFilterOnInterpreter)
         : ByteCode(Opcode::CreateObjectPrepareOpcode, loc)
         , m_stage(Stage::Init)
         , m_allPrecomputed(false)
+        , m_needsToUsePropertyFilterOnInterpreter(needsToUseNameFilterOnIntepreter)
+        , m_needsToUseBigPropertyFilterOnInterpreter(needsToUseBigPropertyFilterOnInterpreter)
         , m_hasPrecomputedKey(false)
         , m_needsToUpdateFunctionName(false)
         , m_isGetter(false)
@@ -997,10 +1187,12 @@ public:
     {
     }
 
-    CreateObjectPrepare(const ByteCodeLOC& loc, const bool hasPreComputedKey, const size_t dataRegisterIndex, const size_t keyIndex, const size_t valueIndex, const bool needsToUpdateFunctionName)
+    CreateObjectPrepare(const ByteCodeLOC& loc, const bool hasPreComputedKey, const size_t dataRegisterIndex, const size_t keyIndex, const size_t valueIndex, const bool needsToUpdateFunctionName, const bool isProtoSetter = false)
         : ByteCode(Opcode::CreateObjectPrepareOpcode, loc)
-        , m_stage(Stage::FillKeyValue)
+        , m_stage(isProtoSetter ? Stage::SetPrototype : Stage::FillKeyValue)
         , m_allPrecomputed(false)
+        , m_needsToUsePropertyFilterOnInterpreter(false)
+        , m_needsToUseBigPropertyFilterOnInterpreter(false)
         , m_hasPrecomputedKey(hasPreComputedKey)
         , m_needsToUpdateFunctionName(needsToUpdateFunctionName)
         , m_isGetter(false)
@@ -1014,6 +1206,8 @@ public:
         : ByteCode(Opcode::CreateObjectPrepareOpcode, loc)
         , m_stage(Stage::DefineGetterSetter)
         , m_allPrecomputed(false)
+        , m_needsToUsePropertyFilterOnInterpreter(false)
+        , m_needsToUseBigPropertyFilterOnInterpreter(false)
         , m_hasPrecomputedKey(hasPreComputedKey)
         , m_needsToUpdateFunctionName(false)
         , m_isGetter(isGetter)
@@ -1025,6 +1219,8 @@ public:
 
     Stage m_stage : 2;
     bool m_allPrecomputed : 1;
+    bool m_needsToUsePropertyFilterOnInterpreter : 1;
+    bool m_needsToUseBigPropertyFilterOnInterpreter : 1;
     bool m_hasPrecomputedKey : 1;
     bool m_needsToUpdateFunctionName : 1;
     bool m_isGetter : 1; // other case, this is setter
@@ -1070,6 +1266,33 @@ public:
     }
 #endif
 };
+class CreateOnlyKeyValueObject : public ByteCode {
+public:
+    static constexpr size_t kMaxKeyCount = 16;
+
+    CreateOnlyKeyValueObject(const ByteCodeLOC& loc, const size_t registerIndex, const size_t count, AtomicString* keys,
+                             ByteCodeRegisterIndex* valueRegisterIndices)
+        : ByteCode(Opcode::CreateOnlyKeyValueObjectOpcode, loc)
+        , m_registerIndex(registerIndex)
+        , m_count(count)
+    {
+        memcpy(m_keys, keys, sizeof(AtomicString) * count);
+        memcpy(m_valueRegisterIndices, valueRegisterIndices, sizeof(ByteCodeRegisterIndex) * count);
+    }
+
+    ByteCodeRegisterIndex m_registerIndex : 16;
+    size_t m_count : 16;
+    Optional<ObjectStructure*> m_cachedObjectStructure;
+    AtomicString m_keys[kMaxKeyCount];
+    ByteCodeRegisterIndex m_valueRegisterIndices[kMaxKeyCount];
+
+#ifndef NDEBUG
+    void dump()
+    {
+        printf("createonlykeyvalueobject -> r%u count: %zu", m_registerIndex, static_cast<size_t>(m_count));
+    }
+#endif
+};
 
 class CreateArray : public ByteCode {
 public:
@@ -1111,6 +1334,52 @@ public:
 #endif
 };
 
+// builds the array for `[...x]`, an array literal whose only element is a
+// spread. the generic sequence snapshots the iterated values into a temporary
+// spread array and copies them again into the literal, which doubles both the
+// allocation and the copying for by far the most common shape of spread.
+class CreateArrayFromIterable : public ByteCode {
+public:
+    CreateArrayFromIterable(const ByteCodeLOC& loc, const size_t registerIndex, const size_t argumentIndex)
+        : ByteCode(Opcode::CreateArrayFromIterableOpcode, loc)
+        , m_registerIndex(registerIndex)
+        , m_argumentIndex(argumentIndex)
+    {
+    }
+
+    ByteCodeRegisterIndex m_registerIndex;
+    ByteCodeRegisterIndex m_argumentIndex;
+
+#ifndef NDEBUG
+    void dump()
+    {
+        printf("create array from iterable(r%u) -> r%u", m_argumentIndex, m_registerIndex);
+    }
+#endif
+};
+
+// hands a dead IteratorRecord back to the VMInstance pool. emitted only where
+// the record provably cannot outlive the code that created it, so that the next
+// turn of the same loop reuses it instead of allocating; see
+// VMInstance::takePooledIteratorRecord
+class ReleaseIteratorRecord : public ByteCode {
+public:
+    ReleaseIteratorRecord(const ByteCodeLOC& loc, const size_t registerIndex)
+        : ByteCode(Opcode::ReleaseIteratorRecordOpcode, loc)
+        , m_registerIndex(registerIndex)
+    {
+    }
+
+    ByteCodeRegisterIndex m_registerIndex;
+
+#ifndef NDEBUG
+    void dump()
+    {
+        printf("release iterator record r%u", m_registerIndex);
+    }
+#endif
+};
+
 class GetObject : public ByteCode {
 public:
     GetObject(const ByteCodeLOC& loc, const size_t objectRegisterIndex, const size_t propertyRegisterIndex, const size_t storeRegisterIndex)
@@ -1133,6 +1402,10 @@ public:
 #endif
 };
 
+class GetTypedArrayObject : public GetObject {
+};
+COMPILE_ASSERT(sizeof(GetTypedArrayObject) == sizeof(GetObject), "");
+
 class SetObjectOperation : public ByteCode {
 public:
     SetObjectOperation(const ByteCodeLOC& loc, const size_t objectRegisterIndex, const size_t propertyRegisterIndex, const size_t loadRegisterIndex)
@@ -1154,6 +1427,21 @@ public:
     }
 #endif
 };
+
+class SetTypedArrayObjectOperation : public SetObjectOperation {
+};
+COMPILE_ASSERT(sizeof(SetTypedArrayObjectOperation) == sizeof(SetObjectOperation), "");
+
+#define DECLARE_SPECIALIZED_TYPEDARRAY_BYTECODE(name)                        \
+    class Get##name##ArrayObject : public GetObject {                        \
+    };                                                                       \
+    COMPILE_ASSERT(sizeof(Get##name##ArrayObject) == sizeof(GetObject), ""); \
+    class Set##name##ArrayObjectOperation : public SetObjectOperation {      \
+    };                                                                       \
+    COMPILE_ASSERT(sizeof(Set##name##ArrayObjectOperation) == sizeof(SetObjectOperation), "");
+
+FOR_EACH_SPECIALIZED_TYPEDARRAY_TYPE(DECLARE_SPECIALIZED_TYPEDARRAY_BYTECODE)
+#undef DECLARE_SPECIALIZED_TYPEDARRAY_BYTECODE
 
 class ObjectDefineOwnPropertyOperation : public ByteCode {
 public:
@@ -1275,10 +1563,13 @@ public:
 #endif
 };
 
+using GetObjectInlineCacheStructure = CompressiblePointer<ObjectStructure>;
+
 struct GetObjectInlineCacheData {
     GetObjectInlineCacheData()
     {
         m_cachedhiddenClassChain = nullptr;
+        m_alwaysOne = 1;
         m_cachedhiddenClassChainLength = 0;
         m_isPlainDataProperty = false;
         m_cachedIndex = 0;
@@ -1286,20 +1577,39 @@ struct GetObjectInlineCacheData {
 
     static constexpr size_t CachedIndexMax = std::numeric_limits<uint16_t>::max();
     static constexpr size_t MaxCacheMissCount = 32;
-    static constexpr size_t MinCacheFillCount = 4;
+    static constexpr size_t MinCacheFillCount = 2;
     static constexpr size_t MaxCacheCount = 24;
 
-    ObjectStructure** m_cachedhiddenClassChain;
-    bool m_isPlainDataProperty : 1;
-    // 15bits of storage is enough
-    // inlineCacheProtoTraverseMaxCount is so small
-    uint16_t m_cachedhiddenClassChainLength : 15;
-    uint16_t m_cachedIndex : 16;
+    CompressiblePointer<GetObjectInlineCacheStructure> m_cachedhiddenClassChain;
+    uint32_t m_alwaysOne : 1;
+    uint32_t m_isPlainDataProperty : 1;
+    // 14bits of storage is enough (max value 16383)
+    // inlineCacheProtoTraverseMaxCount (depth cap) is only 12
+    uint32_t m_cachedhiddenClassChainLength : 14;
+    uint32_t m_cachedIndex : 16;
 };
 
-typedef Vector<GetObjectInlineCacheData, CustomAllocator<GetObjectInlineCacheData>, ComputeReservedCapacityFunctionWithLog2<>> GetObjectInlineCacheDataVector;
+typedef Vector<GetObjectInlineCacheData, CompressiblePointerAllocator<GetObjectInlineCacheData>, ComputeReservedCapacityFunctionWithLog2<>> GetObjectInlineCacheDataVector;
 
 struct GetObjectInlineCacheComplexCaseData {
+    void clear()
+    {
+        for (auto& item : m_cache) {
+            GC_FREE(item.m_cachedhiddenClassChain.get().unwrap());
+        }
+        m_cache.clear();
+    }
+
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    void clearWithBase(uintptr_t base)
+    {
+        for (auto& item : m_cache) {
+            GC_FREE(item.m_cachedhiddenClassChain.getWithBase(base).unwrap());
+        }
+        m_cache.clear();
+    }
+#endif
+
     GetObjectInlineCacheComplexCaseData(ObjectStructurePropertyName propertyName)
         : m_propertyName(propertyName)
     {
@@ -1317,19 +1627,23 @@ struct GetObjectInlineCacheSimpleCaseData : public gc {
     GetObjectInlineCacheSimpleCaseData(ObjectStructurePropertyName propertyName)
         : m_propertyName(propertyName)
     {
-        memset(m_cachedStructures, 0, sizeof(ObjectStructure*) * inlineBufferSize);
     }
 
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
 
-    static constexpr size_t inlineBufferSize = 3;
+    static constexpr size_t inlineBufferSize = 8;
 
-    ObjectStructure* m_cachedStructures[inlineBufferSize];
+    GetObjectInlineCacheStructure m_cachedStructures[inlineBufferSize];
+    GetObjectInlineCacheStructure m_cachedProtoStructures[inlineBufferSize];
     uint8_t m_cachedIndexes[inlineBufferSize];
-
-    ObjectStructurePropertyName m_propertyName;
+    CompressibleObjectStructurePropertyName m_propertyName;
 };
+
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+static_assert(sizeof(GetObjectInlineCacheData) == 8, "Complex get-cache entries must use four-byte slots");
+static_assert(sizeof(GetObjectInlineCacheSimpleCaseData) == 76, "Simple get caches must keep compact structure arrays");
+#endif
 
 class GetObjectPreComputedCase : public ByteCode {
 public:
@@ -1379,37 +1693,95 @@ public:
 #endif
 };
 
+// Simple-tier dispatch tag for callsites with at most 2 live cache entries. Its handler probes
+// slots 0 and 1 with compile-time-constant indices: no loop counter, no bound check, no
+// per-iteration addressing (both structure arrays become immediate-offset loads), and a separate
+// branch-predictor entry per slot instead of one shared loop-back branch. Entries fill
+// m_cachedStructures[] in order (0, 1, 2, ...), so the live entry count is known whenever the
+// slow path inserts one and it retags the callsite -- see the retag at the end of
+// `InterpreterSlowPath::getObjectPrecomputedCaseOperation`'s Simple branch. One tag covers both
+// live counts 1 and 2: a 1-entry site has nullptr in slot 1, which never matches a real
+// structure, so probing it is a guaranteed miss rather than a separate opcode. Sites with more
+// than 2 entries (and the full-buffer shift case) stay on the generic rolled-loop opcode below.
+// Runtime-retagged only, same convention as Length/Complex -- same-size requirement applies,
+// see COMPILE_ASSERT.
+class GetObjectPreComputedCaseSimpleInlineCache2 : public GetObjectPreComputedCase {
+public:
+};
+
 class GetObjectPreComputedCaseSimpleInlineCache : public GetObjectPreComputedCase {
 public:
 };
 
 COMPILE_ASSERT(sizeof(GetObjectPreComputedCaseSimpleInlineCache) == sizeof(GetObjectPreComputedCase), "");
+COMPILE_ASSERT(sizeof(GetObjectPreComputedCaseSimpleInlineCache2) == sizeof(GetObjectPreComputedCase), "");
+
+// Dedicated dispatch tag for `.length` reads (Array/String) -- see the
+// `m_isLength` fast path inside `InterpreterSlowPath::getObjectPrecomputedCaseOperation`,
+// which retags a callsite to this opcode the first time it observes an Array or String
+// receiver. Purely a runtime retag (like Simple/Complex below), never emitted by the
+// bytecode generator directly -- same-size requirement applies, see COMPILE_ASSERT.
+class GetObjectPreComputedCaseLength : public GetObjectPreComputedCase {
+public:
+};
+
+COMPILE_ASSERT(sizeof(GetObjectPreComputedCaseLength) == sizeof(GetObjectPreComputedCase), "");
+
+// Dedicated dispatch tag for Complex-tier callsites: lets the main interpreter loop check
+// the Complex cache's MRU front entry (index 0 -- insertion is always at the front) directly,
+// inline, without a function call into the slow path. Falls back to the slow path (which still
+// does its full linear scan across all entries) on a front-entry miss. Runtime-retagged only,
+// same convention as Simple/Length above.
+class GetObjectPreComputedCaseComplexInlineCache : public GetObjectPreComputedCase {
+public:
+};
+
+COMPILE_ASSERT(sizeof(GetObjectPreComputedCaseComplexInlineCache) == sizeof(GetObjectPreComputedCase), "");
 
 struct SetObjectInlineCacheData {
     SetObjectInlineCacheData()
     {
         m_cachedHiddenClass = nullptr;
+        m_alwaysOne = 1;
         m_cachedIndex = m_cachedhiddenClassChainLength = 0;
+        m_isPlainDataProperty = true;
     }
 
     static constexpr size_t CachedIndexMax = std::numeric_limits<uint16_t>::max();
     static constexpr size_t MaxCacheMissCount = 32;
-    static constexpr size_t MinCacheFillCount = 3;
+    static constexpr size_t MinCacheFillCount = 2;
     static constexpr size_t MaxCacheCount = 24;
 
     union {
         ObjectStructure** m_cachedHiddenClassChainData;
         ObjectStructure* m_cachedHiddenClass;
     };
-    // 16bits of storage is enough
-    // inlineCacheProtoTraverseMaxCount is so small
-    uint16_t m_cachedhiddenClassChainLength : 16;
-    uint16_t m_cachedIndex : 16;
+    // false for a found-but-non-plain-data-or-non-writable own property (accessor, native
+    // getter/setter data property, or readonly) -- cachedIndex is still a real index in that
+    // case (this is always the "own property write" case, never a brand-new-property
+    // transition), but the write must go through Object::setOwnPropertyThrowsExceptionWhenStrictMode
+    // (which dispatches correctly by kind) instead of the direct m_values[] write.
+    uint32_t m_alwaysOne : 1;
+    uint32_t m_isPlainDataProperty : 1;
+    // 14bits of storage is enough (max value 16383)
+    // inlineCacheProtoTraverseMaxCount (depth cap) is only 12
+    uint32_t m_cachedhiddenClassChainLength : 14;
+    uint32_t m_cachedIndex : 16;
 };
 
-typedef Vector<SetObjectInlineCacheData, CustomAllocator<SetObjectInlineCacheData>, ComputeReservedCapacityFunctionWithLog2<>> SetObjectInlineCacheDataVector;
+typedef Vector<SetObjectInlineCacheData, GCUtil::gc_malloc_allocator<SetObjectInlineCacheData>, ComputeReservedCapacityFunctionWithLog2<>> SetObjectInlineCacheDataVector;
 
 struct SetObjectInlineCache {
+    void clear(bool hasChainBuffers)
+    {
+        if (hasChainBuffers) {
+            for (auto& item : m_cache) {
+                GC_FREE(item.m_cachedHiddenClassChainData);
+            }
+        }
+        m_cache.clear();
+    }
+
     SetObjectInlineCache()
     {
     }
@@ -1452,10 +1824,31 @@ public:
 #endif
 };
 
+class SetObjectPreComputedCaseSimpleInlineCache : public SetObjectPreComputedCase {
+public:
+};
+
+COMPILE_ASSERT(sizeof(SetObjectPreComputedCaseSimpleInlineCache) == sizeof(SetObjectPreComputedCase), "");
+
+// Dedicated dispatch tag for Set callsites whose cache requires prototype-chain verification
+// (own-property writes are covered by the Simple opcode above; this covers everything that
+// needs `m_inlineCacheProtoTraverseMaxIndex > 0` -- both a data property found deeper than the
+// receiver itself and, far more commonly, a brand-new own property transition, which walks the
+// receiver's prototype chain just to confirm none of it changed shape, not to find where to
+// write). Lets the main interpreter loop check the cache's MRU front entry (index 0 -- insertion
+// is always at the front) directly, inline, without a function call into the slow path. A
+// front-entry miss defers to the unchanged slow path, which still does its full linear scan.
+// Runtime-retagged only, same convention as Get's Simple/Length/Complex opcodes above.
+class SetObjectPreComputedCaseComplexInlineCache : public SetObjectPreComputedCase {
+public:
+};
+
+COMPILE_ASSERT(sizeof(SetObjectPreComputedCaseComplexInlineCache) == sizeof(SetObjectPreComputedCase), "");
+
 class GetGlobalVariable : public ByteCode {
 public:
-    GetGlobalVariable(const ByteCodeLOC& loc, const size_t registerIndex, GlobalVariableAccessCacheItem* slot)
-        : ByteCode(Opcode::GetGlobalVariableOpcode, loc)
+    GetGlobalVariable(const ByteCodeLOC& loc, const size_t registerIndex, GlobalVariableAccessCacheItem* slot, Opcode opcode = GetGlobalVariableOpcode)
+        : ByteCode(opcode, loc)
         , m_registerIndex(registerIndex)
         , m_slot(slot)
     {
@@ -1463,6 +1856,18 @@ public:
 
     ByteCodeRegisterIndex m_registerIndex;
     GlobalVariableAccessCacheItem* m_slot;
+
+#ifndef NDEBUG
+    void dump();
+#endif
+};
+
+class TypeofGlobalVariable : public GetGlobalVariable {
+public:
+    TypeofGlobalVariable(const ByteCodeLOC& loc, const size_t registerIndex, GlobalVariableAccessCacheItem* slot)
+        : GetGlobalVariable(loc, registerIndex, slot, TypeofGlobalVariableOpcode)
+    {
+    }
 
 #ifndef NDEBUG
     void dump();
@@ -1546,10 +1951,10 @@ public:
 #endif
 };
 
-class Increment : public ByteCode {
+class ToPropertyKey : public ByteCode {
 public:
-    Increment(const ByteCodeLOC& loc, const size_t srcIndex, const size_t dstIndex)
-        : ByteCode(Opcode::IncrementOpcode, loc)
+    ToPropertyKey(const ByteCodeLOC& loc, const size_t srcIndex, const size_t dstIndex)
+        : ByteCode(Opcode::ToPropertyKeyOpcode, loc)
         , m_srcIndex(srcIndex)
         , m_dstIndex(dstIndex)
     {
@@ -1561,15 +1966,26 @@ public:
 #ifndef NDEBUG
     void dump()
     {
-        printf("increment r%u <- r%u", m_dstIndex, m_srcIndex);
+        printf("to property key r%u <- r%u", m_dstIndex, m_srcIndex);
     }
 #endif
 };
 
-class ToNumericIncrement : public ByteCode {
+class Increment : public ByteCode {
 public:
-    ToNumericIncrement(const ByteCodeLOC& loc, const size_t srcIndex, const size_t storeIndex, const size_t dstIndex)
-        : ByteCode(Opcode::ToNumericIncrementOpcode, loc)
+    // prefix (++i): storeIndex is REGISTER_LIMIT ("absent"), dstIndex gets the incremented value directly.
+    // postfix (i++, was ToNumericIncrement): dstIndex gets the numeric-converted *original* value (the
+    // expression's result), storeIndex gets the incremented value (to be stored back into the variable).
+    Increment(const ByteCodeLOC& loc, const size_t srcIndex, const size_t dstIndex)
+        : ByteCode(Opcode::IncrementOpcode, loc)
+        , m_srcIndex(srcIndex)
+        , m_storeIndex(REGISTER_LIMIT)
+        , m_dstIndex(dstIndex)
+    {
+    }
+
+    Increment(const ByteCodeLOC& loc, const size_t srcIndex, const size_t storeIndex, const size_t dstIndex)
+        : ByteCode(Opcode::IncrementOpcode, loc)
         , m_srcIndex(srcIndex)
         , m_storeIndex(storeIndex)
         , m_dstIndex(dstIndex)
@@ -1583,35 +1999,28 @@ public:
 #ifndef NDEBUG
     void dump()
     {
-        printf("to numeric increment(r%u) -> r%u, r%u", m_srcIndex, m_storeIndex, m_dstIndex);
+        if (m_storeIndex == REGISTER_LIMIT) {
+            printf("increment r%u <- r%u", m_dstIndex, m_srcIndex);
+        } else {
+            printf("to numeric increment(r%u) -> r%u, r%u", m_srcIndex, m_storeIndex, m_dstIndex);
+        }
     }
 #endif
 };
 
 class Decrement : public ByteCode {
 public:
+    // see Increment -- same prefix/postfix merge, REGISTER_LIMIT sentinel for "no postfix store".
     Decrement(const ByteCodeLOC& loc, const size_t srcIndex, const size_t dstIndex)
         : ByteCode(Opcode::DecrementOpcode, loc)
         , m_srcIndex(srcIndex)
+        , m_storeIndex(REGISTER_LIMIT)
         , m_dstIndex(dstIndex)
     {
     }
 
-    ByteCodeRegisterIndex m_srcIndex;
-    ByteCodeRegisterIndex m_dstIndex;
-
-#ifndef NDEBUG
-    void dump()
-    {
-        printf("decrement r%u <- r%u", m_dstIndex, m_srcIndex);
-    }
-#endif
-};
-
-class ToNumericDecrement : public ByteCode {
-public:
-    ToNumericDecrement(const ByteCodeLOC& loc, const size_t srcIndex, const size_t storeIndex, const size_t dstIndex)
-        : ByteCode(Opcode::ToNumericDecrementOpcode, loc)
+    Decrement(const ByteCodeLOC& loc, const size_t srcIndex, const size_t storeIndex, const size_t dstIndex)
+        : ByteCode(Opcode::DecrementOpcode, loc)
         , m_srcIndex(srcIndex)
         , m_storeIndex(storeIndex)
         , m_dstIndex(dstIndex)
@@ -1625,7 +2034,11 @@ public:
 #ifndef NDEBUG
     void dump()
     {
-        printf("to numeric decrement(r%u) -> r%u, r%u", m_srcIndex, m_storeIndex, m_dstIndex);
+        if (m_storeIndex == REGISTER_LIMIT) {
+            printf("decrement r%u <- r%u", m_dstIndex, m_srcIndex);
+        } else {
+            printf("to numeric decrement(r%u) -> r%u, r%u", m_srcIndex, m_storeIndex, m_dstIndex);
+        }
     }
 #endif
 };
@@ -1690,6 +2103,44 @@ public:
 #endif
 };
 
+enum class TypeofKind : uint8_t {
+    Number,
+    String,
+    Undefined,
+    Object,
+    Function,
+    Boolean,
+    Symbol,
+    BigInt,
+    Count
+};
+
+const char* typeofKindName(TypeofKind kind);
+
+class TypeofIs : public ByteCode {
+public:
+    TypeofIs(const ByteCodeLOC& loc, ByteCodeRegisterIndex src, ByteCodeRegisterIndex dst, TypeofKind kind, bool negate)
+        : ByteCode(TypeofIsOpcode, loc)
+        , m_srcIndex(src)
+        , m_dstIndex(dst)
+        , m_kind(kind)
+        , m_negate(negate)
+    {
+    }
+
+    ByteCodeRegisterIndex m_srcIndex;
+    ByteCodeRegisterIndex m_dstIndex;
+    TypeofKind m_kind;
+    bool m_negate;
+
+#ifndef NDEBUG
+    void dump()
+    {
+        printf("r%u <- typeof r%u %s %s", m_dstIndex, m_srcIndex, m_negate ? "!=" : "==", typeofKindName(m_kind));
+    }
+#endif
+};
+
 class UnaryTypeof : public ByteCode {
 public:
     UnaryTypeof(const ByteCodeLOC& loc, const size_t srcIndex, const size_t dstIndex, AtomicString name)
@@ -1739,22 +2190,65 @@ public:
 
 class TemplateOperation : public ByteCode {
 public:
+    enum Stage ENSURE_ENUM_UNSIGNED {
+        LegacyConcat,
+        Finalize,
+        PrepareSubstitution
+    };
+
+    static constexpr size_t kMaxTemplateRegisterCount = 8;
+
+    TemplateOperation(const ByteCodeLOC& loc, const size_t substitutionIndex)
+        : ByteCode(Opcode::TemplateOperationOpcode, loc)
+        , m_stage(PrepareSubstitution)
+        , m_substitutionIndex(substitutionIndex)
+    {
+    }
+
     TemplateOperation(const ByteCodeLOC& loc, const size_t src0Index, const size_t src1Index, const size_t dstIndex)
         : ByteCode(Opcode::TemplateOperationOpcode, loc)
+        , m_stage(LegacyConcat)
         , m_src0Index(src0Index)
         , m_src1Index(src1Index)
         , m_dstIndex(dstIndex)
     {
     }
 
-    ByteCodeRegisterIndex m_src0Index;
-    ByteCodeRegisterIndex m_src1Index;
-    ByteCodeRegisterIndex m_dstIndex;
+    TemplateOperation(const ByteCodeLOC& loc, const size_t srcStartRegisterIndex, const size_t count, const size_t dstRegisterIndex, Stage stage)
+        : ByteCode(Opcode::TemplateOperationOpcode, loc)
+        , m_stage(stage)
+        , m_srcStartRegisterIndex(srcStartRegisterIndex)
+        , m_count(count)
+        , m_dstRegisterIndex(dstRegisterIndex)
+    {
+        ASSERT(stage == Finalize);
+    }
+
+    Stage m_stage;
+    union {
+        ByteCodeRegisterIndex m_substitutionIndex;
+        struct {
+            ByteCodeRegisterIndex m_src0Index;
+            ByteCodeRegisterIndex m_src1Index;
+            ByteCodeRegisterIndex m_dstIndex;
+        };
+        struct {
+            ByteCodeRegisterIndex m_srcStartRegisterIndex;
+            size_t m_count;
+            ByteCodeRegisterIndex m_dstRegisterIndex;
+        };
+    };
 
 #ifndef NDEBUG
     void dump()
     {
-        printf("template operation(+) r%u <- r%u + r%u", m_dstIndex, m_src0Index, m_src1Index);
+        if (m_stage == LegacyConcat) {
+            printf("template operation(+) r%u <- r%u + r%u", m_dstIndex, m_src0Index, m_src1Index);
+        } else if (m_stage == PrepareSubstitution) {
+            printf("template operation(prepare substitution) r%u", m_substitutionIndex);
+        } else {
+            printf("template operation(finalize) r%u <- r%u count:%zu", m_dstRegisterIndex, m_srcStartRegisterIndex, m_count);
+        }
     }
 #endif
 };
@@ -1783,7 +2277,99 @@ public:
 #endif
 };
 
-class ControlFlowRecord : public gc {
+// `switch` whose case tests are all int32 literals packed in a dense range.
+// The jump target table is stored as tail data right behind the bytecode: the
+// target for `m_min + i` sits at index i, and every slot no case claimed holds
+// m_defaultPosition, so one bounds check is the whole dispatch.
+class SwitchOnInt32 : public ByteCode {
+public:
+    SwitchOnInt32(const ByteCodeLOC& loc, const size_t discriminantIndex, int32_t min, uint32_t entryCount)
+        : ByteCode(Opcode::SwitchOnInt32Opcode, loc)
+        , m_discriminantIndex(discriminantIndex)
+        , m_min(min)
+        , m_entryCount(entryCount)
+        , m_defaultPosition(SIZE_MAX)
+    {
+    }
+
+    ByteCodeRegisterIndex m_discriminantIndex;
+    int32_t m_min;
+    uint32_t m_entryCount;
+    size_t m_defaultPosition;
+
+    size_t* table() { return reinterpret_cast<size_t*>(this + 1); }
+    const size_t* table() const { return reinterpret_cast<const size_t*>(this + 1); }
+    size_t tailDataLength() const { return m_entryCount * sizeof(size_t); }
+
+#ifndef NDEBUG
+    void dump()
+    {
+        printf("switch on int32 r%u in [%d, %d] (default %zu)", m_discriminantIndex, (int)m_min,
+               (int)(m_min + (int64_t)m_entryCount - 1), dumpJumpPosition(m_defaultPosition));
+    }
+#endif
+};
+
+struct SwitchOnValueEntry {
+    size_t m_position;
+    Value m_key;
+    // one of SwitchOnValue::KeyKind
+    uint32_t m_keyKind;
+};
+
+// `switch` whose case tests are all literals but do not form a dense int32
+// range - string cases, sparse or non-integral numbers, or a mix of those. The
+// lookup table is an open addressed hash map stored as tail data; m_capacity is
+// a power of two and always leaves at least one free slot, so probing ends.
+class SwitchOnValue : public ByteCode {
+public:
+    enum KeyKind : uint32_t {
+        KeyKindEmpty = 0,
+        KeyKindInt32,
+        KeyKindDouble,
+        KeyKindString,
+        KeyKindFalse,
+        KeyKindTrue,
+        KeyKindNull,
+        KeyKindUndefined,
+        // no literal case test can ever be strict-equal to such a discriminant
+        KeyKindUnsupported,
+    };
+
+    SwitchOnValue(const ByteCodeLOC& loc, const size_t discriminantIndex, uint32_t capacity)
+        : ByteCode(Opcode::SwitchOnValueOpcode, loc)
+        , m_discriminantIndex(discriminantIndex)
+        , m_capacity(capacity)
+        , m_defaultPosition(SIZE_MAX)
+    {
+    }
+
+    ByteCodeRegisterIndex m_discriminantIndex;
+    uint32_t m_capacity;
+    size_t m_defaultPosition;
+
+    SwitchOnValueEntry* table() { return reinterpret_cast<SwitchOnValueEntry*>(this + 1); }
+    const SwitchOnValueEntry* table() const { return reinterpret_cast<const SwitchOnValueEntry*>(this + 1); }
+    size_t tailDataLength() const { return m_capacity * sizeof(SwitchOnValueEntry); }
+
+    // rewrites `key` into the canonical form the generator and the interpreter
+    // agree on: a double that is exactly an int32 - and -0, which is
+    // strict-equal to 0 - becomes an int32
+    static KeyKind classifyKey(Value& key);
+    static uint32_t hashKey(KeyKind kind, const Value& key);
+    static bool keyEquals(KeyKind kind, const Value& a, const Value& b);
+    // SIZE_MAX when the discriminant matches no case
+    size_t find(const Value& discriminant) const;
+    // fills a free slot and returns its index, or SIZE_MAX when an equal key is
+    // already present (a duplicate case test, which is unreachable)
+    size_t insert(KeyKind kind, const Value& key);
+
+#ifndef NDEBUG
+    void dump();
+#endif
+};
+
+class ControlFlowRecord {
     friend class InterpreterSlowPath;
 
 public:
@@ -1796,7 +2382,7 @@ public:
 #endif
     };
 
-    ControlFlowRecord(const ControlFlowReason& reason, const Value& value, size_t count = 0, size_t outerLimitCount = SIZE_MAX)
+    ControlFlowRecord(const ControlFlowReason& reason = NeedsReturn, const Value& value = Value(), size_t count = 0, size_t outerLimitCount = SIZE_MAX)
         : m_reason(reason)
         , m_value(value)
         , m_count(count)
@@ -1806,10 +2392,11 @@ public:
 
     ControlFlowRecord(const ControlFlowReason& reason, const size_t value, size_t count = 0, size_t outerLimitCount = SIZE_MAX)
         : m_reason(reason)
-        , m_wordValue(value)
+        , m_value()
         , m_count(count)
         , m_outerLimitCount(outerLimitCount)
     {
+        m_wordValue = value;
     }
 
     const ControlFlowReason& reason()
@@ -1847,11 +2434,6 @@ public:
         return m_outerLimitCount;
     }
 
-    ControlFlowRecord* clone()
-    {
-        return new ControlFlowRecord(m_reason, m_value, m_count, m_outerLimitCount);
-    }
-
 private:
     ControlFlowReason m_reason;
     union {
@@ -1878,9 +2460,9 @@ public:
 
     MAKE_STACK_ALLOCATED();
 
-    ControlFlowRecord* createControlFlowRecord()
+    ControlFlowRecord createControlFlowRecord()
     {
-        return new ControlFlowRecord(ControlFlowRecord::ControlFlowRecord::NeedsJump, m_wordValue, m_count, m_outerLimitCount);
+        return ControlFlowRecord(ControlFlowRecord::NeedsJump, m_wordValue, m_count, m_outerLimitCount);
     }
 
     size_t m_wordValue;
@@ -1908,26 +2490,35 @@ public:
 
 COMPILE_ASSERT(sizeof(Jump) == sizeof(JumpComplexCase), "");
 
-class JumpIfTrue : public Jump {
+class JumpIfBoolean : public Jump {
 public:
-    JumpIfTrue(const ByteCodeLOC& loc, const size_t registerIndex)
-        : Jump(Opcode::JumpIfTrueOpcode, loc, SIZE_MAX)
+    // shouldNegate == false: jump if r(registerIndex).toBoolean() is true (was JumpIfTrue)
+    // shouldNegate == true: jump if r(registerIndex).toBoolean() is false (was JumpIfFalse)
+    JumpIfBoolean(const ByteCodeLOC& loc, bool shouldNegate, const size_t registerIndex)
+        : Jump(Opcode::JumpIfBooleanOpcode, loc, SIZE_MAX)
+        , m_shouldNegate(shouldNegate)
         , m_registerIndex(registerIndex)
     {
     }
 
-    JumpIfTrue(const ByteCodeLOC& loc, const size_t registerIndex, size_t pos)
-        : Jump(Opcode::JumpIfTrueOpcode, loc, pos)
+    JumpIfBoolean(const ByteCodeLOC& loc, bool shouldNegate, const size_t registerIndex, size_t pos)
+        : Jump(Opcode::JumpIfBooleanOpcode, loc, pos)
+        , m_shouldNegate(shouldNegate)
         , m_registerIndex(registerIndex)
     {
     }
 
+    bool m_shouldNegate;
     ByteCodeRegisterIndex m_registerIndex;
 
 #ifndef NDEBUG
     void dump()
     {
-        printf("jump if r%u is true -> %zu", m_registerIndex, dumpJumpPosition(m_jumpPosition));
+        if (m_shouldNegate) {
+            printf("jump if r%u is false -> %zu", m_registerIndex, dumpJumpPosition(m_jumpPosition));
+        } else {
+            printf("jump if r%u is true -> %zu", m_registerIndex, dumpJumpPosition(m_jumpPosition));
+        }
     }
 #endif
 };
@@ -1959,24 +2550,6 @@ public:
         } else {
             printf("jump if r%u is undefined or null -> %zu", m_registerIndex, dumpJumpPosition(m_jumpPosition));
         }
-    }
-#endif
-};
-
-class JumpIfFalse : public Jump {
-public:
-    JumpIfFalse(const ByteCodeLOC& loc, const size_t registerIndex)
-        : Jump(Opcode::JumpIfFalseOpcode, loc, SIZE_MAX)
-        , m_registerIndex(registerIndex)
-    {
-    }
-
-    ByteCodeRegisterIndex m_registerIndex;
-
-#ifndef NDEBUG
-    void dump()
-    {
-        printf("jump if r%u is false -> %zu", m_registerIndex, dumpJumpPosition(m_jumpPosition));
     }
 #endif
 };
@@ -2016,6 +2589,28 @@ public:
             }
         }
         printf("jump if r%u is not %s r%u -> %zu", m_leftIndex, op, m_rightIndex, dumpJumpPosition(m_jumpPosition));
+    }
+#endif
+};
+
+class JumpIfTypeof : public Jump {
+public:
+    JumpIfTypeof(const ByteCodeLOC& loc, ByteCodeRegisterIndex src, TypeofKind kind, bool jumpIfMatch)
+        : Jump(JumpIfTypeofOpcode, loc, SIZE_MAX)
+        , m_srcIndex(src)
+        , m_kind(kind)
+        , m_jumpIfMatch(jumpIfMatch)
+    {
+    }
+
+    ByteCodeRegisterIndex m_srcIndex;
+    TypeofKind m_kind;
+    bool m_jumpIfMatch;
+
+#ifndef NDEBUG
+    void dump()
+    {
+        printf("jump if typeof r%u %s %s -> %zu", m_srcIndex, m_jumpIfMatch ? "==" : "!=", typeofKindName(m_kind), dumpJumpPosition(m_jumpPosition));
     }
 #endif
 };
@@ -2293,21 +2888,29 @@ class CallComplexCase : public ByteCode {
 public:
     enum Kind ENSURE_ENUM_UNSIGNED {
         WithSpreadElement,
+        // the call's entire argument list is a single bare spread (`f(...args)`) - there is
+        // no other argument whose evaluation order needs preserving around it, so
+        // m_argumentsStartIndex holds the raw iterable value directly instead of a
+        // CreateSpreadArrayObject result waiting to be re-flattened
+        SoleSpreadElement,
         MayBuiltinApply,
         MayBuiltinEval,
         InWithScope,
         Super,
+        SuperSoleSpreadElement,
         Import
     };
 
     CallComplexCase(const ByteCodeLOC& loc, Kind kind,
                     bool inWithScope, bool hasSpreadElement, bool isOptional,
-                    const size_t receiverIndex, const size_t calleeIndex, const size_t argumentsStartIndex, const size_t resultIndex, const size_t argumentCount)
+                    const size_t receiverIndex, const size_t calleeIndex, const size_t argumentsStartIndex, const size_t resultIndex, const size_t argumentCount,
+                    bool isDirectEvalInParameterScope = false)
         : ByteCode(Opcode::CallComplexCaseOpcode, loc)
         , m_kind(kind)
         , m_inWithScope(inWithScope)
         , m_hasSpreadElement(hasSpreadElement)
         , m_isOptional(isOptional)
+        , m_isDirectEvalInParameterScope(isDirectEvalInParameterScope)
         , m_argumentCount(argumentCount)
         , m_receiverOrThisIndex(receiverIndex)
         , m_calleeIndex(calleeIndex)
@@ -2324,6 +2927,7 @@ public:
         , m_inWithScope(true)
         , m_hasSpreadElement(hasSpreadElement)
         , m_isOptional(isOptional)
+        , m_isDirectEvalInParameterScope(false)
         , m_argumentCount(argumentCount)
         , m_calleeName(calleeName)
         , m_argumentsStartIndex(argumentsStartIndex)
@@ -2335,6 +2939,7 @@ public:
     bool m_inWithScope : 1;
     bool m_hasSpreadElement : 1;
     bool m_isOptional : 1;
+    bool m_isDirectEvalInParameterScope : 1;
     uint16_t m_argumentCount : 16;
 
     union {
@@ -2625,20 +3230,24 @@ public:
         , m_objectRegisterIndex(REGISTER_LIMIT)
         , m_dataRegisterIndex(REGISTER_LIMIT)
         , m_isDestruction(false)
+        , m_isObjectRest(false)
     {
     }
 
-    explicit CreateEnumerateObject(const ByteCodeLOC& loc, size_t objIndex, size_t dataIndex, bool isDestruction)
+    explicit CreateEnumerateObject(const ByteCodeLOC& loc, size_t objIndex, size_t dataIndex, bool isDestruction, bool isObjectRest = false)
         : ByteCode(Opcode::CreateEnumerateObjectOpcode, loc)
         , m_objectRegisterIndex(objIndex)
         , m_dataRegisterIndex(dataIndex)
         , m_isDestruction(isDestruction)
+        , m_isObjectRest(isObjectRest)
     {
+        ASSERT(!isObjectRest || isDestruction);
     }
 
     ByteCodeRegisterIndex m_objectRegisterIndex;
     ByteCodeRegisterIndex m_dataRegisterIndex;
     bool m_isDestruction : 1;
+    bool m_isObjectRest : 1; // object pattern with a rest element: keys are collected when the rest element is filled
 
 #ifndef NDEBUG
     void dump()
@@ -2865,6 +3474,57 @@ public:
         IteratorValueData m_iteratorValueData;
         IteratorCheckOngoingExceptionOnAsyncIteratorCloseData m_iteratorCheckOngoingExceptionOnAsyncIteratorCloseData;
     };
+};
+
+// fuses IteratorNext + IteratorTestResultIsObject + IteratorComplete + IteratorValue,
+// which sync for-of emits once per iteration. Stepping the iterator and reading the
+// value in a single opcode lets a builtin iterator skip materializing the
+// IteratorResult object and the two generic Gets that read it back.
+class IteratorNextValue : public ByteCode {
+public:
+    explicit IteratorNextValue(const ByteCodeLOC& loc, ByteCodeRegisterIndex iteratorRecordRegisterIndex, ByteCodeRegisterIndex dstRegisterIndex, size_t jumpPosition)
+        : ByteCode(Opcode::IteratorNextValueOpcode, loc)
+        , m_iteratorRecordRegisterIndex(iteratorRecordRegisterIndex)
+        , m_dstRegisterIndex(dstRegisterIndex)
+        , m_jumpPosition(jumpPosition)
+    {
+    }
+
+    ByteCodeRegisterIndex m_iteratorRecordRegisterIndex;
+    ByteCodeRegisterIndex m_dstRegisterIndex;
+    // taken when the iterator is done
+    size_t m_jumpPosition;
+
+#ifndef NDEBUG
+    void dump()
+    {
+        printf("iterator next value r%u -> r%u, jump if done %zu", m_iteratorRecordRegisterIndex, m_dstRegisterIndex, dumpJumpPosition(m_jumpPosition));
+    }
+#endif
+};
+
+// binds one element of an array destructuring pattern. replaces the
+// IteratorBind case of IteratorOperation, which reaches the iterator through
+// the generic slow path; a builtin iterator can step without materializing the
+// IteratorResult object and the two generic Gets that read it back.
+class IteratorBindValue : public ByteCode {
+public:
+    explicit IteratorBindValue(const ByteCodeLOC& loc, ByteCodeRegisterIndex iteratorRecordRegisterIndex, ByteCodeRegisterIndex dstRegisterIndex)
+        : ByteCode(Opcode::IteratorBindValueOpcode, loc)
+        , m_iteratorRecordRegisterIndex(iteratorRecordRegisterIndex)
+        , m_dstRegisterIndex(dstRegisterIndex)
+    {
+    }
+
+    ByteCodeRegisterIndex m_iteratorRecordRegisterIndex;
+    ByteCodeRegisterIndex m_dstRegisterIndex;
+
+#ifndef NDEBUG
+    void dump()
+    {
+        printf("iterator bind value r%u -> r%u", m_iteratorRecordRegisterIndex, m_dstRegisterIndex);
+    }
+#endif
 };
 
 class GetMethod : public ByteCode {
@@ -3094,6 +3754,87 @@ public:
 #endif
 };
 
+// Load arguments.length OR arguments[index] without creating an ArgumentsObject.
+// Merged into one opcode (previously two: LoadArgumentsLength + LoadArgumentsElement) since
+// their dispatch sites were both thin wrappers around a NEVER_INLINE helper with near-identical
+// shape -- one opcode enum entry + one dispatch case is strictly less code than two, with no
+// new call overhead (unlike out-of-lining small inline bodies, which was tried and made things
+// worse -- see the perf branch's session notes on interpret()'s icache sensitivity).
+//
+// m_indexRegisterIndex == REGISTER_LIMIT means "this is a .length query" (reads state.argc()
+// once the object exists, or its length property if already materialized). Otherwise it's an
+// arguments[index] query: only takes the fast path when the ArgumentsObject doesn't exist yet
+// AND index is a non-negative integer with parameterCount <= index < argc -- i.e. strictly
+// outside the range that could alias a (possibly reassigned) named parameter via mapped
+// arguments, and strictly inside the range that's guaranteed to be an own data property with no
+// need to consult the prototype chain. Any other case (already materialized, index <
+// parameterCount, out of range, or a non-integer key) falls back to the normal
+// EnsureArgumentsObject + GetObject path.
+class LoadArgumentsElement : public ByteCode {
+public:
+    // .length query
+    LoadArgumentsElement(const ByteCodeLOC& loc, const size_t dstRegisterIndex)
+        : ByteCode(Opcode::LoadArgumentsElementOpcode, loc)
+        , m_indexRegisterIndex(REGISTER_LIMIT)
+        , m_dstRegisterIndex(dstRegisterIndex)
+    {
+    }
+
+    // arguments[index] query
+    LoadArgumentsElement(const ByteCodeLOC& loc, const size_t indexRegisterIndex, const size_t dstRegisterIndex)
+        : ByteCode(Opcode::LoadArgumentsElementOpcode, loc)
+        , m_indexRegisterIndex(indexRegisterIndex)
+        , m_dstRegisterIndex(dstRegisterIndex)
+    {
+        ASSERT(indexRegisterIndex != REGISTER_LIMIT);
+    }
+
+    bool isLengthQuery() const
+    {
+        return m_indexRegisterIndex == REGISTER_LIMIT;
+    }
+
+    ByteCodeRegisterIndex m_indexRegisterIndex;
+    ByteCodeRegisterIndex m_dstRegisterIndex;
+
+#ifndef NDEBUG
+    void dump()
+    {
+        if (isLengthQuery()) {
+            printf("load arguments length r%u", m_dstRegisterIndex);
+        } else {
+            printf("load arguments element r%u[r%u]", m_dstRegisterIndex, m_indexRegisterIndex);
+        }
+    }
+#endif
+};
+
+// A class definition is always strict mode code, including its heritage
+// expression and computed property names, even when it appears inside
+// non-strict code. This opcode temporarily forces the running execution state
+// into strict mode while those parts are evaluated.
+// When m_enter is true, the current strict flag is saved into m_savedStrictRegisterIndex
+// and strict mode is turned on. When m_enter is false, the strict flag is restored
+// from m_savedStrictRegisterIndex (so that nested classes restore correctly).
+class SetExecutionStateInStrictMode : public ByteCode {
+public:
+    SetExecutionStateInStrictMode(const ByteCodeLOC& loc, bool enter, const size_t savedStrictRegisterIndex)
+        : ByteCode(Opcode::SetExecutionStateInStrictModeOpcode, loc)
+        , m_enter(enter)
+        , m_savedStrictRegisterIndex(savedStrictRegisterIndex)
+    {
+    }
+
+    bool m_enter;
+    ByteCodeRegisterIndex m_savedStrictRegisterIndex;
+#ifndef NDEBUG
+    void dump()
+    {
+        printf("set execution state in strict mode (%s) <-> r%u", m_enter ? "enter" : "exit", m_savedStrictRegisterIndex);
+    }
+#endif
+};
+
 class BindingCalleeIntoRegister : public ByteCode {
 public:
     BindingCalleeIntoRegister(const ByteCodeLOC& loc)
@@ -3150,6 +3891,45 @@ public:
 #endif
 };
 
+class InitializeDisposable : public ByteCode {
+public:
+    InitializeDisposable(const ByteCodeLOC& loc, bool isAsyncDisposable, const size_t srcRegisterIndex, const size_t dstRegisterIndex)
+        : ByteCode(Opcode::InitializeDisposableOpcode, loc)
+        , m_isAsyncDisposable(isAsyncDisposable)
+        , m_srcRegisterIndex(srcRegisterIndex)
+        , m_dstRegisterIndex(dstRegisterIndex)
+    {
+    }
+    bool m_isAsyncDisposable;
+    ByteCodeRegisterIndex m_srcRegisterIndex;
+    ByteCodeRegisterIndex m_dstRegisterIndex;
+
+#ifndef NDEBUG
+    void dump()
+    {
+        printf("initialize disposable r%u <- r%u", m_dstRegisterIndex, m_srcRegisterIndex);
+    }
+#endif
+};
+
+class FinalizeDisposable : public ByteCode {
+public:
+    FinalizeDisposable(const ByteCodeLOC& loc, const size_t dataRegisterIndex, const size_t tailDataLength)
+        : ByteCode(Opcode::FinalizeDisposableOpcode, loc)
+        , m_dataRegisterIndex(dataRegisterIndex)
+        , m_tailDataLength(tailDataLength)
+    {
+    }
+    ByteCodeRegisterIndex m_dataRegisterIndex;
+    ByteCodeRegisterIndex m_tailDataLength;
+#ifndef NDEBUG
+    void dump()
+    {
+        printf("finalize disposable r%u", m_dataRegisterIndex);
+    }
+#endif
+};
+
 class FillOpcodeTable : public ByteCode {
 public:
     explicit FillOpcodeTable(const ByteCodeLOC& loc)
@@ -3182,19 +3962,38 @@ public:
 #endif
 };
 
-typedef Vector<Value, std::allocator<Value>> ByteCodeNumeralLiteralData;
-typedef Vector<JumpFlowRecord, std::allocator<JumpFlowRecord>> ByteCodeJumpFlowRecordData;
+typedef Vector<Value, std::allocator<Value>, VectorDefaultComputeReservedCapacityFunction, StorePositiveNumberAsOddNumber> ByteCodeNumeralLiteralData;
+typedef Vector<JumpFlowRecord, std::allocator<JumpFlowRecord>, VectorDefaultComputeReservedCapacityFunction, StorePositiveNumberAsOddNumber> ByteCodeJumpFlowRecordData;
 
-typedef Vector<String*, GCUtil::gc_malloc_allocator<String*>> ByteCodeStringLiteralData;
-typedef Vector<void*, GCUtil::gc_malloc_allocator<void*>> ByteCodeOtherLiteralData;
+typedef Vector<String*, GCUtil::gc_malloc_allocator<String*>, VectorDefaultComputeReservedCapacityFunction, StorePositiveNumberAsOddNumber> ByteCodeStringLiteralData;
+typedef Vector<void*, GCUtil::gc_malloc_allocator<void*>, VectorDefaultComputeReservedCapacityFunction, StorePositiveNumberAsOddNumber> ByteCodeOtherLiteralData;
 
 typedef std::vector<std::pair<size_t, size_t>, std::allocator<std::pair<size_t, size_t>>> ByteCodeLOCData;
 typedef HashMap<ByteCodeBlock*, ByteCodeLOCData*, std::hash<void*>, std::equal_to<void*>, std::allocator<std::pair<ByteCodeBlock* const, ByteCodeLOCData*>>> ByteCodeLOCDataMap;
+
+struct ByteCodeCompressedLOCData {
+    std::vector<uint8_t> deltas;
+    size_t cachedCodePosition{ SIZE_MAX };
+    ExtendedNodeLOC cachedLocation;
+};
+
+struct ByteCodeLOCDelta {
+    uint16_t deltaBytecode;
+    int16_t deltaSource;
+};
+
+template <typename T>
+struct is_safe_instruction {
+    static constexpr bool value = std::is_same<T, Move>::value || std::is_same<T, LoadLiteral>::value || std::is_same<T, End>::value || std::is_same<T, SetExecutionStateInStrictMode>::value || std::is_same<T, CloseLexicalEnvironment>::value || std::is_same<T, FillOpcodeTable>::value;
+};
 
 class ByteCodeBlock : public gc {
 public:
     explicit ByteCodeBlock();
     explicit ByteCodeBlock(InterpretedCodeBlock* codeBlock);
+
+    static int clearByteCodeBlockFromDisclaimGC(void* obj);
+    static void clearByteCodeBlock(void* obj, void* cd);
 
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
@@ -3221,45 +4020,76 @@ public:
         size_t start = m_code.size();
 
         if (UNLIKELY(!!context->m_locData)) {
-            context->m_locData->push_back(std::make_pair(start, idx));
+            if (!is_safe_instruction<CodeType>::value && !std::is_base_of<Jump, CodeType>::value) {
+                context->m_locData->push_back(std::make_pair(start, idx));
+            }
         }
+
+#if !defined(NDEBUG) && defined(ESCARGOT_DEBUGGER)
+        const auto loc = computeNodeLOC(m_codeBlock->src(), m_codeBlock->functionStart(), idx);
+        ByteCodeLOC* bytecodeLoc = &reinterpret_cast<ByteCode*>(first)->m_loc;
+        bytecodeLoc->index = loc.index;
+        bytecodeLoc->line = loc.line;
+        bytecodeLoc->column = loc.column;
+#endif
 
         m_code.resizeWithUninitializedValues(m_code.size() + sizeof(CodeType));
         for (size_t i = 0; i < sizeof(CodeType); i++) {
             m_code[start++] = *first;
             first++;
         }
-
         m_requiredOperandRegisterNumber = std::max(m_requiredOperandRegisterNumber, (ByteCodeRegisterIndex)context->m_baseRegisterCount);
 
         // TODO throw exception
         RELEASE_ASSERT(m_requiredOperandRegisterNumber < REGISTER_LIMIT);
 
-        if (std::is_same<CodeType, ExecutionPause>::value) {
+        if (std::is_same<CodeType, ExecutionPause>::value || std::is_same<CodeType, FinalizeDisposable>::value) {
             pushPauseStatementExtraData(context);
         }
     }
 
     struct ByteCodeLexicalBlockContext {
+        size_t loc;
         size_t lexicalBlockSetupStartPosition;
         size_t lexicalBlockStartPosition;
         size_t lexicallyDeclaredNamesCount;
         size_t lexicallyDeclaredNamesCountBefore;
+        size_t usingBlockTryStartPosition;
+        void* blockInfo;
+#if defined(ENABLE_TCO)
+        bool tcoDisabledBefore;
+#endif
 
         ByteCodeLexicalBlockContext()
-            : lexicalBlockSetupStartPosition(SIZE_MAX)
+            : loc(SIZE_MAX)
+            , lexicalBlockSetupStartPosition(SIZE_MAX)
             , lexicalBlockStartPosition(SIZE_MAX)
             , lexicallyDeclaredNamesCount(SIZE_MAX)
             , lexicallyDeclaredNamesCountBefore(SIZE_MAX)
+            , usingBlockTryStartPosition(SIZE_MAX)
+            , blockInfo(nullptr)
+#if defined(ENABLE_TCO)
+            , tcoDisabledBefore(false)
+#endif
         {
         }
     };
 
-    ByteCodeLexicalBlockContext pushLexicalBlock(ByteCodeGenerateContext* context, void* bi, Node* node, bool initFunctionDeclarationInside = true);
+    ByteCodeLexicalBlockContext pushLexicalBlock(ByteCodeGenerateContext* context, void* bi, Node* node, bool initFunctionDeclarationInside = true, bool initUsingBlockInside = true);
     void finalizeLexicalBlock(ByteCodeGenerateContext* context, const ByteCodeBlock::ByteCodeLexicalBlockContext& ctx);
     void initFunctionDeclarationWithinBlock(ByteCodeGenerateContext* context, void* bi, Node* node);
 
     void pushPauseStatementExtraData(ByteCodeGenerateContext* context);
+
+    // appends zero filled bytes right behind the bytecode that was pushed last;
+    // used by the bytecodes carrying a variable length table in the code stream
+    size_t pushTailData(size_t length)
+    {
+        size_t start = m_code.size();
+        m_code.resizeWithUninitializedValues(start + length);
+        memset(m_code.data() + start, 0, length);
+        return start;
+    }
 
     InterpretedCodeBlock* codeBlock() { return m_codeBlock; }
     template <typename CodeType>
@@ -3281,35 +4111,43 @@ public:
         return m_code.size();
     }
 
-    size_t memoryAllocatedSize()
-    {
-        size_t siz = m_code.capacity();
-        siz += sizeof(ByteCodeBlock);
-        siz += m_numeralLiteralData.size() * sizeof(Value);
-        siz += m_jumpFlowRecordData.size() * sizeof(JumpFlowRecord);
-        siz += m_stringLiteralData.size() * sizeof(intptr_t);
-        siz += m_otherLiteralData.size() * sizeof(intptr_t);
-        siz += m_inlineCacheDataSize;
-        return siz;
-    }
+    // adds m_code.size() to VMInstance::compiledByteCodeSize(); the disclaim
+    // callback subtracts the same amount (m_code never changes after generation,
+    // so nothing needs to be remembered). literal data and inline cache memory
+    // are intentionally not counted — they can grow at runtime, which would
+    // break the add/subtract symmetry
+    void accountCompiledByteCodeSize();
 
     bool needsExtendedExecutionState() const
     {
         return m_needsExtendedExecutionState;
     }
 
+    uint32_t survivalCount() const
+    {
+        return m_survivalCount;
+    }
+
+    void incrementSurvivalCount()
+    {
+        m_survivalCount++;
+    }
+
     ExtendedNodeLOC computeNodeLOCFromByteCode(Context* c, size_t codePosition, InterpretedCodeBlock* cb, ByteCodeLOCData* locData);
-    ExtendedNodeLOC computeNodeLOC(StringView src, ExtendedNodeLOC sourceElementStart, size_t index);
+    ExtendedNodeLOC computeNodeLOC(SourceRange src, ExtendedNodeLOC sourceElementStart, size_t index);
     void fillLOCData(Context* c, ByteCodeLOCData* locData);
 
     bool m_shouldClearStack : 1;
     bool m_isOwnerMayFreed : 1;
     bool m_needsExtendedExecutionState : 1;
+    bool m_isAccounted : 1; // whether accountCompiledByteCodeSize() has run
     // number of bytecode registers used for bytecode operation like adding...moving...
     ByteCodeRegisterIndex m_requiredOperandRegisterNumber : REGISTER_INDEX_IN_BIT;
     // precomputed value of total register number which is "m_requiredTotalRegisterNumber + stack allocated variables size"
     ByteCodeRegisterIndex m_requiredTotalRegisterNumber : REGISTER_INDEX_IN_BIT;
-    size_t m_inlineCacheDataSize;
+
+    size_t m_lastUsedGcEpoch;
+    uint32_t m_survivalCount;
 
     ByteCodeBlockData m_code;
     ByteCodeNumeralLiteralData m_numeralLiteralData;
@@ -3320,7 +4158,26 @@ public:
     // m_otherLiteralData only holds various typed addesses not to be deallocated by GC
     ByteCodeOtherLiteralData m_otherLiteralData;
 
+    // the owner CodeBlock. this is a weak reference: the mark procedure of this kind
+    // stops tracing it once the block becomes garbage (see getValidValueInByteCodeBlock),
+    // so it must not be dereferenced from the disclaim callback without a liveness check.
+    // while the block is in use the reference is traced as usual, so all mutator code
+    // (codeBlock(), the interpreter, ...) can use it without any extra care
     InterpretedCodeBlock* m_codeBlock;
+    // the VMInstance owning this block, reached through m_codeBlock at construction time
+    // and cached here so that clearByteCodeBlock() can do its bookkeeping without walking
+    // the (possibly already dead) CodeBlock. never traced -- the VMInstance outlives its
+    // bytecode, and once it is gone isFinalized() stops us from touching it.
+    // empty only for the stack allocated block used while generating bytecode (which never
+    // reaches the GC), or once clearByteCodeBlockFromDisclaimGC has disposed of the block --
+    // it is also the alive mark that proc checks, so it must not be assigned anywhere else.
+    // it can double as that mark precisely because it is not word 0: GC_disclaim_and_reclaim
+    // (GCutil reclaim.c) writes the free-list link into word 0 the moment the disclaim proc
+    // first returns 0, then keeps re-invoking the proc on that same still-unreclaimed slot on
+    // every later sweep; GC_clear_block() zeroes everything *except* word 0, so a sentinel
+    // living there would read back that stale link -- not 0 -- on a revisit.
+    Optional<VMInstance*> m_vm;
+    Optional<ByteCodeCompressedLOCData*> m_locData;
 };
 } // namespace Escargot
 

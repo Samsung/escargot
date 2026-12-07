@@ -32,12 +32,21 @@
 #include "BigIntObject.h"
 #include "BooleanObject.h"
 #include "ErrorObject.h"
+#include "util/PowerOfTwoInteger.h"
 
 // dtoa
 #include "ieee.h"
 #include "double-conversion.h"
 
 namespace Escargot {
+
+bool Value::isCallable() const
+{
+    // Every callable is Object-derived (FunctionObject, BoundFunctionObject,
+    // WrappedFunctionObject, ProxyObject), so the cheaper object test is
+    // equivalent here -- same reasoning as isFunctionObject() below.
+    return isObject() && asObject()->isCallable();
+}
 
 bool Value::isConstructor() const
 {
@@ -89,10 +98,10 @@ String* Value::toStringSlowCase(ExecutionState& ec) const // $7.1.12 ToString
     ASSERT(!isString());
     if (isInt32()) {
         int num = asInt32();
-        if (num >= 0 && num < ESCARGOT_STRINGS_NUMBERS_MAX)
+        if (num >= 0 && num < ESCARGOT_STRINGS_NUMBERS_MAX) {
             return ec.context()->staticStrings().numbers[num].string();
-
-        return ec.context()->staticStrings().dtoa(num);
+        }
+        return String::fromInt32(num, ec);
     } else if (isNumber()) {
         double d = asNumber();
         if (std::isnan(d))
@@ -108,7 +117,7 @@ String* Value::toStringSlowCase(ExecutionState& ec) const // $7.1.12 ToString
         if (d == 0.0)
             d = 0;
 
-        return ec.context()->staticStrings().dtoa(d);
+        return String::fromDouble(d, ec);
     } else if (isUndefined()) {
         return ec.context()->staticStrings().undefined.string();
     } else if (isNull()) {
@@ -163,9 +172,8 @@ BigInt* Value::toBigInt(ExecutionState& state) const
         // Let n be ! StringToBigInt(prim).
         // If n is NaN, throw a SyntaxError exception.
         // Return n.
-        auto b = BigInt::parseString(prim.asString()->trim());
+        auto b = BigInt::parseString(prim.asString());
         if (!b) {
-            b = BigInt::parseString(prim.asString()->trim());
             ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, "Cannot parse String as BigInt");
         }
         return b.value();
@@ -229,7 +237,7 @@ Value Value::ordinaryToPrimitive(ExecutionState& state, PrimitiveTypeHint prefer
 
     // Throw a TypeError exception.
     ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::ObjectToPrimitiveValue);
-    RELEASE_ASSERT_NOT_REACHED();
+    ASSERT_UNREACHABLE();
 }
 
 // https://www.ecma-international.org/ecma-262/6.0/#sec-toprimitive
@@ -301,11 +309,6 @@ bool Value::toBooleanSlowCase() const
         return !asBigInt()->isZero();
     }
 
-#if defined(ESCARGOT_ENABLE_TEST)
-    if (UNLIKELY(checkIfObjectWithIsHTMLDDA())) {
-        return false;
-    }
-#endif
     // Symbol, Objects..
     return true;
 }
@@ -328,11 +331,7 @@ bool Value::abstractEqualsToSlowCase(ExecutionState& state, const Value& val) co
             return true;
         }
 
-        bool selfIsUndefinedOrNull = isUndefinedOrNull();
-        bool valIsUndefinedOrNull = val.isUndefinedOrNull();
-        if (selfIsUndefinedOrNull && valIsUndefinedOrNull)
-            return true;
-
+        ASSERT(!isUndefinedOrNull() && !val.isUndefinedOrNull());
         bool selfIsPointerValue = isPointerValue();
         bool valIsPointerValue = val.isPointerValue();
 
@@ -371,10 +370,10 @@ bool Value::abstractEqualsToSlowCase(ExecutionState& state, const Value& val) co
             // If Type(y) is Boolean, return the result of the comparison x == ToNumber(y).
             // return the result of the comparison ToNumber(x) == y.
             return abstractEqualsTo(state, Value(Value::DoubleToIntConvertibleTestNeeds, val.toNumber(state)));
-        } else if ((selfIsString || selfIsNumber || isSymbol() || selfIsBigInt) && (valIsPointerValue && val.asPointerValue()->isObject())) {
+        } else if ((selfIsString || selfIsNumber || isSymbol() || selfIsBigInt) && val.isObject()) {
             // If Type(x) is either String, Number, BigInt, or Symbol and Type(y) is Object, return the result of the comparison x == ? ToPrimitive(y).
             return abstractEqualsTo(state, val.toPrimitive(state));
-        } else if ((selfIsPointerValue && asPointerValue()->isObject() && !selfIsString) && (valIsString || valIsNumber || val.isSymbol() || valIsBigInt)) {
+        } else if (isObject() && (valIsString || valIsNumber || val.isSymbol() || valIsBigInt)) {
             // If Type(x) is Object and Type(y) is either String, Number, or Symbol, then
             return toPrimitive(state).abstractEqualsTo(state, val);
         } else if (UNLIKELY((selfIsBigInt && valIsNumber) || (selfIsNumber && valIsBigInt))) {
@@ -421,17 +420,16 @@ bool Value::abstractEqualsToSlowCase(ExecutionState& state, const Value& val) co
                 return o->asString()->equals(comp->asString());
             return equalsTo(state, val);
         }
-
-#if defined(ESCARGOT_ENABLE_TEST)
-        if (UNLIKELY(selfIsUndefinedOrNull && valIsPointerValue && val.asPointerValue()->isObject() && val.asObject()->isHTMLDDA())) {
-            return true;
-        }
-        if (UNLIKELY(valIsUndefinedOrNull && selfIsPointerValue && asPointerValue()->isObject() && asObject()->isHTMLDDA())) {
-            return true;
-        }
-#endif
     }
     return false;
+}
+
+bool Value::numberEqualsToSlowCase(const Value& val) const
+{
+    ASSERT(isNumber() && val.isNumber());
+    // NaN needs no special case here: the caller only gets here when the two
+    // Values differ bitwise, and a NaN never compares equal to anything.
+    return asNumber() == val.asNumber();
 }
 
 bool Value::equalsToSlowCase(ExecutionState& state, const Value& val) const
@@ -526,7 +524,10 @@ bool Value::equalsToByTheSameValueAlgorithm(ExecutionState& ec, const Value& val
     return false;
 }
 
-bool Value::equalsToByTheSameValueZeroAlgorithm(ExecutionState& ec, const Value& val) const
+// out-of-line slow case: Value::equalsToByTheSameValueZeroAlgorithm (inline,
+// see ValueInlines.h) already filters out the two-SMI fast path before
+// reaching here
+bool Value::equalsToByTheSameValueZeroAlgorithmSlowCase(ExecutionState& ec, const Value& val) const
 {
     if (LIKELY(!val.isPointerValue())) {
         if (isNumber() && val.isNumber()) {
@@ -612,18 +613,9 @@ double Value::toNumberSlowCase(ExecutionState& state) const
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Could not convert BigInt to number");
     }
 
-    bool isString = o->isString();
-    if (isString || o->isStringObject()) {
+    if (o->isString()) {
         double val;
-        String* data;
-        if (LIKELY(isString)) {
-            data = o->asString();
-        } else {
-            ASSERT(o->isStringObject());
-            data = o->asStringObject()->primitiveValue();
-        }
-
-        const auto& bufferAccessData = data->bufferAccessData();
+        const auto& bufferAccessData = o->asString()->bufferAccessData();
 
         const size_t len = bufferAccessData.length;
 
@@ -634,7 +626,7 @@ double Value::toNumberSlowCase(ExecutionState& state) const
         int end;
         char* buf;
 
-        buf = ALLOCA(len + 1, char);
+        buf = ALLOCA_ATOMIC(len + 1, char);
         if (LIKELY(bufferAccessData.has8BitContent)) {
             const LChar* src = (const LChar*)bufferAccessData.buffer;
             for (unsigned i = 0; i < len; i++) {
@@ -742,8 +734,11 @@ double Value::toNumberSlowCase(ExecutionState& state) const
                 if (static_cast<size_t>(end) != ptr) {
                     bool ok = true;
                     uint64_t number = 0;
+                    bool overflow = false;
+                    unsigned bitsPerDigit = 0;
                     if (ptr >= 3 && buf[0] == '0' && (buf[1] == 'b' || buf[1] == 'B')) {
                         // scan binary literal
+                        bitsPerDigit = 1;
                         unsigned scan = 2;
 
                         while (scan != ptr) {
@@ -752,11 +747,13 @@ double Value::toNumberSlowCase(ExecutionState& state) const
                                 ok = false;
                                 break;
                             }
+                            overflow |= number > (std::numeric_limits<uint64_t>::max() >> 1);
                             number = (number << 1) + ch - '0';
                             scan++;
                         }
                     } else if (ptr >= 3 && buf[0] == '0' && (buf[1] == 'o' || buf[1] == 'O')) {
                         // scan octal literal
+                        bitsPerDigit = 3;
                         unsigned scan = 2;
 
                         while (scan != ptr) {
@@ -765,6 +762,7 @@ double Value::toNumberSlowCase(ExecutionState& state) const
                                 ok = false;
                                 break;
                             } else {
+                                overflow |= number > (std::numeric_limits<uint64_t>::max() >> 3);
                                 number = (number << 3) + ch - '0';
                                 scan++;
                             }
@@ -774,7 +772,15 @@ double Value::toNumberSlowCase(ExecutionState& state) const
                     }
 
                     if (ok) {
-                        val = number;
+                        if (UNLIKELY(overflow)) {
+                            PowerOfTwoInteger integer;
+                            for (unsigned i = 2; i < ptr; ++i) {
+                                integer.append(buf[i] - '0', bitsPerDigit);
+                            }
+                            val = integer.toDouble();
+                        } else {
+                            val = number;
+                        }
                     } else {
                         val = std::numeric_limits<double>::quiet_NaN();
                     }
@@ -827,8 +833,13 @@ int32_t Value::toInt32SlowCase(ExecutionState& state) const // $7.1.5 ToInt32
     // to shift. If the exponent is greater than 52 we need to shift the value
     // left by (exp - 52), if the value is less than 52 we need to shift right
     // accordingly.
+    // bits is just a bit pattern here, not a value being computed on, but
+    // shifting it left while it's typed as signed int64_t is UB whenever
+    // the sign bit is set (i.e. whenever the original double was
+    // negative) -- shift the unsigned reinterpretation instead, which
+    // preserves the exact same bit pattern with well-defined behavior.
     int32_t result = (exp > 52)
-        ? static_cast<int32_t>(bits << (exp - 52))
+        ? static_cast<int32_t>(static_cast<uint64_t>(bits) << (exp - 52))
         : static_cast<int32_t>(bits >> (52 - exp));
 
     // IEEE-754 double precision values are stored omitting an implicit 1 before
@@ -836,14 +847,28 @@ int32_t Value::toInt32SlowCase(ExecutionState& state) const // $7.1.5 ToInt32
     // invalid bits into the result that are not a part of the mantissa (the sign
     // and exponent bits from the floatingpoint representation); mask these out.
     if (exp < 32) {
-        int32_t missingOne = 1 << exp;
-        result &= missingOne - 1;
-        result += missingOne;
+        // Do this arithmetic in unsigned: for exp == 31, "1 << exp" is
+        // INT32_MIN and "missingOne - 1" is INT_MIN - 1, both UB on a
+        // signed int32_t (caught by UBSan -- exercised e.g. by Octane's
+        // splay benchmark). Unsigned shift/subtract/add are all
+        // well-defined for every exp in [0, 31]; only the final store
+        // back into the signed result needs (implementation-defined,
+        // but universally the intended) reinterpretation of the bit
+        // pattern.
+        uint32_t missingOne = 1u << exp;
+        uint32_t unsignedResult = static_cast<uint32_t>(result);
+        unsignedResult &= missingOne - 1;
+        unsignedResult += missingOne;
+        result = static_cast<int32_t>(unsignedResult);
     }
 
     // If the input value was negative (we could test either 'number' or 'bits',
     // but testing 'bits' is likely faster) invert the result appropriately.
-    return bits < 0 ? -result : result;
+    // result can legitimately be exactly INT32_MIN here (e.g. shifting to
+    // produce -2^31), and negating INT32_MIN is UB in signed arithmetic;
+    // negate as unsigned and reinterpret the bit pattern back, which is
+    // well-defined and gives the same result on any two's-complement target.
+    return bits < 0 ? static_cast<int32_t>(-static_cast<uint32_t>(result)) : result;
 }
 
 Value::ValueIndex Value::tryToUseAsIndexSlowCase(ExecutionState& ec) const
@@ -862,10 +887,40 @@ uint32_t Value::tryToUseAsIndex32SlowCase(ExecutionState& ec) const
     return toString(ec)->tryToUseAsIndex32();
 }
 
-#if defined(ESCARGOT_ENABLE_TEST)
-bool Value::checkIfObjectWithIsHTMLDDA() const
+double Value::toIntegerIfIntergral(ExecutionState& state) const
 {
-    return isObject() && asObject()->isHTMLDDA();
+    // Let number be ? ToNumber(argument).
+    double number = toNumber(state) + 0.0;
+    // If number is not an integral Number, throw a RangeError exception.
+    if (!std::isfinite(number) || std::trunc(number) != number) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Failed to convert value to intergral");
+    }
+    // Return ℝ(number).
+    return number;
 }
-#endif
+
+int64_t Value::toIntegerWithTruncation(ExecutionState& state) const
+{
+    // Let number be ? ToNumber(argument).
+    double number = toNumber(state);
+    // If number is NaN, +∞𝔽 or -∞𝔽, throw a RangeError exception.
+    if (std::isnan(number) || std::isinf(number)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Failed to execute ToIntegerWithTruncation");
+    }
+    // Return truncate(ℝ(number)).
+    return std::trunc(number);
+}
+
+int64_t Value::toPostiveIntegerWithTruncation(ExecutionState& state) const
+{
+    // Let integer be ? ToIntegerWithTruncation(argument).
+    auto integer = toIntegerWithTruncation(state);
+    // If integer ≤ 0, throw a RangeError exception.
+    if (integer <= 0) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Failed to execute ToPostiveIntegerWithTruncation");
+    }
+    // Return integer.
+    return integer;
+}
+
 } // namespace Escargot

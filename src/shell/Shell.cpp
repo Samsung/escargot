@@ -38,9 +38,88 @@
 
 #include "api/EscargotPublic.h"
 
+#if defined(__clang__)
+#if __has_feature(address_sanitizer)
+#define ESCARGOT_SHELL_ASAN_ENABLED
+#endif
+#elif defined(__SANITIZE_ADDRESS__)
+#define ESCARGOT_SHELL_ASAN_ENABLED
+#endif
+
+#ifdef ESCARGOT_SHELL_ASAN_ENABLED
+extern "C" {
+#if defined(_WIN32)
+__declspec(dllexport)
+#else
+__attribute__((visibility("default")))
+#endif
+const char*
+__asan_default_options()
+{
+    return "detect_stack_use_after_return=0";
+}
+}
+#endif
+
 #if defined(ESCARGOT_ENABLE_TEST)
 // these header & function below are used for Escargot internal development
 // general client doesn't need this
+
+#if defined(_WINDOWS) || defined(_WIN32) || defined(_WIN64)
+#include <windows.h>
+#include <psapi.h>
+static int processMemoryUsage()
+{
+    PROCESS_MEMORY_COUNTERS pmc;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+        return pmc.WorkingSetSize;
+    } else {
+        return -1;
+    }
+}
+#endif
+#if defined(__unix__) || (defined(__APPLE__) && defined(__MACH__))
+#include <sys/resource.h>
+
+static void dumpSmaps()
+{
+    const char* filename = "/proc/self/smaps";
+    char line[256];
+    FILE* fp;
+
+    fp = fopen(filename, "r");
+    if (fp == NULL) {
+        perror("Error opening smaps file");
+        return;
+    }
+
+    while (fgets(line, sizeof(line), fp)) {
+        printf("%s", line);
+    }
+
+    fclose(fp);
+}
+
+static int processMemoryUsage()
+{
+    FILE* file = fopen("/proc/self/status", "r");
+    if (!file) {
+        return -1;
+    }
+
+    char line[128];
+    while (fgets(line, sizeof(line), file) != NULL) {
+        if (strncmp(line, "VmRSS:", 6) == 0) {
+            long vmrss = atol(line + 6);
+            fclose(file);
+            return vmrss * 1024;
+        }
+    }
+
+    fclose(file);
+    return -1;
+}
+#endif
 
 #if defined(ANDROID)
 #include <unwind.h>
@@ -131,7 +210,9 @@ void btSighandler(int sig, struct sigcontext ctx)
 }
 #endif
 
-#include <GCUtil.h>
+#if !defined(_WIN32)
+#include "GCUtil.h"
+
 void doFullGCWithoutSeeingStack()
 {
     GC_register_mark_stack_func([]() {
@@ -154,10 +235,10 @@ void printEveryReachableGCObjects()
         [](void* obj, size_t bytes, void* cd) {
             size_t size;
             int kind = GC_get_kind_and_size(obj, &size);
-#if defined(NDEBUG)
-            void* ptr = obj;
-#else
+#ifdef GC_DEBUG
             void* ptr = GC_USR_PTR_FROM_BASE(obj);
+#else
+            void* ptr = obj;
 #endif
             size_t* totalSize = (size_t*)cd;
             *totalSize += size;
@@ -170,6 +251,7 @@ void printEveryReachableGCObjects()
     GC_enable();
     printf("<-- end of print reachable pointers %fKB\n", totalRemainSize / 1024.f);
 }
+#endif
 
 // <---- these header & function above are used for Escargot internal development
 #endif
@@ -205,48 +287,46 @@ static OptionalRef<StringRef> builtinHelperFileRead(OptionalRef<ExecutionStateRe
     FILE* fp = fopen(fileName, "r");
     if (fp) {
         StringRef* src = StringRef::emptyString();
-        std::string utf8Str;
-        std::basic_string<unsigned char, std::char_traits<unsigned char>> str;
+        std::string fileContents;
         char buf[512];
-        bool hasNonLatin1Content = false;
+        bool hasNonASCIIContent = false;
         size_t readLen;
         while ((readLen = fread(buf, 1, sizeof buf, fp))) {
-            if (!hasNonLatin1Content) {
+            if (!hasNonASCIIContent) {
                 for (size_t i = 0; i < readLen; i++) {
-                    unsigned char ch = buf[i];
-                    if (ch & 0x80) {
-                        // check non-latin1 character
-                        hasNonLatin1Content = true;
-                        fseek(fp, 0, SEEK_SET);
+                    if (static_cast<unsigned char>(buf[i]) & 0x80) {
+                        hasNonASCIIContent = true;
                         break;
                     }
-                    str += ch;
                 }
-            } else {
-                utf8Str.append(buf, readLen);
             }
+            fileContents.append(buf, readLen);
         }
         fclose(fp);
 
+        if (fileContents.empty()) {
+            return src;
+        }
+
         if (StringRef::isCompressibleStringEnabled()) {
             if (state) {
-                if (hasNonLatin1Content) {
-                    src = StringRef::createFromUTF8ToCompressibleString(state->context()->vmInstance(), utf8Str.data(), utf8Str.length(), false);
+                if (hasNonASCIIContent) {
+                    src = StringRef::createFromUTF8ToCompressibleString(state->context()->vmInstance(), fileContents.data(), fileContents.length(), false);
                 } else {
-                    src = StringRef::createFromLatin1ToCompressibleString(state->context()->vmInstance(), str.data(), str.length());
+                    src = StringRef::createFromLatin1ToCompressibleString(state->context()->vmInstance(), reinterpret_cast<const unsigned char*>(fileContents.data()), fileContents.length());
                 }
             } else {
-                if (hasNonLatin1Content) {
-                    src = StringRef::createFromUTF8(utf8Str.data(), utf8Str.length(), false);
+                if (hasNonASCIIContent) {
+                    src = StringRef::createFromUTF8(fileContents.data(), fileContents.length(), false);
                 } else {
-                    src = StringRef::createFromLatin1(str.data(), str.length());
+                    src = StringRef::createFromLatin1(reinterpret_cast<const unsigned char*>(fileContents.data()), fileContents.length());
                 }
             }
         } else {
-            if (hasNonLatin1Content) {
-                src = StringRef::createFromUTF8(utf8Str.data(), utf8Str.length(), false);
+            if (hasNonASCIIContent) {
+                src = StringRef::createFromUTF8(fileContents.data(), fileContents.length(), false);
             } else {
-                src = StringRef::createFromLatin1(str.data(), str.length());
+                src = StringRef::createFromLatin1(reinterpret_cast<const unsigned char*>(fileContents.data()), fileContents.length());
             }
         }
         return src;
@@ -267,12 +347,51 @@ static OptionalRef<StringRef> builtinHelperFileRead(OptionalRef<ExecutionStateRe
     }
 }
 
+static OptionalRef<ScriptSourceRef> builtinHelperFileReadSource(OptionalRef<ExecutionStateRef> state, const char* fileName, const char* builtinName, VMInstanceRef* instance)
+{
+    OptionalRef<FILE> file = fopen(fileName, "rb");
+    if (!file) {
+        // Keep the shell's existing error message and exception behavior.
+        builtinHelperFileRead(state, fileName, builtinName);
+        return nullptr;
+    }
+
+    FILE* fp = file.value();
+    // Read seekable files directly into their final engine-owned byte storage.
+    // Streams and files that change while reading retain the growing fallback.
+    if (fseek(fp, 0, SEEK_END) == 0) {
+        long fileSize = ftell(fp);
+        if (fileSize >= 0 && fseek(fp, 0, SEEK_SET) == 0) {
+            size_t byteLength = static_cast<size_t>(fileSize);
+            void* buffer = ScriptSourceRef::allocateUTF8Buffer(byteLength);
+            size_t readLength = fread(buffer, 1, byteLength, fp);
+            if (readLength == byteLength && fgetc(fp) == EOF && !ferror(fp)) {
+                fclose(fp);
+                return ScriptSourceRef::createFromAlreadyAllocatedUTF8Buffer(instance, buffer, byteLength);
+            }
+            ScriptSourceRef::deallocateUTF8Buffer(buffer, byteLength);
+        }
+        rewind(fp);
+    } else {
+        clearerr(fp);
+    }
+
+    std::string bytes;
+    char buffer[16384];
+    size_t count;
+    while ((count = fread(buffer, 1, sizeof(buffer), fp)) != 0) {
+        bytes.append(buffer, count);
+    }
+    fclose(fp);
+    return ScriptSourceRef::createFromUTF8(bytes.data(), bytes.length());
+}
+
 static ValueRef* builtinLoad(ExecutionStateRef* state, ValueRef* thisValue, size_t argc, ValueRef** argv, bool isConstructCall)
 {
     if (argc >= 1) {
         auto f = argv[0]->toString(state)->toStdUTF8String();
         const char* fileName = f.data();
-        StringRef* src = builtinHelperFileRead(state, fileName, "load").value();
+        ScriptSourceRef* src = builtinHelperFileReadSource(state, fileName, "load", state->context()->vmInstance()).value();
         bool isModule = stringEndsWith(f, "mjs");
 
         auto script = state->context()->scriptParser()->initializeScript(src, argv[0]->toString(state), isModule).fetchScriptThrowsExceptionIfParseError(state);
@@ -301,7 +420,7 @@ static ValueRef* builtinRun(ExecutionStateRef* state, ValueRef* thisValue, size_
 
         auto f = argv[0]->toString(state)->toStdUTF8String();
         const char* fileName = f.data();
-        StringRef* src = builtinHelperFileRead(state, fileName, "run").value();
+        ScriptSourceRef* src = builtinHelperFileReadSource(state, fileName, "run", state->context()->vmInstance()).value();
         bool isModule = stringEndsWith(f, "mjs");
         auto script = state->context()->scriptParser()->initializeScript(src, argv[0]->toString(state), isModule).fetchScriptThrowsExceptionIfParseError(state);
         script->execute(state);
@@ -321,7 +440,7 @@ PersistentRefHolder<ContextRef> createEscargotContext(VMInstanceRef* instance, b
 
 #if defined(ESCARGOT_ENABLE_TEST)
 
-static bool evalScript(ContextRef* context, StringRef* source, StringRef* srcName, bool shouldPrintScriptResult, bool isModule);
+static bool evalScript(ContextRef* context, ScriptSourceRef* source, StringRef* srcName, bool shouldPrintScriptResult, bool isModule);
 
 static ValueRef* builtinUneval(ExecutionStateRef* state, ValueRef* thisValue, size_t argc, ValueRef** argv, bool isConstructCall)
 {
@@ -389,6 +508,58 @@ static ValueRef* builtin262IsHTMLDDA(ExecutionStateRef* state, ValueRef* thisVal
     return ValueRef::createNull();
 }
 
+static ValueRef* builtinProcessMemoryUsage(ExecutionStateRef* state, ValueRef* thisValue, size_t argc, ValueRef** argv, bool isConstructCall)
+{
+    return ValueRef::create(processMemoryUsage());
+}
+
+static ValueRef* builtinEvalOnThreadAndWait(ExecutionStateRef* state, ValueRef* thisValue, size_t argc, ValueRef** argv, bool isConstructCall)
+{
+    std::string script = argv[0]->toString(state)->toStdUTF8String();
+    int threadCount = 1;
+    if (argc >= 2 && argv[1]->toInt32(state) > threadCount) {
+        threadCount = argv[1]->toInt32(state);
+    }
+
+    std::vector<std::thread> workers;
+    for (int i = 0; i < threadCount; i++) {
+        std::thread worker([](std::string script) {
+            Globals::initializeThread();
+
+            Memory::setGCFrequency(24);
+
+            PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
+            PersistentRefHolder<ContextRef> context = createEscargotContext(instance.get(), false);
+
+            evalScript(context.get(), ScriptSourceRef::createFromUTF8(script.data(), script.size()),
+                       StringRef::createFromASCII("from main thread"), false, false);
+
+            while (context->vmInstance()->hasPendingJob()) {
+                auto jobResult = context->vmInstance()->executePendingJob();
+                if (jobResult.error) {
+                    if (jobResult.error) {
+                        fprintf(stderr, "Uncaught %s: in agent\n", jobResult.resultOrErrorToString(context)->toStdUTF8String().data());
+                    }
+                }
+            }
+
+            context.release();
+            instance.release();
+
+            Globals::finalizeThread();
+        },
+                           script);
+
+        workers.push_back(std::move(worker));
+    }
+
+    for (auto& w : workers) {
+        w.join();
+    }
+
+    return ValueRef::createUndefined();
+}
+
 struct WorkerThreadData {
     std::string message;
     bool running;
@@ -404,10 +575,45 @@ std::mutex workerMutex;
 std::vector<std::pair<std::thread, WorkerThreadData>> workerThreads;
 std::vector<std::string> messagesFromWorkers;
 
+static void serializeInto(ValueRef* src, std::string& output)
+{
+    if (src->isSharedArrayBufferObject()) {
+        output.push_back(static_cast<char>(100));
+        size_t ptr = 0;
+        if (src->asSharedArrayBufferObject()->backingStore()) {
+            ptr = reinterpret_cast<size_t>(src->asSharedArrayBufferObject()->backingStore().value());
+        }
+        output.append(reinterpret_cast<const char*>(&ptr), sizeof(ptr));
+    } else {
+        SerializerRef::serializeInto(src, output);
+    }
+}
+
+static ValueRef* deserializeFrom(ContextRef* context, const char* data, size_t len, size_t& offset)
+{
+    if (offset < len && static_cast<unsigned char>(data[offset]) == 100) {
+        offset += 1; // consume tag
+        size_t ptr = 0;
+        if (offset + sizeof(ptr) <= len) {
+            memcpy(&ptr, data + offset, sizeof(ptr));
+            offset += sizeof(ptr);
+        }
+        if (ptr) {
+            return Evaluator::execute(context, [](ExecutionStateRef* state, size_t ptr) -> ValueRef* { return SharedArrayBufferObjectRef::create(state, reinterpret_cast<BackingStoreRef*>(ptr)); }, ptr).result;
+        } else {
+            return ValueRef::createUndefined();
+        }
+    } else {
+        return SerializerRef::deserializeFrom(context, data, len, offset);
+    }
+}
+
 static ValueRef* builtin262AgentStart(ExecutionStateRef* state, ValueRef* thisValue, size_t argc, ValueRef** argv, bool isConstructCall)
 {
     std::string script = argv[0]->toString(state)->toStdUTF8String();
 
+    // Register the worker before it can look itself up in workerThreads.
+    std::lock_guard<std::mutex> guard(workerMutex);
     std::thread worker([](std::string script) {
         Globals::initializeThread();
 
@@ -416,7 +622,7 @@ static ValueRef* builtin262AgentStart(ExecutionStateRef* state, ValueRef* thisVa
         PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
         PersistentRefHolder<ContextRef> context = createEscargotContext(instance.get(), false);
 
-        evalScript(context.get(), StringRef::createFromUTF8(script.data(), script.size()),
+        evalScript(context.get(), ScriptSourceRef::createFromUTF8(script.data(), script.size()),
                    StringRef::createFromASCII("from main thread"), false, false);
 
         while (true) {
@@ -447,9 +653,9 @@ static ValueRef* builtin262AgentStart(ExecutionStateRef* state, ValueRef* thisVa
             }
 
             if (message.length()) {
-                std::istringstream istream(message);
-                ValueRef* val1 = SerializerRef::deserializeFrom(context.get(), istream);
-                ValueRef* val2 = SerializerRef::deserializeFrom(context.get(), istream);
+                size_t offset = 0;
+                ValueRef* val1 = deserializeFrom(context.get(), message.data(), message.size(), offset);
+                ValueRef* val2 = deserializeFrom(context.get(), message.data(), message.size(), offset);
 
                 ValueRef* callback = (ValueRef*)context.get()->globalObject()->extraData();
                 if (callback) {
@@ -460,7 +666,15 @@ static ValueRef* builtin262AgentStart(ExecutionStateRef* state, ValueRef* thisVa
             }
 
             while (context->vmInstance()->hasPendingJob() || context->vmInstance()->hasPendingJobFromAnotherThread()) {
-                if (context->vmInstance()->waitEventFromAnotherThread(10)) {
+                // See the analogous loop in evalScript(): only block waiting for another
+                // thread's event when there's no same-thread job ready right now. But if a
+                // same-thread job IS ready, still take a free (non-blocking) look for an
+                // already-completed cross-thread event -- otherwise a continuously-refilled
+                // same-thread queue can starve an already-expired Atomics.wait/waitAsync
+                // timeout forever, since hasPendingJob() never goes false.
+                bool hasSameThreadJob = context->vmInstance()->hasPendingJob();
+                if (hasSameThreadJob ? context->vmInstance()->hasCompletedJobFromAnotherThread()
+                                     : context->vmInstance()->waitEventFromAnotherThread(10)) {
                     context->vmInstance()->executePendingJobFromAnotherThread();
                 }
                 if (context->vmInstance()->hasPendingJob()) {
@@ -490,30 +704,25 @@ static ValueRef* builtin262AgentStart(ExecutionStateRef* state, ValueRef* thisVa
     },
                        script);
 
-    {
-        std::lock_guard<std::mutex> guard(workerMutex);
-        workerThreads.push_back(std::make_pair(std::move(worker), WorkerThreadData()));
-    }
+    workerThreads.push_back(std::make_pair(std::move(worker), WorkerThreadData()));
 
     return ValueRef::createUndefined();
 }
 
 static ValueRef* builtin262AgentBroadcast(ExecutionStateRef* state, ValueRef* thisValue, size_t argc, ValueRef** argv, bool isConstructCall)
 {
-    std::ostringstream ostream;
+    std::string message;
     if (argc > 0) {
-        SerializerRef::serializeInto(argv[0], ostream);
+        serializeInto(argv[0], message);
     } else {
-        SerializerRef::serializeInto(ValueRef::createUndefined(), ostream);
+        serializeInto(ValueRef::createUndefined(), message);
     }
     if (argc > 1) {
-        SerializerRef::serializeInto(argv[1], ostream);
+        serializeInto(argv[1], message);
     } else {
-        SerializerRef::serializeInto(ValueRef::createUndefined(), ostream);
+        serializeInto(ValueRef::createUndefined(), message);
     }
 
-
-    std::string message(ostream.str());
     {
         std::lock_guard<std::mutex> guard(workerMutex);
         for (size_t i = 0; i < workerThreads.size(); i++) {
@@ -749,58 +958,86 @@ private:
     }
 };
 
-static bool evalScript(ContextRef* context, StringRef* source, StringRef* srcName, bool shouldPrintScriptResult, bool isModule)
+static bool evalScript(ContextRef* context, ScriptSourceRef* source, StringRef* srcName, bool shouldPrintScriptResult, bool isModule)
 {
     if (stringEndsWith(srcName->toStdUTF8String(), "mjs")) {
         isModule = isModule || true;
     }
 
-    auto scriptInitializeResult = context->scriptParser()->initializeScript(source, srcName, isModule);
-    if (!scriptInitializeResult.script) {
-        fprintf(stderr, "Script parsing error: ");
-        switch (scriptInitializeResult.parseErrorCode) {
-        case Escargot::ErrorObjectRef::Code::SyntaxError:
-            fprintf(stderr, "SyntaxError");
-            break;
-        case Escargot::ErrorObjectRef::Code::EvalError:
-            fprintf(stderr, "EvalError");
-            break;
-        case Escargot::ErrorObjectRef::Code::RangeError:
-            fprintf(stderr, "RangeError");
-            break;
-        case Escargot::ErrorObjectRef::Code::ReferenceError:
-            fprintf(stderr, "ReferenceError");
-            break;
-        case Escargot::ErrorObjectRef::Code::TypeError:
-            fprintf(stderr, "TypeError");
-            break;
-        case Escargot::ErrorObjectRef::Code::URIError:
-            fprintf(stderr, "URIError");
-            break;
-        default:
-            break;
+
+    bool shouldRestart = false;
+    do {
+        if (shouldRestart) {
+            auto reloaded = builtinHelperFileReadSource(nullptr, srcName->toStdUTF8String().c_str(), "read", context->vmInstance());
+            if (!reloaded) {
+                return false;
+            }
+            source = reloaded.value();
         }
-        fprintf(stderr, ": %s\n", scriptInitializeResult.parseErrorMessage->toStdUTF8String().data());
-        return false;
-    }
+        shouldRestart = false;
 
-    auto evalResult = Evaluator::execute(context, [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, scriptInitializeResult.script.get());
-
-    if (!evalResult.isSuccessful()) {
-        fprintf(stderr, "Uncaught %s:\n", evalResult.resultOrErrorToString(context)->toStdUTF8String().data());
-        for (size_t i = 0; i < evalResult.stackTrace.size(); i++) {
-            fprintf(stderr, "%s (%d:%d)\n", evalResult.stackTrace[i].srcName->toStdUTF8String().data(), (int)evalResult.stackTrace[i].loc.line, (int)evalResult.stackTrace[i].loc.column);
+        auto scriptInitializeResult = context->scriptParser()->initializeScript(source, srcName, isModule);
+        if (!scriptInitializeResult.script) {
+            fprintf(stderr, "Script parsing error: ");
+            switch (scriptInitializeResult.parseErrorCode) {
+            case Escargot::ErrorObjectRef::Code::SyntaxError:
+                fprintf(stderr, "SyntaxError");
+                break;
+            case Escargot::ErrorObjectRef::Code::EvalError:
+                fprintf(stderr, "EvalError");
+                break;
+            case Escargot::ErrorObjectRef::Code::RangeError:
+                fprintf(stderr, "RangeError");
+                break;
+            case Escargot::ErrorObjectRef::Code::ReferenceError:
+                fprintf(stderr, "ReferenceError");
+                break;
+            case Escargot::ErrorObjectRef::Code::TypeError:
+                fprintf(stderr, "TypeError");
+                break;
+            case Escargot::ErrorObjectRef::Code::URIError:
+                fprintf(stderr, "URIError");
+                break;
+            default:
+                break;
+            }
+            fprintf(stderr, ": %s\n", scriptInitializeResult.parseErrorMessage->toStdUTF8String().data());
+            return false;
         }
-        return false;
-    }
 
-    if (shouldPrintScriptResult) {
-        puts(evalResult.resultOrErrorToString(context)->toStdUTF8String().data());
-    }
+        auto evalResult = Evaluator::execute(context, [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, scriptInitializeResult.script.get());
+        if (!evalResult.isSuccessful()) {
+            fprintf(stderr, "Uncaught %s:\n", evalResult.resultOrErrorToString(context)->toStdUTF8String().data());
+            for (size_t i = 0; i < evalResult.stackTrace.size(); i++) {
+                fprintf(stderr, "%s (%d:%d)\n", evalResult.stackTrace[i].srcName->toStdUTF8String().data(), (int)evalResult.stackTrace[i].loc.line, (int)evalResult.stackTrace[i].loc.column);
+            }
+            return false;
+        }
+
+        if (context->isDebuggerRestartTrue()) {
+            shouldRestart = true;
+            context->setDebuggerRestart();
+        }
+
+        if (shouldPrintScriptResult) {
+            puts(evalResult.resultOrErrorToString(context)->toStdUTF8String().data());
+        }
+    } while (shouldRestart);
 
     bool result = true;
     while (context->vmInstance()->hasPendingJob() || context->vmInstance()->hasPendingJobFromAnotherThread()) {
-        if (context->vmInstance()->waitEventFromAnotherThread(10)) {
+        // Only block waiting for another thread's event when there is no same-thread job
+        // ready to run right now -- otherwise this stalls up to `timeout` ms per drained
+        // microtask even though there's nothing to wait for, making any Promise-heavy
+        // script pay a large constant per-microtask cost once execution reaches this loop.
+        // But if a same-thread job IS ready, still take a free (non-blocking) look for an
+        // already-completed cross-thread event -- otherwise a continuously-refilled
+        // same-thread queue (e.g. a polling `setTimeout(fn, 0)` loop) can starve an
+        // already-expired Atomics.wait/waitAsync timeout forever, since hasPendingJob()
+        // never goes false.
+        bool hasSameThreadJob = context->vmInstance()->hasPendingJob();
+        if (hasSameThreadJob ? context->vmInstance()->hasCompletedJobFromAnotherThread()
+                             : context->vmInstance()->waitEventFromAnotherThread(10)) {
             context->vmInstance()->executePendingJobFromAnotherThread();
         }
         if (context->vmInstance()->hasPendingJob()) {
@@ -818,21 +1055,12 @@ static bool evalScript(ContextRef* context, StringRef* source, StringRef* srcNam
     return result;
 }
 
-// making this function with lambda causes "cannot compile this forwarded non-trivially copyable parameter yet" on Windows/ClangCL
-static void globalObjectProxyCallback(ExecutionStateRef* state, GlobalObjectProxyObjectRef* proxy, GlobalObjectRef* targetGlobalObject, GlobalObjectProxyObjectRef::AccessOperationType operationType, OptionalRef<AtomicStringRef> nonIndexedStringPropertyNameIfExists)
-{
-    // TODO check security
-}
-
 PersistentRefHolder<ContextRef> createEscargotContext(VMInstanceRef* instance, bool isMainThread)
 {
     PersistentRefHolder<ContextRef> context = ContextRef::create(instance);
 
     Evaluator::execute(context, [](ExecutionStateRef* state, bool isMainThread) -> ValueRef* {
         ContextRef* context = state->context();
-
-        GlobalObjectProxyObjectRef* proxy = GlobalObjectProxyObjectRef::create(state, state->context()->globalObject(), globalObjectProxyCallback);
-        context->setGlobalObjectProxy(proxy);
 
         {
             FunctionObjectRef::NativeFunctionInfo nativeFunctionInfo(AtomicStringRef::create(context, "print"), builtinPrint, 1, true, false);
@@ -897,6 +1125,18 @@ PersistentRefHolder<ContextRef> createEscargotContext(VMInstanceRef* instance, b
             FunctionObjectRef::NativeFunctionInfo nativeFunctionInfo(AtomicStringRef::create(context, "newGlobal"), builtinCreateNewGlobalObject, 0, true, false);
             FunctionObjectRef* buildFunctionObjectRef = FunctionObjectRef::create(state, nativeFunctionInfo);
             context->globalObject()->defineDataProperty(state, StringRef::createFromASCII("newGlobal"), buildFunctionObjectRef, true, true, true);
+        }
+
+        {
+            FunctionObjectRef::NativeFunctionInfo nativeFunctionInfo(AtomicStringRef::create(context, "processMemoryUsage"), builtinProcessMemoryUsage, 0, true, false);
+            FunctionObjectRef* buildFunctionObjectRef = FunctionObjectRef::create(state, nativeFunctionInfo);
+            context->globalObject()->defineDataProperty(state, StringRef::createFromASCII("processMemoryUsage"), buildFunctionObjectRef, true, true, true);
+        }
+
+        if (Globals::supportsThreading() && isMainThread) {
+            FunctionObjectRef::NativeFunctionInfo nativeFunctionInfo(AtomicStringRef::create(context, "evalOnThreadAndWait"), builtinEvalOnThreadAndWait, 1, true, false);
+            FunctionObjectRef* buildFunctionObjectRef = FunctionObjectRef::create(state, nativeFunctionInfo);
+            context->globalObject()->defineDataProperty(state, StringRef::createFromASCII("evalOnThreadAndWait"), buildFunctionObjectRef, true, true, true);
         }
 
         // https://github.com/tc39/test262/blob/master/INTERPRETING.md
@@ -1005,7 +1245,29 @@ PersistentRefHolder<ContextRef> createEscargotContext(VMInstanceRef* instance, b
 #include <windows.h> // for SetConsoleOutputCP
 #endif
 
-int main(int argc, char* argv[])
+static void printHelp()
+{
+    printf("Usage: escargot [options] [file]\n");
+    printf("Options:\n");
+    printf("  -h, --help                  Show this help message and exit\n");
+    printf("  -v, --version               Show version information and exit\n");
+    printf("  -e <script>                 Evaluate the specified JavaScript string and exit\n");
+    printf("  -f                          Ignored (compatibility option)\n");
+    printf("  --shell                     Force starting the interactive shell\n");
+    printf("  --module                    Execute the following script as an ES module\n");
+    printf("  --gc-incremental            Enable incremental garbage collection\n");
+    printf("  --canblock-is-false         Set the platform canBlock flag to false\n");
+    printf("  --filename-as=<name>        Specify the file name of the executed script\n");
+    printf("  --start-debug-server[=opt]  Start the debugger server\n");
+    printf("  --debugger-wait-source      Wait for and execute the debug client source script\n");
+    printf("  --wait-before-exit          Wait before exit for inspection\n");
+}
+
+#if defined(_MSC_VER)
+static __declspec(noinline) int shellMain(int argc, char* argv[], void* targetStackBottom)
+#else
+static __attribute__((noinline)) int shellMain(int argc, char* argv[], void* targetStackBottom)
+#endif
 {
 #if defined(_WINDOWS) || defined(_WIN32) || defined(_WIN64)
     SetConsoleOutputCP(65001);
@@ -1038,10 +1300,23 @@ int main(int argc, char* argv[])
 
     bool waitBeforeExit = false;
 
-    ShellPlatform* platform = new ShellPlatform();
-    Globals::initialize(platform);
+    Globals::InitializeOption initializeOption = Globals::InitializeOption::None;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-e") == 0) {
+            // The next argument is JavaScript source, not a shell option.
+            i++;
+        } else if (strcmp(argv[i], "--gc-incremental") == 0) {
+            initializeOption = initializeOption | Globals::InitializeOption::PreferIncrementalGC;
+        }
+    }
 
-    Memory::setGCFrequency(12);
+    ShellPlatform* platform = new ShellPlatform();
+    Globals::initialize(platform, initializeOption);
+
+    if (Memory::stackBottom() != targetStackBottom) {
+        fprintf(stderr, "Failed to set GC stack bottom\n");
+        abort();
+    }
 
     PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
     instance->registerPromiseRejectCallback([](ExecutionStateRef* state, PromiseObjectRef* promise, ValueRef* value, VMInstanceRef::PromiseRejectEvent event) {
@@ -1064,9 +1339,21 @@ int main(int argc, char* argv[])
     for (int i = 1; i < argc; i++) {
         if (strlen(argv[i]) >= 2 && argv[i][0] == '-') { // parse command line option
             if (argv[i][1] == '-') { // `--option` case
+                if (strcmp(argv[i], "--gc-incremental") == 0) {
+                    // Already applied before initializing the engine.
+                    continue;
+                }
                 if (strcmp(argv[i], "--shell") == 0) {
                     runShell = true;
                     continue;
+                }
+                if (strcmp(argv[i], "--version") == 0) {
+                    printf("escargot version:%s, %s%s\n", Globals::version(), Globals::buildDate(), Globals::supportsThreading() ? "(supports threading)" : "");
+                    return 0;
+                }
+                if (strcmp(argv[i], "--help") == 0) {
+                    printHelp();
+                    return 0;
                 }
                 if (strcmp(argv[i], "--module") == 0) {
                     seenModule = true;
@@ -1080,8 +1367,12 @@ int main(int argc, char* argv[])
                     fileName = argv[i] + sizeof("--filename-as=") - 1;
                     continue;
                 }
-                if (strcmp(argv[i], "--start-debug-server") == 0) {
-                    context->initDebuggerRemote(nullptr);
+                if (strstr(argv[i], "--start-debug-server") == argv[i]) {
+                    char* options = nullptr;
+                    if (*(argv[i] + sizeof("--start-debug-server") - 1) == '=') {
+                        options = argv[i] + sizeof("--start-debug-server");
+                    }
+                    context->initDebugger(options);
                     continue;
                 }
                 if (strcmp(argv[i], "--debugger-wait-source") == 0) {
@@ -1091,7 +1382,7 @@ int main(int argc, char* argv[])
                         if (!clientSourceRef) {
                             break;
                         }
-                        if (!evalScript(context, clientSourceRef, sourceName, false, false)) {
+                        if (!evalScript(context, ScriptSourceRef::createFromString(clientSourceRef), sourceName, false, false)) {
                             runShell = false;
                             exitCode = 3;
                             break;
@@ -1105,11 +1396,18 @@ int main(int argc, char* argv[])
                     continue;
                 }
             } else { // `-option` case
+                if (strcmp(argv[i], "-v") == 0) {
+                    printf("escargot version:%s, %s%s\n", Globals::version(), Globals::buildDate(), Globals::supportsThreading() ? "(supports threading)" : "");
+                    return 0;
+                }
+                if (strcmp(argv[i], "-h") == 0) {
+                    printHelp();
+                    return 0;
+                }
                 if (strcmp(argv[i], "-e") == 0) {
                     runShell = false;
                     i++;
-                    StringRef* src = StringRef::createFromUTF8(argv[i], strlen(argv[i]));
-                    if (!evalScript(context, src, StringRef::createFromASCII("shell input"), false, false)) {
+                    if (!evalScript(context, ScriptSourceRef::createFromUTF8(argv[i], strlen(argv[i])), StringRef::createFromASCII("shell input"), false, false)) {
                         runShell = false;
                         exitCode = 3;
                         break;
@@ -1120,7 +1418,7 @@ int main(int argc, char* argv[])
                     continue;
                 }
             }
-            fprintf(stderr, "Cannot recognize option `%s`", argv[i]);
+            fprintf(stderr, "Cannot recognize option `%s`\n", argv[i]);
             continue;
         }
 
@@ -1129,7 +1427,7 @@ int main(int argc, char* argv[])
             fclose(fp);
             runShell = false;
 
-            StringRef* src = Evaluator::execute(context, [](ExecutionStateRef* state, char* c) -> ValueRef* { return builtinHelperFileRead(state, c, "read").get(); }, argv[i]).result->asString();
+            ScriptSourceRef* src = builtinHelperFileReadSource(nullptr, argv[i], "read", context->vmInstance()).value();
 
             if (fileName.length() == 0) {
                 fileName = argv[i];
@@ -1166,7 +1464,7 @@ int main(int argc, char* argv[])
             break;
         }
         StringRef* str = Escargot::StringRef::createFromUTF8(buf, strlen(buf));
-        evalScript(context, str, StringRef::emptyString(), true, false);
+        evalScript(context, ScriptSourceRef::createFromString(str), StringRef::emptyString(), true, false);
     }
 
 #if defined(ESCARGOT_ENABLE_TEST)
@@ -1203,4 +1501,17 @@ int main(int argc, char* argv[])
 #endif
 
     return exitCode;
+}
+
+int main(int argc, char* argv[])
+{
+    // Optionally narrow the scanned stack to the shell's own frames. On Linux,
+    // the startup stack contains AT_RANDOM bytes that can rarely resemble heap
+    // pointers and keep otherwise unreachable objects alive. This boundary
+    // avoids scanning that startup data; GC's automatic boundary is also valid.
+    // A parameter's address can lie below other locals in the same frame.
+    // Keep all shell roots in a callee frame below this GC stack boundary.
+    void* targetStackBottom = &argc;
+    Memory::setStackBottom(targetStackBottom);
+    return shellMain(argc, argv, targetStackBottom);
 }

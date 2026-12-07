@@ -22,9 +22,45 @@
 #include "runtime/Platform.h"
 #include "runtime/PointerValue.h"
 #include "runtime/ArrayObject.h"
+#include "runtime/TypedArrayObject.h"
 #include "runtime/PrototypeObject.h"
 #include "runtime/ScriptFunctionObject.h"
 #include "runtime/ScriptSimpleFunctionObject.h"
+
+// https://cs.android.com/android/platform/superproject/main/+/main:external/icu/libandroidicuinit/IcuRegistration.cpp
+#if defined(OS_ANDROID) && defined(ENABLE_ICU) && defined(ESCARGOT_ENABLE_TEST)
+#include <sys/stat.h>
+#include <stdbool.h>
+
+static bool directoryExists(const char* path)
+{
+    struct stat info;
+    if (stat(path, &info) != 0)
+        return false;
+    else
+        return (info.st_mode & S_IFDIR) != 0;
+}
+
+static std::string getTimeZoneModulePath()
+{
+    const char* tzdataModulePathPrefix = getenv("ANDROID_TZDATA_ROOT");
+    if (tzdataModulePathPrefix == NULL) {
+        return "";
+    }
+
+    std::string ret;
+
+    for (int version = 1; version < 128; version++) {
+        std::string tzdataModulePath = tzdataModulePathPrefix;
+        tzdataModulePath += "/etc/tz/versioned/" + std::to_string(version) + "/icu";
+        if (directoryExists(tzdataModulePath.data())) {
+            ret = tzdataModulePath;
+        }
+    }
+
+    return ret;
+}
+#endif
 
 namespace Escargot {
 
@@ -35,7 +71,7 @@ SpinLock Global::g_atomicsLock;
 #endif
 #if defined(ENABLE_THREADING)
 std::mutex Global::g_waiterMutex;
-std::vector<Global::Waiter*> Global::g_waiter;
+std::vector<std::shared_ptr<Global::Waiter>> Global::g_waiter;
 #endif
 
 void Global::initialize(Platform* platform)
@@ -50,6 +86,7 @@ void Global::initialize(Platform* platform)
     PointerValue::g_objectTag = Object().getVTag();
     PointerValue::g_prototypeObjectTag = PrototypeObject().getVTag();
     PointerValue::g_arrayObjectTag = ArrayObject().getVTag();
+    PointerValue::g_typedArrayObjectTag = TypedArrayObject().getVTag();
     PointerValue::g_arrayPrototypeObjectTag = ArrayPrototypeObject().getVTag();
     PointerValue::g_scriptFunctionObjectTag = ScriptFunctionObject().getVTag();
     PointerValue::g_objectRareDataTag = ObjectRareData(nullptr).getVTag();
@@ -60,6 +97,15 @@ void Global::initialize(Platform* platform)
     DECLARE_SCRIPTSIMPLEFUNCTION_LIST(INIT_SCRIPTSIMPLEFUNCTION_TAGS);
 #undef INIT_SCRIPTSIMPLEFUNCTION_TAGS
 
+#if defined(OS_ANDROID) && defined(ENABLE_ICU) && defined(ESCARGOT_ENABLE_TEST)
+    // android timezone data load for adb-shell
+    std::string tzPath = getTimeZoneModulePath();
+    if (tzPath.size()) {
+        UErrorCode status = U_ZERO_ERROR;
+        u_setTimeZoneFilesDirectory(tzPath.data(), &status);
+    }
+#endif
+
     inited = true;
 }
 
@@ -67,12 +113,15 @@ void Global::finalize()
 {
     RELEASE_ASSERT(inited);
 
+    Global::finalizeGC();
+
 #if defined(ENABLE_THREADING)
-    for (size_t i = 0; i < g_waiter.size(); i++) {
-        g_waiter[i]->m_waiter.notify_all();
-        delete g_waiter[i];
+    // ThreadLocal::finalize has cancelled and joined asynchronous workers.
+    std::lock_guard<std::mutex> guard(g_waiterMutex);
+    for (auto& waiter : g_waiter) {
+        ASSERT(waiter->m_waiterList.empty());
     }
-    std::vector<Waiter*>().swap(g_waiter);
+    std::vector<std::shared_ptr<Waiter>>().swap(g_waiter);
 #endif
 
     delete g_platform;
@@ -88,7 +137,7 @@ Platform* Global::platform()
 }
 
 #if defined(ENABLE_THREADING)
-Global::Waiter* Global::waiter(void* blockAddress)
+std::shared_ptr<Global::Waiter> Global::waiter(void* blockAddress)
 {
     std::lock_guard<std::mutex> guard(g_waiterMutex);
     for (size_t i = 0; i < g_waiter.size(); i++) {
@@ -97,7 +146,7 @@ Global::Waiter* Global::waiter(void* blockAddress)
         }
     }
 
-    Waiter* w = new Waiter();
+    auto w = std::make_shared<Waiter>();
     w->m_blockAddress = blockAddress;
     g_waiter.push_back(w);
 
@@ -123,3 +172,17 @@ void customEscargotErrorLogger(const char* format, ...)
 }
 #endif
 } // namespace Escargot
+
+#if !defined(ESCARGOT_SMALL_CONFIG)
+extern "C" NO_RETURN NEVER_INLINE void reportReleaseAssertFailureAndAbort(const char* file, int line)
+{
+    ESCARGOT_LOG_ERROR("RELEASE_ASSERT at %s (%d)\n", file, line);
+    abort();
+}
+
+extern "C" NO_RETURN NEVER_INLINE void reportReleaseAssertNotReachedAndAbort(const char* file, int line)
+{
+    ESCARGOT_LOG_ERROR("RELEASE_ASSERT_NOT_REACHED at %s (%d)\n", file, line);
+    abort();
+}
+#endif

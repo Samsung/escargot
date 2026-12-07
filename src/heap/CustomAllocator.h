@@ -49,24 +49,56 @@ class ExecutionState;
 
 enum HeapObjectKind : unsigned {
     ValueVectorKind = 0,
-    GetObjectInlineCacheDataVectorKind,
-    SetObjectInlineCacheDataVectorKind,
-#if defined(ESCARGOT_64) && defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    ByteCodeBlockKind,
+    NonSharedBackingStoreKind,
+#if defined(ENABLE_THREADING)
+    SharedBackingStoreKind,
+#endif
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
     EncodedSmallValueVectorKind,
+    FunctionEnvironmentRecordKind,
+    RopeStringKind,
+    ObjectStructureItemBufferKind,
+#if defined(ENABLE_RELOADABLE_STRING)
+    ReloadableStringKind,
+#endif
 #endif
     ArrayObjectKind,
-#if !defined(NDEBUG)
-    ArrayBufferObjectKind,
     InterpretedCodeBlockKind,
     InterpretedCodeBlockWithRareDataKind,
-    WeakRefObjectKind,
-    FinalizationRegistryObjectItemKind,
-    WeakMapObjectDataItemKind,
-#endif
     NumberOfKind,
 };
 
 void initializeCustomAllocators();
+void setInterpretedCodeBlockDescriptorToProc();
+void setInterpretedCodeBlockDescriptorToTyped();
+
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+void* allocateFunctionEnvironmentRecord(size_t size);
+void* allocateRopeString(size_t size);
+void* allocateObjectStructureItemBuffer(size_t size);
+#if defined(ENABLE_RELOADABLE_STRING)
+void* allocateReloadableString(size_t size);
+#endif
+void* allocateCompressedPointerBuffer(size_t size);
+#endif
+
+// Tests whether `ptr` is a heap object that survived the most recent collection.
+//
+// This is only meaningful where the mark bits of that collection are still valid and
+// the allocator lock is held, i.e. from a mark procedure, a disclaim callback or a
+// finalizer. Objects allocated after the collection are not marked, which is exactly
+// what a caller using this as a liveness test wants: a slot that was reclaimed and
+// then handed out to a new object reads as dead.
+//
+// GC_is_marked() wants the real address of the object, so the user pointer is passed
+// through GC_base() (in debug builds every object carries an allocation header, and
+// GC_base() also rejects addresses whose heap block has already been freed).
+inline bool isMarkedHeapObject(const void* ptr)
+{
+    void* base = GC_base(const_cast<void*>(ptr));
+    return base != nullptr && GC_is_marked(base) != 0;
+}
 
 typedef std::function<void(ExecutionState& state, void* obj)> HeapObjectIteratorCallback;
 
@@ -156,6 +188,31 @@ inline bool operator!=(const CustomAllocator<GC_T1>&, const CustomAllocator<GC_T
 {
     return false;
 }
+
+// Scan each four-byte cage offset, including offsets inside rebound buckets.
+// Odd scalar payloads avoid conservatively retaining unrelated objects.
+template <class T>
+class CompressiblePointerAllocator : public GCUtil::gc_malloc_allocator<T> {
+public:
+    template <class U>
+    struct rebind {
+        typedef CompressiblePointerAllocator<U> other;
+    };
+
+    CompressiblePointerAllocator() = default;
+    template <class U>
+    CompressiblePointerAllocator(const CompressiblePointerAllocator<U>&) {}
+
+    T* allocate(size_t count, const void* = nullptr)
+    {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        static_assert(sizeof(T) % sizeof(uint32_t) == 0, "Compressed pointer buffers must contain complete four-byte slots");
+        return static_cast<T*>(allocateCompressedPointerBuffer(sizeof(T) * count));
+#else
+        return GCUtil::gc_malloc_allocator<T>::allocate(count);
+#endif
+    }
+};
 } // namespace Escargot
 
 #endif

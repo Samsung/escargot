@@ -36,6 +36,7 @@ enum class ErrorCode : uint8_t {
     URIError,
     EvalError,
     AggregateError,
+    SuppressedError,
 #if defined(ENABLE_WASM)
     WASMCompileError,
     WASMLinkError,
@@ -57,6 +58,11 @@ public:
         static constexpr const char* DefineProperty_LengthNotWritable = "Cannot modify property '%s': 'length' is not writable";
         static constexpr const char* DefineProperty_NotWritable = "Cannot modify non-writable property '%s'";
         static constexpr const char* DefineProperty_RedefineNotConfigurable = "Cannot redefine non-configurable property '%s'";
+        // strict-mode assignment to a non-writable data property (V8 wording, distinct from
+        // DefineProperty_NotWritable which is reserved for Object.defineProperty/TypedArray index sites)
+        static constexpr const char* Assign_ToReadOnlyProperty = "Cannot assign to read only property '%s' of object '%s'";
+        // strict-mode assignment to an accessor property that has a getter but no setter (V8 wording)
+        static constexpr const char* Assign_ToGetterOnlyProperty = "Cannot set property %s of %s which has only a getter";
         static constexpr const char* DefineProperty_NotExtensible = "Cannot define property '%s': object is not extensible";
         static constexpr const char* DefineProperty_NotConfigurable = "Cannot delete property '%s': property is not configurable";
         static constexpr const char* ObjectToPrimitiveValue = "Cannot convert object to primitive value";
@@ -74,7 +80,6 @@ public:
         static constexpr const char* Set_ToNull = "Cannot set property '%s' of null";
         static constexpr const char* New_Target_Is_Undefined = "NewTarget is undefined";
         static constexpr const char* Class_Prototype_Is_Not_Object_Nor_Null = "Class extends object prototype property is not object nor null";
-        static constexpr const char* Class_Prototype_Is_Not_Static_Generator = "Classes may not have a static property named 'prototype'";
         static constexpr const char* Class_Extends_Value_Is_Not_Object_Nor_Null = "Class extends value is not object nor null";
         static constexpr const char* Initialized_This_Binding = "Super constructor may only be called once";
         static constexpr const char* UnInitialized_This_Binding = "Must call super constructor in derived class before accessing 'this' or returning from derived constructor";
@@ -91,6 +96,7 @@ public:
         static constexpr const char* Overflow = "overflow occurred";
         static constexpr const char* OutOfMemory = "out of memory";
         static constexpr const char* ExponentByNegative = "Exponent must be positive";
+        static constexpr const char* BigIntTooLarge = "Maximum BigInt size exceeded";
         static constexpr const char* GlobalObject_ThisUndefinedOrNull = "%s: this value is undefined or null";
         static constexpr const char* GlobalObject_ThisNotObject = "%s: this value is not an object";
         static constexpr const char* GlobalObject_ThisNotRegExpObject = "%s: this value is not a RegExp object";
@@ -134,7 +140,6 @@ public:
         static constexpr const char* CanNotReadPrivateMember = "Cannot read private member %s from an object whose class did not declare it";
         static constexpr const char* CanNotWritePrivateMember = "Cannot write private member %s from an object whose class did not declare it";
         static constexpr const char* CanNotRedefinePrivateMember = "Cannot add private field %s with same name twice";
-        static constexpr const char* TemporalError = "Error related with Temporal Operation";
 #if defined(ENABLE_CODE_CACHE)
         static constexpr const char* CodeCache_Loaded_StaticError = "[CodeCache] Default Error Message of ThrowStaticError: %s";
 #endif
@@ -162,6 +167,10 @@ public:
         throwBuiltinError(state, code, templateDataString, false, String::emptyString(), templateString);
     }
 
+    // like throwBuiltinError above, but for templateStrings containing two '%s' placeholders,
+    // substituted in order by templateDataString1 and templateDataString2 respectively.
+    static void throwBuiltinError(ExecutionState& state, ErrorCode code, const char* templateString, String* templateDataString1, String* templateDataString2);
+
     static ErrorObject* createBuiltinError(ExecutionState& state, ErrorCode code, const char* templateString, bool fillStackInfo = true)
     {
         return createBuiltinError(state, code, String::emptyString(), false, String::emptyString(), templateString, fillStackInfo);
@@ -180,6 +189,8 @@ public:
         return true;
     }
 
+    String* stackString(ExecutionState& state, bool includeException = true);
+
     Optional<StackTraceData*> stackTraceData()
     {
         return m_stackTraceData;
@@ -190,8 +201,11 @@ public:
         m_stackTraceData = d;
     }
 
+    void* operator new(size_t size);
+    void* operator new[](size_t size) = delete;
+
 private:
-    Optional<StackTraceData*> m_stackTraceData;
+    CompressibleHeapPointer<StackTraceData> m_stackTraceData;
 };
 
 class ReferenceErrorObject : public ErrorObject {
@@ -227,6 +241,11 @@ public:
 class AggregateErrorObject : public ErrorObject {
 public:
     AggregateErrorObject(ExecutionState& state, Object* proto, String* errorMessage, bool fillStackInfo = true, bool triggerCallback = false);
+};
+
+class SuppressedErrorObject : public ErrorObject {
+public:
+    SuppressedErrorObject(ExecutionState& state, Object* proto, String* errorMessage, bool fillStackInfo = true, bool triggerCallback = false, Value error = Value(), Value suppressed = Value());
 };
 
 #if defined(ENABLE_WASM)

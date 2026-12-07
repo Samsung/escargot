@@ -28,7 +28,7 @@
 namespace Escargot {
 
 class ParserStringView;
-typedef HashSet<String*, std::hash<String*>, std::equal_to<String*>, GCUtil::gc_malloc_allocator<String*>> AtomicStringMap;
+class AtomicStringMap;
 
 class AtomicString : public gc {
     friend class StaticStrings;
@@ -51,14 +51,23 @@ public:
         return AtomicString((String*)payload);
     }
 
+    static Optional<AtomicString> has(AtomicStringMap* map, const LChar* src, size_t len);
+
     AtomicString(AtomicStringMap* map, const char* src, size_t len);
     enum FromExternalMemoryTag {
         FromExternalMemory
     };
 
     AtomicString(AtomicStringMap* map, const char* src, size_t len, FromExternalMemoryTag);
+    // The literal buffer must remain valid for the lifetime of the VM.
+    template <const size_t srcLen>
+    static AtomicString fromLiteral(ExecutionState& ec, const char (&src)[srcLen])
+    {
+        return fromLiteralImpl(ec, src, srcLen - 1);
+    }
     AtomicString(AtomicStringMap* map, const LChar* src, size_t len);
     AtomicString(AtomicStringMap* map, const char16_t* src, size_t len);
+    AtomicString(AtomicStringMap* map, String* name);
     AtomicString(ExecutionState& ec, String* name)
         : AtomicString(ec.context(), name)
     {
@@ -83,9 +92,8 @@ public:
     ALWAYS_INLINE AtomicString(Context* c, String* name)
     {
         // fast path
-        size_t v = name->getTypeTag();
-        if (v > POINTER_VALUE_STRING_TAG_IN_DATA) {
-            m_string = (String*)(v & ~POINTER_VALUE_STRING_TAG_IN_DATA);
+        if (name->isAtomicStringSource()) {
+            m_string = name->canonicalAtomicString();
             return;
         }
         init(c, name);
@@ -122,15 +130,136 @@ public:
     }
 
 private:
+    static AtomicString fromLiteralImpl(ExecutionState& ec, const char* src, size_t len);
     void init(AtomicStringMap* ec, const char* src, size_t len, bool fromExternalMemory = false);
     void init(AtomicStringMap* ec, const LChar* str, size_t len);
     void init(AtomicStringMap* ec, const char16_t* src, size_t len);
+    void init(AtomicStringMap* ec, String* name);
     void init(Context* c, String* name);
     void initStaticString(AtomicStringMap* ec, String* name);
     String* m_string;
 };
 
 COMPILE_ASSERT(sizeof(AtomicString) == sizeof(size_t), "");
+
+// AtomicStringMap owns the canonical strings. Compressed slots in identifier
+// arrays can therefore be allocated atomically without tracing their offsets.
+class CompressibleAtomicString {
+public:
+    // Pointer keys do not need cached hashes, which would enlarge buckets.
+    static constexpr bool should_never_store_hash = true;
+
+    CompressibleAtomicString(String* string)
+        : CompressibleAtomicString(AtomicString::fromPayload(string))
+    {
+    }
+
+    CompressibleAtomicString()
+        : CompressibleAtomicString(AtomicString())
+    {
+    }
+
+    CompressibleAtomicString(AtomicString string)
+    {
+        *this = string;
+    }
+
+    CompressibleAtomicString& operator=(AtomicString string)
+    {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        const uintptr_t address = reinterpret_cast<uintptr_t>(string.string());
+        ASSERT(address - ThreadLocal::cageBase() <= UINT32_MAX);
+        // The cage base is 4 GiB aligned, so the low bits are the offset.
+        m_string = static_cast<uint32_t>(address);
+#else
+        m_string = string.string();
+#endif
+        return *this;
+    }
+
+    String* string() const
+    {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        return reinterpret_cast<String*>(ThreadLocal::cageBase() + m_string);
+#else
+        return m_string;
+#endif
+    }
+
+    size_t hashValue() const
+    {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        return m_string;
+#else
+        return std::hash<size_t*>{}(reinterpret_cast<size_t*>(m_string));
+#endif
+    }
+
+    operator AtomicString() const
+    {
+        return AtomicString::fromPayload(string());
+    }
+
+    friend bool operator==(CompressibleAtomicString left, CompressibleAtomicString right)
+    {
+        return left.m_string == right.m_string;
+    }
+
+    friend bool operator==(CompressibleAtomicString left, AtomicString right)
+    {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        // The cage base is 4 GiB aligned, so the low bits are the offset.
+        return left.m_string == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(right.string()));
+#else
+        return left.string() == right.string();
+#endif
+    }
+
+private:
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    uint32_t m_string;
+#else
+    String* m_string;
+#endif
+};
+
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+COMPILE_ASSERT(sizeof(CompressibleAtomicString) == sizeof(uint32_t), "");
+#endif
+
+// Probes may be stack String views outside the cage; only stored keys are compressed.
+struct AtomicStringMapHash {
+    size_t operator()(CompressibleAtomicString string) const
+    {
+        return string.string()->hashValue();
+    }
+    size_t operator()(String* string) const
+    {
+        return string->hashValue();
+    }
+};
+
+struct AtomicStringMapEqual {
+    using is_transparent = void;
+
+    bool operator()(CompressibleAtomicString left, CompressibleAtomicString right) const
+    {
+        return left.string()->equals(right.string());
+    }
+    bool operator()(CompressibleAtomicString left, String* right) const
+    {
+        return left.string()->equals(right);
+    }
+};
+
+using AtomicStringMapBase = HashSet<CompressibleAtomicString, AtomicStringMapHash, AtomicStringMapEqual, CompressiblePointerAllocator<CompressibleAtomicString>>;
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+static_assert(sizeof(tsl::detail_robin_hash::bucket_entry<CompressibleAtomicString, false>) == 8, "Intern buckets must keep four-byte keys");
+#endif
+class AtomicStringMap : public AtomicStringMapBase {
+public:
+    using AtomicStringMapBase::AtomicStringMapBase;
+};
 
 inline bool operator==(const AtomicString& a, const AtomicString& b)
 {
@@ -226,6 +355,22 @@ struct hash<Escargot::AtomicString> {
 };
 
 template <>
+struct hash<Escargot::CompressibleAtomicString> {
+    size_t operator()(Escargot::CompressibleAtomicString const& string) const
+    {
+        return string.hashValue();
+    }
+};
+
+template <>
+struct equal_to<Escargot::CompressibleAtomicString> {
+    bool operator()(Escargot::CompressibleAtomicString left, Escargot::CompressibleAtomicString right) const
+    {
+        return left == right;
+    }
+};
+
+template <>
 struct equal_to<Escargot::AtomicString> {
     bool operator()(Escargot::AtomicString const& a, Escargot::AtomicString const& b) const
     {
@@ -233,5 +378,13 @@ struct equal_to<Escargot::AtomicString> {
     }
 };
 } // namespace std
+
+namespace tsl {
+namespace detail_robin_hash {
+template <>
+struct should_never_store_hash<Escargot::AtomicString> : std::true_type {
+};
+} // namespace detail_robin_hash
+} // namespace tsl
 
 #endif

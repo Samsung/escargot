@@ -43,10 +43,11 @@ ByteCodeGenerateContext::ByteCodeGenerateContext(InterpretedCodeBlock* codeBlock
     , m_isFunctionDeclarationBindingInitialization(false)
     , m_isVarDeclaredBindingInitialization(false)
     , m_isLexicallyDeclaredBindingInitialization(false)
+    , m_isUsingBindingInitialization(false)
+    , m_isAwaitUsingBindingInitialization(false)
     , m_canSkipCopyToRegister(true)
     , m_keepNumberalLiteralsInRegisterFile(numeralLiteralData)
     , m_inCallingExpressionScope(false)
-    , m_inObjectDestruction(false)
     , m_inParameterInitialization(false)
     , m_isHeadOfMemberExpression(false)
     , m_forInOfVarBinding(false)
@@ -56,6 +57,7 @@ ByteCodeGenerateContext::ByteCodeGenerateContext(InterpretedCodeBlock* codeBlock
 #endif
     , m_needsExtendedExecutionState(codeBlock->isAsync() || codeBlock->isGenerator())
     , m_registerStack(new std::vector<ByteCodeRegisterIndex>())
+    , m_disposableRecordRegisterStack(new std::vector<ByteCodeRegisterIndex>())
     , m_lexicallyDeclaredNames(new std::vector<std::pair<size_t, AtomicString>>())
     , m_positionToContinue(0)
     , m_lexicalBlockIndex(0)
@@ -152,7 +154,7 @@ void ByteCodeGenerateContext::calculateBreakpointLocation(size_t index, Extended
     ASSERT(indexOffset >= m_breakpointContext->m_lastBreakpointIndexOffset);
 
     // calculate the current breakpoint's location based on the last breakpoint's location
-    StringView src = m_codeBlock->src();
+    StringView src = m_codeBlock->src().toStringView();
     for (size_t i = m_breakpointContext->m_lastBreakpointIndexOffset; i < indexOffset; i++) {
         char16_t c = src.charAt(i);
         if (EscargotLexer::isLineTerminator(c)) {
@@ -304,6 +306,8 @@ ByteCodeBlock* ByteCodeGenerator::generateByteCode(Context* context, Interpreted
     ctx.checkAllDataUsed();
 #endif
 
+    block->accountCompiledByteCodeSize();
+
     return block;
 }
 
@@ -322,8 +326,11 @@ void ByteCodeGenerator::collectByteCodeLOCData(Context* context, InterpretedCode
             InterpretedCodeBlock* parentCodeBlock = codeBlock->parent();
             bool allowSC = parentCodeBlock ? parentCodeBlock->allowSuperCall() : false;
             bool allowSP = parentCodeBlock ? parentCodeBlock->allowSuperProperty() : false;
-            ast = esprima::parseProgram(context, codeBlock->src(), esprima::generateClassInfoFrom(context, codeBlock->parent()),
-                                        codeBlock->script()->isModule(), codeBlock->isStrict(), codeBlock->inWith(), allowSC, allowSP, false, true);
+            SourceRange sourceRange = codeBlock->src();
+            bool stream = !sourceRange.source->hasFlatString();
+            ast = esprima::parseProgram(context, stream ? StringView(String::emptyString()) : sourceRange.toStringView(), esprima::generateClassInfoFrom(context, codeBlock->parent()),
+                                        codeBlock->script()->isModule(), codeBlock->isStrict(), codeBlock->inWith(), allowSC, allowSP, false, true,
+                                        stream ? Optional<SourceRange>(sourceRange) : Optional<SourceRange>());
         } else {
             ast = esprima::parseSingleFunction(context, codeBlock);
         }
@@ -407,6 +414,7 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
         case LoadByNameOpcode: {
             LoadByName* cd = (LoadByName*)currentCode;
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_registerIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_receiverIndex, stackBase, stackBaseWillBe, stackVariableSize);
             break;
         }
         case StoreByNameOpcode: {
@@ -426,6 +434,11 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
         }
         case LoadByHeapIndexOpcode: {
             LoadByHeapIndex* cd = (LoadByHeapIndex*)currentCode;
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_registerIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            break;
+        }
+        case LoadByHeapIndexComplexCaseOpcode: {
+            LoadByHeapIndexComplexCase* cd = (LoadByHeapIndexComplexCase*)currentCode;
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_registerIndex, stackBase, stackBaseWillBe, stackVariableSize);
             break;
         }
@@ -461,9 +474,17 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_dataRegisterIndex, stackBase, stackBaseWillBe, stackVariableSize);
             if (cd->m_stage == CreateObjectPrepare::Init) {
                 ASSIGN_STACKINDEX_IF_NEEDED(cd->m_objectIndex, stackBase, stackBaseWillBe, stackVariableSize);
-            } else if (cd->m_stage == CreateObjectPrepare::FillKeyValue || cd->m_stage == CreateObjectPrepare::DefineGetterSetter) {
+            } else if (cd->m_stage == CreateObjectPrepare::FillKeyValue || cd->m_stage == CreateObjectPrepare::DefineGetterSetter || cd->m_stage == CreateObjectPrepare::SetPrototype) {
                 ASSIGN_STACKINDEX_IF_NEEDED(cd->m_keyIndex, stackBase, stackBaseWillBe, stackVariableSize);
                 ASSIGN_STACKINDEX_IF_NEEDED(cd->m_valueIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            }
+            break;
+        }
+        case CreateOnlyKeyValueObjectOpcode: {
+            CreateOnlyKeyValueObject* cd = (CreateOnlyKeyValueObject*)currentCode;
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_registerIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            for (size_t i = 0; i < cd->m_count; i++) {
+                ASSIGN_STACKINDEX_IF_NEEDED(cd->m_valueRegisterIndices[i], stackBase, stackBaseWillBe, stackVariableSize);
             }
             break;
         }
@@ -520,6 +541,7 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_storeRegisterIndex, stackBase, stackBaseWillBe, stackVariableSize);
             break;
         }
+        case SetObjectPreComputedCaseSimpleInlineCacheOpcode:
         case SetObjectPreComputedCaseOpcode: {
             SetObjectPreComputedCase* cd = (SetObjectPreComputedCase*)currentCode;
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_objectRegisterIndex, stackBase, stackBaseWillBe, stackVariableSize);
@@ -554,7 +576,8 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_objectPropertyValueRegisterIndex, stackBase, stackBaseWillBe, stackVariableSize);
             break;
         }
-        case GetGlobalVariableOpcode: {
+        case GetGlobalVariableOpcode:
+        case TypeofGlobalVariableOpcode: {
             GetGlobalVariable* cd = (GetGlobalVariable*)currentCode;
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_registerIndex, stackBase, stackBaseWillBe, stackVariableSize);
             break;
@@ -570,8 +593,7 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
             break;
         }
         case ToNumberOpcode:
-        case IncrementOpcode:
-        case DecrementOpcode:
+        case ToPropertyKeyOpcode:
         case UnaryMinusOpcode:
         case UnaryNotOpcode:
         case UnaryBitwiseNotOpcode: {
@@ -580,12 +602,20 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_dstIndex, stackBase, stackBaseWillBe, stackVariableSize);
             break;
         }
-        case ToNumericIncrementOpcode:
-        case ToNumericDecrementOpcode: {
-            ToNumericIncrement* cd = (ToNumericIncrement*)currentCode;
+        case IncrementOpcode:
+        case DecrementOpcode: {
+            // m_storeIndex is REGISTER_LIMIT for the prefix form -- ASSIGN_STACKINDEX_IF_NEEDED
+            // already no-ops on REGISTER_LIMIT, so this one case handles both prefix and postfix.
+            Increment* cd = (Increment*)currentCode;
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_srcIndex, stackBase, stackBaseWillBe, stackVariableSize);
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_dstIndex, stackBase, stackBaseWillBe, stackVariableSize);
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_storeIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            break;
+        }
+        case TypeofIsOpcode: {
+            auto* cd = static_cast<TypeofIs*>(currentCode);
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_srcIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_dstIndex, stackBase, stackBaseWillBe, stackVariableSize);
             break;
         }
         case UnaryTypeofOpcode: {
@@ -603,9 +633,17 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
         }
         case TemplateOperationOpcode: {
             TemplateOperation* cd = (TemplateOperation*)currentCode;
-            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_src0Index, stackBase, stackBaseWillBe, stackVariableSize);
-            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_src1Index, stackBase, stackBaseWillBe, stackVariableSize);
-            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_dstIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            if (cd->m_stage == TemplateOperation::LegacyConcat) {
+                ASSIGN_STACKINDEX_IF_NEEDED(cd->m_src0Index, stackBase, stackBaseWillBe, stackVariableSize);
+                ASSIGN_STACKINDEX_IF_NEEDED(cd->m_src1Index, stackBase, stackBaseWillBe, stackVariableSize);
+                ASSIGN_STACKINDEX_IF_NEEDED(cd->m_dstIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            } else if (cd->m_stage == TemplateOperation::PrepareSubstitution) {
+                ASSIGN_STACKINDEX_IF_NEEDED(cd->m_substitutionIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            } else {
+                ASSERT(cd->m_stage == TemplateOperation::Finalize);
+                ASSIGN_STACKINDEX_IF_NEEDED(cd->m_srcStartRegisterIndex, stackBase, stackBaseWillBe, stackVariableSize);
+                ASSIGN_STACKINDEX_IF_NEEDED(cd->m_dstRegisterIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            }
             break;
         }
         case CallOpcode: {
@@ -676,8 +714,8 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
             cd->m_jumpPosition = cd->m_jumpPosition + codeBase;
             break;
         }
-        case JumpIfTrueOpcode: {
-            JumpIfTrue* cd = (JumpIfTrue*)currentCode;
+        case JumpIfBooleanOpcode: {
+            JumpIfBoolean* cd = (JumpIfBoolean*)currentCode;
             cd->m_jumpPosition = cd->m_jumpPosition + codeBase;
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_registerIndex, stackBase, stackBaseWillBe, stackVariableSize);
             break;
@@ -688,17 +726,17 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_registerIndex, stackBase, stackBaseWillBe, stackVariableSize);
             break;
         }
-        case JumpIfFalseOpcode: {
-            JumpIfFalse* cd = (JumpIfFalse*)currentCode;
-            cd->m_jumpPosition = cd->m_jumpPosition + codeBase;
-            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_registerIndex, stackBase, stackBaseWillBe, stackVariableSize);
-            break;
-        }
         case JumpIfNotFulfilledOpcode: {
             JumpIfNotFulfilled* cd = (JumpIfNotFulfilled*)currentCode;
             cd->m_jumpPosition = cd->m_jumpPosition + codeBase;
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_leftIndex, stackBase, stackBaseWillBe, stackVariableSize);
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_rightIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            break;
+        }
+        case JumpIfTypeofOpcode: {
+            auto* cd = static_cast<JumpIfTypeof*>(currentCode);
+            cd->m_jumpPosition += codeBase;
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_srcIndex, stackBase, stackBaseWillBe, stackVariableSize);
             break;
         }
         case JumpIfEqualOpcode: {
@@ -746,6 +784,19 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
             }
             break;
         }
+        case IteratorNextValueOpcode: {
+            IteratorNextValue* cd = (IteratorNextValue*)currentCode;
+            cd->m_jumpPosition = cd->m_jumpPosition + codeBase;
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_iteratorRecordRegisterIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_dstRegisterIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            break;
+        }
+        case IteratorBindValueOpcode: {
+            IteratorBindValue* cd = (IteratorBindValue*)currentCode;
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_iteratorRecordRegisterIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_dstRegisterIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            break;
+        }
         case GetMethodOpcode: {
             GetMethod* cd = (GetMethod*)currentCode;
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_objectRegisterIndex, stackBase, stackBaseWillBe, stackVariableSize);
@@ -764,8 +815,12 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
             break;
         }
         case BinaryPlusOpcode:
+        case BinaryPlusNumberOpcode:
+        case BinaryPlusStringOpcode:
         case BinaryMinusOpcode:
+        case BinaryMinusNumberOpcode:
         case BinaryMultiplyOpcode:
+        case BinaryMultiplyNumberOpcode:
         case BinaryDivisionOpcode:
         case BinaryModOpcode:
         case BinaryEqualOpcode:
@@ -782,6 +837,7 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
         case BinaryUnsignedRightShiftOpcode:
         case BinaryInOperationOpcode:
         case BinaryInstanceOfOperationOpcode:
+        case BinaryInstanceOfOperationInlineCacheOpcode:
         case BinaryExponentiationOpcode: {
             BinaryPlus* plus = (BinaryPlus*)currentCode;
             ASSIGN_STACKINDEX_IF_NEEDED(plus->m_srcIndex0, stackBase, stackBaseWillBe, stackVariableSize);
@@ -793,6 +849,17 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
             CreateSpreadArrayObject* cd = (CreateSpreadArrayObject*)currentCode;
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_registerIndex, stackBase, stackBaseWillBe, stackVariableSize);
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_argumentIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            break;
+        }
+        case CreateArrayFromIterableOpcode: {
+            CreateArrayFromIterable* cd = (CreateArrayFromIterable*)currentCode;
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_registerIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_argumentIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            break;
+        }
+        case ReleaseIteratorRecordOpcode: {
+            ReleaseIteratorRecord* cd = (ReleaseIteratorRecord*)currentCode;
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_registerIndex, stackBase, stackBaseWillBe, stackVariableSize);
             break;
         }
         case NewOperationWithSpreadElementOpcode: {
@@ -883,6 +950,48 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
                 ASSERT(cd->m_operaton == TaggedTemplateOperation::FillCacheOperation);
                 ASSIGN_STACKINDEX_IF_NEEDED(cd->m_fillCacheOperationData.m_registerIndex, stackBase, stackBaseWillBe, stackVariableSize);
             }
+            break;
+        }
+        case InitializeDisposableOpcode: {
+            InitializeDisposable* cd = (InitializeDisposable*)currentCode;
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_srcRegisterIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_dstRegisterIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            break;
+        }
+        case FinalizeDisposableOpcode: {
+            FinalizeDisposable* cd = (FinalizeDisposable*)currentCode;
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_dataRegisterIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            code += cd->m_tailDataLength;
+            break;
+        }
+        case SwitchOnInt32Opcode: {
+            SwitchOnInt32* cd = (SwitchOnInt32*)currentCode;
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_discriminantIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            cd->m_defaultPosition = cd->m_defaultPosition + codeBase;
+            size_t* table = cd->table();
+            for (uint32_t i = 0; i < cd->m_entryCount; i++) {
+                table[i] = table[i] + codeBase;
+            }
+            code += cd->tailDataLength();
+            break;
+        }
+        case SwitchOnValueOpcode: {
+            SwitchOnValue* cd = (SwitchOnValue*)currentCode;
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_discriminantIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            cd->m_defaultPosition = cd->m_defaultPosition + codeBase;
+            SwitchOnValueEntry* table = cd->table();
+            for (uint32_t i = 0; i < cd->m_capacity; i++) {
+                if (table[i].m_keyKind != SwitchOnValue::KeyKindEmpty) {
+                    table[i].m_position = table[i].m_position + codeBase;
+                }
+            }
+            code += cd->tailDataLength();
+            break;
+        }
+        case LoadArgumentsElementOpcode: {
+            LoadArgumentsElement* cd = (LoadArgumentsElement*)currentCode;
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_indexRegisterIndex, stackBase, stackBaseWillBe, stackVariableSize);
+            ASSIGN_STACKINDEX_IF_NEEDED(cd->m_dstRegisterIndex, stackBase, stackBaseWillBe, stackVariableSize);
             break;
         }
         default:

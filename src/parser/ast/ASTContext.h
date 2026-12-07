@@ -102,25 +102,31 @@ public:
         m_value = (size_t)AtomicString().string();
     }
 
-    ASTBlockContextNameInfo(AtomicString name, bool isConstBinding)
+    ASTBlockContextNameInfo(AtomicString name, bool isConstBinding, bool isUsingBinding)
     {
         m_value = (size_t)name.string();
         m_value |= isConstBinding ? 1 : 0;
+        m_value |= isUsingBinding ? 2 : 0;
     }
 
     AtomicString name() const
     {
-        return AtomicString((String *)((size_t)m_value & ~1));
+        return AtomicString((String *)((size_t)m_value & ~(1 | 2)));
     }
 
     void setName(AtomicString name)
     {
-        m_value = (size_t)name.string() | isConstBinding();
+        m_value = (size_t)name.string() | isConstBinding() | isUsingBinding();
     }
 
     bool isConstBinding() const
     {
         return m_value & 1;
+    }
+
+    bool isUsingBinding() const
+    {
+        return m_value & 2;
     }
 
     void setIsConstBinding(bool v)
@@ -282,6 +288,7 @@ struct ASTClassInfo {
 struct ASTScopeContext {
     bool m_isStrict : 1;
     bool m_hasEval : 1;
+    bool m_hasEvalInParameter : 1;
     bool m_hasWith : 1;
     bool m_inWith : 1;
     bool m_isArrowFunctionExpression : 1;
@@ -304,12 +311,20 @@ struct ASTScopeContext {
     bool m_allowSuperCall : 1;
     bool m_allowSuperProperty : 1;
     bool m_allowArguments : 1;
+    bool m_hasExplicitArgumentsDeclaration : 1;
+    bool m_hasBodyArgumentsVarDeclaration : 1;
     bool m_needRareData : 1;
+#ifndef ESCARGOT_DEBUGGER
+    bool m_hasStringArguments : 1;
+#endif
     unsigned int m_nodeType : 2; // it is actually NodeType but used on FunctionExpression, ArrowFunctionExpression and FunctionDeclaration only
     unsigned int m_functionLength : 16; // represent the number of consecutive identifier parameters from the start of parameter list (function length)
     unsigned int m_parameterCount : 16; // represent the number of parameter element nodes
     LexicalBlockIndex m_functionBodyBlockIndex : 16;
     LexicalBlockIndex m_lexicalBlockIndexFunctionLocatedIn : 16;
+#ifndef ESCARGOT_DEBUGGER
+    uint16_t m_parameterUsed : 16;
+#endif
     ASTScopeContextNameInfoVector m_varNames;
     FunctionContextVarMap *m_varNamesMap;
     AtomicStringTightVector *m_classPrivateNames; // this is needed for direct eval in class & nested class
@@ -496,6 +511,9 @@ struct ASTScopeContext {
 
         if (idx != SIZE_MAX) {
             ASSERT(m_varNames[idx].name() == name);
+            if (isVarDeclaration) {
+                m_varNames[idx].setIsVarDeclaration(true);
+            }
             if (isExplicitlyDeclaredOrParameterName) {
                 m_varNames[idx].setIsExplicitlyDeclaredOrParameterName(isExplicitlyDeclaredOrParameterName);
             }
@@ -545,7 +563,7 @@ struct ASTScopeContext {
         return newContext;
     }
 
-    bool insertNameAtBlock(AtomicString name, LexicalBlockIndex blockIndex, bool isConstBinding)
+    bool insertNameAtBlock(AtomicString name, LexicalBlockIndex blockIndex, bool isConstBinding, bool isUsingBinding)
     {
         ASTBlockContext *blockContext = findBlockFromBackward(blockIndex);
         for (size_t i = 0; i < blockContext->m_names.size(); i++) {
@@ -554,7 +572,7 @@ struct ASTScopeContext {
             }
         }
 
-        blockContext->m_names.push_back(ASTBlockContextNameInfo(name, isConstBinding));
+        blockContext->m_names.push_back(ASTBlockContextNameInfo(name, isConstBinding, isUsingBinding));
         return true;
     }
 
@@ -669,6 +687,7 @@ struct ASTScopeContext {
     explicit ASTScopeContext(ASTAllocator &allocator, bool isStrict = false)
         : m_isStrict(isStrict)
         , m_hasEval(false)
+        , m_hasEvalInParameter(false)
         , m_hasWith(false)
         , m_inWith(false)
         , m_isArrowFunctionExpression(false)
@@ -689,12 +708,20 @@ struct ASTScopeContext {
         , m_allowSuperCall(false)
         , m_allowSuperProperty(false)
         , m_allowArguments(true)
+        , m_hasExplicitArgumentsDeclaration(false)
+        , m_hasBodyArgumentsVarDeclaration(false)
         , m_needRareData(false)
+#ifndef ESCARGOT_DEBUGGER
+        , m_hasStringArguments(false)
+#endif
         , m_nodeType(ASTNodeType::Program)
         , m_functionLength(0)
         , m_parameterCount(0)
         , m_functionBodyBlockIndex(0)
         , m_lexicalBlockIndexFunctionLocatedIn(LEXICAL_BLOCK_INDEX_MAX)
+#ifndef ESCARGOT_DEBUGGER
+        , m_parameterUsed(0)
+#endif
         , m_varNamesMap(nullptr)
         , m_classPrivateNames(nullptr)
         , m_firstChild(nullptr)

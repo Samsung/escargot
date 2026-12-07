@@ -20,9 +20,12 @@
 #include "RuntimeICUBinder.h"
 
 #define u_getVersion RuntimeICUBinder::ICU::instance().u_getVersion
+#define u_setDataDirectory RuntimeICUBinder::ICU::instance().u_setDataDirectory
+#define u_setTimeZoneFilesDirectory RuntimeICUBinder::ICU::instance().u_setTimeZoneFilesDirectory
 
 #define u_tolower RuntimeICUBinder::ICU::instance().u_tolower
 #define u_toupper RuntimeICUBinder::ICU::instance().u_toupper
+#define u_foldCase RuntimeICUBinder::ICU::instance().u_foldCase
 #define u_islower RuntimeICUBinder::ICU::instance().u_islower
 #define u_isupper RuntimeICUBinder::ICU::instance().u_isupper
 #define u_totitle RuntimeICUBinder::ICU::instance().u_totitle
@@ -48,6 +51,8 @@
 #define uloc_countAvailable RuntimeICUBinder::ICU::instance().uloc_countAvailable
 #define uloc_getAvailable RuntimeICUBinder::ICU::instance().uloc_getAvailable
 #define uloc_toUnicodeLocaleType RuntimeICUBinder::ICU::instance().uloc_toUnicodeLocaleType
+#define uloc_setKeywordValue RuntimeICUBinder::ICU::instance().uloc_setKeywordValue
+#define uloc_getKeywordValue RuntimeICUBinder::ICU::instance().uloc_getKeywordValue
 
 #define u_getIntPropertyValue RuntimeICUBinder::ICU::instance().u_getIntPropertyValue
 #define u_getIntPropertyMaxValue RuntimeICUBinder::ICU::instance().u_getIntPropertyMaxValue
@@ -56,6 +61,21 @@
 #define u_getCombiningClass RuntimeICUBinder::ICU::instance().u_getCombiningClass
 #define u_charDirection RuntimeICUBinder::ICU::instance().u_charDirection
 #define u_isblank RuntimeICUBinder::ICU::instance().u_isblank
+
+#define uset_openPattern RuntimeICUBinder::ICU::instance().uset_openPattern
+#define uset_openEmpty RuntimeICUBinder::ICU::instance().uset_openEmpty
+#define uset_getItemCount RuntimeICUBinder::ICU::instance().uset_getItemCount
+#define uset_getItem RuntimeICUBinder::ICU::instance().uset_getItem
+#define uset_add RuntimeICUBinder::ICU::instance().uset_add
+#define uset_addRange RuntimeICUBinder::ICU::instance().uset_addRange
+#define uset_closeOver RuntimeICUBinder::ICU::instance().uset_closeOver
+#define uset_close RuntimeICUBinder::ICU::instance().uset_close
+
+#define u_hasBinaryProperty RuntimeICUBinder::ICU::instance().u_hasBinaryProperty
+#define u_getPropertyEnum RuntimeICUBinder::ICU::instance().u_getPropertyEnum
+#define u_getPropertyValueEnum RuntimeICUBinder::ICU::instance().u_getPropertyValueEnum
+#define u_getPropertyName RuntimeICUBinder::ICU::instance().u_getPropertyName
+#define u_getPropertyValueName RuntimeICUBinder::ICU::instance().u_getPropertyValueName
 
 #define unorm2_getNFCInstance RuntimeICUBinder::ICU::instance().unorm2_getNFCInstance
 #define unorm2_getNFDInstance RuntimeICUBinder::ICU::instance().unorm2_getNFDInstance
@@ -77,6 +97,7 @@
 #define ucol_close RuntimeICUBinder::ICU::instance().ucol_close
 #define ucol_getKeywordValues RuntimeICUBinder::ICU::instance().ucol_getKeywordValues
 #define ucol_getKeywordValuesForLocale RuntimeICUBinder::ICU::instance().ucol_getKeywordValuesForLocale
+#define ucol_getAttribute RuntimeICUBinder::ICU::instance().ucol_getAttribute
 #define ucol_open RuntimeICUBinder::ICU::instance().ucol_open
 #define ucol_strcollIter RuntimeICUBinder::ICU::instance().ucol_strcollIter
 #define ucol_strcoll RuntimeICUBinder::ICU::instance().ucol_strcoll
@@ -89,6 +110,7 @@
 #define unum_formatDouble RuntimeICUBinder::ICU::instance().unum_formatDouble
 #define unum_formatDoubleForFields RuntimeICUBinder::ICU::instance().unum_formatDoubleForFields
 #define unum_close RuntimeICUBinder::ICU::instance().unum_close
+#define unum_clone RuntimeICUBinder::ICU::instance().unum_clone
 
 #define udat_getAvailable RuntimeICUBinder::ICU::instance().udat_getAvailable
 #define udat_countAvailable RuntimeICUBinder::ICU::instance().udat_countAvailable
@@ -123,12 +145,23 @@
 #define ucal_openTimeZoneIDEnumeration RuntimeICUBinder::ICU::instance().ucal_openTimeZoneIDEnumeration
 #define ucal_openTimeZones RuntimeICUBinder::ICU::instance().ucal_openTimeZones
 #define ucal_getCanonicalTimeZoneID RuntimeICUBinder::ICU::instance().ucal_getCanonicalTimeZoneID
+#define ucal_getIanaTimeZoneID RuntimeICUBinder::ICU::instance().ucal_getIanaTimeZoneID
 #define ucal_get RuntimeICUBinder::ICU::instance().ucal_get
 #define ucal_getType RuntimeICUBinder::ICU::instance().ucal_getType
 #define ucal_getAttribute RuntimeICUBinder::ICU::instance().ucal_getAttribute
 #define ucal_getDayOfWeekType RuntimeICUBinder::ICU::instance().ucal_getDayOfWeekType
+#define ucal_getMillis RuntimeICUBinder::ICU::instance().ucal_getMillis
+#define ucal_set RuntimeICUBinder::ICU::instance().ucal_set
 #define ucal_setGregorianChange RuntimeICUBinder::ICU::instance().ucal_setGregorianChange
 #define ucal_setMillis RuntimeICUBinder::ICU::instance().ucal_setMillis
+#define ucal_setDate RuntimeICUBinder::ICU::instance().ucal_setDate
+#define ucal_setDateTime RuntimeICUBinder::ICU::instance().ucal_setDateTime
+#define ucal_setTimeZone RuntimeICUBinder::ICU::instance().ucal_setTimeZone
+#define ucal_clone RuntimeICUBinder::ICU::instance().ucal_clone
+#define ucal_getTimeZoneTransitionDate RuntimeICUBinder::ICU::instance().ucal_getTimeZoneTransitionDate
+#define ucal_add RuntimeICUBinder::ICU::instance().ucal_add
+#define ucal_getTimeZoneOffsetFromLocal RuntimeICUBinder::ICU::instance().ucal_getTimeZoneOffsetFromLocal
+#define ucal_getFieldDifference RuntimeICUBinder::ICU::instance().ucal_getFieldDifference
 
 #define udatpg_close RuntimeICUBinder::ICU::instance().udatpg_close
 #define udatpg_open RuntimeICUBinder::ICU::instance().udatpg_open
@@ -143,6 +176,12 @@
 #define ubrk_setText RuntimeICUBinder::ICU::instance().ubrk_setText
 #define ubrk_setUText RuntimeICUBinder::ICU::instance().ubrk_setUText
 #define ubrk_close RuntimeICUBinder::ICU::instance().ubrk_close
+#define ubrk_clone RuntimeICUBinder::ICU::instance().ubrk_clone
+#define ubrk_preceding RuntimeICUBinder::ICU::instance().ubrk_preceding
+#define ubrk_following RuntimeICUBinder::ICU::instance().ubrk_following
+#define ubrk_getRuleStatus RuntimeICUBinder::ICU::instance().ubrk_getRuleStatus
+#define ubrk_first RuntimeICUBinder::ICU::instance().ubrk_first
+#define ubrk_current RuntimeICUBinder::ICU::instance().ubrk_current
 
 #define ucnv_open RuntimeICUBinder::ICU::instance().ucnv_open
 #define ucnv_compareNames RuntimeICUBinder::ICU::instance().ucnv_compareNames
@@ -179,9 +218,12 @@
 #define uplrules_select RuntimeICUBinder::ICU::instance().uplrules_select
 #define uplrules_getKeywords RuntimeICUBinder::ICU::instance().uplrules_getKeywords
 #define uplrules_selectWithFormat RuntimeICUBinder::ICU::instance().uplrules_selectWithFormat
+#define uplrules_selectFormatted RuntimeICUBinder::ICU::instance().uplrules_selectFormatted
+#define uplrules_selectForRange RuntimeICUBinder::ICU::instance().uplrules_selectForRange
 
 #define ures_open RuntimeICUBinder::ICU::instance().ures_open
 #define ures_openDirect RuntimeICUBinder::ICU::instance().ures_openDirect
+#define ures_findResource RuntimeICUBinder::ICU::instance().ures_findResource
 #define ures_getByKey RuntimeICUBinder::ICU::instance().ures_getByKey
 #define ures_close RuntimeICUBinder::ICU::instance().ures_close
 #define ures_getKey RuntimeICUBinder::ICU::instance().ures_getKey
@@ -190,6 +232,9 @@
 #define ures_resetIterator RuntimeICUBinder::ICU::instance().ures_resetIterator
 #define ures_getSize RuntimeICUBinder::ICU::instance().ures_getSize
 #define ures_getStringByIndex RuntimeICUBinder::ICU::instance().ures_getStringByIndex
+#define ures_getStringByKey RuntimeICUBinder::ICU::instance().ures_getStringByKey
+#define ures_getInt RuntimeICUBinder::ICU::instance().ures_getInt
+#define ures_getUInt RuntimeICUBinder::ICU::instance().ures_getUInt
 
 #define unumf_openForSkeletonAndLocale RuntimeICUBinder::ICU::instance().unumf_openForSkeletonAndLocale
 #define unumf_openForSkeletonAndLocaleWithError RuntimeICUBinder::ICU::instance().unumf_openForSkeletonAndLocaleWithError
@@ -201,6 +246,14 @@
 #define unumf_resultToString RuntimeICUBinder::ICU::instance().unumf_resultToString
 #define unumf_close RuntimeICUBinder::ICU::instance().unumf_close
 #define unumf_closeResult RuntimeICUBinder::ICU::instance().unumf_closeResult
+
+#define unumrf_openForSkeletonWithCollapseAndIdentityFallback RuntimeICUBinder::ICU::instance().unumrf_openForSkeletonWithCollapseAndIdentityFallback
+#define unumrf_close RuntimeICUBinder::ICU::instance().unumrf_close
+#define unumrf_resultAsValue RuntimeICUBinder::ICU::instance().unumrf_resultAsValue
+#define unumrf_formatDoubleRange RuntimeICUBinder::ICU::instance().unumrf_formatDoubleRange
+#define unumrf_formatDecimalRange RuntimeICUBinder::ICU::instance().unumrf_formatDecimalRange
+#define unumrf_openResult RuntimeICUBinder::ICU::instance().unumrf_openResult
+#define unumrf_closeResult RuntimeICUBinder::ICU::instance().unumrf_closeResult
 
 #define ufieldpositer_open RuntimeICUBinder::ICU::instance().ufieldpositer_open
 #define ufieldpositer_next RuntimeICUBinder::ICU::instance().ufieldpositer_next
@@ -250,5 +303,13 @@
 #define ulistfmt_openResult RuntimeICUBinder::ICU::instance().ulistfmt_openResult
 #define ulistfmt_resultAsValue RuntimeICUBinder::ICU::instance().ulistfmt_resultAsValue
 #define ulistfmt_closeResult RuntimeICUBinder::ICU::instance().ulistfmt_closeResult
+
+#define udtitvfmt_open RuntimeICUBinder::ICU::instance().udtitvfmt_open
+#define udtitvfmt_openResult RuntimeICUBinder::ICU::instance().udtitvfmt_openResult
+#define udtitvfmt_close RuntimeICUBinder::ICU::instance().udtitvfmt_close
+#define udtitvfmt_closeResult RuntimeICUBinder::ICU::instance().udtitvfmt_closeResult
+#define udtitvfmt_formatToResult RuntimeICUBinder::ICU::instance().udtitvfmt_formatToResult
+#define udtitvfmt_formatCalendarToResult RuntimeICUBinder::ICU::instance().udtitvfmt_formatCalendarToResult
+#define udtitvfmt_resultAsValue RuntimeICUBinder::ICU::instance().udtitvfmt_resultAsValue
 
 #endif

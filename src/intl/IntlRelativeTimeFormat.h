@@ -31,6 +31,14 @@ public:
     IntlRelativeTimeFormatObject(ExecutionState& state, Value locales, Value options);
     IntlRelativeTimeFormatObject(ExecutionState& state, Object* proto, Value locales, Value options);
 
+    void* operator new(size_t size);
+    void clearNativeResources();
+    // Objects allocated via GC_finalized_malloc must not be freed with GC_FREE or delete.
+    // Calling delete would invoke GC_FREE internally, which crashes because the memory
+    // was not allocated by GC_malloc. The no-op operator delete below prevents this.
+    void operator delete(void*) {}
+    void operator delete[](void*) = delete;
+
     virtual bool isIntlRelativeTimeFormatObject() const override
     {
         return true;
@@ -65,13 +73,14 @@ public:
     ArrayObject* formatToParts(ExecutionState& state, double value, String* unit);
 
 protected:
-    String* m_locale;
-    String* m_dataLocale;
-    String* m_numberingSystem;
-    String* m_style;
-    String* m_numeric;
+    CompressibleHeapPointer<String> m_locale;
+    CompressibleHeapPointer<String> m_dataLocale;
+    CompressibleHeapPointer<String> m_numberingSystem;
+    CompressibleHeapPointer<String> m_style;
+    CompressibleHeapPointer<String> m_numeric;
 
     URelativeDateTimeFormatter* m_icuRelativeDateTimeFormatter;
+    UNumberFormat* m_icuNumberFormat;
 };
 
 } // namespace Escargot

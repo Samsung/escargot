@@ -30,6 +30,15 @@ class IntlDisplayNamesObject : public DerivedObject {
 public:
     IntlDisplayNamesObject(ExecutionState& state, Object* proto, Value locales, Value options);
 
+    void* operator new(size_t size);
+    void* operator new[](size_t size) = delete;
+    void clearNativeResources();
+    // Objects allocated via GC_finalized_malloc must not be freed with GC_FREE or delete.
+    // Calling delete would invoke GC_FREE internally, which crashes because the memory
+    // was not allocated by GC_malloc. The no-op operator delete below prevents this.
+    void operator delete(void*) {}
+    void operator delete[](void*) = delete;
+
     Value of(ExecutionState& state, const Value& code);
 
     virtual bool isIntlDisplayNamesObject() const override
@@ -63,11 +72,11 @@ public:
     }
 
 protected:
-    String* m_style;
-    String* m_type;
-    String* m_fallback;
-    String* m_locale;
-    String* m_languageDisplay;
+    CompressibleHeapPointer<String> m_style;
+    CompressibleHeapPointer<String> m_type;
+    CompressibleHeapPointer<String> m_fallback;
+    CompressibleHeapPointer<String> m_locale;
+    CompressibleHeapPointer<String> m_languageDisplay;
 
     ULocaleDisplayNames* m_icuLocaleDisplayNames;
 };

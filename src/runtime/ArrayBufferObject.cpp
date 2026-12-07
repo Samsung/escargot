@@ -21,6 +21,7 @@
 #include "runtime/VMInstance.h"
 #include "runtime/BackingStore.h"
 #include "runtime/ArrayBufferObject.h"
+#include "heap/Heap.h"
 #include "runtime/TypedArrayInlines.h"
 
 namespace Escargot {
@@ -61,6 +62,16 @@ ArrayBufferObject* ArrayBufferObject::allocateArrayBuffer(ExecutionState& state,
     return obj;
 }
 
+ArrayBufferObject* ArrayBufferObject::allocateExternalArrayBuffer(ExecutionState& state, void* dataBlock, size_t byteLength)
+{
+    // The allocation limit applies to engine-owned storage, not external memory.
+    // creating a fixed length memory buffer from memaddr.
+    // NOTE) deleter do nothing, dataBlock will be freed in external module
+    BackingStore* backingStore = BackingStore::createNonSharedBackingStore(dataBlock, byteLength, [](void* data, size_t length, void* deleterData) {}, nullptr);
+
+    return new ArrayBufferObject(state, backingStore);
+}
+
 ArrayBufferObject* ArrayBufferObject::cloneArrayBuffer(ExecutionState& state, ArrayBuffer* srcBuffer, size_t srcByteOffset, uint64_t srcLength, Object* constructor)
 {
     // https://www.ecma-international.org/ecma-262/10.0/#sec-clonearraybuffer
@@ -84,24 +95,28 @@ ArrayBufferObject::ArrayBufferObject(ExecutionState& state, Object* proto)
 {
 }
 
+ArrayBufferObject::ArrayBufferObject(ExecutionState& state, BackingStore* backingStore)
+    : ArrayBufferObject(state)
+{
+    // BackingStore should be valid and non-shared
+    ASSERT(!!backingStore && !backingStore->isShared());
+
+    updateBackingStore(backingStore);
+}
+
 void ArrayBufferObject::allocateBuffer(ExecutionState& state, size_t byteLength)
 {
     detachArrayBuffer();
 
     ASSERT(byteLength < ArrayBuffer::maxArrayBufferSize);
 
-    const size_t ratio = std::max((size_t)GC_get_free_space_divisor() / 6, (size_t)1);
-    if (byteLength > (GC_get_heap_size() / ratio)) {
-        size_t n = 0;
-        size_t times = byteLength / (GC_get_heap_size() / ratio) / 3;
-        do {
-            GC_gcollect_and_unmap();
-            n += 1;
-        } while (n < times);
-        GC_invoke_finalizers();
-    }
+    VMInstance* vm = state.context()->vmInstance();
+    vm->collectGarbageForArrayBufferAllocation(byteLength);
 
-    updateBackingStore(BackingStore::createDefaultNonSharedBackingStore(byteLength));
+    BackingStore* backingStore = BackingStore::createDefaultNonSharedBackingStore(byteLength);
+    vm->accountArrayBufferAllocation(byteLength);
+    // Observer registration can collect; account before it resets pressure.
+    updateBackingStore(backingStore);
 }
 
 void ArrayBufferObject::allocateResizableBuffer(ExecutionState& state, size_t byteLength, size_t maxByteLength)
@@ -111,18 +126,12 @@ void ArrayBufferObject::allocateResizableBuffer(ExecutionState& state, size_t by
     ASSERT(byteLength <= maxByteLength);
     ASSERT(maxByteLength < ArrayBuffer::maxArrayBufferSize);
 
-    const size_t ratio = std::max((size_t)GC_get_free_space_divisor() / 6, (size_t)1);
-    if (maxByteLength > (GC_get_heap_size() / ratio)) {
-        size_t n = 0;
-        size_t times = maxByteLength / (GC_get_heap_size() / ratio) / 3;
-        do {
-            GC_gcollect_and_unmap();
-            n += 1;
-        } while (n < times);
-        GC_invoke_finalizers();
-    }
+    VMInstance* vm = state.context()->vmInstance();
+    vm->collectGarbageForArrayBufferAllocation(maxByteLength);
 
-    updateBackingStore(BackingStore::createDefaultResizableNonSharedBackingStore(byteLength, maxByteLength));
+    BackingStore* backingStore = BackingStore::createDefaultResizableNonSharedBackingStore(byteLength, maxByteLength);
+    vm->accountArrayBufferAllocation(maxByteLength);
+    updateBackingStore(backingStore);
 }
 
 void ArrayBufferObject::attachBuffer(BackingStore* backingStore)
@@ -141,7 +150,16 @@ void ArrayBufferObject::detachArrayBuffer()
 
 void* ArrayBufferObject::operator new(size_t size)
 {
-#ifdef NDEBUG
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::ArrayBufferObject))) {
+        GC_word bitmap[(sizeof(ArrayBufferObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(ArrayBufferObject, m_observerItems) / 4);
+        GC_set_bit(bitmap, offsetof(ArrayBufferObject, m_backingStore) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::ArrayBufferObject, size, bitmap, sizeof(ArrayBufferObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::ArrayBufferObject, size);
+#else
     static MAY_THREAD_LOCAL bool typeInited = false;
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
@@ -153,22 +171,27 @@ void* ArrayBufferObject::operator new(size_t size)
         typeInited = true;
     }
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
-#else
-    return CustomAllocator<ArrayBufferObject>().allocate(1);
 #endif
 }
 
 Value ArrayBufferObject::getValueFromBuffer(ExecutionState& state, size_t byteindex, TypedArrayType type, bool isLittleEndian)
 {
     // If isLittleEndian is not present, set isLittleEndian to either true or false.
-    ASSERT(byteLength());
+    // Always check for detached buffer (not just in debug builds)
+    if (UNLIKELY(isDetachedBuffer())) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "ArrayBuffer is detached");
+    }
+
     size_t elemSize = TypedArrayHelper::elementSize(type);
-    ASSERT(byteindex + elemSize <= byteLength());
+    // Always check bounds (not just in debug builds)
+    if (UNLIKELY(byteindex + elemSize > byteLength())) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Invalid byte index in getValueFromBuffer");
+    }
     uint8_t* rawStart = data() + byteindex;
     if (LIKELY(isLittleEndian)) {
         return TypedArrayHelper::rawBytesToNumber(state, type, rawStart);
     } else {
-        uint8_t* rawBytes = ALLOCA(8, uint8_t);
+        uint8_t* rawBytes = ALLOCA_ATOMIC(8, uint8_t);
         for (size_t i = 0; i < elemSize; i++) {
             rawBytes[elemSize - i - 1] = rawStart[i];
         }
@@ -179,11 +202,18 @@ Value ArrayBufferObject::getValueFromBuffer(ExecutionState& state, size_t bytein
 void ArrayBufferObject::setValueInBuffer(ExecutionState& state, size_t byteindex, TypedArrayType type, const Value& val, bool isLittleEndian)
 {
     // If isLittleEndian is not present, set isLittleEndian to either true or false.
-    ASSERT(byteLength());
+    // Always check for detached buffer (not just in debug builds)
+    if (UNLIKELY(isDetachedBuffer())) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "ArrayBuffer is detached");
+    }
+
     size_t elemSize = TypedArrayHelper::elementSize(type);
-    ASSERT(byteindex + elemSize <= byteLength());
+    // Always check bounds (not just in debug builds)
+    if (UNLIKELY(byteindex + elemSize > byteLength())) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Invalid byte index in setValueInBuffer");
+    }
     uint8_t* rawStart = data() + byteindex;
-    uint8_t* rawBytes = ALLOCA(8, uint8_t);
+    uint8_t* rawBytes = ALLOCA_ATOMIC(8, uint8_t);
     TypedArrayHelper::numberToRawBytes(state, type, val, rawBytes);
     if (LIKELY(isLittleEndian)) {
         memcpy(rawStart, rawBytes, elemSize);

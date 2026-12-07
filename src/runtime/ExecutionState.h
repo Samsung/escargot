@@ -36,39 +36,72 @@ class Script;
 class GeneratorObject;
 class FunctionObject;
 class NativeFunctionObject;
+class HeapSnapshot;
+class VMInstance;
 
-typedef VectorWithInlineStorage<2, ControlFlowRecord*, GCUtil::gc_malloc_allocator<ControlFlowRecord*>> ControlFlowRecordVector;
+struct ControlFlowRecordNode;
+
+struct ControlFlowRecordPool {
+    static constexpr size_t MaxIdleNodeCount = 64;
+    Optional<ControlFlowRecordNode*> m_head;
+    size_t m_size = 0;
+
+    void clear();
+};
+
+class ControlFlowRecordStack {
+public:
+    size_t size() const
+    {
+        return m_size;
+    }
+
+    void setPool(ControlFlowRecordPool* pool)
+    {
+        ASSERT(!m_pool);
+        m_pool = pool;
+    }
+
+    void push();
+    Optional<ControlFlowRecord*> back();
+    void setBack(const ControlFlowRecord& record);
+    void clearBack();
+    Optional<ControlFlowRecord> takeBack();
+    void clearToDepth(size_t depth);
+
+private:
+    Optional<ControlFlowRecordNode*> m_head;
+    Optional<ControlFlowRecordPool*> m_pool;
+    size_t m_size = 0;
+};
 
 struct ExecutionStateRareData : public gc {
-    InterpretedCodeBlock* m_codeBlock; // for local eval code
-    ExecutionPauser* m_pauseSource;
-    ControlFlowRecordVector* m_controlFlowRecordVector;
+    Optional<InterpretedCodeBlock*> m_codeBlock; // for local eval code
+    Optional<ExecutionPauser*> m_pauseSource;
+    // Scope states share this holder. Their parent chain keeps its owning
+    // execution state alive, including while a pauser retains that chain.
+    ControlFlowRecordStack m_ownedControlFlowRecordStack;
+    Optional<ControlFlowRecordStack*> m_controlFlowRecordStack;
     size_t m_programCounterWhenItStoppedByYield;
 
     ExecutionStateRareData()
         : m_codeBlock(nullptr)
         , m_pauseSource(nullptr)
-        , m_controlFlowRecordVector(nullptr)
+        , m_controlFlowRecordStack(nullptr)
         , m_programCounterWhenItStoppedByYield(SIZE_MAX)
     {
     }
 
-    ControlFlowRecordVector* ensureControlFlowRecordVector()
+    ControlFlowRecordStack* ensureControlFlowRecordStack(VMInstance* instance);
+
+    Optional<ControlFlowRecordStack*> controlFlowRecordStack()
     {
-        if (m_controlFlowRecordVector == nullptr) {
-            m_controlFlowRecordVector = new ControlFlowRecordVector;
-        }
-        return m_controlFlowRecordVector;
+        return m_controlFlowRecordStack;
     }
 
-    ControlFlowRecordVector* controlFlowRecordVector()
+    void setControlFlowRecordStack(Optional<ControlFlowRecordStack*> v)
     {
-        return m_controlFlowRecordVector;
-    }
-
-    void setControlFlowRecordVector(ControlFlowRecordVector* v)
-    {
-        m_controlFlowRecordVector = v;
+        m_controlFlowRecordStack = v;
     }
 };
 
@@ -85,7 +118,7 @@ public:
     ALWAYS_INLINE ExecutionState(ExecutionState* parent, LexicalEnvironment* lexicalEnvironment, bool inStrictMode)
         : m_context(parent->context())
         , m_lexicalEnvironment(lexicalEnvironment)
-        , m_programCounter(nullptr)
+        , m_programCounter(0)
         , m_parent(parent)
         , m_hasRareData(false)
         , m_inStrictMode(inStrictMode)
@@ -107,7 +140,7 @@ public:
     ExecutionState(Context* context)
         : m_context(context)
         , m_lexicalEnvironment(nullptr)
-        , m_programCounter(nullptr)
+        , m_programCounter(0)
         , m_parent(nullptr)
         , m_hasRareData(false)
         , m_inStrictMode(false)
@@ -129,7 +162,7 @@ public:
     ALWAYS_INLINE ExecutionState(Context* context, ExecutionState* parent, LexicalEnvironment* lexicalEnvironment, size_t argc, Value* argv, bool inStrictMode)
         : m_context(context)
         , m_lexicalEnvironment(lexicalEnvironment)
-        , m_programCounter(nullptr)
+        , m_programCounter(0)
         , m_parent(parent)
         , m_hasRareData(false)
         , m_inStrictMode(inStrictMode)
@@ -209,7 +242,7 @@ public:
         return hasRareData() ? rareData()->m_pauseSource : nullptr;
     }
 
-    void setPauseSource(ExecutionPauser* pauseSource)
+    void setPauseSource(Optional<ExecutionPauser*> pauseSource)
     {
         rareData()->m_pauseSource = pauseSource;
     }
@@ -223,6 +256,13 @@ public:
     bool inStrictMode() const
     {
         return m_inStrictMode;
+    }
+
+    // Used to evaluate class heritage and computed property names as strict mode
+    // code regardless of the surrounding code (a class definition is always strict).
+    void setInStrictMode(bool inStrictMode)
+    {
+        m_inStrictMode = inStrictMode;
     }
 
     bool inExecutionStopState() const
@@ -301,7 +341,7 @@ public:
     LexicalEnvironment* mostNearestFunctionLexicalEnvironment();
     Optional<LexicalEnvironment*> mostNearestHeapAllocatedLexicalEnvironment();
 
-    Optional<Object*> mostNearestHomeObject();
+    Optional<Object*> mostNearestHomeObject(size_t skipCount = 0);
     static Object* convertHomeObjectIntoPrivateMemberContextObject(Object* o);
     Object* findPrivateMemberContextObject();
 
@@ -322,7 +362,7 @@ protected:
     Context* m_context;
     LexicalEnvironment* m_lexicalEnvironment;
     union {
-        size_t* m_programCounter;
+        size_t m_programCounter;
         NativeFunctionObject* m_calledNativeFunctionObject;
     };
 

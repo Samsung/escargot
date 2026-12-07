@@ -19,15 +19,37 @@
 
 #include "Escargot.h"
 #include "GlobalObjectProxyObject.h"
+#include "heap/Heap.h"
 
 namespace Escargot {
 
+void* GlobalObjectProxyObject::operator new(size_t size)
+{
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::GlobalObjectProxyObject))) {
+        GC_word bitmap[(sizeof(GlobalObjectProxyObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        Object::fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(GlobalObjectProxyObject, m_target) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::GlobalObjectProxyObject, size, bitmap, sizeof(GlobalObjectProxyObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::GlobalObjectProxyObject, size);
+#else
+    return GC_MALLOC(size);
+#endif
+}
+
+Optional<GlobalObjectProxyObject*> GlobalObjectProxyObject::checkPropertyRead(ExecutionState& state, const ObjectPropertyName& property)
+{
+    if (!property.isUIntType() && property.objectStructurePropertyName().hasAtomicString()) {
+        return checkSecurity(state, GlobalObjectProxyObjectRef::Read, property.objectStructurePropertyName().asAtomicString());
+    }
+    return checkSecurity(state, property.isUIntType() ? GlobalObjectProxyObjectRef::ReadIndex : GlobalObjectProxyObjectRef::Read, Optional<AtomicString>());
+}
+
 ObjectGetResult GlobalObjectProxyObject::get(ExecutionState& state, const ObjectPropertyName& P, const Value& receiver)
 {
-    if (!P.isUIntType() && P.objectStructurePropertyName().hasAtomicString()) {
-        checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Read, P.objectStructurePropertyName().asAtomicString());
-    } else {
-        checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Read, Optional<AtomicString>());
+    if (auto child = checkPropertyRead(state, P)) {
+        return ObjectGetResult(Value(child.value()), false, false, true);
     }
     return m_target->get(state, P, receiver);
 }
@@ -44,20 +66,16 @@ bool GlobalObjectProxyObject::set(ExecutionState& state, const ObjectPropertyNam
 
 ObjectHasPropertyResult GlobalObjectProxyObject::hasProperty(ExecutionState& state, const ObjectPropertyName& P)
 {
-    if (!P.isUIntType() && P.objectStructurePropertyName().hasAtomicString()) {
-        checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Read, P.objectStructurePropertyName().asAtomicString());
-    } else {
-        checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Read, Optional<AtomicString>());
+    if (auto child = checkPropertyRead(state, P)) {
+        return ObjectGetResult(Value(child.value()), false, false, true);
     }
     return m_target->hasProperty(state, P);
 }
 
 ObjectGetResult GlobalObjectProxyObject::getOwnProperty(ExecutionState& state, const ObjectPropertyName& P)
 {
-    if (!P.isUIntType() && P.objectStructurePropertyName().hasAtomicString()) {
-        checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Read, P.objectStructurePropertyName().asAtomicString());
-    } else {
-        checkSecurity(state, GlobalObjectProxyObjectRef::AccessOperationType::Read, Optional<AtomicString>());
+    if (auto child = checkPropertyRead(state, P)) {
+        return ObjectGetResult(Value(child.value()), false, false, true);
     }
     return m_target->getOwnProperty(state, P);
 }

@@ -187,19 +187,19 @@ static inline bool isInBounds(Source value)
 template <typename T>
 struct RemoveChecked {
     typedef T CleanType;
-    static const CleanType DefaultValue = 0;
+    static constexpr CleanType DefaultValue = 0;
 };
 
 template <typename T>
 struct RemoveChecked<Checked<T, CrashOnOverflow> > {
     typedef typename RemoveChecked<T>::CleanType CleanType;
-    static const CleanType DefaultValue = 0;
+    static constexpr CleanType DefaultValue = 0;
 };
 
 template <typename T>
 struct RemoveChecked<Checked<T, RecordOverflow> > {
     typedef typename RemoveChecked<T>::CleanType CleanType;
-    static const CleanType DefaultValue = 0;
+    static constexpr CleanType DefaultValue = 0;
 };
 
 // The ResultBase and SignednessSelector are used to workaround typeof not being
@@ -421,6 +421,22 @@ struct ArithmeticOperations<unsigned, int, ResultType, false, true> {
         return ArithmeticOperations<int, unsigned, ResultType>::equals(rhs, lhs);
     }
 };
+
+/* On platforms where uint32_t=unsigned long (e.g. arm-none-eabi),
+ * the 'unsigned long + int' combination lacks a specialization. */
+#if !defined(CHECKEDARITHMETIC_HAS_ULONG_INT)
+#if defined(__SIZEOF_LONG__) && (__SIZEOF_LONG__ == 4) && (__SIZEOF_INT__ == 4)
+template <typename ResultType>
+struct ArithmeticOperations<unsigned long, int, ResultType, false, true>
+    : ArithmeticOperations<unsigned, int, ResultType, false, true> {
+};
+template <typename ResultType>
+struct ArithmeticOperations<int, unsigned long, ResultType, true, false>
+    : ArithmeticOperations<int, unsigned, ResultType, true, false> {
+};
+#define CHECKEDARITHMETIC_HAS_ULONG_INT 1
+#endif
+#endif
 
 template <typename U, typename V, typename R>
 static inline bool safeAdd(U lhs, V rhs, R& result)

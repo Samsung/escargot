@@ -20,6 +20,7 @@
 #ifndef ForStatementNode_h
 #define ForStatementNode_h
 
+#include "EqualityExpressionNode.h"
 #include "ExpressionNode.h"
 #include "StatementNode.h"
 
@@ -64,6 +65,8 @@ public:
         }
 
         ByteCodeGenerateContext newContext(*context);
+        // Do not let nested loops inherit this loop's labels. - Issue #1571/#1577
+        newContext.m_currentLoopLabels.clear();
 
         newContext.getRegister(); // ExeuctionResult of m_body should not be overwritten by m_test
 
@@ -95,6 +98,21 @@ public:
                 id->generateExpressionByteCode(codeBlock, &newContext, nameRegisters[i]);
             }
 
+            // pushLexicalBlock() below allocates an extra register (the using-disposal
+            // accumulator) off the same register stack when this block declares a `using`
+            // binding. Releasing nameRegisters[0..size-1] before that register is later
+            // released by finalizeLexicalBlock() would let it alias one of them (giveUpRegister()
+            // only ever frees the current top of the register stack), corrupting whatever value
+            // ends up there (register aliasing -> type confusion, see issue #1617). So only in
+            // that case do we defer releasing nameRegisters until after finalizeLexicalBlock().
+            bool hasUsingBinding = false;
+            for (size_t i = 0; i < bi->identifiers().size(); i++) {
+                if (bi->identifiers()[i].m_isUsing) {
+                    hasUsingBinding = true;
+                    break;
+                }
+            }
+
             newContext.m_lexicalBlockIndex = m_iterationLexicalBlockIndex;
             iterationBlockContext = codeBlock->pushLexicalBlock(&newContext, bi, this);
 
@@ -109,7 +127,9 @@ public:
                 newContext.m_isLexicallyDeclaredBindingInitialization = m_hasLexicalDeclarationOnInit;
                 id->generateStoreByteCode(codeBlock, &newContext, nameRegisters[reverse], true);
                 ASSERT(!newContext.m_isLexicallyDeclaredBindingInitialization);
-                newContext.giveUpRegister();
+                if (!hasUsingBinding) {
+                    newContext.giveUpRegister();
+                }
             }
         }
 
@@ -126,13 +146,12 @@ public:
                 m_test->generateExpressionByteCode(codeBlock, &newContext, REGISTER_LIMIT);
                 testPos = codeBlock->lastCodePosition<JumpIfNotFulfilled>();
             } else if (m_test->isEqualityOperation()) {
-                m_test->generateExpressionByteCode(codeBlock, &newContext, REGISTER_LIMIT);
-                testPos = codeBlock->lastCodePosition<JumpIfEqual>();
+                testPos = static_cast<EqualityExpressionNode*>(m_test)->generateJumpIfFalse(codeBlock, &newContext);
             } else {
                 testIndex = m_test->getRegister(codeBlock, &newContext);
                 m_test->generateExpressionByteCode(codeBlock, &newContext, testIndex);
-                codeBlock->pushCode(JumpIfFalse(ByteCodeLOC(m_loc.index), testIndex), &newContext, this->m_loc.index);
-                testPos = codeBlock->lastCodePosition<JumpIfFalse>();
+                codeBlock->pushCode(JumpIfBoolean(ByteCodeLOC(m_loc.index), true, testIndex), &newContext, this->m_loc.index);
+                testPos = codeBlock->lastCodePosition<JumpIfBoolean>();
                 newContext.giveUpRegister();
             }
             if (shouldCareScriptExecutionResult) {
@@ -147,6 +166,8 @@ public:
 #endif /* ESCARGOT_DEBUGGER */
         m_body->generateStatementByteCode(codeBlock, &newContext);
 
+        // Continue must replace the per-iteration environment before the update.
+        size_t updatePosition = codeBlock->currentCodeSize();
         // replace env if needed
         if (m_iterationLexicalBlockIndex != LEXICAL_BLOCK_INDEX_MAX) {
             InterpretedCodeBlock::BlockInfo* bi = codeBlock->m_codeBlock->blockInfo(m_iterationLexicalBlockIndex);
@@ -182,7 +203,6 @@ public:
             }
         }
 
-        size_t updatePosition = codeBlock->currentCodeSize();
         if (m_update) {
             if (!shouldCareScriptExecutionResult) {
                 m_update->generateResultNotRequiredExpressionByteCode(codeBlock, &newContext);
@@ -208,8 +228,27 @@ public:
 
         if (m_iterationLexicalBlockIndex != LEXICAL_BLOCK_INDEX_MAX) {
             InterpretedCodeBlock::BlockInfo* bi = codeBlock->m_codeBlock->blockInfo(m_iterationLexicalBlockIndex);
+            bool hasUsingBinding = false;
+            for (size_t i = 0; i < bi->identifiers().size(); i++) {
+                if (bi->identifiers()[i].m_isUsing) {
+                    hasUsingBinding = true;
+                    break;
+                }
+            }
+
+            // If this block declared a `using` binding, nameRegisters were kept reserved
+            // (see above) and must be released only after finalizeLexicalBlock() runs, since
+            // finalizeLexicalBlock() releases the using-disposal accumulator register, which
+            // sits directly on top of them on the register stack; giveUpRegister() only ever
+            // frees the current top.
             codeBlock->finalizeLexicalBlock(&newContext, iterationBlockContext);
             newContext.m_lexicalBlockIndex = iterationLexicalBlockIndexBefore;
+
+            if (hasUsingBinding) {
+                for (size_t i = 0; i < bi->identifiers().size(); i++) {
+                    newContext.giveUpRegister();
+                }
+            }
         }
 
         newContext.propagateInformationTo(*context);

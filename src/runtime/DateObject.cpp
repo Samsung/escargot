@@ -72,9 +72,23 @@
 
 #include "Escargot.h"
 #include "DateObject.h"
+#include "heap/Heap.h"
 #include "Context.h"
 #include "runtime/VMInstance.h"
+#if defined(OS_BAREMETAL)
+#include "runtime/Global.h"
+#include "runtime/Platform.h"
+#endif
+
+#if defined(ENABLE_TEMPORAL)
+#include "runtime/TemporalInstantObject.h"
+#endif
+
 #include <time.h>
+
+#if defined(OS_WINDOWS)
+#include <windows.h>
+#endif
 
 namespace Escargot {
 
@@ -154,6 +168,14 @@ static const char months[12][4] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
 static constexpr char invalidDate[] = "Invalid Date";
 static const int monthNumberHelper[] = { 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365 };
 
+DateObject::DateObject(StackAllocatedTag)
+    : DerivedObject()
+    , m_primitiveValue(TIME64NAN)
+    , m_cachedLocal()
+    , m_isCacheDirty(false)
+{
+}
+
 DateObject::DateObject(ExecutionState& state)
     : DateObject(state, state.context()->globalObject()->datePrototype())
 {
@@ -169,7 +191,6 @@ DateObject::DateObject(ExecutionState& state, Object* proto)
 
 #if defined(OS_WINDOWS)
 #define CLOCK_REALTIME 0
-#include <windows.h>
 struct timespec {
     long tv_sec;
     long tv_nsec;
@@ -181,6 +202,26 @@ static int clock_gettime(int, struct timespec* spec) // C-file part
     wintime -= 116444736000000000i64; // 1jan1601 to 1jan1970
     spec->tv_sec = wintime / 10000000i64; // seconds
     spec->tv_nsec = wintime % 10000000i64 * 100; // nano-seconds
+    return 0;
+}
+#elif defined(OS_BAREMETAL)
+#ifndef CLOCK_REALTIME
+#define CLOCK_REALTIME 0
+#endif
+#ifndef _STRUCT_TIMESPEC
+struct timespec {
+    long tv_sec;
+    long tv_nsec;
+};
+#endif
+// tick source comes from the embedder's Platform (see
+// PlatformRef::tickMs() in src/api/EscargotPublic.h), not a free-standing
+// extern "C" function.
+static int clock_gettime(int, struct timespec* spec)
+{
+    uint32_t ms = Global::platform()->tickMs();
+    spec->tv_sec = ms / 1000;
+    spec->tv_nsec = (ms % 1000) * 1000000;
     return 0;
 }
 #endif
@@ -209,7 +250,7 @@ void DateObject::setTimeValue(ExecutionState& state, const Value& v)
 {
     Value pv = v.toPrimitive(state);
     if (pv.isNumber()) {
-        setTimeValue(DateObject::timeClip(state, pv.asNumber()));
+        setTimeValue(DateObject::timeClipToTime64(state, pv.asNumber()));
     } else {
         String* istr = v.toString(state);
         setTimeValue(parseStringToDate(state, istr));
@@ -218,15 +259,45 @@ void DateObject::setTimeValue(ExecutionState& state, const Value& v)
 
 
 void DateObject::setTimeValue(ExecutionState& state, int year, int month,
-                              int date, int hour, int minute, int64_t second,
-                              int64_t millisecond, bool convertToUTC)
+                              int date, double hour, double minute, double second,
+                              double millisecond, bool convertToUTC)
 {
-    int yearComputed = year + floor(month / (double)TimeConstant::MonthsPerYear);
+    int64_t normalizedYear = static_cast<int64_t>(year) + static_cast<int64_t>(floor(month / (double)TimeConstant::MonthsPerYear));
+    if (normalizedYear < std::numeric_limits<int>::min() || normalizedYear > std::numeric_limits<int>::max()) {
+        setTimeValueAsNaN();
+        return;
+    }
+    int yearComputed = static_cast<int>(normalizedYear);
     int monthComputed = month % TimeConstant::MonthsPerYear;
     if (monthComputed < 0)
         monthComputed = (monthComputed + TimeConstant::MonthsPerYear) % TimeConstant::MonthsPerYear;
 
-    time64_t primitiveValue = timeinfoToMs(state, yearComputed, monthComputed, date, hour, minute, second, millisecond);
+    time64_t primitiveValue;
+    const double max32 = std::numeric_limits<int32_t>::max();
+    if (LIKELY(std::abs(hour) <= max32 && std::abs(minute) <= max32 && std::abs(second) <= max32 && std::abs(millisecond) <= max32)) {
+        // Keep ordinary date construction and setters on the integer path.
+        primitiveValue = timeinfoToMs(state, yearComputed, monthComputed, date,
+                                      static_cast<int>(hour), static_cast<int>(minute), static_cast<int64_t>(second), static_cast<int64_t>(millisecond));
+    } else {
+        time64_t daysMs = daysToMs(yearComputed, monthComputed, date);
+        // MakeTime rounds each product separately. Prevent FMA contraction,
+        // which can leave a residue when large components should cancel.
+        volatile double hoursMs = std::trunc(hour) * TimeConstant::MsPerHour;
+        volatile double minutesMs = std::trunc(minute) * TimeConstant::MsPerMinute;
+        volatile double secondsMs = std::trunc(second) * TimeConstant::MsPerSecond;
+        double time = hoursMs + minutesMs + secondsMs + std::trunc(millisecond);
+        double value = daysMs + time;
+        // MakeTime allows large components to cancel. Leave room for the
+        // int32 timezone offset before converting to time64_t; TimeClip
+        // still runs after the local timezone adjustment below.
+        if (daysMs == TIME64NAN || !std::isfinite(value)
+            || value >= static_cast<double>(std::numeric_limits<time64_t>::max() - std::numeric_limits<int32_t>::max())
+            || value <= static_cast<double>(std::numeric_limits<time64_t>::min() + std::numeric_limits<int32_t>::max())) {
+            setTimeValueAsNaN();
+            return;
+        }
+        primitiveValue = static_cast<time64_t>(value);
+    }
 
     if (convertToUTC) {
         primitiveValue = applyLocalTimezoneOffset(state, primitiveValue);
@@ -324,7 +395,11 @@ time64_t DateObject::applyLocalTimezoneOffset(ExecutionState& state, time64_t t)
 
 time64_t DateObject::timeinfoToMs(ExecutionState& state, int year, int mon, int day, int hour, int minute, int64_t second, int64_t millisecond)
 {
-    return (daysToMs(year, mon, day) + hour * TimeConstant::MsPerHour + minute * TimeConstant::MsPerMinute + second * TimeConstant::MsPerSecond + millisecond);
+    time64_t daysMs = daysToMs(year, mon, day);
+    if (daysMs == TIME64NAN) {
+        return TIME64NAN;
+    }
+    return (daysMs + hour * TimeConstant::MsPerHour + minute * TimeConstant::MsPerMinute + second * TimeConstant::MsPerSecond + millisecond);
 }
 
 
@@ -785,10 +860,16 @@ static char* parseES5DatePortion(const char* currentPosition, int& year, long& m
 {
     char* postParsePosition;
 
+    bool minusFirst = *currentPosition == '-';
     // This is a bit more lenient on the year string than ES5 specifies:
     // instead of restricting to 4 digits (or 6 digits with mandatory +/-),
     // it accepts any integer value. Consider this an implementation fallback.
     if (!parseInt(currentPosition, &postParsePosition, 10, &year)) {
+        return 0;
+    }
+
+    // The year 0 is considered positive and must be prefixed with a + sign.
+    if (minusFirst && year == 0) {
         return 0;
     }
 
@@ -1108,6 +1189,21 @@ inline int DateObject::daysFromYear(int year)
     }
 }
 
+time64_t DateObject::timeFromYear(int year)
+{
+    // `365 * (year - 1970)` inside daysFromYear is plain `int` arithmetic, so it
+    // overflows (UBSAN-flagged) once `year` gets anywhere near INT32_MAX/INT32_MIN.
+    // isInValidRange() (BuiltinDate.cpp) only rejects years outside int32 range,
+    // not outside the actual valid Date range, so a huge-but-int32-representable
+    // year can still reach here. Any year this far from 1970 already produces a
+    // time value outside MaximumDatePrimitiveValue, so short-circuit to TIME64NAN
+    // before doing arithmetic that could overflow.
+    if (std::abs(static_cast<int64_t>(year) - 1970) > 1000000) {
+        return TIME64NAN;
+    }
+    return TimeConstant::MsPerDay * daysFromYear(year);
+}
+
 
 int DateObject::yearFromTime(time64_t t)
 {
@@ -1213,7 +1309,7 @@ inline bool DateObject::inLeapYear(int year)
 }
 
 
-void DateObject::getYMDFromTime(time64_t t, struct timeinfo& cachedLocal)
+void DateObject::computeTimeInfoFromEpoch(time64_t t, struct DateTimeInfo& cachedLocal)
 {
     int estimate = floor(t / TimeConstant::MsPerDay / 365.2425) + 1970;
     time64_t yearAsMs = daysToMs(estimate, 0, 1);
@@ -1239,6 +1335,19 @@ void DateObject::getYMDFromTime(time64_t t, struct timeinfo& cachedLocal)
     }
 
     cachedLocal.mday = dayWithinYear + 1 - firstDayOfMonth[leap][cachedLocal.month];
+
+    int days = daysFromTime(t);
+    int timeInDay = static_cast<int>(t - days * TimeConstant::MsPerDay);
+
+    ASSERT(timeInDay >= 0);
+
+    int weekday = (days + 4) % TimeConstant::DaysPerWeek;
+    cachedLocal.wday = weekday >= 0 ? weekday : weekday + TimeConstant::DaysPerWeek;
+    // Do not cast TimeConstant::MsPer[Hour|Minute|Second] into double
+    cachedLocal.hour = timeInDay / TimeConstant::MsPerHour;
+    cachedLocal.min = (timeInDay / TimeConstant::MsPerMinute) % TimeConstant::MinutesPerHour;
+    cachedLocal.sec = (timeInDay / TimeConstant::MsPerSecond) % TimeConstant::SecondsPerMinute;
+    cachedLocal.millisec = (timeInDay) % TimeConstant::MsPerSecond;
 }
 
 
@@ -1259,10 +1368,9 @@ int DateObject::daysFromTime(time64_t t)
 }
 
 
-// This function expects m_primitiveValue is valid.
-void DateObject::resolveCache(ExecutionState& state)
+void DateObject::resolveLocalTimeInfo(ExecutionState& state, time64_t primitiveValue, DateTimeInfo& out)
 {
-    time64_t t = m_primitiveValue;
+    time64_t t = primitiveValue;
     int realYear = yearFromTime(t);
     int equivalentYear = equivalentYearForDST(realYear);
 
@@ -1279,38 +1387,31 @@ void DateObject::resolveCache(ExecutionState& state)
     dstOffset = ucal_get(cal, UCAL_DST_OFFSET, &status);
 #endif
 
-    m_cachedLocal.isdst = dstOffset == 0 ? 0 : 1;
-    m_cachedLocal.gmtoff = -1 * (stdOffset + dstOffset) / TimeConstant::MsPerMinute;
+    out.isdst = dstOffset == 0 ? 0 : 1;
+    out.gmtoff = -1 * (stdOffset + dstOffset) / TimeConstant::MsPerMinute;
 
     t += (stdOffset + dstOffset);
     t -= msBetweenYears;
 
-    getYMDFromTime(t, m_cachedLocal);
-
-    int days = daysFromTime(t);
-    int timeInDay = static_cast<int>(t - days * TimeConstant::MsPerDay);
-
-    ASSERT(timeInDay >= 0);
-
-    int weekday = (days + 4) % TimeConstant::DaysPerWeek;
-    m_cachedLocal.wday = weekday >= 0 ? weekday : weekday + TimeConstant::DaysPerWeek;
-    // Do not cast TimeConstant::MsPer[Hour|Minute|Second] into double
-    m_cachedLocal.hour = timeInDay / TimeConstant::MsPerHour;
-    m_cachedLocal.min = (timeInDay / TimeConstant::MsPerMinute) % TimeConstant::MinutesPerHour;
-    m_cachedLocal.sec = (timeInDay / TimeConstant::MsPerSecond) % TimeConstant::SecondsPerMinute;
-    m_cachedLocal.millisec = (timeInDay) % TimeConstant::MsPerSecond;
-
-    m_isCacheDirty = false;
+    computeTimeInfoFromEpoch(t, out);
 }
 
+// This function expects m_primitiveValue is valid.
+void DateObject::resolveCache(ExecutionState& state)
+{
+    resolveLocalTimeInfo(state, m_primitiveValue, m_cachedLocal);
+    m_isCacheDirty = false;
+}
 
 time64_t DateObject::daysToMs(int year, int month, int date)
 {
     ASSERT(0 <= month && month < 12);
-    time64_t t = timeFromYear(year) + daysFromMonth(year, month) * TimeConstant::MsPerDay;
-    return t + (date - 1) * TimeConstant::MsPerDay;
+    time64_t t = timeFromYear(year);
+    if (t == TIME64NAN) {
+        return TIME64NAN;
+    }
+    return t + daysFromMonth(year, month) * TimeConstant::MsPerDay + (date - 1) * TimeConstant::MsPerDay;
 }
-
 
 String* DateObject::toDateString(ExecutionState& state)
 {
@@ -1387,7 +1488,7 @@ String* DateObject::toISOString(ExecutionState& state)
     } else {
         ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().Date.string(), true, state.context()->staticStrings().toISOString.string(), ErrorObject::Messages::GlobalObject_InvalidDate);
     }
-    RELEASE_ASSERT_NOT_REACHED();
+    ASSERT_UNREACHABLE();
 }
 
 
@@ -1542,34 +1643,72 @@ int DateObject::getTimezoneOffset(ExecutionState& state)
 }
 
 
-#define DECLARE_DATE_UTC_GETTER(Name)                                                        \
-    int DateObject::getUTC##Name(ExecutionState& state)                                      \
-    {                                                                                        \
-        DateObject* cachedUTC = state.context()->vmInstance()->cachedUTC(state);             \
-        time64_t primitiveValueUTC                                                           \
-            = m_primitiveValue + getTimezoneOffset(state) * TimeConstant::MsPerMinute;       \
-        if (!(cachedUTC->isValid()) || cachedUTC->primitiveValue() != primitiveValueUTC) {   \
-            cachedUTC->setTimeValue(primitiveValueUTC);                                      \
-            if (UNLIKELY(cachedUTC->getTimezoneOffset(state) != getTimezoneOffset(state))) { \
-                primitiveValueUTC = m_primitiveValue                                         \
-                    + cachedUTC->getTimezoneOffset(state) * TimeConstant::MsPerMinute;       \
-                cachedUTC->setTimeValue(primitiveValueUTC);                                  \
-            }                                                                                \
-        }                                                                                    \
-        return cachedUTC->get##Name(state);                                                  \
+// UTC getters reuse the same "shift by timezone offset, resolve as local time" trick as before,
+// but the result is cached as a handful of plain ints on VMInstance instead of a whole DateObject,
+// so there is no live Object kept alive (and reachable via GC-unconditional marking) forever.
+#define DECLARE_DATE_UTC_GETTER(Name, Field)                                                    \
+    int DateObject::getUTC##Name(ExecutionState& state)                                         \
+    {                                                                                           \
+        auto& cache = state.context()->vmInstance()->cachedUTCDateTimeInfo();                   \
+        time64_t primitiveValueUTC                                                              \
+            = m_primitiveValue + getTimezoneOffset(state) * TimeConstant::MsPerMinute;          \
+        if (!cache.valid || cache.primitiveValueUTC != primitiveValueUTC) {                     \
+            DateTimeInfo info;                                                                  \
+            resolveLocalTimeInfo(state, primitiveValueUTC, info);                               \
+            if (UNLIKELY(info.gmtoff != getTimezoneOffset(state))) {                            \
+                primitiveValueUTC = m_primitiveValue + info.gmtoff * TimeConstant::MsPerMinute; \
+                resolveLocalTimeInfo(state, primitiveValueUTC, info);                           \
+            }                                                                                   \
+            cache.primitiveValueUTC = primitiveValueUTC;                                        \
+            cache.year = info.year;                                                             \
+            cache.month = info.month;                                                           \
+            cache.mday = info.mday;                                                             \
+            cache.hour = info.hour;                                                             \
+            cache.min = info.min;                                                               \
+            cache.sec = info.sec;                                                               \
+            cache.millisec = info.millisec;                                                     \
+            cache.wday = info.wday;                                                             \
+            cache.gmtoff = info.gmtoff;                                                         \
+            cache.valid = true;                                                                 \
+        }                                                                                       \
+        return cache.Field;                                                                     \
     }
 
-DECLARE_DATE_UTC_GETTER(Date);
-DECLARE_DATE_UTC_GETTER(Day);
-DECLARE_DATE_UTC_GETTER(FullYear);
-DECLARE_DATE_UTC_GETTER(Hours);
-DECLARE_DATE_UTC_GETTER(Milliseconds);
-DECLARE_DATE_UTC_GETTER(Minutes);
-DECLARE_DATE_UTC_GETTER(Month);
-DECLARE_DATE_UTC_GETTER(Seconds);
+DECLARE_DATE_UTC_GETTER(Date, mday);
+DECLARE_DATE_UTC_GETTER(Day, wday);
+DECLARE_DATE_UTC_GETTER(FullYear, year);
+DECLARE_DATE_UTC_GETTER(Hours, hour);
+DECLARE_DATE_UTC_GETTER(Milliseconds, millisec);
+DECLARE_DATE_UTC_GETTER(Minutes, min);
+DECLARE_DATE_UTC_GETTER(Month, month);
+DECLARE_DATE_UTC_GETTER(Seconds, sec);
+
+#if defined(ENABLE_TEMPORAL)
+TemporalInstantObject* DateObject::toTemporalInstant(ExecutionState& state)
+{
+    // Let t be dateObject.[[DateValue]].
+    // Let ns be ? NumberToBigInt(t) × ℤ(10**6).
+    double val = primitiveValue();
+    if (std::trunc(val) != val) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Date primitiveValue is not intergral");
+    }
+    Int128 n = int64_t(val);
+    Int128 ns = n * 1000000;
+    // Return ! CreateTemporalInstant(ns).
+    return new TemporalInstantObject(state, state.context()->globalObject()->temporalInstantPrototype(), ns);
+}
+#endif
 
 void* DateObject::operator new(size_t size)
 {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::DateObject))) {
+        GC_word bitmap[(sizeof(DateObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        fillCompressedGCDescriptor(bitmap);
+        Heap::initializeCompressedType(Heap::CompressedType::DateObject, size, bitmap, sizeof(DateObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::DateObject, size);
+#else
     ASSERT(size == sizeof(DateObject));
     static MAY_THREAD_LOCAL bool typeInited = false;
     static MAY_THREAD_LOCAL GC_descr descr;
@@ -1580,6 +1719,7 @@ void* DateObject::operator new(size_t size)
         typeInited = true;
     }
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+#endif
 }
 
 

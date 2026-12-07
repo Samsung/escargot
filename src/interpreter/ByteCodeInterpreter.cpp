@@ -34,6 +34,9 @@
 #include "runtime/EnumerateObject.h"
 #include "runtime/ErrorObject.h"
 #include "runtime/ArrayObject.h"
+#include "runtime/SetObject.h"
+#include "runtime/TypedArrayObject.h"
+#include "runtime/TypedArrayInlines.h"
 #include "runtime/VMInstance.h"
 #include "runtime/IteratorObject.h"
 #include "runtime/GeneratorObject.h"
@@ -47,6 +50,7 @@
 #include "runtime/ScriptGeneratorFunctionObject.h"
 #include "runtime/ScriptAsyncFunctionObject.h"
 #include "runtime/ScriptAsyncGeneratorFunctionObject.h"
+#include "runtime/DisposableObject.h"
 #include "parser/Script.h"
 #include "parser/ScriptParser.h"
 #include "CheckedArithmetic.h"
@@ -55,12 +59,242 @@
 #include "runtime/FunctionObjectInlines.h"
 #endif
 
+#if defined(ESCARGOT_ARM32_THUMB_DISPATCH)
+#if !defined(COMPILER_GCC) || !defined(ESCARGOT_COMPUTED_GOTO_INTERPRETER) || !defined(__thumb2__) || !defined(__ELF__) || !defined(__ARMEL__)
+#error "ESCARGOT_ARM32_THUMB_DISPATCH requires little-endian GCC Thumb-2 ELF output"
+#endif
+// The compiler launcher verifies this marker before removing dispatch ORs.
+// Keep markers out of the hot path: even an empty inline asm changes GCC's
+// computed-goto duplication decisions.
+asm(".pushsection .escargot.thumb_dispatch,\"\",%progbits\n"
+    ".ascii \"ESCARGOT_THUMB_DISPATCH_V1\"\n"
+    ".popsection\n");
+#endif
+
 #if defined(ESCARGOT_COMPUTED_GOTO_INTERPRETER) && !defined(ESCARGOT_COMPUTED_GOTO_INTERPRETER_INIT_WITH_NULL)
-extern char FillOpcodeTableAsmLbl[];
-const void* FillOpcodeTableAddress[] = { &FillOpcodeTableAsmLbl[0] };
+extern "C" void* escargotOpcodeTableBootstrap __attribute__((visibility("hidden")));
 #endif
 
 namespace Escargot {
+
+class ControlFlowRecordStackUnwindGuard {
+public:
+    explicit ControlFlowRecordStackUnwindGuard(ControlFlowRecordStack* stack)
+        : m_stack(stack)
+        , m_depth(stack->size())
+    {
+    }
+
+    ~ControlFlowRecordStackUnwindGuard()
+    {
+        // Suspended interpreters return normally and keep their active nodes.
+        // An escaping exception abandons this scope and all scopes inside it.
+#if __cplusplus >= 201703L
+        if (std::uncaught_exceptions()) {
+#else
+        if (std::uncaught_exception()) {
+#endif
+            m_stack->clearToDepth(m_depth);
+        }
+    }
+
+private:
+    ControlFlowRecordStack* m_stack;
+    size_t m_depth;
+};
+
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+// r15/x27 is callee-saved. Restore the caller's value on every return and
+// exception path, while -ffixed-* keeps the interpreter compiler off it.
+class CageBaseRegisterScope {
+public:
+    CageBaseRegisterScope()
+    {
+        const uintptr_t base = ThreadLocal::cageBase();
+#if defined(CPU_X86_64)
+        asm volatile("mov %%r15, %0" : "=r"(m_previous));
+        asm volatile("mov %0, %%r15" : : "r"(base));
+#elif defined(CPU_ARM64)
+        asm volatile("mov %0, x27" : "=r"(m_previous));
+        asm volatile("mov x27, %0" : : "r"(base));
+#endif
+    }
+
+    ~CageBaseRegisterScope()
+    {
+#if defined(CPU_X86_64)
+        asm volatile("mov %0, %%r15" : : "r"(m_previous));
+#elif defined(CPU_ARM64)
+        asm volatile("mov x27, %0" : : "r"(m_previous));
+#endif
+    }
+
+private:
+#if defined(CPU_ARM64)
+    // volatile: otherwise GCC keeps the saved value in x24 for the whole of
+    // interpret(), one callee-saved register fewer for the opcode handlers.
+    // A stack slot costs one store at entry and one load per exit instead.
+    // x86-64 already spills it, and forcing the slot there only reshuffles
+    // the handlers' register allocation.
+    volatile uintptr_t m_previous;
+#else
+    uintptr_t m_previous;
+#endif
+};
+
+static ALWAYS_INLINE uintptr_t interpreterCageBase()
+{
+#if defined(CPU_X86_64)
+    register uintptr_t base asm("r15");
+#elif defined(CPU_ARM64)
+    register uintptr_t base asm("x27");
+#endif
+    // Bind the operand to the reserved register so address calculations can
+    // use it directly. Keep the read after CageBaseRegisterScope sets it.
+    asm volatile("" : "=r"(base));
+    return base;
+}
+#endif
+
+// Inline-cache structures belong to the same cage as the receiver.
+// Compare their offsets without reconstructing a full pointer.
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+using InterpreterStructureKey = uint32_t;
+#else
+using InterpreterStructureKey = const ObjectStructure*;
+#endif
+
+static ALWAYS_INLINE InterpreterStructureKey cachedStructureKey(const ObjectStructure* structure)
+{
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(structure));
+#else
+    return structure;
+#endif
+}
+
+static ALWAYS_INLINE InterpreterStructureKey cachedCompactStructureKey(const GetObjectInlineCacheStructure& structure)
+{
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+    return structure.compressedPayload();
+#else
+    return structure.get().unwrap();
+#endif
+}
+
+template <typename T>
+static ALWAYS_INLINE Optional<T*> interpreterPointer(const CompressiblePointer<T>& pointer)
+{
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+    return pointer.getWithBase(interpreterCageBase());
+#else
+    return pointer.get();
+#endif
+}
+
+static ALWAYS_INLINE ObjectStructurePropertyName interpreterPropertyName(const CompressibleObjectStructurePropertyName& name)
+{
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+    return name.getWithBase(interpreterCageBase());
+#else
+    return name.get();
+#endif
+}
+
+static ALWAYS_INLINE InterpretedCodeBlock* interpreterCodeBlock(ScriptFunctionObject* function)
+{
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+    return function->interpretedCodeBlockWithBase(interpreterCageBase());
+#else
+    return function->interpretedCodeBlock();
+#endif
+}
+
+static ALWAYS_INLINE Optional<ByteCodeBlock*> interpreterByteCodeBlock(InterpretedCodeBlock* block)
+{
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+    return block->byteCodeBlockWithBase(interpreterCageBase());
+#else
+    return block->byteCodeBlock();
+#endif
+}
+
+template <typename Values>
+static ALWAYS_INLINE auto interpreterPropertySlot(Values& values, size_t index) -> decltype(values[index])
+{
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+    return values.atWithBase(index, interpreterCageBase());
+#else
+    return values[index];
+#endif
+}
+
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+static ALWAYS_INLINE ObjectPropertyValue* interpreterArrayData(uint32_t offset)
+{
+    // Fast Array buffers have no tag bit. Offset one is their non-fast
+    // sentinel; the caller also excludes empty buffers via the length check.
+    ASSERT(offset > 1 && !(offset & 1));
+    return reinterpret_cast<ObjectPropertyValue*>(interpreterCageBase() + offset);
+}
+#endif
+
+static ALWAYS_INLINE void interpreterStore(ObjectPropertyValue& slot, const Value& value)
+{
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+    if (LIKELY(value.isInt32())) {
+        // Rebuild the known Int32 so the generic encoder's number/tag tests
+        // fold away. Large Int32 values still use its boxed-number fallback.
+        slot.assignWithBase(Value(value.asInt32()), interpreterCageBase());
+    } else {
+        slot.assignWithBase(value, interpreterCageBase());
+    }
+#else
+    slot = value;
+#endif
+}
+
+// IC chains are constructed using Object's ordinary internal prototype,
+// after excluding objects with custom prototype behavior.
+static ALWAYS_INLINE Optional<Object*> interpreterOrdinaryPrototype(ExecutionState& state, Object* object)
+{
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+    return object->rawInternalPrototypeObjectWithBase(interpreterCageBase());
+#else
+    return object->Object::getPrototypeObject(state);
+#endif
+}
+
+static ALWAYS_INLINE Optional<Object*> interpreterPrototype(ExecutionState& state, Object* object)
+{
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+    return object->getPrototypeObjectWithBase(state, interpreterCageBase());
+#else
+    return object->getPrototypeObject(state);
+#endif
+}
+
+template <const bool shouldTreatEmptyAsUndefined = false, const bool checkEmpty = true>
+static ALWAYS_INLINE Value interpreterValue(const ObjectPropertyValue& encoded)
+{
+    if (!checkEmpty) {
+        ASSERT(!encoded.isEmpty());
+    }
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+    // Most inline-cache reads are SMIs. Touch the reserved base register only
+    // for a slot that actually contains a heap offset.
+    const int32_t raw = encoded.compressedPayload();
+    if (LIKELY(raw & EncodedValueImpl::kSmiTag)) {
+        return Value(raw >> 1);
+    }
+    if (UNLIKELY(static_cast<uint32_t>(raw) <= ValueLast)) {
+        return encoded.toValueWithBase<shouldTreatEmptyAsUndefined, checkEmpty>(0);
+    }
+    return encoded.toValueWithBase<shouldTreatEmptyAsUndefined, checkEmpty>(interpreterCageBase());
+#else
+    return encoded.toValue<shouldTreatEmptyAsUndefined, checkEmpty>();
+#endif
+}
 
 #define ADD_PROGRAM_COUNTER(CodeType) programCounter += sizeof(CodeType);
 
@@ -99,74 +333,227 @@ OpcodeTable::OpcodeTable()
 #if defined(ESCARGOT_COMPUTED_GOTO_INTERPRETER_INIT_WITH_NULL)
     size_t dummyCode = 0;
 #else
-    size_t dummyCode = reinterpret_cast<size_t>(FillOpcodeTableAddress[0]);
+    size_t dummyCode = reinterpret_cast<size_t>(escargotOpcodeTableBootstrap);
 #endif
     Interpreter::interpret(&state, nullptr, reinterpret_cast<size_t>(&dummyCode), nullptr);
+#if defined(ESCARGOT_ARM32_THUMB_DISPATCH)
+    // ByteCode::assignOpcodeInAddress() and changeOpcode() copy these entries
+    // verbatim. Tag every target before the constructor returns, including the
+    // reverse map used by the code cache. Keep this outside interpret() so its
+    // dispatch layout is unchanged.
+#if defined(ENABLE_CODE_CACHE)
+    m_opcodeMap.clear();
+#endif
+    for (size_t i = 0; i < OpcodeKindEnd; ++i) {
+        m_addressTable[i] = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(m_addressTable[i]) | 1);
+#if defined(ENABLE_CODE_CACHE)
+        m_opcodeMap.insert(std::make_pair(m_addressTable[i], i));
+#endif
+    }
+#endif
 #endif
 }
 
 
+static bool matchesTypeof(const Value& value, TypeofKind kind)
+{
+    switch (kind) {
+    case TypeofKind::Number:
+        return value.isNumber();
+    case TypeofKind::String:
+        return value.isString();
+    case TypeofKind::Undefined:
+        return value.isUndefined() || (value.isObject() && value.asObject()->isHTMLDDA());
+    case TypeofKind::Object:
+        return value.isNull() || (value.isObject() && !value.asObject()->isHTMLDDA() && !value.asObject()->isCallable());
+    case TypeofKind::Function:
+        return value.isObject() && !value.asObject()->isHTMLDDA() && value.asObject()->isCallable();
+    case TypeofKind::Boolean:
+        return value.isBoolean();
+    case TypeofKind::Symbol:
+        return value.isSymbol();
+    case TypeofKind::BigInt:
+        return value.isBigInt();
+    default:
+        ASSERT_NOT_REACHED();
+        return false;
+    }
+}
+
 class InterpreterSlowPath {
 public:
-    static Value loadByName(ExecutionState& state, LexicalEnvironment* env, const AtomicString& name, bool throwException = true);
+    static ALWAYS_INLINE InterpreterStructureKey structureKey(const Object* object)
+    {
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+        ASSERT(object->m_structure);
+        return object->m_structure.compressedPayload();
+#else
+        return object->structure();
+#endif
+    }
+
+    static ALWAYS_INLINE Optional<LexicalEnvironment*> outerEnvironment(ScriptFunctionObject* function)
+    {
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+        return function->outerEnvironmentWithBase(interpreterCageBase());
+#else
+        return function->outerEnvironment();
+#endif
+    }
+
+    // Records where `state` is executing. ExecutionState::m_programCounter has exactly one
+    // reader, SandBox::createStackTrace, so it only has to be current when control is about
+    // to leave the interpreter for something that can throw or run script. Interpreter::interpret
+    // therefore keeps its program counter (and `state` itself) in registers and never hands out
+    // their addresses -- that is what used to pin both to the stack and cost every opcode a
+    // store plus a reload after every call. The copy is refreshed at the entry of each
+    // out-of-line slow path instead, and in interpret() itself only before the few inline
+    // operations that can throw or call out.
+    static ALWAYS_INLINE void publishProgramCounter(ExecutionState& state, size_t programCounter)
+    {
+        state.m_programCounter = programCounter;
+    }
+
+    static ALWAYS_INLINE void publishProgramCounter(ExecutionState& state, const ByteCode* code)
+    {
+        state.m_programCounter = reinterpret_cast<size_t>(code);
+    }
+
+    // What a slow path that runs a nested Interpreter::interpret hands back. interpret() must
+    // not expose its locals by reference (see publishProgramCounter), so the ExecutionState to
+    // carry on with -- a different one once a paused generator or async body has been resumed --
+    // and the program counter to carry on at come back by value, together with the value
+    // interpret() has to return instead when it is not empty.
+    struct Continuation {
+        ExecutionState* state;
+        size_t programCounter;
+        Value value;
+
+        static Continuation resumeAt(ExecutionState* state, size_t programCounter)
+        {
+            return Continuation{ state, programCounter, Value(Value::EmptyValue) };
+        }
+
+        static Continuation returnValue(ExecutionState* state, const Value& value)
+        {
+            ASSERT(!value.isEmpty());
+            return Continuation{ state, 0, value };
+        }
+    };
+
+#if defined(ENABLE_TCO)
+    // Likewise for a tail call the fast path can take: the ExecutionState the callee runs in
+    // (replaced only under ENABLE_TCO_DEBUG), the callee's ByteCodeBlock -- interpret()
+    // continues at its first instruction -- and the callee's this value, empty when the call
+    // has to take the slow path instead.
+    struct TailCallPreparation {
+        ExecutionState* state;
+        ByteCodeBlock* byteCodeBlock;
+        Value thisValue;
+    };
+#endif
+
+
+    static Value loadByName(ExecutionState& state, LexicalEnvironment* env, const AtomicString& name, size_t programCounter, bool throwException = true, Value* receiver = nullptr);
     static EnvironmentRecord* getBindedEnvironmentRecordByName(ExecutionState& state, LexicalEnvironment* env, const AtomicString& name, Value& bindedValue);
-    static void storeByName(ExecutionState& state, LexicalEnvironment* env, const AtomicString& name, const Value& value);
-    static void initializeByName(ExecutionState& state, LexicalEnvironment* env, const AtomicString& name, bool isLexicallyDeclaredName, const Value& value);
+    static void storeByName(ExecutionState& state, LexicalEnvironment* env, const AtomicString& name, const Value& value, size_t programCounter);
+    static void initializeByName(ExecutionState& state, LexicalEnvironment* env, const AtomicString& name, bool isLexicallyDeclaredName, const Value& value, size_t programCounter);
     static void resolveNameAddress(ExecutionState& state, ResolveNameAddress* code, Value* registerFile);
     static void storeByNameWithAddress(ExecutionState& state, StoreByNameWithAddress* code, Value* registerFile);
 
-    static Value plusSlowCase(ExecutionState& state, const Value& a, const Value& b);
-    static Value minusSlowCase(ExecutionState& state, const Value& a, const Value& b);
-    static Value multiplySlowCase(ExecutionState& state, const Value& a, const Value& b);
-    static Value divisionSlowCase(ExecutionState& state, const Value& a, const Value& b);
-    static Value unaryMinusSlowCase(ExecutionState& state, const Value& a);
-    static Value modOperation(ExecutionState& state, const Value& left, const Value& right);
-    static Value exponentialOperation(ExecutionState& state, const Value& left, const Value& right);
-    static void instanceOfOperation(ExecutionState& state, BinaryInstanceOfOperation* code, Value* registerFile);
+    static Value plusSlowCase(ExecutionState& state, const Value& a, const Value& b, size_t programCounter);
+    static ALWAYS_INLINE void updatePlusSpecialization(BinaryPlus* code, bool numbers, bool strings)
+    {
+        // Count non-int32 generic entries, including initial specialization.
+        // Steady-state int32/number/string execution does not write profiling data.
+        // Once the budget is exhausted, use the generic handler without retagging.
+        constexpr ByteCodeRegisterIndex specializationLimit = 8;
+        if (code->m_extraData < specializationLimit) {
+            ++code->m_extraData;
+            Opcode opcode = BinaryPlusOpcode;
+            if (code->m_extraData < specializationLimit) {
+                if (numbers) {
+                    opcode = BinaryPlusNumberOpcode;
+                } else if (strings) {
+                    opcode = BinaryPlusStringOpcode;
+                }
+            }
+            // Retag before any user code can recursively execute this site.
+            code->changeOpcode(opcode);
+        }
+    }
+    template <typename BinaryOperation>
+    static ALWAYS_INLINE void updateArithmeticSpecialization(BinaryOperation* code, bool numbers, Opcode numberOpcode)
+    {
+        // Count non-int32 generic entries, including initial specialization.
+        // Steady-state int32 and specialized number paths do not update the budget.
+        constexpr ByteCodeRegisterIndex specializationLimit = 8;
+        if (code->m_extraData < specializationLimit) {
+            ++code->m_extraData;
+            if (numbers && code->m_extraData < specializationLimit) {
+                code->changeOpcode(numberOpcode);
+            }
+        }
+    }
+
+    static Value minusSlowCase(ExecutionState& state, const Value& a, const Value& b, size_t programCounter);
+    static Value multiplySlowCase(ExecutionState& state, const Value& a, const Value& b, size_t programCounter);
+    static Value divisionSlowCase(ExecutionState& state, const Value& a, const Value& b, size_t programCounter);
+    static Value unaryMinusSlowCase(ExecutionState& state, const Value& a, size_t programCounter);
+    static Value modOperation(ExecutionState& state, const Value& left, const Value& right, size_t programCounter);
+    static Value exponentialOperation(ExecutionState& state, const Value& left, const Value& right, size_t programCounter);
+    static void instanceOfOperation(ExecutionState& state, BinaryInstanceOfOperation* code, Value* registerFile, ByteCodeBlock* block);
+    static bool tryInstanceOfInlineCache(ExecutionState& state, BinaryInstanceOfOperation* code, Object* C, const Value& lhs, bool& result);
     static void deleteOperation(ExecutionState& state, LexicalEnvironment* env, UnaryDelete* code, Value* registerFile, ByteCodeBlock* byteCodeBlock);
-    static void templateOperation(ExecutionState& state, LexicalEnvironment* env, TemplateOperation* code, Value* registerFile);
-    static Value bitwiseOperationSlowCase(ExecutionState& state, const Value& a, const Value& b, Interpreter::BitwiseOperationKind kind);
-    static Value bitwiseNotOperationSlowCase(ExecutionState& state, const Value& a);
-    static Value shiftOperationSlowCase(ExecutionState& state, const Value& a, const Value& b, Interpreter::ShiftOperationKind kind);
+    static void templateOperation(ExecutionState& state, TemplateOperation* code, Value* registerFile);
+    static Value bitwiseOperationSlowCase(ExecutionState& state, const Value& a, const Value& b, Interpreter::BitwiseOperationKind kind, size_t programCounter);
+    static Value bitwiseNotOperationSlowCase(ExecutionState& state, const Value& a, size_t programCounter);
+    static Value shiftOperationSlowCase(ExecutionState& state, const Value& a, const Value& b, Interpreter::ShiftOperationKind kind, size_t programCounter);
 
     // http://www.ecma-international.org/ecma-262/5.1/#sec-11.8.5
-    static bool abstractLeftIsLessThanRight(ExecutionState& state, const Value& left, const Value& right, bool switched);
-    static bool abstractLeftIsLessThanEqualRight(ExecutionState& state, const Value& left, const Value& right, bool switched);
+    static bool abstractLeftIsLessThanRight(ExecutionState& state, const Value& left, const Value& right, bool switched, size_t programCounter);
+    static bool abstractLeftIsLessThanEqualRight(ExecutionState& state, const Value& left, const Value& right, bool switched, size_t programCounter);
 
     static void getObjectPrecomputedCaseOperation(ExecutionState& state, GetObjectPreComputedCase* code, Value* registerFile, ByteCodeBlock* block);
     static void setObjectPreComputedCaseOperation(ExecutionState& state, const Value& willBeObject, const Value& value, SetObjectPreComputedCase* code, ByteCodeBlock* block);
+    static bool typedArrayLengthPropertyIsIntrinsic(ExecutionState& state, Object* obj);
 
-    static Object* fastToObject(ExecutionState& state, const Value& obj);
+    static Object* fastToObject(ExecutionState& state, const Value& obj, size_t programCounter);
 
-    static Value getGlobalVariableSlowCase(ExecutionState& state, Object* go, GlobalVariableAccessCacheItem* slot, ByteCodeBlock* block);
-    static void setGlobalVariableSlowCase(ExecutionState& state, Object* go, GlobalVariableAccessCacheItem* slot, const Value& value, ByteCodeBlock* block);
+    template <bool canReturnUndefined>
+    static Value getGlobalVariable(ExecutionState& state, GetGlobalVariable* code);
+    template <bool canReturnUndefined>
+    static Value getGlobalVariableSlowCase(ExecutionState& state, GlobalObject* globalObject, GlobalVariableAccessCacheItem* slot, const ByteCode* code);
+    static void setGlobalVariableSlowCase(ExecutionState& state, Object* go, GlobalVariableAccessCacheItem* slot, const Value& value, ByteCodeBlock* block, size_t programCounter);
     static void initializeGlobalVariable(ExecutionState& state, InitializeGlobalVariable* code, const Value& value);
 
-    static Value tryOperation(ExecutionState*& state, size_t& programCounter, ByteCodeBlock* byteCodeBlock, Value* registerFile);
+    static Continuation tryOperation(ExecutionState* state, size_t programCounter, ByteCodeBlock* byteCodeBlock, Value* registerFile);
 
     static void createObjectOperation(ExecutionState& state, CreateObject* createObject, ByteCodeBlock* byteCodeBlock, Value* registerFile);
     static void createObjectPrepareOperation(ExecutionState& state, CreateObjectPrepare* createObject, ByteCodeBlock* byteCodeBlock, Value* registerFile);
+    static void createOnlyKeyValueObjectOperation(ExecutionState& state, CreateOnlyKeyValueObject* code, ByteCodeBlock* byteCodeBlock, Value* registerFile);
     static void createArrayOperation(ExecutionState& state, CreateArray* createArray, ByteCodeBlock* byteCodeBlock, Value* registerFile);
     static void createFunctionOperation(ExecutionState& state, CreateFunction* createFunction, ByteCodeBlock* byteCodeBlock, Value* registerFile);
-    static ArrayObject* createRestElementOperation(ExecutionState& state, ByteCodeBlock* byteCodeBlock);
+    static ArrayObject* createRestElementOperation(ExecutionState& state, ByteCodeBlock* byteCodeBlock, size_t programCounter);
     static void initializeClassOperation(ExecutionState& state, InitializeClass* code, Value* registerFile);
     static void superOperation(ExecutionState& state, SuperReference* code, Value* registerFile);
     static void complexSetObjectOperation(ExecutionState& state, ComplexSetObjectOperation* code, Value* registerFile, ByteCodeBlock* byteCodeBlock);
     static void complexGetObjectOperation(ExecutionState& state, ComplexGetObjectOperation* code, Value* registerFile, ByteCodeBlock* byteCodeBlock);
-    static Value openLexicalEnvironment(ExecutionState*& state, size_t& programCounter, ByteCodeBlock* byteCodeBlock, Value* registerFile);
-    static Value blockOperation(ExecutionState*& state, BlockOperation* code, size_t& programCounter, ByteCodeBlock* byteCodeBlock, Value* registerFile);
+    static Continuation openLexicalEnvironment(ExecutionState* state, size_t programCounter, ByteCodeBlock* byteCodeBlock, Value* registerFile);
+    static Continuation blockOperation(ExecutionState* state, BlockOperation* code, ByteCodeBlock* byteCodeBlock, Value* registerFile);
     static void replaceBlockLexicalEnvironmentOperation(ExecutionState& state, size_t programCounter, ByteCodeBlock* byteCodeBlock);
     static void binaryInOperation(ExecutionState& state, BinaryInOperation* code, Value* registerFile);
-    static Value constructOperation(ExecutionState& state, const Value& constructor, const size_t argc, Value* argv);
+    static Value constructOperation(ExecutionState& state, const Value& constructor, const size_t argc, Value* argv, size_t programCounter);
     static void callFunctionComplexCase(ExecutionState& state, CallComplexCase* code, Value* registerFile, ByteCodeBlock* byteCodeBlock);
-    static void spreadFunctionArguments(ExecutionState& state, const Value* argv, const size_t argc, ValueVector& argVector);
+    static void spreadFunctionArguments(ExecutionState& state, const Value* argv, const size_t argc, ValueVector& argVector, size_t programCounter);
+    static void spreadSoleIterableArgument(ExecutionState& state, const Value& source, ValueVector& argVector);
 
     static void createEnumerateObject(ExecutionState& state, CreateEnumerateObject* code, Value* registerFile);
-    static void checkLastEnumerateKey(ExecutionState& state, CheckLastEnumerateKey* code, uint8_t* codeBuffer, size_t& programCounter, Value* registerFile);
+    static size_t checkLastEnumerateKey(ExecutionState& state, CheckLastEnumerateKey* code, uint8_t* codeBuffer, size_t programCounter, Value* registerFile);
     static void markEnumerateKey(ExecutionState& state, MarkEnumerateKey* code, Value* registerFile);
 
-    static void executionPauseOperation(ExecutionState& state, Value* registerFile, size_t& programCounter, uint8_t* codeBuffer);
-    static Value executionResumeOperation(ExecutionState*& state, size_t& programCounter, ByteCodeBlock* byteCodeBlock);
+    static void executionPauseOperation(ExecutionState& state, Value* registerFile, size_t programCounter, uint8_t* codeBuffer);
+    static Continuation executionResumeOperation(ExecutionState* state, size_t programCounter, ByteCodeBlock* byteCodeBlock);
 
     static void metaPropertyOperation(ExecutionState& state, MetaPropertyOperation* code, ByteCodeBlock* byteCodeBlock, Value* registerFile);
 
@@ -175,28 +562,39 @@ public:
     static void arrayDefineOwnPropertyOperation(ExecutionState& state, ArrayDefineOwnPropertyOperation* code, Value* registerFile);
     static void arrayDefineOwnPropertyBySpreadElementOperation(ExecutionState& state, ArrayDefineOwnPropertyBySpreadElementOperation* code, Value* registerFile);
     static void createSpreadArrayObject(ExecutionState& state, CreateSpreadArrayObject* code, Value* registerFile);
+    static void createArrayFromIterable(ExecutionState& state, CreateArrayFromIterable* code, Value* registerFile);
     static void defineObjectGetterSetter(ExecutionState& state, ObjectDefineGetterSetter* code, ByteCodeBlock* byteCodeBlock, Value* registerFile);
-    static Value incrementOperation(ExecutionState& state, const Value& value);
-    static Value decrementOperation(ExecutionState& state, const Value& value);
+    static Value incrementOperation(ExecutionState& state, const Value& value, size_t programCounter);
+    static Value decrementOperation(ExecutionState& state, const Value& value, size_t programCounter);
 
     static void getObjectOpcodeSlowCase(ExecutionState& state, GetObject* code, Value* registerFile);
     static void setObjectOpcodeSlowCase(ExecutionState& state, SetObjectOperation* code, Value* registerFile);
 
+    static String* typeofValue(ExecutionState& state, const Value& val);
     static void unaryTypeof(ExecutionState& state, UnaryTypeof* code, Value* registerFile);
 
-    static void iteratorOperation(ExecutionState& state, size_t& programCounter, Value* registerFile, uint8_t* codeBuffer);
+    static void iteratorBindValueSlowCase(ExecutionState& state, IteratorBindValue* code, Value* registerFile);
+    static size_t iteratorOperation(ExecutionState& state, size_t programCounter, Value* registerFile, uint8_t* codeBuffer);
     static void getMethodOperation(ExecutionState& state, size_t programCounter, Value* registerFile);
-    static Object* restBindOperation(ExecutionState& state, IteratorRecord* iteratorRecord);
+    static Object* restBindOperation(ExecutionState& state, IteratorRecord* iteratorRecord, size_t programCounter);
 
-    static void taggedTemplateOperation(ExecutionState& state, size_t& programCounter, Value* registerFile, uint8_t* codeBuffer, ByteCodeBlock* byteCodeBlock);
+    static size_t taggedTemplateOperation(ExecutionState& state, size_t programCounter, Value* registerFile, uint8_t* codeBuffer, ByteCodeBlock* byteCodeBlock);
 
-    static void ensureArgumentsObjectOperation(ExecutionState& state, ByteCodeBlock* byteCodeBlock, Value* registerFile);
+    static void ensureArgumentsObjectOperation(ExecutionState& state, ByteCodeBlock* byteCodeBlock, Value* registerFile, size_t programCounter);
+
+    static void loadArgumentsElementOperation(ExecutionState& state, ByteCodeBlock* byteCodeBlock, LoadArgumentsElement* code, Value* registerFile);
 
     static int evaluateImportWithOperation(ExecutionState& state, const Value& options);
 
+    static size_t initializeDisposable(ExecutionState& state, Value* registerFile, size_t programCounter);
+    // Returns the program counter to continue at, or nothing once the function has been paused on an await.
+    static Optional<size_t> finalizeDisposable(ExecutionState& state, Value* registerFile, size_t programCounter, ByteCodeBlock* byteCodeBlock);
+
+    static size_t setExecutionStateInStrictModeOperation(ExecutionState& state, Value* registerFile, size_t programCounter);
+
 #if defined(ENABLE_TCO)
     static Value tailRecursionSlowCase(ExecutionState& state, TailRecursion* code, ByteCodeBlock* byteCodeBlock, const Value& callee, Value* registerFile);
-    static Value prepareTailCallOptimization(ExecutionState*& state, TailCall* code, ScriptFunctionObject* callee, ByteCodeBlock*& callerBlock, size_t& programCounter, const Value* registerFile);
+    static TailCallPreparation prepareTailCallOptimization(ExecutionState* state, TailCall* code, ScriptFunctionObject* callee, ByteCodeBlock* callerByteBlock, size_t programCounter, const Value* registerFile);
     static Value tailCallSlowCase(ExecutionState& state, TailCall* code, const Value& callee, Value* registerFile);
 #if defined(ENABLE_TCO_DEBUG)
     static ExecutionState* createExecutionStateForTailCall(ExecutionState* state, ScriptFunctionObject* callee, ByteCodeBlock* callerByteBlock);
@@ -204,29 +602,246 @@ public:
 #endif
 
 private:
-    static bool abstractLeftIsLessThanRightSlowCase(ExecutionState& state, const Value& left, const Value& right, bool switched);
-    static bool abstractLeftIsLessThanEqualRightSlowCase(ExecutionState& state, const Value& left, const Value& right, bool switched);
-    static bool setObjectPreComputedCaseOperationSlowCase(ExecutionState& state, Object* obj, const Value& willBeObject, const Value& value, SetObjectPreComputedCase* code, ByteCodeBlock* block);
+    static bool abstractLeftIsLessThanRightSlowCase(ExecutionState& state, const Value& left, const Value& right, bool switched, size_t programCounter);
+    static bool abstractLeftIsLessThanEqualRightSlowCase(ExecutionState& state, const Value& left, const Value& right, bool switched, size_t programCounter);
+    static void setObjectPreComputedCaseOperationSlowCase(ExecutionState& state, Object* originalObject, const Value& value, SetObjectPreComputedCase* code, ByteCodeBlock* block);
     static void setObjectPreComputedCaseOperationCacheMiss(ExecutionState& state, Object* obj, const Value& willBeObject, const Value& value, SetObjectPreComputedCase* code, ByteCodeBlock* block);
     static void defineObjectGetterSetterOperation(ExecutionState& state, ObjectDefineGetterSetter* code, ByteCodeBlock* byteCodeBlock, Value* registerFile, Object* object);
     static void updateObjectGetterSetterFunctionName(ExecutionState& state, FunctionObject* fn, Value propertyName, bool isGetter);
-    static Value incrementOperationSlowCase(ExecutionState& state, const Value& value);
-    static Value decrementOperationSlowCase(ExecutionState& state, const Value& value);
+    static Value incrementOperationSlowCase(ExecutionState& state, const Value& value, size_t programCounter);
+    static Value decrementOperationSlowCase(ExecutionState& state, const Value& value, size_t programCounter);
+    static FunctionEnvironmentRecord* findNearestFunctionEnvironmentRecord(ExecutionState& state, ExecutionState*& es);
 };
 
-
-Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock, size_t programCounter, Value* registerFile)
+ALWAYS_INLINE bool InterpreterSlowPath::tryInstanceOfInlineCache(ExecutionState& state, BinaryInstanceOfOperation* code, Object* C, const Value& lhs, bool& result)
 {
-    state->m_programCounter = &programCounter;
+    Object* cur = C;
+    for (size_t i = 0; i < code->m_cachedHasInstanceChainLength; i++) {
+        if (UNLIKELY(!cur || structureKey(cur) != cachedStructureKey(code->m_cachedHasInstanceChain[i]))) {
+            return false;
+        }
+        cur = interpreterOrdinaryPrototype(state, cur).unwrap();
+    }
+    if (UNLIKELY(cur != state.context()->globalObject()->functionPrototype())) {
+        return false;
+    }
+
+    if (!lhs.isObject()) {
+        result = false;
+        return true;
+    }
+
+    Value prototype;
+    if (LIKELY(code->m_canReadPrototypeDirectly)) {
+        prototype = interpreterValue(interpreterPropertySlot(C->m_values, code->m_cachedPrototypeIndex));
+        if (UNLIKELY(prototype.isEmpty())) {
+            state.m_programCounter = reinterpret_cast<size_t>(code);
+            prototype = VMInstance::functionPrototypeNativeGetter(state, C, Value(C), interpreterPropertySlot(C->m_values, code->m_cachedPrototypeIndex));
+        }
+    } else {
+        state.m_programCounter = reinterpret_cast<size_t>(code);
+        prototype = C->getOwnNonPlainDataPropertyUtilForObject(state, code->m_cachedPrototypeIndex, Value(C));
+    }
+    if (UNLIKELY(!prototype.isObject())) {
+        state.m_programCounter = reinterpret_cast<size_t>(code);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::InstanceOf_InvalidPrototypeProperty);
+    }
+
+    Object* target = prototype.asObject();
+    Object* chainObject = lhs.asObject();
+    while (true) {
+        if (UNLIKELY(chainObject->isProxyObject())) {
+            state.m_programCounter = reinterpret_cast<size_t>(code);
+        }
+        Object* next = chainObject->getPrototypeObject(state);
+        if (next == target) {
+            result = true;
+            return true;
+        }
+        if (!next) {
+            result = false;
+            return true;
+        }
+        chainObject = next;
+    }
+}
+
+// A TypedArray's `.length` is a native accessor on the shared %TypedArray%.prototype, not an
+// intrinsic own property the way Array's is -- so, unlike Array (where `.length` is always the
+// special exotic own property and can't be shadowed), it can be shadowed by an ordinary
+// `Object.defineProperty` on the instance itself or one prototype hop up. Both GetObjectPreComputedCaseLengthOpcode
+// and its retagging slow-path check call this before trusting the fast `arrayLength()` read;
+// anything found at either spot routes back to the general property lookup instead.
+// A member of InterpreterSlowPath (rather than a free function) solely to reuse its existing
+// friendship with Object -- structure() is protected.
+ALWAYS_INLINE bool InterpreterSlowPath::typedArrayLengthPropertyIsIntrinsic(ExecutionState& state, Object* obj)
+{
+    // The bytecode's property-name slot holds a cache pointer once an inline
+    // cache is installed. This check always concerns the static "length" name.
+    const ObjectStructurePropertyName propertyName(state.context()->staticStrings().length);
+    if (UNLIKELY(obj->structure()->findProperty(propertyName).first != SIZE_MAX)) {
+        return false;
+    }
+    Optional<Object*> proto = interpreterOrdinaryPrototype(state, obj);
+    if (UNLIKELY(!proto || proto->structure()->findProperty(propertyName).first != SIZE_MAX)) {
+        return false;
+    }
+    return true;
+}
+
+/* Pick the indexed-access opcode specialized for `type`. Element types without one fall back to
+   the generic tier, which calls out of line. Kept out of line because each site runs this exactly
+   once, when it first sees a TypedArray receiver. */
+NEVER_INLINE static Opcode specializedTypedArrayGetOpcode(TypedArrayType type)
+{
+    switch (type) {
+#define RETURN_SPECIALIZED_GET_OPCODE(name) \
+    case TypedArrayType::name:              \
+        return Opcode::Get##name##ArrayObjectOpcode;
+        FOR_EACH_SPECIALIZED_TYPEDARRAY_TYPE(RETURN_SPECIALIZED_GET_OPCODE)
+#undef RETURN_SPECIALIZED_GET_OPCODE
+    default:
+        return Opcode::GetTypedArrayObjectOpcode;
+    }
+}
+
+NEVER_INLINE static Opcode specializedTypedArraySetOpcode(TypedArrayType type)
+{
+    switch (type) {
+#define RETURN_SPECIALIZED_SET_OPCODE(name) \
+    case TypedArrayType::name:              \
+        return Opcode::Set##name##ArrayObjectOperationOpcode;
+        FOR_EACH_SPECIALIZED_TYPEDARRAY_TYPE(RETURN_SPECIALIZED_SET_OPCODE)
+#undef RETURN_SPECIALIZED_SET_OPCODE
+    default:
+        return Opcode::SetTypedArrayObjectOperationOpcode;
+    }
+}
+
+#if defined(__clang__) && defined(__arm__) && defined(__thumb2__) && defined(ESCARGOT_COMPUTED_GOTO_INTERPRETER)
+#define ESCARGOT_CLANG_THUMB_INTERPRETER
+#endif
+#if defined(ESCARGOT_ARM32_THUMB_DISPATCH) && defined(ESCARGOT_COMPUTED_GOTO_INTERPRETER)
+#define ESCARGOT_GCC_THUMB_INTERPRETER
+#endif
+
+// interpret()'s program counter, held as a pointer. With a size_t the dispatch
+// cast `(ByteCode*)programCounter` is a second value that is live across the
+// computed-goto edges together with the integer, and GCC cannot coalesce the
+// two, so every handler copied the integer into a second register right before
+// its indirect jump. The pointer form leaves a single value live there; the
+// conversions below keep the handler bodies and the slow-path calls unchanged.
+class InterpreterProgramCounter {
+public:
+    explicit InterpreterProgramCounter(size_t pc)
+        : m_code(reinterpret_cast<ByteCode*>(pc))
     {
+    }
+    template <typename T>
+    operator T*() const { return reinterpret_cast<T*>(m_code); }
+    operator size_t() const { return reinterpret_cast<size_t>(m_code); }
+    InterpreterProgramCounter& operator=(size_t pc)
+    {
+        m_code = reinterpret_cast<ByteCode*>(pc);
+        return *this;
+    }
+    InterpreterProgramCounter& operator+=(size_t bytes)
+    {
+        m_code = reinterpret_cast<ByteCode*>(reinterpret_cast<uint8_t*>(m_code) + bytes);
+        return *this;
+    }
+    ByteCode* code() const { return m_code; }
+
+#if defined(ESCARGOT_CLANG_THUMB_INTERPRETER)
+    void enterOpcode()
+    {
+        // Keep addresses used by individual handlers out of the shared
+        // dispatch edges. This emits no instructions or memory barrier.
+        asm("" : "+r"(m_code));
+    }
+#endif
+#if defined(ESCARGOT_GCC_THUMB_INTERPRETER)
+    void prepareNextOpcode()
+    {
+        // Hide the old literal address from GCC before the writeback load.
+        // Otherwise it copies the PC to a temporary register and back.
+        asm("" : "+r"(m_code));
+    }
+#endif
+#if defined(ESCARGOT_CLANG_THUMB_INTERPRETER) || defined(ESCARGOT_GCC_THUMB_INTERPRETER)
+    template <size_t step>
+    void* advanceAndFetch()
+    {
+        static_assert(step <= 255, "Thumb pre-indexed load offset must fit");
+        void* target;
+        // Model the read through the next opcode without materializing its
+        // address separately. The early clobber keeps target distinct from pc.
+        asm("ldr %[target], [%[pc], #%c[step]]!"
+            : [target] "=&r"(target), [pc] "+r"(m_code)
+            : [step] "I"(step), "m"(*reinterpret_cast<const char (*)[step + sizeof(void*)]>(m_code)));
+        return target;
+    }
+#endif
+
+private:
+    ByteCode* m_code;
+};
+
+template <bool canReturnUndefined>
+ALWAYS_INLINE Value InterpreterSlowPath::getGlobalVariable(ExecutionState& state, GetGlobalVariable* code)
+{
+    Context* ctx = state.context();
+    GlobalObject* globalObject = ctx->globalObject();
+    auto* slot = code->m_slot;
+    size_t idx = slot->m_lexicalIndexCache;
+    if (LIKELY(idx != std::numeric_limits<size_t>::max())) {
+        if (LIKELY(ctx->globalDeclarativeStorage()->size() == idx && structureKey(globalObject) == cachedStructureKey(slot->m_cachedStructure))) {
+            ASSERT(globalObject->m_values.data() <= slot->m_cachedAddress);
+            ASSERT(slot->m_cachedAddress < (globalObject->m_values.data() + globalObject->structure()->propertyCount()));
+            return interpreterValue(*((ObjectPropertyValue*)slot->m_cachedAddress));
+        }
+        if (slot->m_cachedStructure == nullptr) {
+            const EncodedValueVectorElement& val = ctx->globalDeclarativeStorage()->at(idx);
+            if (UNLIKELY(val.isEmpty())) {
+                publishProgramCounter(state, code);
+                ErrorObject::throwBuiltinError(state, ErrorCode::ReferenceError, ctx->globalDeclarativeRecord()->at(idx).m_name.string(), false, String::emptyString(), ErrorObject::Messages::IsNotInitialized);
+            }
+            return interpreterValue(val);
+        }
+    }
+    return getGlobalVariableSlowCase<canReturnUndefined>(state, globalObject, slot, code);
+}
+
+ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock, size_t entryProgramCounter, Value* registerFile)
+{
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+    CageBaseRegisterScope cageBaseRegisterScope;
+#endif
+    InterpreterProgramCounter programCounter(entryProgramCounter);
+// See InterpreterSlowPath::publishProgramCounter: used only in front of the inline operations
+// below that can throw or call out; the out-of-line slow paths publish on their own entry.
+#define PUBLISH_PROGRAM_COUNTER() InterpreterSlowPath::publishProgramCounter(*state, programCounter.code())
+
+    PUBLISH_PROGRAM_COUNTER();
+#ifdef ESCARGOT_DEBUGGER
+    try {
+#else /* ESCARGOT_DEBUGGER */
+    {
+#endif /* ESCARGOT_DEBUGGER */
 #if defined(ESCARGOT_COMPUTED_GOTO_INTERPRETER)
 #if defined(ESCARGOT_COMPUTED_GOTO_INTERPRETER_INIT_WITH_NULL)
-        if (UNLIKELY((((ByteCode*)programCounter)->m_opcodeInAddress) == NULL)) {
+        if (UNLIKELY((programCounter.code()->m_opcodeInAddress) == NULL)) {
             goto FillOpcodeTableOpcodeLbl;
         }
 #endif
 
+#if defined(ESCARGOT_CLANG_THUMB_INTERPRETER)
+#define DEFINE_OPCODE(codeName)                         \
+    codeName##OpcodeLbl : programCounter.enterOpcode(); \
+    __attribute__((unused)) codeName##OpcodeBodyLbl
+#else
 #define DEFINE_OPCODE(codeName) codeName##OpcodeLbl
+#endif
 #define DEFINE_DEFAULT
 #define NEXT_INSTRUCTION() goto NextInstruction;
 #define JUMP_INSTRUCTION(opcode) \
@@ -234,13 +849,16 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
 
     NextInstruction:
         /* Execute first instruction. */
-        goto*(((ByteCode*)programCounter)->m_opcodeInAddress);
+        // With ESCARGOT_ARM32_THUMB_DISPATCH every target already carries the Thumb state bit.
+        // The build tool can remove GCC's redundant OR before BX and preserve
+        // subsequent code addresses with unreachable space after the branch.
+        goto*(programCounter.code()->m_opcodeInAddress);
 #else
 
 #define DEFINE_OPCODE(codeName) case codeName##Opcode
-#define DEFINE_DEFAULT                \
-    default:                          \
-        RELEASE_ASSERT_NOT_REACHED(); \
+#define DEFINE_DEFAULT        \
+    default:                  \
+        ASSERT_UNREACHABLE(); \
         }
 #define NEXT_INSTRUCTION() \
     goto NextInstruction;
@@ -255,13 +873,41 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         switch (currentOpcode) {
 #endif
 
+// Keep the PC update and opcode fetch together on targets that otherwise
+// leave a separate add in the dispatch tail.
+#if defined(ESCARGOT_GCC_THUMB_INTERPRETER) || defined(ESCARGOT_CLANG_THUMB_INTERPRETER)
+#define ADVANCE_AND_DISPATCH(CodeType)                            \
+    do {                                                          \
+        goto* programCounter.advanceAndFetch<sizeof(CodeType)>(); \
+    } while (false)
+#else
+#define ADVANCE_AND_DISPATCH(CodeType) \
+    do {                               \
+        ADD_PROGRAM_COUNTER(CodeType); \
+        NEXT_INSTRUCTION();            \
+    } while (false)
+#endif
+
         DEFINE_OPCODE(LoadLiteral)
             :
         {
             LoadLiteral* code = (LoadLiteral*)programCounter;
-            registerFile[code->m_registerIndex] = code->m_value;
-            ADD_PROGRAM_COUNTER(LoadLiteral);
-            NEXT_INSTRUCTION();
+#if defined(ESCARGOT_CLANG_THUMB_INTERPRETER)
+            Value* dst = &registerFile[code->m_registerIndex];
+            // Prevent indexed stores from splitting the paired Value store.
+            asm("" : "+r"(dst));
+            *dst = code->m_value;
+#else
+                registerFile[code->m_registerIndex] = code->m_value;
+#endif
+#if defined(ESCARGOT_GCC_THUMB_INTERPRETER)
+            programCounter.prepareNextOpcode();
+#endif
+#if defined(ESCARGOT_CLANG_THUMB_INTERPRETER) || defined(ESCARGOT_GCC_THUMB_INTERPRETER)
+            goto* programCounter.advanceAndFetch<sizeof(LoadLiteral)>();
+#else
+                ADVANCE_AND_DISPATCH(LoadLiteral);
+#endif
         }
 
         DEFINE_OPCODE(Move)
@@ -270,9 +916,21 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             Move* code = (Move*)programCounter;
             ASSERT(code->m_registerIndex1 < (byteCodeBlock->m_requiredOperandRegisterNumber + byteCodeBlock->m_codeBlock->totalStackAllocatedVariableSize() + 1));
             ASSERT(!registerFile[code->m_registerIndex0].isEmpty());
-            registerFile[code->m_registerIndex1] = registerFile[code->m_registerIndex0];
-            ADD_PROGRAM_COUNTER(Move);
-            NEXT_INSTRUCTION();
+#if defined(ESCARGOT_CLANG_THUMB_INTERPRETER)
+            Value* dst = &registerFile[code->m_registerIndex1];
+            const Value* src = &registerFile[code->m_registerIndex0];
+            // Materialize both addresses so the backend can pair the loads
+            // and stores. Source and destination may still be the same slot.
+            asm("" : "+r"(dst), "+r"(src));
+            *dst = *src;
+#else
+                registerFile[code->m_registerIndex1] = registerFile[code->m_registerIndex0];
+#endif
+#if defined(ESCARGOT_CLANG_THUMB_INTERPRETER) || defined(ESCARGOT_GCC_THUMB_INTERPRETER)
+            goto* programCounter.advanceAndFetch<sizeof(Move)>();
+#else
+                ADVANCE_AND_DISPATCH(Move);
+#endif
         }
 
         DEFINE_OPCODE(GetGlobalVariable)
@@ -280,32 +938,8 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             GetGlobalVariable* code = (GetGlobalVariable*)programCounter;
             ASSERT(byteCodeBlock->m_codeBlock->context() == state->context());
-            Context* ctx = state->context();
-            GlobalObject* globalObject = ctx->globalObject();
-            auto slot = code->m_slot;
-            auto idx = slot->m_lexicalIndexCache;
-            bool isCacheWork = false;
-
-            if (LIKELY(idx != std::numeric_limits<size_t>::max())) {
-                if (LIKELY(ctx->globalDeclarativeStorage()->size() == slot->m_lexicalIndexCache && globalObject->structure() == slot->m_cachedStructure)) {
-                    ASSERT(globalObject->m_values.data() <= slot->m_cachedAddress);
-                    ASSERT(slot->m_cachedAddress < (globalObject->m_values.data() + globalObject->structure()->propertyCount()));
-                    registerFile[code->m_registerIndex] = *((ObjectPropertyValue*)slot->m_cachedAddress);
-                    isCacheWork = true;
-                } else if (slot->m_cachedStructure == nullptr) {
-                    const EncodedValueVectorElement& val = ctx->globalDeclarativeStorage()->at(idx);
-                    isCacheWork = true;
-                    if (UNLIKELY(val.isEmpty())) {
-                        ErrorObject::throwBuiltinError(*state, ErrorCode::ReferenceError, ctx->globalDeclarativeRecord()->at(idx).m_name.string(), false, String::emptyString(), ErrorObject::Messages::IsNotInitialized);
-                    }
-                    registerFile[code->m_registerIndex] = val;
-                }
-            }
-            if (UNLIKELY(!isCacheWork)) {
-                registerFile[code->m_registerIndex] = InterpreterSlowPath::getGlobalVariableSlowCase(*state, globalObject, slot, byteCodeBlock);
-            }
-            ADD_PROGRAM_COUNTER(GetGlobalVariable);
-            NEXT_INSTRUCTION();
+            registerFile[code->m_registerIndex] = InterpreterSlowPath::getGlobalVariable<false>(*state, code);
+            ADVANCE_AND_DISPATCH(GetGlobalVariable);
         }
 
         DEFINE_OPCODE(SetGlobalVariable)
@@ -320,36 +954,42 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
 
             bool isCacheWork = false;
             if (LIKELY(idx != std::numeric_limits<size_t>::max())) {
-                if (LIKELY(ctx->globalDeclarativeStorage()->size() == slot->m_lexicalIndexCache && globalObject->structure() == slot->m_cachedStructure)) {
+                if (LIKELY(ctx->globalDeclarativeStorage()->size() == slot->m_lexicalIndexCache && InterpreterSlowPath::structureKey(globalObject) == cachedStructureKey(slot->m_cachedStructure))) {
                     ASSERT(globalObject->m_values.data() <= slot->m_cachedAddress);
                     ASSERT(slot->m_cachedAddress < (globalObject->m_values.data() + globalObject->structure()->propertyCount()));
-                    *((ObjectPropertyValue*)slot->m_cachedAddress) = registerFile[code->m_registerIndex];
+                    interpreterStore(*((ObjectPropertyValue*)slot->m_cachedAddress), registerFile[code->m_registerIndex]);
                     isCacheWork = true;
                 } else if (slot->m_cachedStructure == nullptr) {
                     isCacheWork = true;
                     const auto& record = ctx->globalDeclarativeRecord()->at(idx);
                     auto& storage = ctx->globalDeclarativeStorage()->at(idx);
                     if (UNLIKELY(storage.isEmpty())) {
+                        PUBLISH_PROGRAM_COUNTER();
                         ErrorObject::throwBuiltinError(*state, ErrorCode::ReferenceError, record.m_name.string(), false, String::emptyString(), ErrorObject::Messages::IsNotInitialized);
                     }
                     if (UNLIKELY(!record.m_isMutable)) {
+                        PUBLISH_PROGRAM_COUNTER();
                         ErrorObject::throwBuiltinError(*state, ErrorCode::TypeError, record.m_name.string(), false, String::emptyString(), ErrorObject::Messages::AssignmentToConstantVariable);
                     }
-                    storage = registerFile[code->m_registerIndex];
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+                    interpreterStore(storage, registerFile[code->m_registerIndex]);
+#else
+                        storage = registerFile[code->m_registerIndex];
+#endif
                 }
             }
 
             if (UNLIKELY(!isCacheWork)) {
-                InterpreterSlowPath::setGlobalVariableSlowCase(*state, globalObject, slot, registerFile[code->m_registerIndex], byteCodeBlock);
+                InterpreterSlowPath::setGlobalVariableSlowCase(*state, globalObject, slot, registerFile[code->m_registerIndex], byteCodeBlock, programCounter);
             }
 
-            ADD_PROGRAM_COUNTER(SetGlobalVariable);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(SetGlobalVariable);
         }
 
         DEFINE_OPCODE(BinaryPlus)
             :
         {
+        binaryPlusGeneric:
             BinaryPlus* code = (BinaryPlus*)programCounter;
             const Value& v0 = registerFile[code->m_srcIndex0];
             const Value& v1 = registerFile[code->m_srcIndex1];
@@ -365,18 +1005,51 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
                     ret = Value(Value::EncodeAsDouble, (double)a + (double)b);
                 }
             } else if (v0.isNumber() && v1.isNumber()) {
-                // most cases are double
+                InterpreterSlowPath::updatePlusSpecialization(code, true, false);
                 ret = Value(Value::EncodeAsDouble, v0.asNumber() + v1.asNumber());
             } else {
-                ret = InterpreterSlowPath::plusSlowCase(*state, v0, v1);
+                InterpreterSlowPath::updatePlusSpecialization(code, false, v0.isString() && v1.isString());
+                ret = InterpreterSlowPath::plusSlowCase(*state, v0, v1, programCounter);
             }
-            ADD_PROGRAM_COUNTER(BinaryPlus);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(BinaryPlus);
+        }
+
+        DEFINE_OPCODE(BinaryPlusNumber)
+            :
+        {
+            BinaryPlus* code = (BinaryPlus*)programCounter;
+            const Value& left = registerFile[code->m_srcIndex0];
+            const Value& right = registerFile[code->m_srcIndex1];
+            if (LIKELY(left.isNumber() && right.isNumber())) {
+                registerFile[code->m_dstIndex] = Value(Value::EncodeAsDouble, left.asNumber() + right.asNumber());
+            } else {
+                code->changeOpcode(BinaryPlusOpcode);
+                goto binaryPlusGeneric;
+            }
+            ADVANCE_AND_DISPATCH(BinaryPlus);
+        }
+
+        DEFINE_OPCODE(BinaryPlusString)
+            :
+        {
+            BinaryPlus* code = (BinaryPlus*)programCounter;
+            const Value& left = registerFile[code->m_srcIndex0];
+            const Value& right = registerFile[code->m_srcIndex1];
+            if (LIKELY(left.isString() && right.isString())) {
+                // throws RangeError past STRING_MAXIMUM_LENGTH
+                PUBLISH_PROGRAM_COUNTER();
+                registerFile[code->m_dstIndex] = RopeString::createRopeString(left.asString(), right.asString(), state);
+            } else {
+                code->changeOpcode(BinaryPlusOpcode);
+                goto binaryPlusGeneric;
+            }
+            ADVANCE_AND_DISPATCH(BinaryPlus);
         }
 
         DEFINE_OPCODE(BinaryMinus)
             :
         {
+        binaryMinusGeneric:
             BinaryMinus* code = (BinaryMinus*)programCounter;
             const Value& left = registerFile[code->m_srcIndex0];
             const Value& right = registerFile[code->m_srcIndex1];
@@ -392,18 +1065,36 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
                     ret = Value(Value::EncodeAsDouble, (double)a - (double)b);
                 }
             } else if (LIKELY(left.isNumber() && right.isNumber())) {
-                // most cases are double
+                InterpreterSlowPath::updateArithmeticSpecialization(code, true, BinaryMinusNumberOpcode);
                 ret = Value(Value::EncodeAsDouble, left.asNumber() - right.asNumber());
             } else {
-                ret = InterpreterSlowPath::minusSlowCase(*state, left, right);
+                InterpreterSlowPath::updateArithmeticSpecialization(code, false, BinaryMinusNumberOpcode);
+                ret = InterpreterSlowPath::minusSlowCase(*state, left, right, programCounter);
             }
-            ADD_PROGRAM_COUNTER(BinaryMinus);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(BinaryMinus);
+        }
+
+        DEFINE_OPCODE(BinaryMinusNumber)
+            :
+        {
+            BinaryMinus* code = (BinaryMinus*)programCounter;
+            const Value& left = registerFile[code->m_srcIndex0];
+            const Value& right = registerFile[code->m_srcIndex1];
+            if (LIKELY(left.isNumber() && right.isNumber())) {
+                double leftNumber = UNLIKELY(left.isInt32()) ? left.asInt32() : left.asDouble();
+                double rightNumber = UNLIKELY(right.isInt32()) ? right.asInt32() : right.asDouble();
+                registerFile[code->m_dstIndex] = Value(Value::EncodeAsDouble, leftNumber - rightNumber);
+            } else {
+                code->changeOpcode(BinaryMinusOpcode);
+                goto binaryMinusGeneric;
+            }
+            ADVANCE_AND_DISPATCH(BinaryMinus);
         }
 
         DEFINE_OPCODE(BinaryMultiply)
             :
         {
+        binaryMultiplyGeneric:
             BinaryMultiply* code = (BinaryMultiply*)programCounter;
             const Value& left = registerFile[code->m_srcIndex0];
             const Value& right = registerFile[code->m_srcIndex1];
@@ -423,13 +1114,30 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
                     }
                 }
             } else if (LIKELY(left.isNumber() && right.isNumber())) {
-                // most cases are double
+                InterpreterSlowPath::updateArithmeticSpecialization(code, true, BinaryMultiplyNumberOpcode);
                 ret = Value(Value::EncodeAsDouble, left.asNumber() * right.asNumber());
             } else {
-                ret = InterpreterSlowPath::multiplySlowCase(*state, left, right);
+                InterpreterSlowPath::updateArithmeticSpecialization(code, false, BinaryMultiplyNumberOpcode);
+                ret = InterpreterSlowPath::multiplySlowCase(*state, left, right, programCounter);
             }
-            ADD_PROGRAM_COUNTER(BinaryMultiply);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(BinaryMultiply);
+        }
+
+        DEFINE_OPCODE(BinaryMultiplyNumber)
+            :
+        {
+            BinaryMultiply* code = (BinaryMultiply*)programCounter;
+            const Value& left = registerFile[code->m_srcIndex0];
+            const Value& right = registerFile[code->m_srcIndex1];
+            if (LIKELY(left.isNumber() && right.isNumber())) {
+                double leftNumber = UNLIKELY(left.isInt32()) ? left.asInt32() : left.asDouble();
+                double rightNumber = UNLIKELY(right.isInt32()) ? right.asInt32() : right.asDouble();
+                registerFile[code->m_dstIndex] = Value(Value::EncodeAsDouble, leftNumber * rightNumber);
+            } else {
+                code->changeOpcode(BinaryMultiplyOpcode);
+                goto binaryMultiplyGeneric;
+            }
+            ADVANCE_AND_DISPATCH(BinaryMultiply);
         }
 
         DEFINE_OPCODE(BinaryDivision)
@@ -443,10 +1151,9 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
                 // most cases are double
                 ret = Value(Value::EncodeAsDouble, left.asNumber() / right.asNumber());
             } else {
-                ret = InterpreterSlowPath::divisionSlowCase(*state, left, right);
+                ret = InterpreterSlowPath::divisionSlowCase(*state, left, right, programCounter);
             }
-            ADD_PROGRAM_COUNTER(BinaryDivision);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(BinaryDivision);
         }
 
         DEFINE_OPCODE(BinaryEqual)
@@ -455,9 +1162,10 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             BinaryEqual* code = (BinaryEqual*)programCounter;
             const Value& left = registerFile[code->m_srcIndex0];
             const Value& right = registerFile[code->m_srcIndex1];
+            // loose equality can run ToPrimitive on an object operand
+            PUBLISH_PROGRAM_COUNTER();
             registerFile[code->m_dstIndex] = Value(static_cast<bool>(left.abstractEqualsTo(*state, right) ^ code->m_extraData));
-            ADD_PROGRAM_COUNTER(BinaryEqual);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(BinaryEqual);
         }
 
         DEFINE_OPCODE(BinaryStrictEqual)
@@ -467,8 +1175,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             const Value& left = registerFile[code->m_srcIndex0];
             const Value& right = registerFile[code->m_srcIndex1];
             registerFile[code->m_dstIndex] = Value(static_cast<bool>(left.equalsTo(*state, right) ^ code->m_extraData));
-            ADD_PROGRAM_COUNTER(BinaryStrictEqual);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(BinaryStrictEqual);
         }
 
         DEFINE_OPCODE(BinaryLessThan)
@@ -477,9 +1184,8 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             BinaryLessThan* code = (BinaryLessThan*)programCounter;
             const Value& left = registerFile[code->m_srcIndex0];
             const Value& right = registerFile[code->m_srcIndex1];
-            registerFile[code->m_dstIndex] = Value(InterpreterSlowPath::abstractLeftIsLessThanRight(*state, left, right, false));
-            ADD_PROGRAM_COUNTER(BinaryLessThan);
-            NEXT_INSTRUCTION();
+            registerFile[code->m_dstIndex] = Value(InterpreterSlowPath::abstractLeftIsLessThanRight(*state, left, right, false, programCounter));
+            ADVANCE_AND_DISPATCH(BinaryLessThan);
         }
 
         DEFINE_OPCODE(BinaryLessThanOrEqual)
@@ -488,9 +1194,8 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             BinaryLessThanOrEqual* code = (BinaryLessThanOrEqual*)programCounter;
             const Value& left = registerFile[code->m_srcIndex0];
             const Value& right = registerFile[code->m_srcIndex1];
-            registerFile[code->m_dstIndex] = Value(InterpreterSlowPath::abstractLeftIsLessThanEqualRight(*state, left, right, false));
-            ADD_PROGRAM_COUNTER(BinaryLessThanOrEqual);
-            NEXT_INSTRUCTION();
+            registerFile[code->m_dstIndex] = Value(InterpreterSlowPath::abstractLeftIsLessThanEqualRight(*state, left, right, false, programCounter));
+            ADVANCE_AND_DISPATCH(BinaryLessThanOrEqual);
         }
 
         DEFINE_OPCODE(BinaryGreaterThan)
@@ -499,9 +1204,8 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             BinaryGreaterThan* code = (BinaryGreaterThan*)programCounter;
             const Value& left = registerFile[code->m_srcIndex0];
             const Value& right = registerFile[code->m_srcIndex1];
-            registerFile[code->m_dstIndex] = Value(InterpreterSlowPath::abstractLeftIsLessThanRight(*state, right, left, true));
-            ADD_PROGRAM_COUNTER(BinaryGreaterThan);
-            NEXT_INSTRUCTION();
+            registerFile[code->m_dstIndex] = Value(InterpreterSlowPath::abstractLeftIsLessThanRight(*state, right, left, true, programCounter));
+            ADVANCE_AND_DISPATCH(BinaryGreaterThan);
         }
 
         DEFINE_OPCODE(BinaryGreaterThanOrEqual)
@@ -510,47 +1214,38 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             BinaryGreaterThanOrEqual* code = (BinaryGreaterThanOrEqual*)programCounter;
             const Value& left = registerFile[code->m_srcIndex0];
             const Value& right = registerFile[code->m_srcIndex1];
-            registerFile[code->m_dstIndex] = Value(InterpreterSlowPath::abstractLeftIsLessThanEqualRight(*state, right, left, true));
-            ADD_PROGRAM_COUNTER(BinaryGreaterThanOrEqual);
-            NEXT_INSTRUCTION();
-        }
-
-        DEFINE_OPCODE(ToNumericIncrement)
-            :
-        {
-            ToNumericIncrement* code = (ToNumericIncrement*)programCounter;
-            registerFile[code->m_dstIndex] = Value(registerFile[code->m_srcIndex].toNumeric(*state).first);
-            registerFile[code->m_storeIndex] = InterpreterSlowPath::incrementOperation(*state, registerFile[code->m_dstIndex]);
-            ADD_PROGRAM_COUNTER(ToNumericIncrement);
-            NEXT_INSTRUCTION();
+            registerFile[code->m_dstIndex] = Value(InterpreterSlowPath::abstractLeftIsLessThanEqualRight(*state, right, left, true, programCounter));
+            ADVANCE_AND_DISPATCH(BinaryGreaterThanOrEqual);
         }
 
         DEFINE_OPCODE(Increment)
             :
         {
             Increment* code = (Increment*)programCounter;
-            registerFile[code->m_dstIndex] = InterpreterSlowPath::incrementOperation(*state, registerFile[code->m_srcIndex]);
-            ADD_PROGRAM_COUNTER(Increment);
-            NEXT_INSTRUCTION();
-        }
-
-        DEFINE_OPCODE(ToNumericDecrement)
-            :
-        {
-            ToNumericDecrement* code = (ToNumericDecrement*)programCounter;
-            registerFile[code->m_dstIndex] = Value(registerFile[code->m_srcIndex].toNumeric(*state).first);
-            registerFile[code->m_storeIndex] = InterpreterSlowPath::decrementOperation(*state, registerFile[code->m_dstIndex]);
-            ADD_PROGRAM_COUNTER(ToNumericDecrement);
-            NEXT_INSTRUCTION();
+            if (code->m_storeIndex == REGISTER_LIMIT) {
+                registerFile[code->m_dstIndex] = InterpreterSlowPath::incrementOperation(*state, registerFile[code->m_srcIndex], programCounter);
+            } else {
+                // ToNumeric can run valueOf on an object operand
+                PUBLISH_PROGRAM_COUNTER();
+                registerFile[code->m_dstIndex] = Value(registerFile[code->m_srcIndex].toNumeric(*state).first);
+                registerFile[code->m_storeIndex] = InterpreterSlowPath::incrementOperation(*state, registerFile[code->m_dstIndex], programCounter);
+            }
+            ADVANCE_AND_DISPATCH(Increment);
         }
 
         DEFINE_OPCODE(Decrement)
             :
         {
             Decrement* code = (Decrement*)programCounter;
-            registerFile[code->m_dstIndex] = InterpreterSlowPath::decrementOperation(*state, registerFile[code->m_srcIndex]);
-            ADD_PROGRAM_COUNTER(Decrement);
-            NEXT_INSTRUCTION();
+            if (code->m_storeIndex == REGISTER_LIMIT) {
+                registerFile[code->m_dstIndex] = InterpreterSlowPath::decrementOperation(*state, registerFile[code->m_srcIndex], programCounter);
+            } else {
+                // ToNumeric can run valueOf on an object operand
+                PUBLISH_PROGRAM_COUNTER();
+                registerFile[code->m_dstIndex] = Value(registerFile[code->m_srcIndex].toNumeric(*state).first);
+                registerFile[code->m_storeIndex] = InterpreterSlowPath::decrementOperation(*state, registerFile[code->m_dstIndex], programCounter);
+            }
+            ADVANCE_AND_DISPATCH(Decrement);
         }
 
         DEFINE_OPCODE(UnaryNot)
@@ -559,8 +1254,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             UnaryNot* code = (UnaryNot*)programCounter;
             const Value& val = registerFile[code->m_srcIndex];
             registerFile[code->m_dstIndex] = Value(!val.toBoolean());
-            ADD_PROGRAM_COUNTER(UnaryNot);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(UnaryNot);
         }
 
         DEFINE_OPCODE(GetObject)
@@ -569,25 +1263,36 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             GetObject* code = (GetObject*)programCounter;
             const Value& willBeObject = registerFile[code->m_objectRegisterIndex];
             const Value& property = registerFile[code->m_propertyRegisterIndex];
-            Object* obj;
             if (LIKELY(willBeObject.isObject())) {
-                obj = willBeObject.asObject();
-                if (LIKELY(obj->hasArrayObjectTag())) {
-                    ArrayObject* arr = reinterpret_cast<ArrayObject*>(obj);
-                    if (LIKELY(arr->isFastModeArray())) {
-                        uint32_t idx = property.tryToUseAsIndexProperty(*state);
-                        if (LIKELY(idx < arr->arrayLength(*state))) {
-                            registerFile[code->m_storeRegisterIndex] = arr->m_fastModeData[idx].toValue<true>();
-                            ADD_PROGRAM_COUNTER(GetObject);
-                            NEXT_INSTRUCTION();
-                        }
+                Object* obj = willBeObject.asObject();
+                // Fast path: only handle UInt32 keys. Object keys must be excluded for correctness,
+                // since converting them can call toString()/valueOf() and turn the array non-fast.
+                // String keys are correct to handle here (tryToUseAsIndex32() is side-effect free)
+                // but are left to the slow case on purpose, to keep interpret() small.
+                if (LIKELY(obj->hasArrayObjectTag() && property.isUInt32())) {
+                    auto arr = obj->asArrayObject();
+                    uint32_t idx = property.asUInt32();
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+                    const uint32_t dataOffset = arr->m_fastModeData.compressedPayload();
+                    const bool isFastMode = dataOffset != 1;
+#else
+                        const bool isFastMode = arr->isFastModeArray();
+#endif
+                    if (LIKELY(isFastMode && idx < arr->arrayLength(*state))) {
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+                        const auto& slot = interpreterArrayData(dataOffset)[idx];
+#else
+                            const auto& slot = arr->m_fastModeData[idx];
+#endif
+                        registerFile[code->m_storeRegisterIndex] = interpreterValue<true>(slot);
+                        ADVANCE_AND_DISPATCH(GetObject);
                     }
-                } else {
-                    registerFile[code->m_storeRegisterIndex] = obj->getIndexedPropertyValue(*state, property, willBeObject);
-                    ADD_PROGRAM_COUNTER(GetObject);
-                    NEXT_INSTRUCTION();
+                } else if (obj->hasTypedArrayObjectTag() && property.isUInt32()) {
+                    // Only specialize on keys the specialized handler can actually serve.
+                    code->changeOpcode(specializedTypedArrayGetOpcode(static_cast<TypedArrayObject*>(obj)->typedArrayType()));
                 }
             }
+            // For Object or other types, fall through to slow case to avoid side effects
             JUMP_INSTRUCTION(GetObjectOpcodeSlowCase);
         }
 
@@ -597,19 +1302,98 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             SetObjectOperation* code = (SetObjectOperation*)programCounter;
             const Value& willBeObject = registerFile[code->m_objectRegisterIndex];
             const Value& property = registerFile[code->m_propertyRegisterIndex];
-            if (LIKELY(willBeObject.isObject() && (willBeObject.asPointerValue())->hasArrayObjectTag())) {
-                ArrayObject* arr = willBeObject.asObject()->asArrayObject();
-                if (LIKELY(arr->isFastModeArray())) {
-                    uint32_t idx = property.tryToUseAsIndexProperty(*state);
-                    if (LIKELY(idx < arr->arrayLength(*state))) {
-                        arr->m_fastModeData[idx] = registerFile[code->m_loadRegisterIndex];
-                        ADD_PROGRAM_COUNTER(SetObjectOperation);
-                        NEXT_INSTRUCTION();
+            if (LIKELY(willBeObject.isObject())) {
+                Object* obj = willBeObject.asObject();
+                // Fast path: only handle UInt32 keys. Object keys must be excluded for correctness,
+                // since converting them can call toString()/valueOf() and turn the array non-fast.
+                // String keys are correct to handle here (tryToUseAsIndex32() is side-effect free)
+                // but are left to the slow case on purpose, to keep interpret() small.
+                if (LIKELY(obj->hasArrayObjectTag() && property.isUInt32())) {
+                    auto arr = obj->asArrayObject();
+                    uint32_t idx = property.asUInt32();
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+                    const uint32_t dataOffset = arr->m_fastModeData.compressedPayload();
+                    const bool isFastMode = dataOffset != 1;
+#else
+                        const bool isFastMode = arr->isFastModeArray();
+#endif
+                    if (LIKELY(isFastMode && idx < arr->arrayLength(*state))) {
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+                        auto& slot = interpreterArrayData(dataOffset)[idx];
+#else
+                            auto& slot = arr->m_fastModeData[idx];
+#endif
+                        interpreterStore(slot, registerFile[code->m_loadRegisterIndex]);
+                        ADVANCE_AND_DISPATCH(SetObjectOperation);
+                    }
+                } else if (obj->hasTypedArrayObjectTag() && property.isUInt32()) {
+                    TypedArrayType type = static_cast<TypedArrayObject*>(obj)->typedArrayType();
+                    if (type < TypedArrayType::BigInt64) {
+                        code->changeOpcode(specializedTypedArraySetOpcode(type));
                     }
                 }
             }
+            // For Object or other types, fall through to slow case to avoid side effects
             JUMP_INSTRUCTION(SetObjectOpcodeSlowCase);
         }
+
+/* Shared body of the Simple-tier get handlers: resolve the receiver to an Object and load the
+   cache base pointers + the receiver structure to compare against. */
+#define GET_OBJECT_SIMPLE_IC_PROLOGUE()                                                \
+    GetObjectPreComputedCase* code = (GetObjectPreComputedCase*)programCounter;        \
+    Object* obj;                                                                       \
+    {                                                                                  \
+        const Value& receiver = registerFile[code->m_objectRegisterIndex];             \
+        if (LIKELY(receiver.isObject())) {                                             \
+            obj = receiver.asObject();                                                 \
+        } else {                                                                       \
+            obj = InterpreterSlowPath::fastToObject(*state, receiver, programCounter); \
+        }                                                                              \
+    }                                                                                  \
+    GetObjectInlineCacheSimpleCaseData* const inlineCache = code->m_simpleInlineCache; \
+    const auto objStructure = InterpreterSlowPath::structureKey(obj);
+
+/* One probe against a compile-time-constant slot index. On a hit the value is stored and the
+   interpreter moves on; a miss jumps to the label at the end of this expansion, so the probes
+   below just chain, each one falling into the next.
+
+   The LIKELY on the structure compare is load-bearing, not decoration: it is a pointer equality,
+   which GCC statically predicts FALSE (PRED_POINTER), and without the hint the whole hit body --
+   index load, value load, register store and dispatch -- gets moved out of interpret()'s entry
+   trace, so an inline cache *hit* ends up paying a taken branch into a block several KB away.
+   With the hint the first probe's hit is straight-line code and the later probe moves out
+   instead, which is the right priority: slots fill in insertion order, so slot 0 holds the
+   structure that made the callsite hot.
+
+   Both the own-property and the prototype hit converge on a single store/dispatch tail via
+   `holder`, instead of emitting that tail (and its dispatch site) twice per probe. */
+#define GET_OBJECT_SIMPLE_IC_PROBE_SLOT(IDX)                                                                                                                     \
+    if (LIKELY(cachedCompactStructureKey(inlineCache->m_cachedStructures[IDX]) == objStructure)) {                                                               \
+        const auto protoStructure = cachedCompactStructureKey(inlineCache->m_cachedProtoStructures[IDX]);                                                        \
+        Object* holder = obj;                                                                                                                                    \
+        if (UNLIKELY(!!protoStructure)) {                                                                                                                        \
+            Optional<Object*> protoObj = interpreterPrototype(*state, obj);                                                                                      \
+            if (UNLIKELY(!protoObj || InterpreterSlowPath::structureKey(protoObj.value()) != protoStructure)) {                                                  \
+                goto SimpleInlineCacheProbeMiss##IDX;                                                                                                            \
+            }                                                                                                                                                    \
+            holder = protoObj.value();                                                                                                                           \
+        }                                                                                                                                                        \
+        registerFile[code->m_storeRegisterIndex] = interpreterValue<false, false>(interpreterPropertySlot(holder->m_values, inlineCache->m_cachedIndexes[IDX])); \
+        ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);                                                                                                          \
+    }                                                                                                                                                            \
+    SimpleInlineCacheProbeMiss##IDX:
+
+        DEFINE_OPCODE(GetObjectPreComputedCaseSimpleInlineCache2)
+            :
+        {
+            GET_OBJECT_SIMPLE_IC_PROLOGUE();
+            GET_OBJECT_SIMPLE_IC_PROBE_SLOT(0);
+            GET_OBJECT_SIMPLE_IC_PROBE_SLOT(1);
+            JUMP_INSTRUCTION(GetObjectPreComputedCase);
+        }
+
+#undef GET_OBJECT_SIMPLE_IC_PROLOGUE
+#undef GET_OBJECT_SIMPLE_IC_PROBE_SLOT
 
         DEFINE_OPCODE(GetObjectPreComputedCaseSimpleInlineCache)
             :
@@ -621,21 +1405,33 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
                 if (LIKELY(receiver.isObject())) {
                     obj = receiver.asObject();
                 } else {
-                    obj = InterpreterSlowPath::fastToObject(*state, receiver);
+                    obj = InterpreterSlowPath::fastToObject(*state, receiver, programCounter);
                 }
             }
 
             auto cacheData = code->m_simpleInlineCache->m_cachedStructures;
-            ObjectStructure* const objStructure = obj->structure();
-            // NOTE
-            // if GetObjectInlineCacheSimpleCase::simpleCaseLimit is small,
-            // `skipping cacheData[currentCacheIndex] != nullptr` is faster
-            for (unsigned currentCacheIndex = 0; /* cacheData[currentCacheIndex] &&*/ currentCacheIndex < GetObjectInlineCacheSimpleCaseData::inlineBufferSize; currentCacheIndex++) {
-                if (cacheData[currentCacheIndex] == objStructure) {
-                    ASSERT(objStructure->findProperty(code->m_simpleInlineCache->m_propertyName).first == code->m_simpleInlineCache->m_cachedIndexes[currentCacheIndex]);
-                    registerFile[code->m_storeRegisterIndex] = obj->m_values[code->m_simpleInlineCache->m_cachedIndexes[currentCacheIndex]];
-                    ADD_PROGRAM_COUNTER(GetObjectPreComputedCase);
-                    NEXT_INSTRUCTION();
+            auto protoCacheData = code->m_simpleInlineCache->m_cachedProtoStructures;
+            const auto objStructure = InterpreterSlowPath::structureKey(obj);
+            for (unsigned currentCacheIndex = 0; currentCacheIndex < GetObjectInlineCacheSimpleCaseData::inlineBufferSize; currentCacheIndex++) {
+                // LIKELY: a structure compare is a pointer equality, which GCC statically
+                // predicts false, so without the hint this hit body -- index load, value load,
+                // register store, dispatch -- is laid out far outside interpret()'s entry trace
+                // and a cache *hit* pays a taken branch to reach it. The hint keeps the first
+                // iteration's hit inline and moves the loop back edge out instead, which is the
+                // right priority: slot 0 holds either the structure that made the callsite hot
+                // or, once the buffer has wrapped, the most recently cached one.
+                if (LIKELY(cachedCompactStructureKey(cacheData[currentCacheIndex]) == objStructure)) {
+                    const auto protoStructure = cachedCompactStructureKey(protoCacheData[currentCacheIndex]);
+                    if (LIKELY(!protoStructure)) {
+                        registerFile[code->m_storeRegisterIndex] = interpreterValue<false, false>(interpreterPropertySlot(obj->m_values, code->m_simpleInlineCache->m_cachedIndexes[currentCacheIndex]));
+                        ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+                    } else {
+                        Optional<Object*> protoObj = interpreterPrototype(*state, obj);
+                        if (LIKELY(protoObj && InterpreterSlowPath::structureKey(protoObj.value()) == protoStructure)) {
+                            registerFile[code->m_storeRegisterIndex] = interpreterValue<false, false>(interpreterPropertySlot(protoObj->m_values, code->m_simpleInlineCache->m_cachedIndexes[currentCacheIndex]));
+                            ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+                        }
+                    }
                 }
             }
         }
@@ -645,8 +1441,260 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             GetObjectPreComputedCase* code = (GetObjectPreComputedCase*)programCounter;
             InterpreterSlowPath::getObjectPrecomputedCaseOperation(*state, code, registerFile, byteCodeBlock);
-            ADD_PROGRAM_COUNTER(GetObjectPreComputedCase);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+        }
+
+        DEFINE_OPCODE(GetObjectPreComputedCaseLength)
+            :
+        {
+            // `.length` on an Array, TypedArray, or (boxed or primitive) String is never a real
+            // cached property lookup -- it's an O(1) read off the object/string itself. Check
+            // all three directly here, in the hot loop, with no function call and (for String)
+            // no boxing. Anything else falls through to the general slow path unchanged.
+            //
+            // TypedArray's `.length` is normally a native accessor 2 prototype hops up on the
+            // shared %TypedArray%.prototype -- this reads the same `m_arrayLength` field the
+            // getter itself reads (see builtinTypedArrayLengthGetter), replicating its detached-
+            // buffer check (0 length) since a detached buffer's `m_arrayLength` field is stale.
+            // Unlike Array's `.length` (an intrinsic own property that can't be shadowed),
+            // TypedArray's can be -- typedArrayLengthPropertyIsIntrinsic() checks the instance and
+            // its immediate prototype for an own "length" override before trusting the fast read.
+            GetObjectPreComputedCase* code = (GetObjectPreComputedCase*)programCounter;
+            const Value& receiver = registerFile[code->m_objectRegisterIndex];
+            if (LIKELY(receiver.isObject())) {
+                Object* obj = receiver.asObject();
+                if (LIKELY(obj->hasArrayObjectTag())) {
+                    // hasArrayObjectTag() (single vtag compare) instead of isArrayObject()
+                    // (which also matches Array.prototype itself, via g_arrayPrototypeObjectTag)
+                    // -- a real ArrayObject instance is the overwhelmingly common receiver here;
+                    // Array.prototype.length directly is rare enough to just fall through below.
+                    registerFile[code->m_storeRegisterIndex] = Value(obj->asArrayObject()->arrayLength(*state));
+                    ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+                } else if (obj->isTypedArrayObject() && LIKELY(InterpreterSlowPath::typedArrayLengthPropertyIsIntrinsic(*state, obj))) {
+                    TypedArrayObject* ta = obj->asTypedArrayObject();
+                    registerFile[code->m_storeRegisterIndex] = UNLIKELY(ta->buffer()->isDetachedBuffer()) ? Value(0) : Value(ta->arrayLength());
+                    ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+                }
+            } else if (LIKELY(receiver.isString())) {
+                registerFile[code->m_storeRegisterIndex] = Value(receiver.asString()->length());
+                ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+            }
+            InterpreterSlowPath::getObjectPrecomputedCaseOperation(*state, code, registerFile, byteCodeBlock);
+            ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+        }
+
+        DEFINE_OPCODE(GetObjectPreComputedCaseComplexInlineCache)
+            :
+        {
+            // Complex has no size-bounded/hashable structure to fast-path in general, but
+            // insertion is always at the front (index 0 = most-recently-used entry) -- so
+            // checking just that one entry inline covers both the monomorphic case (the only
+            // entry there ever is) and the "same shape as last time" case within a polymorphic
+            // callsite, without a function call. A front-entry miss defers to the unchanged
+            // slow path, which still does its full linear scan over every entry.
+            GetObjectPreComputedCase* code = (GetObjectPreComputedCase*)programCounter;
+            const Value& receiver = registerFile[code->m_objectRegisterIndex];
+            Object* obj;
+            if (LIKELY(receiver.isObject())) {
+                obj = receiver.asObject();
+            } else {
+                obj = InterpreterSlowPath::fastToObject(*state, receiver, programCounter);
+            }
+
+            GetObjectInlineCacheComplexCaseData* inlineCache = code->m_complexInlineCache;
+            if (LIKELY(inlineCache->m_cache.size() > 0)) {
+                GetObjectInlineCacheData& entry = inlineCache->m_cache[0];
+                const size_t cSiz = entry.m_cachedhiddenClassChainLength;
+                auto chain = interpreterPointer(entry.m_cachedhiddenClassChain);
+                ASSERT(cSiz > 0 && chain);
+                Object* cur = obj;
+                bool ok = true;
+                for (size_t i = 0; i < cSiz; i++) {
+                    if (UNLIKELY(!cur || InterpreterSlowPath::structureKey(cur) != cachedCompactStructureKey(chain.value()[i]))) {
+                        ok = false;
+                        break;
+                    }
+                    if (i + 1 < cSiz) {
+                        cur = interpreterOrdinaryPrototype(*state, cur).unwrap();
+                    }
+                }
+                if (LIKELY(ok)) {
+                    const auto& cachedIndex = entry.m_cachedIndex;
+                    if (LIKELY(cachedIndex != GetObjectInlineCacheData::CachedIndexMax)) {
+                        if (LIKELY(entry.m_isPlainDataProperty)) {
+                            registerFile[code->m_storeRegisterIndex] = interpreterValue<false, false>(interpreterPropertySlot(cur->m_values, cachedIndex));
+                        } else {
+                            // accessor: runs the getter
+                            PUBLISH_PROGRAM_COUNTER();
+                            registerFile[code->m_storeRegisterIndex] = cur->getOwnNonPlainDataPropertyUtilForObject(*state, cachedIndex, receiver);
+                        }
+                    } else {
+                        registerFile[code->m_storeRegisterIndex] = Value();
+                    }
+                    ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+                }
+            }
+
+            InterpreterSlowPath::getObjectPrecomputedCaseOperation(*state, code, registerFile, byteCodeBlock);
+            ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+        }
+
+        DEFINE_OPCODE(SetObjectPreComputedCaseSimpleInlineCache)
+            :
+        {
+            SetObjectPreComputedCase* code = (SetObjectPreComputedCase*)programCounter;
+            const Value& willBeObject = registerFile[code->m_objectRegisterIndex];
+            if (LIKELY(willBeObject.isObject())) {
+                Object* obj = willBeObject.asObject();
+                SetObjectInlineCache* const inlineCache = code->m_inlineCache;
+                ASSERT(!!inlineCache && code->m_inlineCacheProtoTraverseMaxIndex == 0);
+
+                const auto testItem = InterpreterSlowPath::structureKey(obj);
+                const size_t cacheFillCount = inlineCache->m_cache.size();
+                // Squeezing optimization for register-starved architectures (like ARM32).
+                // Unrolling the cache loop to explicit static checks for indices 0 and 1
+                // completely eliminates loop variables, register increments, dynamic index scaling,
+                // and bound check instructions, keeping the main interpreter loop lightning fast.
+                if (LIKELY(cacheFillCount > 0)) {
+                    const auto& item0 = inlineCache->m_cache[0];
+                    // LIKELY for the same reason as the Get-IC probes: an unhinted pointer
+                    // equality is predicted false, which exiles the whole store body from
+                    // interpret()'s entry trace and makes a monomorphic store hit jump away.
+                    if (LIKELY(cachedStructureKey(item0.m_cachedHiddenClass) == testItem)) {
+                        if (LIKELY(item0.m_cachedIndex != SetObjectInlineCacheData::CachedIndexMax)) {
+                            if (LIKELY(item0.m_isPlainDataProperty)) {
+                                interpreterStore(interpreterPropertySlot(obj->m_values, item0.m_cachedIndex), registerFile[code->m_loadRegisterIndex]);
+                            } else {
+                                // accessor / native getter-setter / non-writable own property --
+                                // dispatches correctly by kind, no findProperty() needed since
+                                // the index is already cached. Runs the setter, or throws.
+                                PUBLISH_PROGRAM_COUNTER();
+                                obj->setOwnPropertyThrowsExceptionWhenStrictMode(*state, item0.m_cachedIndex, registerFile[code->m_loadRegisterIndex], willBeObject);
+                            }
+                        } else {
+                            ObjectStructure* previousStructure = obj->m_structure;
+                            size_t previousPropertyCount = previousStructure->propertyCount();
+                            obj->m_structure = item0.m_cachedHiddenClassChainData[1];
+                            size_t newPropertyIndex = obj->m_structure->findProperty(code->m_propertyName).first;
+                            ASSERT(newPropertyIndex != SIZE_MAX);
+                            obj->addValueForNewProperty(previousStructure, previousPropertyCount, newPropertyIndex, registerFile[code->m_loadRegisterIndex]);
+                        }
+                        ADVANCE_AND_DISPATCH(SetObjectPreComputedCase);
+                    }
+                    if (UNLIKELY(cacheFillCount > 1)) {
+                        const auto& item1 = inlineCache->m_cache[1];
+                        if (cachedStructureKey(item1.m_cachedHiddenClass) == testItem) {
+                            if (LIKELY(item1.m_cachedIndex != SetObjectInlineCacheData::CachedIndexMax)) {
+                                if (LIKELY(item1.m_isPlainDataProperty)) {
+                                    interpreterStore(interpreterPropertySlot(obj->m_values, item1.m_cachedIndex), registerFile[code->m_loadRegisterIndex]);
+                                } else {
+                                    PUBLISH_PROGRAM_COUNTER();
+                                    obj->setOwnPropertyThrowsExceptionWhenStrictMode(*state, item1.m_cachedIndex, registerFile[code->m_loadRegisterIndex], willBeObject);
+                                }
+                            } else {
+                                ObjectStructure* previousStructure = obj->m_structure;
+                                size_t previousPropertyCount = previousStructure->propertyCount();
+                                obj->m_structure = item1.m_cachedHiddenClassChainData[1];
+                                size_t newPropertyIndex = obj->m_structure->findProperty(code->m_propertyName).first;
+                                ASSERT(newPropertyIndex != SIZE_MAX);
+                                obj->addValueForNewProperty(previousStructure, previousPropertyCount, newPropertyIndex, registerFile[code->m_loadRegisterIndex]);
+                            }
+                            ADVANCE_AND_DISPATCH(SetObjectPreComputedCase);
+                        }
+                    }
+                }
+            }
+            // miss → slow path
+            InterpreterSlowPath::setObjectPreComputedCaseOperation(*state, registerFile[code->m_objectRegisterIndex], registerFile[code->m_loadRegisterIndex], code, byteCodeBlock);
+            ADVANCE_AND_DISPATCH(SetObjectPreComputedCase);
+        }
+
+        DEFINE_OPCODE(SetObjectPreComputedCaseComplexInlineCache)
+            :
+        {
+            SetObjectPreComputedCase* code = (SetObjectPreComputedCase*)programCounter;
+            const Value& willBeObject = registerFile[code->m_objectRegisterIndex];
+            if (LIKELY(willBeObject.isObject())) {
+                Object* obj = willBeObject.asObject();
+                SetObjectInlineCache* const inlineCache = code->m_inlineCache;
+                ASSERT(!!inlineCache);
+                const size_t checkCount = inlineCache->m_cache.size();
+                // Squeezing optimization for register-starved architectures (like ARM32).
+                // Explicitly check index 0 and 1 with loop-free static code to avoid
+                // index scaling and loop comparison branch overheads in the interpreter loop.
+                if (LIKELY(checkCount > 0)) {
+                    // Check entry 0
+                    const SetObjectInlineCacheData& entry0 = inlineCache->m_cache[0];
+                    const size_t cSiz0 = entry0.m_cachedhiddenClassChainLength;
+                    Object* cur0 = obj;
+                    bool ok0 = true;
+                    for (size_t i = 0; i < cSiz0; i++) {
+                        if (UNLIKELY(!cur0 || InterpreterSlowPath::structureKey(cur0) != cachedStructureKey(entry0.m_cachedHiddenClassChainData[i]))) {
+                            ok0 = false;
+                            break;
+                        }
+                        if (i + 1 < cSiz0) {
+                            cur0 = interpreterOrdinaryPrototype(*state, cur0).unwrap();
+                        }
+                    }
+                    if (LIKELY(ok0)) {
+                        if (LIKELY(entry0.m_cachedIndex != SetObjectInlineCacheData::CachedIndexMax)) {
+                            if (LIKELY(entry0.m_isPlainDataProperty)) {
+                                interpreterStore(interpreterPropertySlot(obj->m_values, entry0.m_cachedIndex), registerFile[code->m_loadRegisterIndex]);
+                            } else {
+                                PUBLISH_PROGRAM_COUNTER();
+                                obj->setOwnPropertyThrowsExceptionWhenStrictMode(*state, entry0.m_cachedIndex, registerFile[code->m_loadRegisterIndex], willBeObject);
+                            }
+                        } else {
+                            ObjectStructure* previousStructure = obj->m_structure;
+                            size_t previousPropertyCount = previousStructure->propertyCount();
+                            obj->m_structure = entry0.m_cachedHiddenClassChainData[cSiz0];
+                            size_t newPropertyIndex = obj->m_structure->findProperty(code->m_propertyName).first;
+                            ASSERT(newPropertyIndex != SIZE_MAX);
+                            obj->addValueForNewProperty(previousStructure, previousPropertyCount, newPropertyIndex, registerFile[code->m_loadRegisterIndex]);
+                        }
+                        ADVANCE_AND_DISPATCH(SetObjectPreComputedCase);
+                    }
+
+                    if (checkCount > 1) {
+                        // Check entry 1
+                        const SetObjectInlineCacheData& entry1 = inlineCache->m_cache[1];
+                        const size_t cSiz1 = entry1.m_cachedhiddenClassChainLength;
+                        Object* cur1 = obj;
+                        bool ok1 = true;
+                        for (size_t i = 0; i < cSiz1; i++) {
+                            if (UNLIKELY(!cur1 || InterpreterSlowPath::structureKey(cur1) != cachedStructureKey(entry1.m_cachedHiddenClassChainData[i]))) {
+                                ok1 = false;
+                                break;
+                            }
+                            if (i + 1 < cSiz1) {
+                                cur1 = interpreterOrdinaryPrototype(*state, cur1).unwrap();
+                            }
+                        }
+                        if (LIKELY(ok1)) {
+                            if (LIKELY(entry1.m_cachedIndex != SetObjectInlineCacheData::CachedIndexMax)) {
+                                if (LIKELY(entry1.m_isPlainDataProperty)) {
+                                    interpreterStore(interpreterPropertySlot(obj->m_values, entry1.m_cachedIndex), registerFile[code->m_loadRegisterIndex]);
+                                } else {
+                                    PUBLISH_PROGRAM_COUNTER();
+                                    obj->setOwnPropertyThrowsExceptionWhenStrictMode(*state, entry1.m_cachedIndex, registerFile[code->m_loadRegisterIndex], willBeObject);
+                                }
+                            } else {
+                                ObjectStructure* previousStructure = obj->m_structure;
+                                size_t previousPropertyCount = previousStructure->propertyCount();
+                                obj->m_structure = entry1.m_cachedHiddenClassChainData[cSiz1];
+                                size_t newPropertyIndex = obj->m_structure->findProperty(code->m_propertyName).first;
+                                ASSERT(newPropertyIndex != SIZE_MAX);
+                                obj->addValueForNewProperty(previousStructure, previousPropertyCount, newPropertyIndex, registerFile[code->m_loadRegisterIndex]);
+                            }
+                            ADVANCE_AND_DISPATCH(SetObjectPreComputedCase);
+                        }
+                    }
+                }
+            }
+            // miss → slow path
+            InterpreterSlowPath::setObjectPreComputedCaseOperation(*state, registerFile[code->m_objectRegisterIndex], registerFile[code->m_loadRegisterIndex], code, byteCodeBlock);
+            ADVANCE_AND_DISPATCH(SetObjectPreComputedCase);
         }
 
         DEFINE_OPCODE(SetObjectPreComputedCase)
@@ -654,8 +1702,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             SetObjectPreComputedCase* code = (SetObjectPreComputedCase*)programCounter;
             InterpreterSlowPath::setObjectPreComputedCaseOperation(*state, registerFile[code->m_objectRegisterIndex], registerFile[code->m_loadRegisterIndex], code, byteCodeBlock);
-            ADD_PROGRAM_COUNTER(SetObjectPreComputedCase);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(SetObjectPreComputedCase);
         }
 
         DEFINE_OPCODE(Jump)
@@ -667,6 +1714,20 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             NEXT_INSTRUCTION();
         }
 
+        DEFINE_OPCODE(SwitchOnInt32)
+            :
+        {
+            SwitchOnInt32* code = (SwitchOnInt32*)programCounter;
+            const Value& discriminant = registerFile[code->m_discriminantIndex];
+            if (LIKELY(discriminant.isInt32())) {
+                // one unsigned compare covers both ends of the table range
+                const uint32_t index = static_cast<uint32_t>(discriminant.asInt32()) - static_cast<uint32_t>(code->m_min);
+                programCounter = LIKELY(index < code->m_entryCount) ? code->table()[index] : code->m_defaultPosition;
+                NEXT_INSTRUCTION();
+            }
+            JUMP_INSTRUCTION(SwitchOnInt32SlowCase);
+        }
+
         DEFINE_OPCODE(JumpIfNotFulfilled)
             :
         {
@@ -674,7 +1735,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             ASSERT(code->m_jumpPosition != SIZE_MAX);
             const Value& left = registerFile[code->m_leftIndex];
             const Value& right = registerFile[code->m_rightIndex];
-            bool result = code->m_containEqual ? InterpreterSlowPath::abstractLeftIsLessThanEqualRight(*state, left, right, code->m_switched) : InterpreterSlowPath::abstractLeftIsLessThanRight(*state, left, right, code->m_switched);
+            bool result = code->m_containEqual ? InterpreterSlowPath::abstractLeftIsLessThanEqualRight(*state, left, right, code->m_switched, programCounter) : InterpreterSlowPath::abstractLeftIsLessThanRight(*state, left, right, code->m_switched, programCounter);
 
             // Jump if the condition is NOT fulfilled
             if (result) {
@@ -692,7 +1753,14 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             ASSERT(code->m_jumpPosition != SIZE_MAX);
             const Value& left = registerFile[code->m_registerIndex0];
             const Value& right = registerFile[code->m_registerIndex1];
-            bool result = code->m_isStrict ? left.equalsTo(*state, right) : left.abstractEqualsTo(*state, right);
+            bool result;
+            if (code->m_isStrict) {
+                result = left.equalsTo(*state, right);
+            } else {
+                // loose equality can run ToPrimitive on an object operand
+                PUBLISH_PROGRAM_COUNTER();
+                result = left.abstractEqualsTo(*state, right);
+            }
 
             if (result ^ code->m_shouldNegate) {
                 programCounter = code->m_jumpPosition;
@@ -702,15 +1770,17 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             NEXT_INSTRUCTION();
         }
 
-        DEFINE_OPCODE(JumpIfTrue)
+        DEFINE_OPCODE(JumpIfBoolean)
             :
         {
-            JumpIfTrue* code = (JumpIfTrue*)programCounter;
+            JumpIfBoolean* code = (JumpIfBoolean*)programCounter;
             ASSERT(code->m_jumpPosition != SIZE_MAX);
-            if (registerFile[code->m_registerIndex].toBoolean()) {
+            bool result = registerFile[code->m_registerIndex].toBoolean();
+
+            if (result ^ code->m_shouldNegate) {
                 programCounter = code->m_jumpPosition;
             } else {
-                ADD_PROGRAM_COUNTER(JumpIfTrue);
+                ADD_PROGRAM_COUNTER(JumpIfBoolean);
             }
             NEXT_INSTRUCTION();
         }
@@ -730,37 +1800,32 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             NEXT_INSTRUCTION();
         }
 
-        DEFINE_OPCODE(JumpIfFalse)
-            :
-        {
-            JumpIfFalse* code = (JumpIfFalse*)programCounter;
-            ASSERT(code->m_jumpPosition != SIZE_MAX);
-            if (!registerFile[code->m_registerIndex].toBoolean()) {
-                programCounter = code->m_jumpPosition;
-            } else {
-                ADD_PROGRAM_COUNTER(JumpIfFalse);
-            }
-            NEXT_INSTRUCTION();
-        }
-
         DEFINE_OPCODE(Call)
             :
         {
             Call* code = (Call*)programCounter;
             const Value& callee = registerFile[code->m_calleeIndex];
+            PUBLISH_PROGRAM_COUNTER();
 
-            // if PointerValue is not callable, PointerValue::call function throws builtin error
+            // if the callee Object is not callable, Object::call function throws builtin error
             // https://www.ecma-international.org/ecma-262/6.0/#sec-call
             // If IsCallable(F) is false, throw a TypeError exception.
-            if (UNLIKELY(!callee.isPointerValue())) {
+            if (UNLIKELY(!callee.isObject())) {
                 ErrorObject::throwBuiltinError(*state, ErrorCode::TypeError, ErrorObject::Messages::NOT_Callable);
             }
 
             // Return F.[[Call]](V, argumentsList).
-            registerFile[code->m_resultIndex] = callee.asPointerValue()->call(*state, Value(), code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
+            registerFile[code->m_resultIndex] = callee.asObject()->call(*state, Value(), code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
 
-            ADD_PROGRAM_COUNTER(Call);
-            NEXT_INSTRUCTION();
+#ifdef ESCARGOT_DEBUGGER
+            if (state->context()->debuggerEnabled()) {
+                if (state->context()->debugger()->getRestart()) {
+                    return Value(true);
+                }
+            }
+#endif /* ESCARGOT_DEBUGGER */
+
+            ADVANCE_AND_DISPATCH(Call);
         }
 
         DEFINE_OPCODE(CallWithReceiver)
@@ -769,32 +1834,71 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             CallWithReceiver* code = (CallWithReceiver*)programCounter;
             const Value& callee = registerFile[code->m_calleeIndex];
             const Value& receiver = registerFile[code->m_receiverIndex];
+            PUBLISH_PROGRAM_COUNTER();
 
-            // if PointerValue is not callable, PointerValue::call function throws builtin error
+            // if the callee Object is not callable, Object::call function throws builtin error
             // https://www.ecma-international.org/ecma-262/6.0/#sec-call
             // If IsCallable(F) is false, throw a TypeError exception.
-            if (UNLIKELY(!callee.isPointerValue())) {
+            if (UNLIKELY(!callee.isObject())) {
                 ErrorObject::throwBuiltinError(*state, ErrorCode::TypeError, ErrorObject::Messages::NOT_Callable);
             }
 
             // Return F.[[Call]](V, argumentsList).
-            registerFile[code->m_resultIndex] = callee.asPointerValue()->call(*state, receiver, code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
+            registerFile[code->m_resultIndex] = callee.asObject()->call(*state, receiver, code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
 
-            ADD_PROGRAM_COUNTER(CallWithReceiver);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(CallWithReceiver);
+        }
+
+        DEFINE_OPCODE(GetParameter)
+            :
+        {
+            GetParameter* code = (GetParameter*)programCounter;
+            if (code->m_paramIndex < state->argc()) {
+                registerFile[code->m_registerIndex] = state->argv()[code->m_paramIndex];
+            } else {
+                registerFile[code->m_registerIndex] = Value();
+            }
+            ADVANCE_AND_DISPATCH(GetParameter);
         }
 
         DEFINE_OPCODE(LoadByHeapIndex)
             :
         {
             LoadByHeapIndex* code = (LoadByHeapIndex*)programCounter;
+            ASSERT(code->m_upperIndex <= 2);
+            LexicalEnvironment* upperEnv = state->lexicalEnvironment();
+            switch (code->m_upperIndex) {
+            case 2:
+                upperEnv = upperEnv->outerEnvironment();
+                FALLTHROUGH;
+            case 1:
+                upperEnv = upperEnv->outerEnvironment();
+                FALLTHROUGH;
+            default:
+                break;
+            }
+            // the binding is known to live in the tail storage of a FunctionEnvironmentRecordOnHeap,
+            // so it is read without the getHeapValueByIndex virtual call
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+            registerFile[code->m_registerIndex] = interpreterValue(upperEnv->record()->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord()->heapStorageData()[code->m_index]);
+#else
+                registerFile[code->m_registerIndex] = upperEnv->record()->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord()->heapStorageData()[code->m_index];
+#endif
+            ADVANCE_AND_DISPATCH(LoadByHeapIndex);
+        }
+
+        DEFINE_OPCODE(LoadByHeapIndexComplexCase)
+            :
+        {
+            LoadByHeapIndexComplexCase* code = (LoadByHeapIndexComplexCase*)programCounter;
             LexicalEnvironment* upperEnv = state->lexicalEnvironment();
             for (size_t i = 0; i < code->m_upperIndex; i++) {
                 upperEnv = upperEnv->outerEnvironment();
             }
+            // throws on a binding still in its temporal dead zone
+            PUBLISH_PROGRAM_COUNTER();
             registerFile[code->m_registerIndex] = upperEnv->record()->asDeclarativeEnvironmentRecord()->getHeapValueByIndex(*state, code->m_index);
-            ADD_PROGRAM_COUNTER(LoadByHeapIndex);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(LoadByHeapIndexComplexCase);
         }
 
         DEFINE_OPCODE(StoreByHeapIndex)
@@ -805,9 +1909,10 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             for (size_t i = 0; i < code->m_upperIndex; i++) {
                 upperEnv = upperEnv->outerEnvironment();
             }
+            // throws on a const binding or one still in its temporal dead zone
+            PUBLISH_PROGRAM_COUNTER();
             upperEnv->record()->setMutableBindingByIndex(*state, code->m_index, registerFile[code->m_registerIndex]);
-            ADD_PROGRAM_COUNTER(StoreByHeapIndex);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(StoreByHeapIndex);
         }
 
         DEFINE_OPCODE(UnaryMinus)
@@ -816,12 +1921,11 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             UnaryMinus* code = (UnaryMinus*)programCounter;
             const Value& val = registerFile[code->m_srcIndex];
             if (UNLIKELY(val.isPointerValue())) {
-                registerFile[code->m_dstIndex] = InterpreterSlowPath::unaryMinusSlowCase(*state, val);
+                registerFile[code->m_dstIndex] = InterpreterSlowPath::unaryMinusSlowCase(*state, val, programCounter);
             } else {
                 registerFile[code->m_dstIndex] = Value(Value::DoubleToIntConvertibleTestNeeds, -val.toNumber(*state));
             }
-            ADD_PROGRAM_COUNTER(UnaryMinus);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(UnaryMinus);
         }
 
         DEFINE_OPCODE(BinaryMod)
@@ -830,9 +1934,8 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             BinaryMod* code = (BinaryMod*)programCounter;
             const Value& left = registerFile[code->m_srcIndex0];
             const Value& right = registerFile[code->m_srcIndex1];
-            registerFile[code->m_dstIndex] = InterpreterSlowPath::modOperation(*state, left, right);
-            ADD_PROGRAM_COUNTER(BinaryMod);
-            NEXT_INSTRUCTION();
+            registerFile[code->m_dstIndex] = InterpreterSlowPath::modOperation(*state, left, right, programCounter);
+            ADVANCE_AND_DISPATCH(BinaryMod);
         }
 
         DEFINE_OPCODE(BinaryBitwiseAnd)
@@ -844,10 +1947,9 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             if (left.isInt32() && right.isInt32()) {
                 registerFile[code->m_dstIndex] = Value(left.asInt32() & right.asInt32());
             } else {
-                registerFile[code->m_dstIndex] = InterpreterSlowPath::bitwiseOperationSlowCase(*state, left, right, BitwiseOperationKind::And);
+                registerFile[code->m_dstIndex] = InterpreterSlowPath::bitwiseOperationSlowCase(*state, left, right, BitwiseOperationKind::And, programCounter);
             }
-            ADD_PROGRAM_COUNTER(BinaryBitwiseAnd);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(BinaryBitwiseAnd);
         }
 
         DEFINE_OPCODE(BinaryBitwiseOr)
@@ -859,10 +1961,9 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             if (left.isInt32() && right.isInt32()) {
                 registerFile[code->m_dstIndex] = Value(left.asInt32() | right.asInt32());
             } else {
-                registerFile[code->m_dstIndex] = InterpreterSlowPath::bitwiseOperationSlowCase(*state, left, right, BitwiseOperationKind::Or);
+                registerFile[code->m_dstIndex] = InterpreterSlowPath::bitwiseOperationSlowCase(*state, left, right, BitwiseOperationKind::Or, programCounter);
             }
-            ADD_PROGRAM_COUNTER(BinaryBitwiseOr);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(BinaryBitwiseOr);
         }
 
         DEFINE_OPCODE(BinaryBitwiseXor)
@@ -874,10 +1975,9 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             if (left.isInt32() && right.isInt32()) {
                 registerFile[code->m_dstIndex] = Value(left.asInt32() ^ right.asInt32());
             } else {
-                registerFile[code->m_dstIndex] = InterpreterSlowPath::bitwiseOperationSlowCase(*state, left, right, BitwiseOperationKind::Xor);
+                registerFile[code->m_dstIndex] = InterpreterSlowPath::bitwiseOperationSlowCase(*state, left, right, BitwiseOperationKind::Xor, programCounter);
             }
-            ADD_PROGRAM_COUNTER(BinaryBitwiseXor);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(BinaryBitwiseXor);
         }
 
         DEFINE_OPCODE(BinaryLeftShift)
@@ -887,15 +1987,17 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             const Value& left = registerFile[code->m_srcIndex0];
             const Value& right = registerFile[code->m_srcIndex1];
             if (left.isInt32() && right.isInt32()) {
-                int32_t lnum = left.asInt32();
+                // JS's "<<" wraps the 32-bit result regardless of sign; do the
+                // shift itself in unsigned so an overflowing shift (e.g.
+                // 49734321 << 12) isn't UB on a signed int32_t.
+                uint32_t lnum = static_cast<uint32_t>(left.asInt32());
                 int32_t rnum = right.asInt32();
                 lnum <<= ((unsigned int)rnum) & 0x1F;
-                registerFile[code->m_dstIndex] = Value(lnum);
+                registerFile[code->m_dstIndex] = Value(static_cast<int32_t>(lnum));
             } else {
-                registerFile[code->m_dstIndex] = InterpreterSlowPath::shiftOperationSlowCase(*state, left, right, ShiftOperationKind::Left);
+                registerFile[code->m_dstIndex] = InterpreterSlowPath::shiftOperationSlowCase(*state, left, right, ShiftOperationKind::Left, programCounter);
             }
-            ADD_PROGRAM_COUNTER(BinaryLeftShift);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(BinaryLeftShift);
         }
 
         DEFINE_OPCODE(BinarySignedRightShift)
@@ -910,10 +2012,9 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
                 lnum >>= ((unsigned int)rnum) & 0x1F;
                 registerFile[code->m_dstIndex] = Value(lnum);
             } else {
-                registerFile[code->m_dstIndex] = InterpreterSlowPath::shiftOperationSlowCase(*state, left, right, ShiftOperationKind::SignedRight);
+                registerFile[code->m_dstIndex] = InterpreterSlowPath::shiftOperationSlowCase(*state, left, right, ShiftOperationKind::SignedRight, programCounter);
             }
-            ADD_PROGRAM_COUNTER(BinarySignedRightShift);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(BinarySignedRightShift);
         }
 
         DEFINE_OPCODE(BinaryUnsignedRightShift)
@@ -928,10 +2029,9 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
                 lnum = (lnum) >> ((rnum) & 0x1F);
                 registerFile[code->m_dstIndex] = Value(lnum);
             } else {
-                registerFile[code->m_dstIndex] = InterpreterSlowPath::shiftOperationSlowCase(*state, left, right, ShiftOperationKind::UnsignedRight);
+                registerFile[code->m_dstIndex] = InterpreterSlowPath::shiftOperationSlowCase(*state, left, right, ShiftOperationKind::UnsignedRight, programCounter);
             }
-            ADD_PROGRAM_COUNTER(BinaryUnsignedRightShift);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(BinaryUnsignedRightShift);
         }
 
         DEFINE_OPCODE(BinaryExponentiation)
@@ -940,9 +2040,8 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             BinaryExponentiation* code = (BinaryExponentiation*)programCounter;
             const Value& left = registerFile[code->m_srcIndex0];
             const Value& right = registerFile[code->m_srcIndex1];
-            registerFile[code->m_dstIndex] = InterpreterSlowPath::exponentialOperation(*state, left, right);
-            ADD_PROGRAM_COUNTER(BinaryExponentiation);
-            NEXT_INSTRUCTION();
+            registerFile[code->m_dstIndex] = InterpreterSlowPath::exponentialOperation(*state, left, right, programCounter);
+            ADVANCE_AND_DISPATCH(BinaryExponentiation);
         }
 
         DEFINE_OPCODE(UnaryBitwiseNot)
@@ -953,24 +2052,56 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             if (val.isInt32()) {
                 registerFile[code->m_dstIndex] = Value(~val.asInt32());
             } else {
-                registerFile[code->m_dstIndex] = InterpreterSlowPath::bitwiseNotOperationSlowCase(*state, val);
+                registerFile[code->m_dstIndex] = InterpreterSlowPath::bitwiseNotOperationSlowCase(*state, val, programCounter);
             }
-            ADD_PROGRAM_COUNTER(UnaryBitwiseNot);
+            ADVANCE_AND_DISPATCH(UnaryBitwiseNot);
+        }
+
+        DEFINE_OPCODE(ExecutionResume)
+            :
+        {
+            InterpreterSlowPath::Continuation next = InterpreterSlowPath::executionResumeOperation(state, programCounter, byteCodeBlock);
+            if (!next.value.isEmpty()) {
+                return next.value;
+            }
+            state = next.state;
+            programCounter = next.programCounter;
             NEXT_INSTRUCTION();
         }
 
-        DEFINE_OPCODE(GetParameter)
+        DEFINE_OPCODE(ExecutionPause)
             :
         {
-            GetParameter* code = (GetParameter*)programCounter;
-            if (code->m_paramIndex < state->argc()) {
-                registerFile[code->m_registerIndex] = state->argv()[code->m_paramIndex];
-            } else {
-                registerFile[code->m_registerIndex] = Value();
-            }
-            ADD_PROGRAM_COUNTER(GetParameter);
+            ExecutionPause* code = (ExecutionPause*)programCounter;
+            InterpreterSlowPath::executionPauseOperation(*state, registerFile, programCounter, byteCodeBlock->m_code.data());
+            return Value();
+        }
+
+        DEFINE_OPCODE(InitializeDisposable)
+            :
+        {
+            programCounter = InterpreterSlowPath::initializeDisposable(*state, registerFile, programCounter);
             NEXT_INSTRUCTION();
         }
+
+        DEFINE_OPCODE(FinalizeDisposable)
+            :
+        {
+            Optional<size_t> next = InterpreterSlowPath::finalizeDisposable(*state, registerFile, programCounter, byteCodeBlock);
+            if (!next) {
+                return Value();
+            }
+            programCounter = next.value();
+            NEXT_INSTRUCTION();
+        }
+
+        DEFINE_OPCODE(SetExecutionStateInStrictMode)
+            :
+        {
+            programCounter = InterpreterSlowPath::setExecutionStateInStrictModeOperation(*state, registerFile, programCounter);
+            NEXT_INSTRUCTION();
+        }
+
 
         DEFINE_OPCODE(End)
             :
@@ -988,9 +2119,25 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             ToNumber* code = (ToNumber*)programCounter;
             const Value& val = registerFile[code->m_srcIndex];
+            if (UNLIKELY(!val.isNumber())) {
+                // ToNumber can run valueOf on an object operand
+                PUBLISH_PROGRAM_COUNTER();
+            }
             registerFile[code->m_dstIndex] = Value(Value::DoubleToIntConvertibleTestNeeds, val.toNumber(*state));
-            ADD_PROGRAM_COUNTER(ToNumber);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(ToNumber);
+        }
+
+        DEFINE_OPCODE(ToPropertyKey)
+            :
+        {
+            ToPropertyKey* code = (ToPropertyKey*)programCounter;
+            const Value& val = registerFile[code->m_srcIndex];
+            if (UNLIKELY(val.isObject())) {
+                // ToPropertyKey runs ToPrimitive on an object operand
+                PUBLISH_PROGRAM_COUNTER();
+            }
+            registerFile[code->m_dstIndex] = val.toPropertyKey(*state);
+            ADVANCE_AND_DISPATCH(ToPropertyKey);
         }
 
         DEFINE_OPCODE(BindingCalleeIntoRegister)
@@ -998,8 +2145,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             BindingCalleeIntoRegister* code = (BindingCalleeIntoRegister*)programCounter;
             registerFile[byteCodeBlock->m_requiredOperandRegisterNumber + 1] = state->lexicalEnvironment()->record()->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord()->functionObject();
-            ADD_PROGRAM_COUNTER(BindingCalleeIntoRegister);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(BindingCalleeIntoRegister);
         }
 
         DEFINE_OPCODE(InitializeGlobalVariable)
@@ -1008,8 +2154,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             InitializeGlobalVariable* code = (InitializeGlobalVariable*)programCounter;
             ASSERT(byteCodeBlock->m_codeBlock->context() == state->context());
             InterpreterSlowPath::initializeGlobalVariable(*state, code, registerFile[code->m_registerIndex]);
-            ADD_PROGRAM_COUNTER(InitializeGlobalVariable);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(InitializeGlobalVariable);
         }
 
         DEFINE_OPCODE(InitializeByHeapIndex)
@@ -1017,8 +2162,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             InitializeByHeapIndex* code = (InitializeByHeapIndex*)programCounter;
             state->lexicalEnvironment()->record()->initializeBindingByIndex(*state, code->m_index, registerFile[code->m_registerIndex]);
-            ADD_PROGRAM_COUNTER(InitializeByHeapIndex);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(InitializeByHeapIndex);
         }
 
         DEFINE_OPCODE(ObjectDefineOwnPropertyOperation)
@@ -1026,8 +2170,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             ObjectDefineOwnPropertyOperation* code = (ObjectDefineOwnPropertyOperation*)programCounter;
             InterpreterSlowPath::objectDefineOwnPropertyOperation(*state, code, registerFile);
-            ADD_PROGRAM_COUNTER(ObjectDefineOwnPropertyOperation);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(ObjectDefineOwnPropertyOperation);
         }
 
         DEFINE_OPCODE(ObjectDefineOwnPropertyWithNameOperation)
@@ -1035,8 +2178,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             ObjectDefineOwnPropertyWithNameOperation* code = (ObjectDefineOwnPropertyWithNameOperation*)programCounter;
             InterpreterSlowPath::objectDefineOwnPropertyWithNameOperation(*state, code, byteCodeBlock, registerFile);
-            ADD_PROGRAM_COUNTER(ObjectDefineOwnPropertyWithNameOperation);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(ObjectDefineOwnPropertyWithNameOperation);
         }
 
         DEFINE_OPCODE(ArrayDefineOwnPropertyOperation)
@@ -1044,8 +2186,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             ArrayDefineOwnPropertyOperation* code = (ArrayDefineOwnPropertyOperation*)programCounter;
             InterpreterSlowPath::arrayDefineOwnPropertyOperation(*state, code, registerFile);
-            ADD_PROGRAM_COUNTER(ArrayDefineOwnPropertyOperation);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(ArrayDefineOwnPropertyOperation);
         }
 
         DEFINE_OPCODE(ArrayDefineOwnPropertyBySpreadElementOperation)
@@ -1053,8 +2194,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             ArrayDefineOwnPropertyBySpreadElementOperation* code = (ArrayDefineOwnPropertyBySpreadElementOperation*)programCounter;
             InterpreterSlowPath::arrayDefineOwnPropertyBySpreadElementOperation(*state, code, registerFile);
-            ADD_PROGRAM_COUNTER(ArrayDefineOwnPropertyBySpreadElementOperation);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(ArrayDefineOwnPropertyBySpreadElementOperation);
         }
 
         DEFINE_OPCODE(CreateSpreadArrayObject)
@@ -1062,17 +2202,25 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             CreateSpreadArrayObject* code = (CreateSpreadArrayObject*)programCounter;
             InterpreterSlowPath::createSpreadArrayObject(*state, code, registerFile);
-            ADD_PROGRAM_COUNTER(CreateSpreadArrayObject);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(CreateSpreadArrayObject);
         }
 
         DEFINE_OPCODE(NewOperation)
             :
         {
             NewOperation* code = (NewOperation*)programCounter;
-            registerFile[code->m_resultIndex] = InterpreterSlowPath::constructOperation(*state, registerFile[code->m_calleeIndex], code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
-            ADD_PROGRAM_COUNTER(NewOperation);
-            NEXT_INSTRUCTION();
+            registerFile[code->m_resultIndex] = InterpreterSlowPath::constructOperation(*state, registerFile[code->m_calleeIndex], code->m_argumentCount, &registerFile[code->m_argumentsStartIndex], programCounter);
+            ADVANCE_AND_DISPATCH(NewOperation);
+        }
+
+        DEFINE_OPCODE(TypeofGlobalVariable)
+            :
+        {
+            TypeofGlobalVariable* code = (TypeofGlobalVariable*)programCounter;
+            ASSERT(byteCodeBlock->m_codeBlock->context() == state->context());
+            Value val = InterpreterSlowPath::getGlobalVariable<true>(*state, code);
+            registerFile[code->m_registerIndex] = InterpreterSlowPath::typeofValue(*state, val);
+            ADVANCE_AND_DISPATCH(TypeofGlobalVariable);
         }
 
         DEFINE_OPCODE(UnaryTypeof)
@@ -1080,8 +2228,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             UnaryTypeof* code = (UnaryTypeof*)programCounter;
             InterpreterSlowPath::unaryTypeof(*state, code, registerFile);
-            ADD_PROGRAM_COUNTER(UnaryTypeof);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(UnaryTypeof);
         }
 
 #if defined(ENABLE_TCO)
@@ -1092,15 +2239,16 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             CallReturn* code = (CallReturn*)programCounter;
             const Value& callee = registerFile[code->m_calleeIndex];
             const Value& receiver = (code->m_receiverIndex == REGISTER_LIMIT) ? Value() : registerFile[code->m_receiverIndex];
+            PUBLISH_PROGRAM_COUNTER();
 
-            // if PointerValue is not callable, PointerValue::call function throws builtin error
+            // if the callee Object is not callable, Object::call function throws builtin error
             // https://www.ecma-international.org/ecma-262/6.0/#sec-call
             // If IsCallable(F) is false, throw a TypeError exception.
-            if (UNLIKELY(!callee.isPointerValue())) {
+            if (UNLIKELY(!callee.isObject())) {
                 ErrorObject::throwBuiltinError(*state, ErrorCode::TypeError, ErrorObject::Messages::NOT_Callable);
             }
 
-            return callee.asPointerValue()->call(*state, receiver, code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
+            return callee.asObject()->call(*state, receiver, code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
         }
 #endif
 
@@ -1109,8 +2257,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             GetObject* code = (GetObject*)programCounter;
             InterpreterSlowPath::getObjectOpcodeSlowCase(*state, code, registerFile);
-            ADD_PROGRAM_COUNTER(GetObject);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(GetObject);
         }
 
         DEFINE_OPCODE(SetObjectOpcodeSlowCase)
@@ -1118,35 +2265,32 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             SetObjectOperation* code = (SetObjectOperation*)programCounter;
             InterpreterSlowPath::setObjectOpcodeSlowCase(*state, code, registerFile);
-            ADD_PROGRAM_COUNTER(SetObjectOperation);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(SetObjectOperation);
         }
 
         DEFINE_OPCODE(LoadByName)
             :
         {
             LoadByName* code = (LoadByName*)programCounter;
-            registerFile[code->m_registerIndex] = InterpreterSlowPath::loadByName(*state, state->lexicalEnvironment(), code->m_name);
-            ADD_PROGRAM_COUNTER(LoadByName);
-            NEXT_INSTRUCTION();
+            Value* receiver = code->m_receiverIndex == REGISTER_LIMIT ? nullptr : &registerFile[code->m_receiverIndex];
+            registerFile[code->m_registerIndex] = InterpreterSlowPath::loadByName(*state, state->lexicalEnvironment(), code->m_name, programCounter, true, receiver);
+            ADVANCE_AND_DISPATCH(LoadByName);
         }
 
         DEFINE_OPCODE(StoreByName)
             :
         {
             StoreByName* code = (StoreByName*)programCounter;
-            InterpreterSlowPath::storeByName(*state, state->lexicalEnvironment(), code->m_name, registerFile[code->m_registerIndex]);
-            ADD_PROGRAM_COUNTER(StoreByName);
-            NEXT_INSTRUCTION();
+            InterpreterSlowPath::storeByName(*state, state->lexicalEnvironment(), code->m_name, registerFile[code->m_registerIndex], programCounter);
+            ADVANCE_AND_DISPATCH(StoreByName);
         }
 
         DEFINE_OPCODE(InitializeByName)
             :
         {
             InitializeByName* code = (InitializeByName*)programCounter;
-            InterpreterSlowPath::initializeByName(*state, state->lexicalEnvironment(), code->m_name, code->m_isLexicallyDeclaredName, registerFile[code->m_registerIndex]);
-            ADD_PROGRAM_COUNTER(InitializeByName);
-            NEXT_INSTRUCTION();
+            InterpreterSlowPath::initializeByName(*state, state->lexicalEnvironment(), code->m_name, code->m_isLexicallyDeclaredName, registerFile[code->m_registerIndex], programCounter);
+            ADVANCE_AND_DISPATCH(InitializeByName);
         }
 
         DEFINE_OPCODE(CreateObject)
@@ -1154,8 +2298,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             CreateObject* code = (CreateObject*)programCounter;
             InterpreterSlowPath::createObjectOperation(*state, code, byteCodeBlock, registerFile);
-            ADD_PROGRAM_COUNTER(CreateObject);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(CreateObject);
         }
 
         DEFINE_OPCODE(CreateObjectPrepare)
@@ -1163,8 +2306,15 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             CreateObjectPrepare* code = (CreateObjectPrepare*)programCounter;
             InterpreterSlowPath::createObjectPrepareOperation(*state, code, byteCodeBlock, registerFile);
-            ADD_PROGRAM_COUNTER(CreateObjectPrepare);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(CreateObjectPrepare);
+        }
+
+        DEFINE_OPCODE(CreateOnlyKeyValueObject)
+            :
+        {
+            CreateOnlyKeyValueObject* code = (CreateOnlyKeyValueObject*)programCounter;
+            InterpreterSlowPath::createOnlyKeyValueObjectOperation(*state, code, byteCodeBlock, registerFile);
+            ADVANCE_AND_DISPATCH(CreateOnlyKeyValueObject);
         }
 
         DEFINE_OPCODE(CreateArray)
@@ -1172,8 +2322,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             CreateArray* code = (CreateArray*)programCounter;
             InterpreterSlowPath::createArrayOperation(*state, code, byteCodeBlock, registerFile);
-            ADD_PROGRAM_COUNTER(CreateArray);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(CreateArray);
         }
 
         DEFINE_OPCODE(CreateFunction)
@@ -1181,8 +2330,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             CreateFunction* code = (CreateFunction*)programCounter;
             InterpreterSlowPath::createFunctionOperation(*state, code, byteCodeBlock, registerFile);
-            ADD_PROGRAM_COUNTER(CreateFunction);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(CreateFunction);
         }
 
         DEFINE_OPCODE(InitializeClass)
@@ -1190,8 +2338,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             InitializeClass* code = (InitializeClass*)programCounter;
             InterpreterSlowPath::initializeClassOperation(*state, code, registerFile);
-            ADD_PROGRAM_COUNTER(InitializeClass);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(InitializeClass);
         }
 
         DEFINE_OPCODE(SuperReference)
@@ -1199,8 +2346,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             SuperReference* code = (SuperReference*)programCounter;
             InterpreterSlowPath::superOperation(*state, code, registerFile);
-            ADD_PROGRAM_COUNTER(SuperReference);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(SuperReference);
         }
 
         DEFINE_OPCODE(ComplexSetObjectOperation)
@@ -1208,8 +2354,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             ComplexSetObjectOperation* code = (ComplexSetObjectOperation*)programCounter;
             InterpreterSlowPath::complexSetObjectOperation(*state, code, registerFile, byteCodeBlock);
-            ADD_PROGRAM_COUNTER(ComplexSetObjectOperation);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(ComplexSetObjectOperation);
         }
 
         DEFINE_OPCODE(ComplexGetObjectOperation)
@@ -1217,17 +2362,15 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             ComplexGetObjectOperation* code = (ComplexGetObjectOperation*)programCounter;
             InterpreterSlowPath::complexGetObjectOperation(*state, code, registerFile, byteCodeBlock);
-            ADD_PROGRAM_COUNTER(ComplexGetObjectOperation);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(ComplexGetObjectOperation);
         }
 
         DEFINE_OPCODE(CreateRestElement)
             :
         {
             CreateRestElement* code = (CreateRestElement*)programCounter;
-            registerFile[code->m_registerIndex] = InterpreterSlowPath::createRestElementOperation(*state, byteCodeBlock);
-            ADD_PROGRAM_COUNTER(CreateRestElement);
-            NEXT_INSTRUCTION();
+            registerFile[code->m_registerIndex] = InterpreterSlowPath::createRestElementOperation(*state, byteCodeBlock, programCounter);
+            ADVANCE_AND_DISPATCH(CreateRestElement);
         }
 
         DEFINE_OPCODE(LoadThisBinding)
@@ -1236,26 +2379,29 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             LoadThisBinding* code = (LoadThisBinding*)programCounter;
             EnvironmentRecord* envRec = state->getThisEnvironment();
             ASSERT(envRec->isDeclarativeEnvironmentRecord() && envRec->asDeclarativeEnvironmentRecord()->isFunctionEnvironmentRecord());
+            // throws in a derived constructor before super() has run
+            PUBLISH_PROGRAM_COUNTER();
             registerFile[code->m_dstIndex] = envRec->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord()->getThisBinding(*state);
-            ADD_PROGRAM_COUNTER(LoadThisBinding);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(LoadThisBinding);
         }
 
         DEFINE_OPCODE(TryOperation)
             :
         {
-            Value v = InterpreterSlowPath::tryOperation(state, programCounter, byteCodeBlock, registerFile);
-            if (!v.isEmpty()) {
-                return v;
+            InterpreterSlowPath::Continuation next = InterpreterSlowPath::tryOperation(state, programCounter, byteCodeBlock, registerFile);
+            if (!next.value.isEmpty()) {
+                return next.value;
             }
+            state = next.state;
+            programCounter = next.programCounter;
             NEXT_INSTRUCTION();
         }
 
         DEFINE_OPCODE(CloseLexicalEnvironment)
             :
         {
-            ASSERT(state->rareData()->controlFlowRecordVector()->size() > 0);
-            (*(state->rareData()->controlFlowRecordVector()))[state->rareData()->controlFlowRecordVector()->size() - 1] = nullptr;
+            ASSERT(state->rareData()->controlFlowRecordStack()->size() > 0);
+            state->rareData()->controlFlowRecordStack()->clearBack();
             return Value(Value::EmptyValue);
         }
 
@@ -1263,16 +2409,19 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             :
         {
             ThrowOperation* code = (ThrowOperation*)programCounter;
+            PUBLISH_PROGRAM_COUNTER();
             state->context()->throwException(*state, registerFile[code->m_registerIndex]);
         }
 
         DEFINE_OPCODE(OpenLexicalEnvironment)
             :
         {
-            Value v = InterpreterSlowPath::openLexicalEnvironment(state, programCounter, byteCodeBlock, registerFile);
-            if (!v.isEmpty()) {
-                return v;
+            InterpreterSlowPath::Continuation next = InterpreterSlowPath::openLexicalEnvironment(state, programCounter, byteCodeBlock, registerFile);
+            if (!next.value.isEmpty()) {
+                return next.value;
             }
+            state = next.state;
+            programCounter = next.programCounter;
             NEXT_INSTRUCTION();
         }
 
@@ -1280,7 +2429,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             :
         {
             JumpComplexCase* code = (JumpComplexCase*)programCounter;
-            state->rareData()->controlFlowRecordVector()->back() = byteCodeBlock->m_jumpFlowRecordData[code->m_recordIndex].createControlFlowRecord();
+            state->rareData()->controlFlowRecordStack()->setBack(byteCodeBlock->m_jumpFlowRecordData[code->m_recordIndex].createControlFlowRecord());
             return Value(Value::EmptyValue);
         }
 
@@ -1289,15 +2438,14 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             CreateEnumerateObject* code = (CreateEnumerateObject*)programCounter;
             InterpreterSlowPath::createEnumerateObject(*state, code, registerFile);
-            ADD_PROGRAM_COUNTER(CreateEnumerateObject);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(CreateEnumerateObject);
         }
 
         DEFINE_OPCODE(CheckLastEnumerateKey)
             :
         {
             CheckLastEnumerateKey* code = (CheckLastEnumerateKey*)programCounter;
-            InterpreterSlowPath::checkLastEnumerateKey(*state, code, byteCodeBlock->m_code.data(), programCounter, registerFile);
+            programCounter = InterpreterSlowPath::checkLastEnumerateKey(*state, code, byteCodeBlock->m_code.data(), programCounter, registerFile);
             NEXT_INSTRUCTION();
         }
 
@@ -1306,9 +2454,12 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             GetEnumerateKey* code = (GetEnumerateKey*)programCounter;
             EnumerateObject* data = (EnumerateObject*)registerFile[code->m_dataRegisterIndex].asPointerValue();
-            registerFile[code->m_registerIndex] = Value(data->m_keys[data->m_index++]);
-            ADD_PROGRAM_COUNTER(GetEnumerateKey);
-            NEXT_INSTRUCTION();
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+            registerFile[code->m_registerIndex] = interpreterValue(data->m_keys[data->m_index++]);
+#else
+                registerFile[code->m_registerIndex] = Value(data->m_keys[data->m_index++]);
+#endif
+            ADVANCE_AND_DISPATCH(GetEnumerateKey);
         }
 
         DEFINE_OPCODE(MarkEnumerateKey)
@@ -1317,16 +2468,73 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             MarkEnumerateKey* code = (MarkEnumerateKey*)programCounter;
             InterpreterSlowPath::markEnumerateKey(*state, code, registerFile);
 
-            ADD_PROGRAM_COUNTER(MarkEnumerateKey);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(MarkEnumerateKey);
         }
 
         DEFINE_OPCODE(IteratorOperation)
             :
         {
             IteratorOperation* code = (IteratorOperation*)programCounter;
-            InterpreterSlowPath::iteratorOperation(*state, programCounter, registerFile, byteCodeBlock->m_code.data());
+            programCounter = InterpreterSlowPath::iteratorOperation(*state, programCounter, registerFile, byteCodeBlock->m_code.data());
             NEXT_INSTRUCTION();
+        }
+
+        DEFINE_OPCODE(IteratorNextValue)
+            :
+        {
+            IteratorNextValue* code = (IteratorNextValue*)programCounter;
+            ASSERT(code->m_jumpPosition != SIZE_MAX);
+            IteratorRecord* record = registerFile[code->m_iteratorRecordRegisterIndex].asPointerValue()->asIteratorRecord();
+            // both arms can throw (a detached TypedArray even on the fast one) or run script
+            PUBLISH_PROGRAM_COUNTER();
+            bool done;
+            if (LIKELY(record->m_isFastBuiltinIterator)) {
+                // stepping a pristine builtin iterator through advance() is observably
+                // identical to the protocol, and skips the IteratorResult object
+                auto res = record->fastAdvance(*state);
+                done = res.second;
+                if (LIKELY(!done)) {
+                    registerFile[code->m_dstRegisterIndex] = res.first;
+                }
+            } else {
+                auto stepped = IteratorObject::iteratorStepValue(*state, record);
+                done = !stepped.hasValue();
+                if (LIKELY(!done)) {
+                    registerFile[code->m_dstRegisterIndex] = stepped.value();
+                }
+            }
+            if (UNLIKELY(done)) {
+                record->m_done = true;
+                programCounter = code->m_jumpPosition;
+            } else {
+                ADD_PROGRAM_COUNTER(IteratorNextValue);
+            }
+            NEXT_INSTRUCTION();
+        }
+
+        DEFINE_OPCODE(IteratorBindValue)
+            :
+        {
+            IteratorBindValue* code = (IteratorBindValue*)programCounter;
+            IteratorRecord* record = registerFile[code->m_iteratorRecordRegisterIndex].asPointerValue()->asIteratorRecord();
+            PUBLISH_PROGRAM_COUNTER();
+            // a pristine builtin iterator steps without materializing the
+            // IteratorResult object. m_done is set before the step and cleared
+            // again only on success, so an abrupt step leaves the record done
+            // exactly as the generic path's catch does - without a try block here
+            if (LIKELY(!record->m_done && record->m_isFastBuiltinIterator)) {
+                record->m_done = true;
+                auto res = record->fastAdvance(*state);
+                if (UNLIKELY(res.second)) {
+                    registerFile[code->m_dstRegisterIndex] = Value();
+                } else {
+                    record->m_done = false;
+                    registerFile[code->m_dstRegisterIndex] = res.first;
+                }
+            } else {
+                InterpreterSlowPath::iteratorBindValueSlowCase(*state, code, registerFile);
+            }
+            ADVANCE_AND_DISPATCH(IteratorBindValue);
         }
 
         DEFINE_OPCODE(GetMethod)
@@ -1334,17 +2542,17 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             GetMethod* code = (GetMethod*)programCounter;
             InterpreterSlowPath::getMethodOperation(*state, programCounter, registerFile);
-            ADD_PROGRAM_COUNTER(GetMethod);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(GetMethod);
         }
 
         DEFINE_OPCODE(LoadRegExp)
             :
         {
             LoadRegExp* code = (LoadRegExp*)programCounter;
+            // throws SyntaxError on a pattern Yarr rejects
+            PUBLISH_PROGRAM_COUNTER();
             registerFile[code->m_registerIndex] = new RegExpObject(*state, code->m_body, code->m_option);
-            ADD_PROGRAM_COUNTER(LoadRegExp);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(LoadRegExp);
         }
 
         DEFINE_OPCODE(UnaryDelete)
@@ -1352,17 +2560,15 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             UnaryDelete* code = (UnaryDelete*)programCounter;
             InterpreterSlowPath::deleteOperation(*state, state->lexicalEnvironment(), code, registerFile, byteCodeBlock);
-            ADD_PROGRAM_COUNTER(UnaryDelete);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(UnaryDelete);
         }
 
         DEFINE_OPCODE(TemplateOperation)
             :
         {
             TemplateOperation* code = (TemplateOperation*)programCounter;
-            InterpreterSlowPath::templateOperation(*state, state->lexicalEnvironment(), code, registerFile);
-            ADD_PROGRAM_COUNTER(TemplateOperation);
-            NEXT_INSTRUCTION();
+            InterpreterSlowPath::templateOperation(*state, code, registerFile);
+            ADVANCE_AND_DISPATCH(TemplateOperation);
         }
 
         DEFINE_OPCODE(BinaryInOperation)
@@ -1370,17 +2576,31 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             BinaryInOperation* code = (BinaryInOperation*)programCounter;
             InterpreterSlowPath::binaryInOperation(*state, code, registerFile);
-            ADD_PROGRAM_COUNTER(BinaryInOperation);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(BinaryInOperation);
+        }
+
+        DEFINE_OPCODE(BinaryInstanceOfOperationInlineCache)
+            :
+        {
+            BinaryInstanceOfOperation* code = (BinaryInstanceOfOperation*)programCounter;
+            const Value& rhs = registerFile[code->m_srcIndex1];
+            if (LIKELY(rhs.isObject() && code->m_cacheState == BinaryInstanceOfOperation::CacheState::Ready)) {
+                bool result;
+                if (LIKELY(InterpreterSlowPath::tryInstanceOfInlineCache(*state, code, rhs.asObject(), registerFile[code->m_srcIndex0], result))) {
+                    registerFile[code->m_dstIndex] = Value(result);
+                    ADVANCE_AND_DISPATCH(BinaryInstanceOfOperation);
+                }
+            }
+            InterpreterSlowPath::instanceOfOperation(*state, code, registerFile, byteCodeBlock);
+            ADVANCE_AND_DISPATCH(BinaryInstanceOfOperation);
         }
 
         DEFINE_OPCODE(BinaryInstanceOfOperation)
             :
         {
             BinaryInstanceOfOperation* code = (BinaryInstanceOfOperation*)programCounter;
-            InterpreterSlowPath::instanceOfOperation(*state, code, registerFile);
-            ADD_PROGRAM_COUNTER(BinaryInstanceOfOperation);
-            NEXT_INSTRUCTION();
+            InterpreterSlowPath::instanceOfOperation(*state, code, registerFile, byteCodeBlock);
+            ADVANCE_AND_DISPATCH(BinaryInstanceOfOperation);
         }
 
         DEFINE_OPCODE(MetaPropertyOperation)
@@ -1388,8 +2608,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             MetaPropertyOperation* code = (MetaPropertyOperation*)programCounter;
             InterpreterSlowPath::metaPropertyOperation(*state, code, byteCodeBlock, registerFile);
-            ADD_PROGRAM_COUNTER(MetaPropertyOperation);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(MetaPropertyOperation);
         }
 
         DEFINE_OPCODE(ObjectDefineGetterSetter)
@@ -1397,16 +2616,15 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             ObjectDefineGetterSetter* code = (ObjectDefineGetterSetter*)programCounter;
             InterpreterSlowPath::defineObjectGetterSetter(*state, code, byteCodeBlock, registerFile);
-            ADD_PROGRAM_COUNTER(ObjectDefineGetterSetter);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(ObjectDefineGetterSetter);
         }
 
         DEFINE_OPCODE(ReturnFunctionSlowCase)
             :
         {
             ReturnFunctionSlowCase* code = (ReturnFunctionSlowCase*)programCounter;
-            if (UNLIKELY(state->rareData()->controlFlowRecordVector() && state->rareData()->controlFlowRecordVector()->size())) {
-                state->rareData()->controlFlowRecordVector()->back() = new ControlFlowRecord(ControlFlowRecord::NeedsReturn, registerFile[code->m_registerIndex], state->rareData()->controlFlowRecordVector()->size());
+            if (UNLIKELY(state->rareData()->controlFlowRecordStack() && state->rareData()->controlFlowRecordStack()->size())) {
+                state->rareData()->controlFlowRecordStack()->setBack(ControlFlowRecord(ControlFlowRecord::NeedsReturn, registerFile[code->m_registerIndex], state->rareData()->controlFlowRecordStack()->size()));
             }
             return Value(Value::EmptyValue);
         }
@@ -1416,14 +2634,14 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             CallComplexCase* code = (CallComplexCase*)programCounter;
             InterpreterSlowPath::callFunctionComplexCase(*state, code, registerFile, byteCodeBlock);
-            ADD_PROGRAM_COUNTER(CallComplexCase);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(CallComplexCase);
         }
 
         DEFINE_OPCODE(ThrowStaticErrorOperation)
             :
         {
             ThrowStaticErrorOperation* code = (ThrowStaticErrorOperation*)programCounter;
+            PUBLISH_PROGRAM_COUNTER();
             ErrorObject::throwBuiltinError(*state, (ErrorCode)code->m_errorKind, code->m_errorMessage, code->m_templateDataString);
         }
 
@@ -1435,11 +2653,60 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
 
             {
                 ValueVector spreadArgs;
-                InterpreterSlowPath::spreadFunctionArguments(*state, &registerFile[code->m_argumentsStartIndex], code->m_argumentCount, spreadArgs);
-                registerFile[code->m_resultIndex] = InterpreterSlowPath::constructOperation(*state, registerFile[code->m_calleeIndex], spreadArgs.size(), spreadArgs.data());
+                InterpreterSlowPath::spreadFunctionArguments(*state, &registerFile[code->m_argumentsStartIndex], code->m_argumentCount, spreadArgs, programCounter);
+                registerFile[code->m_resultIndex] = InterpreterSlowPath::constructOperation(*state, registerFile[code->m_calleeIndex], spreadArgs.size(), spreadArgs.data(), programCounter);
             }
 
-            ADD_PROGRAM_COUNTER(NewOperationWithSpreadElement);
+            ADVANCE_AND_DISPATCH(NewOperationWithSpreadElement);
+        }
+
+        DEFINE_OPCODE(CreateArrayFromIterable)
+            :
+        {
+            CreateArrayFromIterable* code = (CreateArrayFromIterable*)programCounter;
+            InterpreterSlowPath::createArrayFromIterable(*state, code, registerFile);
+            ADVANCE_AND_DISPATCH(CreateArrayFromIterable);
+        }
+
+        DEFINE_OPCODE(ReleaseIteratorRecord)
+            :
+        {
+            ReleaseIteratorRecord* code = (ReleaseIteratorRecord*)programCounter;
+            const Value& record = registerFile[code->m_registerIndex];
+            if (LIKELY(record.isPointerValue() && record.asPointerValue()->isIteratorRecord())) {
+                record.asPointerValue()->asIteratorRecord()->recycle(*state);
+            }
+            ADVANCE_AND_DISPATCH(ReleaseIteratorRecord);
+        }
+
+        DEFINE_OPCODE(SwitchOnInt32SlowCase)
+            :
+        {
+            // a number that is not stored as an int32 still has to hit its case: 1.0 === 1
+            SwitchOnInt32* code = (SwitchOnInt32*)programCounter;
+            const Value& discriminant = registerFile[code->m_discriminantIndex];
+            size_t target = code->m_defaultPosition;
+            if (discriminant.isNumber()) {
+                const double number = discriminant.asNumber();
+                int32_t asInt32;
+                // isInt32ConvertibleDouble rejects -0, which is still strict-equal to 0
+                if (Value::isInt32ConvertibleDouble(number, asInt32) || (number == 0.0)) {
+                    const uint32_t index = static_cast<uint32_t>(asInt32) - static_cast<uint32_t>(code->m_min);
+                    if (index < code->m_entryCount) {
+                        target = code->table()[index];
+                    }
+                }
+            }
+            programCounter = target;
+            NEXT_INSTRUCTION();
+        }
+
+        DEFINE_OPCODE(SwitchOnValue)
+            :
+        {
+            SwitchOnValue* code = (SwitchOnValue*)programCounter;
+            const size_t target = code->find(registerFile[code->m_discriminantIndex]);
+            programCounter = (target == SIZE_MAX) ? code->m_defaultPosition : target;
             NEXT_INSTRUCTION();
         }
 
@@ -1454,43 +2721,30 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             if (UNLIKELY(iterOrEnum.asPointerValue()->isEnumerateObject())) {
                 ASSERT(iterOrEnum.asPointerValue()->isEnumerateObject());
                 EnumerateObject* enumObj = (EnumerateObject*)iterOrEnum.asPointerValue();
+                // copying the remaining properties runs their getters
+                PUBLISH_PROGRAM_COUNTER();
                 result = new Object(*state);
                 enumObj->fillRestElement(*state, result);
+                registerFile[code->m_iterOrEnumIndex] = Value();
+                delete enumObj;
             } else {
-                result = InterpreterSlowPath::restBindOperation(*state, iterOrEnum.asPointerValue()->asIteratorRecord());
+                result = InterpreterSlowPath::restBindOperation(*state, iterOrEnum.asPointerValue()->asIteratorRecord(), programCounter);
             }
 
             registerFile[code->m_dstIndex] = result;
-            ADD_PROGRAM_COUNTER(BindingRestElement);
-            NEXT_INSTRUCTION();
-        }
-
-        DEFINE_OPCODE(ExecutionResume)
-            :
-        {
-            Value v = InterpreterSlowPath::executionResumeOperation(state, programCounter, byteCodeBlock);
-            if (!v.isEmpty()) {
-                return v;
-            }
-            NEXT_INSTRUCTION();
-        }
-
-        DEFINE_OPCODE(ExecutionPause)
-            :
-        {
-            ExecutionPause* code = (ExecutionPause*)programCounter;
-            InterpreterSlowPath::executionPauseOperation(*state, registerFile, programCounter, byteCodeBlock->m_code.data());
-            return Value();
+            ADVANCE_AND_DISPATCH(BindingRestElement);
         }
 
         DEFINE_OPCODE(BlockOperation)
             :
         {
             BlockOperation* code = (BlockOperation*)programCounter;
-            Value v = InterpreterSlowPath::blockOperation(state, code, programCounter, byteCodeBlock, registerFile);
-            if (!v.isEmpty()) {
-                return v;
+            InterpreterSlowPath::Continuation next = InterpreterSlowPath::blockOperation(state, code, byteCodeBlock, registerFile);
+            if (!next.value.isEmpty()) {
+                return next.value;
             }
+            state = next.state;
+            programCounter = next.programCounter;
             NEXT_INSTRUCTION();
         }
 
@@ -1498,22 +2752,28 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             :
         {
             InterpreterSlowPath::replaceBlockLexicalEnvironmentOperation(*state, programCounter, byteCodeBlock);
-            ADD_PROGRAM_COUNTER(ReplaceBlockLexicalEnvironmentOperation);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(ReplaceBlockLexicalEnvironmentOperation);
         }
 
         DEFINE_OPCODE(EnsureArgumentsObject)
             :
         {
-            InterpreterSlowPath::ensureArgumentsObjectOperation(*state, byteCodeBlock, registerFile);
-            ADD_PROGRAM_COUNTER(EnsureArgumentsObject);
-            NEXT_INSTRUCTION();
+            InterpreterSlowPath::ensureArgumentsObjectOperation(*state, byteCodeBlock, registerFile, programCounter);
+            ADVANCE_AND_DISPATCH(EnsureArgumentsObject);
+        }
+
+        DEFINE_OPCODE(LoadArgumentsElement)
+            :
+        {
+            LoadArgumentsElement* code = (LoadArgumentsElement*)programCounter;
+            InterpreterSlowPath::loadArgumentsElementOperation(*state, byteCodeBlock, code, registerFile);
+            ADVANCE_AND_DISPATCH(LoadArgumentsElement);
         }
 
         DEFINE_OPCODE(TaggedTemplateOperation)
             :
         {
-            InterpreterSlowPath::taggedTemplateOperation(*state, programCounter, registerFile, byteCodeBlock->m_code.data(), byteCodeBlock);
+            programCounter = InterpreterSlowPath::taggedTemplateOperation(*state, programCounter, registerFile, byteCodeBlock->m_code.data(), byteCodeBlock);
             NEXT_INSTRUCTION();
         }
 
@@ -1522,8 +2782,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             ResolveNameAddress* code = (ResolveNameAddress*)programCounter;
             InterpreterSlowPath::resolveNameAddress(*state, code, registerFile);
-            ADD_PROGRAM_COUNTER(ResolveNameAddress);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(ResolveNameAddress);
         }
 
         DEFINE_OPCODE(StoreByNameWithAddress)
@@ -1531,10 +2790,159 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
         {
             StoreByNameWithAddress* code = (StoreByNameWithAddress*)programCounter;
             InterpreterSlowPath::storeByNameWithAddress(*state, code, registerFile);
-            ADD_PROGRAM_COUNTER(StoreByNameWithAddress);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(StoreByNameWithAddress);
         }
 
+        DEFINE_OPCODE(GetTypedArrayObject)
+            :
+        {
+            GetTypedArrayObject* code = (GetTypedArrayObject*)programCounter;
+            const Value& willBeObject = registerFile[code->m_objectRegisterIndex];
+            const Value& property = registerFile[code->m_propertyRegisterIndex];
+            if (LIKELY(willBeObject.isObject())) {
+                Object* obj = willBeObject.asObject();
+                if (LIKELY(obj->hasTypedArrayObjectTag())) {
+                    if (LIKELY(property.isUInt32())) {
+                        TypedArrayObject* arr = static_cast<TypedArrayObject*>(obj);
+                        uint32_t idx = property.asUInt32();
+                        // Buffer updates clear the cached address on detach or out-of-bounds.
+                        if (LIKELY(static_cast<size_t>(idx) < arr->arrayLength())) {
+                            registerFile[code->m_storeRegisterIndex] = arr->getDirectTypedArrayElement(*state, idx);
+                            ADVANCE_AND_DISPATCH(GetTypedArrayObject);
+                        }
+                    }
+                } else {
+                    // This site was specialized for TypedArray but is now seeing another receiver.
+                    // Hand it back to the generic handler instead of demoting it to the slow case,
+                    // so that a polymorphic site keeps the inline ArrayObject fast path. The opcode
+                    // is left alone, so this never ping-pongs; GetObject and GetTypedArrayObject are
+                    // the same size, so the generic handler advances the program counter correctly.
+                    JUMP_INSTRUCTION(GetObject);
+                }
+            }
+            JUMP_INSTRUCTION(GetObjectOpcodeSlowCase);
+        }
+
+#define DEFINE_SPECIALIZED_GET_TYPEDARRAY_OPCODE(name)                                                                                           \
+    DEFINE_OPCODE(Get##name##ArrayObject)                                                                                                        \
+        :                                                                                                                                        \
+    {                                                                                                                                            \
+        Get##name##ArrayObject* code = (Get##name##ArrayObject*)programCounter;                                                                  \
+        const Value& willBeObject = registerFile[code->m_objectRegisterIndex];                                                                   \
+        const Value& property = registerFile[code->m_propertyRegisterIndex];                                                                     \
+        if (LIKELY(willBeObject.isObject())) {                                                                                                   \
+            Object* obj = willBeObject.asObject();                                                                                               \
+            if (LIKELY(obj->hasTypedArrayObjectTag())) {                                                                                         \
+                TypedArrayObject* arr = static_cast<TypedArrayObject*>(obj);                                                                     \
+                if (LIKELY(arr->typedArrayType() == TypedArrayType::name)) {                                                                     \
+                    if (LIKELY(property.isUInt32())) {                                                                                           \
+                        uint32_t idx = property.asUInt32();                                                                                      \
+                        if (LIKELY(static_cast<size_t>(idx) < arr->arrayLength())) {                                                             \
+                            registerFile[code->m_storeRegisterIndex] = arr->getDirectTypedArrayElementOfType<TypedArrayType::name>(*state, idx); \
+                            ADD_PROGRAM_COUNTER(Get##name##ArrayObject);                                                                         \
+                            NEXT_INSTRUCTION();                                                                                                  \
+                        }                                                                                                                        \
+                    }                                                                                                                            \
+                } else {                                                                                                                         \
+                    code->changeOpcode(Opcode::GetTypedArrayObjectOpcode);                                                                       \
+                    JUMP_INSTRUCTION(GetTypedArrayObject);                                                                                       \
+                }                                                                                                                                \
+            } else {                                                                                                                             \
+                JUMP_INSTRUCTION(GetObject);                                                                                                     \
+            }                                                                                                                                    \
+        }                                                                                                                                        \
+        JUMP_INSTRUCTION(GetObjectOpcodeSlowCase);                                                                                               \
+    }
+
+        FOR_EACH_SPECIALIZED_TYPEDARRAY_TYPE(DEFINE_SPECIALIZED_GET_TYPEDARRAY_OPCODE)
+#undef DEFINE_SPECIALIZED_GET_TYPEDARRAY_OPCODE
+
+        DEFINE_OPCODE(SetTypedArrayObjectOperation)
+            :
+        {
+            SetTypedArrayObjectOperation* code = (SetTypedArrayObjectOperation*)programCounter;
+            const Value& willBeObject = registerFile[code->m_objectRegisterIndex];
+            const Value& property = registerFile[code->m_propertyRegisterIndex];
+            if (LIKELY(willBeObject.isObject())) {
+                Object* obj = willBeObject.asObject();
+                if (LIKELY(obj->hasTypedArrayObjectTag())) {
+                    if (LIKELY(property.isUInt32())) {
+                        TypedArrayObject* arr = static_cast<TypedArrayObject*>(obj);
+                        uint32_t idx = property.asUInt32();
+                        const Value& value = registerFile[code->m_loadRegisterIndex];
+                        // Restricted to Numbers stored into a non-BigInt array: that conversion runs no
+                        // user code and cannot throw. BigInt arrays take the slow case directly.
+                        if (LIKELY(static_cast<size_t>(idx) < arr->arrayLength() && value.isNumber()
+                                   && arr->typedArrayType() < TypedArrayType::BigInt64)) {
+                            arr->setDirectTypedArrayElementNumeric(*state, idx, value);
+                            ADVANCE_AND_DISPATCH(SetTypedArrayObjectOperation);
+                        }
+                    }
+                } else {
+                    // See the comment in GetTypedArrayObject: hand a now-polymorphic site back to the
+                    // generic handler so it keeps the inline ArrayObject fast path.
+                    JUMP_INSTRUCTION(SetObjectOperation);
+                }
+            }
+            JUMP_INSTRUCTION(SetObjectOpcodeSlowCase);
+        }
+
+#define DEFINE_SPECIALIZED_SET_TYPEDARRAY_OPCODE(name)                                                   \
+    DEFINE_OPCODE(Set##name##ArrayObjectOperation)                                                       \
+        :                                                                                                \
+    {                                                                                                    \
+        Set##name##ArrayObjectOperation* code = (Set##name##ArrayObjectOperation*)programCounter;        \
+        const Value& willBeObject = registerFile[code->m_objectRegisterIndex];                           \
+        const Value& property = registerFile[code->m_propertyRegisterIndex];                             \
+        if (LIKELY(willBeObject.isObject())) {                                                           \
+            Object* obj = willBeObject.asObject();                                                       \
+            if (LIKELY(obj->hasTypedArrayObjectTag())) {                                                 \
+                TypedArrayObject* arr = static_cast<TypedArrayObject*>(obj);                             \
+                if (LIKELY(arr->typedArrayType() == TypedArrayType::name)) {                             \
+                    if (LIKELY(property.isUInt32())) {                                                   \
+                        uint32_t idx = property.asUInt32();                                              \
+                        const Value& value = registerFile[code->m_loadRegisterIndex];                    \
+                        if (LIKELY(static_cast<size_t>(idx) < arr->arrayLength() && value.isNumber())) { \
+                            arr->setDirectTypedArrayElementNumericOfType<TypedArrayType::name>(          \
+                                *state, idx, value);                                                     \
+                            ADD_PROGRAM_COUNTER(Set##name##ArrayObjectOperation);                        \
+                            NEXT_INSTRUCTION();                                                          \
+                        }                                                                                \
+                    }                                                                                    \
+                } else {                                                                                 \
+                    code->changeOpcode(Opcode::SetTypedArrayObjectOperationOpcode);                      \
+                    JUMP_INSTRUCTION(SetTypedArrayObjectOperation);                                      \
+                }                                                                                        \
+            } else {                                                                                     \
+                JUMP_INSTRUCTION(SetObjectOperation);                                                    \
+            }                                                                                            \
+        }                                                                                                \
+        JUMP_INSTRUCTION(SetObjectOpcodeSlowCase);                                                       \
+    }
+
+        FOR_EACH_SPECIALIZED_TYPEDARRAY_TYPE(DEFINE_SPECIALIZED_SET_TYPEDARRAY_OPCODE)
+#undef DEFINE_SPECIALIZED_SET_TYPEDARRAY_OPCODE
+
+        DEFINE_OPCODE(TypeofIs)
+            :
+        {
+            TypeofIs* code = (TypeofIs*)programCounter;
+            registerFile[code->m_dstIndex] = Value(matchesTypeof(registerFile[code->m_srcIndex], code->m_kind) != code->m_negate);
+            ADVANCE_AND_DISPATCH(TypeofIs);
+        }
+
+        DEFINE_OPCODE(JumpIfTypeof)
+            :
+        {
+            JumpIfTypeof* code = (JumpIfTypeof*)programCounter;
+            if (matchesTypeof(registerFile[code->m_srcIndex], code->m_kind) == code->m_jumpIfMatch) {
+                programCounter = code->m_jumpPosition;
+                NEXT_INSTRUCTION();
+            }
+            ADVANCE_AND_DISPATCH(JumpIfTypeof);
+        }
+
+        // Rarely-used; see InterpreterSlowPath::setExecutionStateInStrictModeOperation.
 #if defined(ENABLE_TCO)
         // Tail recursion
         DEFINE_OPCODE(TailRecursion)
@@ -1551,10 +2959,8 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             if (UNLIKELY(!state->inTCO())) {
 #if defined(ENABLE_TCO_DEBUG)
                 ExecutionState* newState = InterpreterSlowPath::createExecutionStateForTailCall(state, callee.asPointerValue()->asScriptFunctionObject(), byteCodeBlock);
-                // copy the current programCounter info
-                state->m_programCounter = (size_t*)GC_MALLOC(sizeof(size_t));
-                *state->m_programCounter = programCounter;
-                newState->m_programCounter = &programCounter;
+                // the caller's frame stays in the chain for debugging, so record where it was
+                PUBLISH_PROGRAM_COUNTER();
                 state = newState;
 #endif
                 // At the start of tail call, we need to allocate a buffer for arguments
@@ -1564,8 +2970,8 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             state->m_argc = code->m_argumentCount;
 
             // fast tail recursion
-            ASSERT(callee.isPointerValue() && callee.asPointerValue()->isScriptFunctionObject());
-            ASSERT(callee.asPointerValue()->asScriptFunctionObject()->codeBlock() == byteCodeBlock->codeBlock());
+            ASSERT(callee.isObject() && callee.asObject()->isScriptFunctionObject());
+            ASSERT(callee.asObject()->asScriptFunctionObject()->codeBlock() == byteCodeBlock->codeBlock());
             ASSERT(state->inTCO() && (state->m_argc <= TCO_ARGUMENT_COUNT_LIMIT));
 #ifndef NDEBUG
             // check this value
@@ -1598,7 +3004,6 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
 
             // set programCounter
             programCounter = reinterpret_cast<size_t>(byteCodeBlock->m_code.data());
-            ASSERT(state->m_programCounter == &programCounter);
 
             NEXT_INSTRUCTION();
         }
@@ -1614,18 +3019,19 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
 
             const Value& calleeValue = registerFile[code->m_calleeIndex];
 
-            if (calleeValue.isPointerValue() && calleeValue.asPointerValue()->canBeTailCallTargetRuntime(code->m_argumentCount)) {
-                Value thisValue = InterpreterSlowPath::prepareTailCallOptimization(state, code, calleeValue.asPointerValue()->asScriptFunctionObject(), byteCodeBlock, programCounter, registerFile);
-                if (!thisValue.isEmpty()) {
-                    ASSERT(byteCodeBlock == calleeValue.asPointerValue()->asScriptFunctionObject()->interpretedCodeBlock()->byteCodeBlock());
-                    ASSERT(programCounter == (size_t)byteCodeBlock->m_code.data());
-                    ASSERT(state->m_programCounter == &programCounter);
+            if (calleeValue.isObject() && calleeValue.asObject()->canBeTailCallTargetRuntime(code->m_argumentCount)) {
+                InterpreterSlowPath::TailCallPreparation prepared = InterpreterSlowPath::prepareTailCallOptimization(state, code, calleeValue.asObject()->asScriptFunctionObject(), byteCodeBlock, programCounter, registerFile);
+                if (!prepared.thisValue.isEmpty()) {
+                    state = prepared.state;
+                    byteCodeBlock = prepared.byteCodeBlock;
+                    programCounter = reinterpret_cast<size_t>(byteCodeBlock->m_code.data());
+                    ASSERT(byteCodeBlock == calleeValue.asObject()->asScriptFunctionObject()->interpretedCodeBlock()->byteCodeBlock());
 
                     if (UNLIKELY(!state->lexicalEnvironment())) {
                         // should allocate environment stuctures on the stack
-                        ScriptFunctionObject* callee = calleeValue.asPointerValue()->asScriptFunctionObject();
+                        ScriptFunctionObject* callee = calleeValue.asObject()->asScriptFunctionObject();
                         FunctionEnvironmentRecord* record = new (alloca(sizeof(FunctionEnvironmentRecordOnStack<false, false>))) FunctionEnvironmentRecordOnStack<false, false>(callee);
-                        LexicalEnvironment* lexEnv = new (alloca(sizeof(LexicalEnvironment))) LexicalEnvironment(record, callee->outerEnvironment()
+                        LexicalEnvironment* lexEnv = new (alloca(sizeof(LexicalEnvironment))) LexicalEnvironment(record, InterpreterSlowPath::outerEnvironment(callee).unwrap()
 #ifndef NDEBUG
                                                                                                                              ,
                                                                                                                  false
@@ -1635,7 +3041,7 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
                     }
 
                     // set this value
-                    registerFile[byteCodeBlock->m_requiredOperandRegisterNumber] = thisValue;
+                    registerFile[byteCodeBlock->m_requiredOperandRegisterNumber] = prepared.thisValue;
 
                     // directly jump to the first bytecode of callee
                     NEXT_INSTRUCTION();
@@ -1657,24 +3063,24 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
                 // should call resolveCallee because try-catch-finally block is executed in a sub-interpreter
                 // goto slow path
                 code->changeOpcode(Opcode::CallOpcode);
-                if (UNLIKELY(!callee.isPointerValue())) {
+                PUBLISH_PROGRAM_COUNTER();
+                if (UNLIKELY(!callee.isObject())) {
                     ErrorObject::throwBuiltinError(*state, ErrorCode::TypeError, ErrorObject::Messages::NOT_Callable);
                 }
 
                 // Return F.[[Call]](V, argumentsList).
-                registerFile[code->m_resultIndex] = callee.asPointerValue()->call(*state, Value(), code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
+                registerFile[code->m_resultIndex] = callee.asObject()->call(*state, Value(), code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
 
-                ADD_PROGRAM_COUNTER(Call);
-                NEXT_INSTRUCTION();
+                ADVANCE_AND_DISPATCH(Call);
             }
 
-            ASSERT(callee.isPointerValue() && callee.asPointerValue()->isScriptFunctionObject());
-            ASSERT(callee.asPointerValue()->asScriptFunctionObject()->codeBlock() == byteCodeBlock->codeBlock());
-            ASSERT(state->rareData()->controlFlowRecordVector() && state->rareData()->controlFlowRecordVector()->size());
+            ASSERT(callee.isObject() && callee.asObject()->isScriptFunctionObject());
+            ASSERT(callee.asObject()->asScriptFunctionObject()->codeBlock() == byteCodeBlock->codeBlock());
+            ASSERT(state->rareData()->controlFlowRecordStack() && state->rareData()->controlFlowRecordStack()->size());
 
             // postpone recursion call
             // because we need to close the current interpreter routine which is called inside try operation
-            state->rareData()->controlFlowRecordVector()->back() = new ControlFlowRecord(ControlFlowRecord::NeedsRecursion, callee, code->m_argumentCount, code->m_argumentsStartIndex);
+            state->rareData()->controlFlowRecordStack()->setBack(ControlFlowRecord(ControlFlowRecord::NeedsRecursion, callee, code->m_argumentCount, code->m_argumentsStartIndex));
             return Value(Value::EmptyValue);
         }
 #endif
@@ -1684,22 +3090,28 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             :
         {
             if (state->context()->debuggerEnabled()) {
-                state->context()->debugger()->processDisabledBreakpoint(byteCodeBlock, (uint32_t)(programCounter - (size_t)byteCodeBlock->m_code.data()), state);
+                PUBLISH_PROGRAM_COUNTER();
+                bool restart = state->context()->debugger()->processDisabledBreakpoint(byteCodeBlock, (uint32_t)(programCounter - (size_t)byteCodeBlock->m_code.data()), state);
+                if (restart) {
+                    return Value(true);
+                }
             }
 
-            ADD_PROGRAM_COUNTER(BreakpointDisabled);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(BreakpointDisabled);
         }
 
         DEFINE_OPCODE(BreakpointEnabled)
             :
         {
             if (state->context()->debuggerEnabled()) {
-                state->context()->debugger()->stopAtBreakpoint(byteCodeBlock, (uint32_t)(programCounter - (size_t)byteCodeBlock->m_code.data()), state);
+                PUBLISH_PROGRAM_COUNTER();
+                bool restart = state->context()->debugger()->stopAtBreakpoint(byteCodeBlock, (uint32_t)(programCounter - (size_t)byteCodeBlock->m_code.data()), state);
+                if (restart) {
+                    return Value(true);
+                }
             }
 
-            ADD_PROGRAM_COUNTER(BreakpointEnabled);
-            NEXT_INSTRUCTION();
+            ADVANCE_AND_DISPATCH(BreakpointEnabled);
         }
 #endif /* ESCARGOT_DEBUGGER */
 
@@ -1710,32 +3122,78 @@ Value Interpreter::interpret(ExecutionState* state, ByteCodeBlock* byteCodeBlock
             __attribute__((cold));
 #endif
 #if defined(ESCARGOT_COMPUTED_GOTO_INTERPRETER)
-
 #if !defined(ESCARGOT_COMPUTED_GOTO_INTERPRETER_INIT_WITH_NULL)
-            asm volatile("FillOpcodeTableAsmLbl:");
+#if __SIZEOF_POINTER__ == 8
+#define BOOTSTRAP_ADDRESS_DIRECTIVE ".balign 8\nescargotOpcodeTableBootstrap: .quad "
+#else
+#define BOOTSTRAP_ADDRESS_DIRECTIVE ".balign 4\nescargotOpcodeTableBootstrap: .long "
 #endif
+#if defined(__thumb__)
+#define BOOTSTRAP_THUMB_BIT "+1"
+#else
+#define BOOTSTRAP_THUMB_BIT ""
+#endif
+            // Emit a data relocation to the compiler's label. The constructor
+            // reads the relocated address before calling interpret(), including
+            // when LTO assigns the final name and location of the label.
+            asm volatile(".pushsection .data.rel.ro,\"aw\"\n"
+                         ".globl escargotOpcodeTableBootstrap\n"
+                         ".hidden escargotOpcodeTableBootstrap\n" BOOTSTRAP_ADDRESS_DIRECTIVE "%l0" BOOTSTRAP_THUMB_BIT "\n"
+                         ".popsection\n" : : "X"(&&FillOpcodeTableOpcodeLbl));
+#undef BOOTSTRAP_ADDRESS_DIRECTIVE
+#undef BOOTSTRAP_THUMB_BIT
+#endif
+
+            // The label addresses must be computed here, in this cold block. Passing each
+            // one through an empty asm makes it opaque to the optimizer; without that,
+            // GCC's SLP vectorizer packs them into SSE constants and materializes the
+            // whole table in interpret()'s entry block, so every JS call pays for it
+            // (i686: 314 extra instructions per call) even though this runs once.
+#define OPAQUE_LABEL_ADDRESS(dest, opcode) \
+    void* dest = &&opcode##OpcodeLbl;      \
+    asm volatile(""                        \
+                 : "+r"(dest));
 
 #if defined(ENABLE_CODE_CACHE)
-#define REGISTER_TABLE(opcode)                                          \
-    g_opcodeTable.m_addressTable[opcode##Opcode] = &&opcode##OpcodeLbl; \
-    g_opcodeTable.m_opcodeMap.insert(std::make_pair(&&opcode##OpcodeLbl, (size_t)opcode##Opcode));
+#define REGISTER_TABLE(opcode)                                                                  \
+    {                                                                                           \
+        OPAQUE_LABEL_ADDRESS(labelAddress, opcode)                                              \
+        g_opcodeTable.m_addressTable[opcode##Opcode] = labelAddress;                            \
+        g_opcodeTable.m_opcodeMap.insert(std::make_pair(labelAddress, (size_t)opcode##Opcode)); \
+    }
 #else
-#define REGISTER_TABLE(opcode) \
-    g_opcodeTable.m_addressTable[opcode##Opcode] = &&opcode##OpcodeLbl;
+#define REGISTER_TABLE(opcode)                                       \
+    {                                                                \
+        OPAQUE_LABEL_ADDRESS(labelAddress, opcode)                   \
+        g_opcodeTable.m_addressTable[opcode##Opcode] = labelAddress; \
+    }
 #endif
             FOR_EACH_BYTECODE(REGISTER_TABLE);
-
 #undef REGISTER_TABLE
+#undef OPAQUE_LABEL_ADDRESS
 #endif
             return Value();
         }
 
         DEFINE_DEFAULT
+
+#ifdef ESCARGOT_DEBUGGER
+    } catch (const Value& err) {
+        if (state->context()->debuggerEnabled() && !state->context()->isStoppingOnExceptionInProgress()) {
+            state->context()->setStoppingOnExceptionInProgress(true);
+            const auto offset = static_cast<uint32_t>(programCounter - reinterpret_cast<size_t>(byteCodeBlock->m_code.data()));
+            PUBLISH_PROGRAM_COUNTER();
+            state->context()->debugger()->stopAtException(byteCodeBlock, offset, state, &err);
+        }
+        throw;
+#endif /* ESCARGOT_DEBUGGER */
     }
 
     ASSERT_NOT_REACHED();
 
     return Value();
+#undef PUBLISH_PROGRAM_COUNTER
+#undef ADVANCE_AND_DISPATCH
 }
 
 NEVER_INLINE EnvironmentRecord* InterpreterSlowPath::getBindedEnvironmentRecordByName(ExecutionState& state, LexicalEnvironment* env, const AtomicString& name, Value& bindedValue)
@@ -1753,11 +3211,21 @@ NEVER_INLINE EnvironmentRecord* InterpreterSlowPath::getBindedEnvironmentRecordB
     return NULL;
 }
 
-NEVER_INLINE Value InterpreterSlowPath::loadByName(ExecutionState& state, LexicalEnvironment* env, const AtomicString& name, bool throwException)
+NEVER_INLINE Value InterpreterSlowPath::loadByName(ExecutionState& state, LexicalEnvironment* env, const AtomicString& name, size_t programCounter, bool throwException, Value* receiver)
 {
+    publishProgramCounter(state, programCounter);
+    if (receiver) {
+        *receiver = Value();
+    }
     while (env) {
         EnvironmentRecord::GetBindingValueResult result = env->record()->getBindingValue(state, name);
         if (result.m_hasBindingValue) {
+            // EvaluateCall uses WithBaseObject from the same Reference as
+            // the callee. Resolve both before argument evaluation, without
+            // reading a with object's getter or @@unscopables a second time.
+            if (receiver && env->record()->isObjectEnvironmentRecord()) {
+                *receiver = Value(env->record()->asObjectEnvironmentRecord()->bindingObject());
+            }
             return result.m_value;
         }
         env = env->outerEnvironment();
@@ -1775,8 +3243,9 @@ NEVER_INLINE Value InterpreterSlowPath::loadByName(ExecutionState& state, Lexica
     return Value();
 }
 
-NEVER_INLINE void InterpreterSlowPath::storeByName(ExecutionState& state, LexicalEnvironment* env, const AtomicString& name, const Value& value)
+NEVER_INLINE void InterpreterSlowPath::storeByName(ExecutionState& state, LexicalEnvironment* env, const AtomicString& name, const Value& value, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     while (env) {
         auto result = env->record()->hasBinding(state, name);
         if (result.m_index != SIZE_MAX) {
@@ -1792,8 +3261,9 @@ NEVER_INLINE void InterpreterSlowPath::storeByName(ExecutionState& state, Lexica
     o->setThrowsExceptionWhenStrictMode(state, name, value, o);
 }
 
-NEVER_INLINE void InterpreterSlowPath::initializeByName(ExecutionState& state, LexicalEnvironment* env, const AtomicString& name, bool isLexicallyDeclaredName, const Value& value)
+NEVER_INLINE void InterpreterSlowPath::initializeByName(ExecutionState& state, LexicalEnvironment* env, const AtomicString& name, bool isLexicallyDeclaredName, const Value& value, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     if (isLexicallyDeclaredName) {
         state.lexicalEnvironment()->record()->initializeBinding(state, name, value);
     } else {
@@ -1813,6 +3283,7 @@ NEVER_INLINE void InterpreterSlowPath::initializeByName(ExecutionState& state, L
 
 NEVER_INLINE void InterpreterSlowPath::resolveNameAddress(ExecutionState& state, ResolveNameAddress* code, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     LexicalEnvironment* env = state.lexicalEnvironment();
     int64_t count = 0;
     while (env) {
@@ -1844,6 +3315,7 @@ NEVER_INLINE void InterpreterSlowPath::resolveNameAddress(ExecutionState& state,
 
 NEVER_INLINE void InterpreterSlowPath::storeByNameWithAddress(ExecutionState& state, StoreByNameWithAddress* code, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     LexicalEnvironment* env = state.lexicalEnvironment();
     const Value& value = registerFile[code->m_valueRegisterIndex];
     int64_t count = registerFile[code->m_addressRegisterIndex].toNumber(state);
@@ -1852,8 +3324,24 @@ NEVER_INLINE void InterpreterSlowPath::storeByNameWithAddress(ExecutionState& st
         while (env) {
             if (idx == count) {
                 EnvironmentRecord::BindingSlot slot = env->record()->hasBinding(state, code->m_name);
-                if (slot.m_index == SIZE_MAX && state.inStrictMode()) {
-                    ErrorObject::throwBuiltinError(state, ErrorCode::ReferenceError, code->m_name.string(), false, String::emptyString(), ErrorObject::Messages::IsNotDefined);
+                // If slot.m_index == SIZE_MAX, binding was deleted (e.g., delete in with statement)
+                // For ObjectEnvironmentRecord (with statement), set to binding object instead of calling setMutableBindingByBindingSlot
+                if (slot.m_index == SIZE_MAX) {
+                    if (env->record()->isObjectEnvironmentRecord()) {
+                        Object* bindingObj = env->record()->asObjectEnvironmentRecord()->bindingObject();
+                        if (state.inStrictMode()) {
+                            ErrorObject::throwBuiltinError(state, ErrorCode::ReferenceError, code->m_name.string(), false, String::emptyString(), ErrorObject::Messages::IsNotDefined);
+                        }
+                        bindingObj->setThrowsExceptionWhenStrictMode(state, code->m_name, value, bindingObj);
+                        return;
+                    } else {
+                        if (state.inStrictMode()) {
+                            ErrorObject::throwBuiltinError(state, ErrorCode::ReferenceError, code->m_name.string(), false, String::emptyString(), ErrorObject::Messages::IsNotDefined);
+                        }
+                        GlobalObject* o = state.context()->globalObject();
+                        o->setThrowsExceptionWhenStrictMode(state, code->m_name, value, o);
+                        return;
+                    }
                 }
                 env->record()->setMutableBindingByBindingSlot(state, slot, code->m_name, value);
                 return;
@@ -1869,8 +3357,9 @@ NEVER_INLINE void InterpreterSlowPath::storeByNameWithAddress(ExecutionState& st
     o->setThrowsExceptionWhenStrictMode(state, code->m_name, value, o);
 }
 
-NEVER_INLINE Value InterpreterSlowPath::plusSlowCase(ExecutionState& state, const Value& left, const Value& right)
+NEVER_INLINE Value InterpreterSlowPath::plusSlowCase(ExecutionState& state, const Value& left, const Value& right, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     Value ret(Value::ForceUninitialized);
     Value lval(Value::ForceUninitialized);
     Value rval(Value::ForceUninitialized);
@@ -1912,8 +3401,9 @@ NEVER_INLINE Value InterpreterSlowPath::plusSlowCase(ExecutionState& state, cons
     return ret;
 }
 
-NEVER_INLINE Value InterpreterSlowPath::minusSlowCase(ExecutionState& state, const Value& left, const Value& right)
+NEVER_INLINE Value InterpreterSlowPath::minusSlowCase(ExecutionState& state, const Value& left, const Value& right, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     // https://www.ecma-international.org/ecma-262/#sec-subtraction-operator-minus
     // Let lref be the result of evaluating AdditiveExpression.
     // Let lval be ? GetValue(lref).
@@ -1936,8 +3426,9 @@ NEVER_INLINE Value InterpreterSlowPath::minusSlowCase(ExecutionState& state, con
     }
 }
 
-NEVER_INLINE Value InterpreterSlowPath::multiplySlowCase(ExecutionState& state, const Value& left, const Value& right)
+NEVER_INLINE Value InterpreterSlowPath::multiplySlowCase(ExecutionState& state, const Value& left, const Value& right, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     auto lnum = left.toNumeric(state);
     auto rnum = right.toNumeric(state);
     if (UNLIKELY(lnum.second != rnum.second)) {
@@ -1950,8 +3441,9 @@ NEVER_INLINE Value InterpreterSlowPath::multiplySlowCase(ExecutionState& state, 
     }
 }
 
-NEVER_INLINE Value InterpreterSlowPath::divisionSlowCase(ExecutionState& state, const Value& left, const Value& right)
+NEVER_INLINE Value InterpreterSlowPath::divisionSlowCase(ExecutionState& state, const Value& left, const Value& right, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     auto lnum = left.toNumeric(state);
     auto rnum = right.toNumeric(state);
     if (UNLIKELY(lnum.second != rnum.second)) {
@@ -1967,8 +3459,9 @@ NEVER_INLINE Value InterpreterSlowPath::divisionSlowCase(ExecutionState& state, 
     }
 }
 
-NEVER_INLINE Value InterpreterSlowPath::unaryMinusSlowCase(ExecutionState& state, const Value& src)
+NEVER_INLINE Value InterpreterSlowPath::unaryMinusSlowCase(ExecutionState& state, const Value& src, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     auto r = src.toNumeric(state);
     if (r.second) {
         return r.first.asBigInt()->negativeValue(state);
@@ -1977,8 +3470,9 @@ NEVER_INLINE Value InterpreterSlowPath::unaryMinusSlowCase(ExecutionState& state
     }
 }
 
-NEVER_INLINE Value InterpreterSlowPath::modOperation(ExecutionState& state, const Value& left, const Value& right)
+NEVER_INLINE Value InterpreterSlowPath::modOperation(ExecutionState& state, const Value& left, const Value& right, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     Value ret(Value::ForceUninitialized);
 
     int32_t intLeft;
@@ -2026,8 +3520,9 @@ NEVER_INLINE Value InterpreterSlowPath::modOperation(ExecutionState& state, cons
     return ret;
 }
 
-NEVER_INLINE Value InterpreterSlowPath::exponentialOperation(ExecutionState& state, const Value& left, const Value& right)
+NEVER_INLINE Value InterpreterSlowPath::exponentialOperation(ExecutionState& state, const Value& left, const Value& right, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     Value ret(Value::ForceUninitialized);
 
     auto lnum = left.toNumeric(state);
@@ -2046,31 +3541,154 @@ NEVER_INLINE Value InterpreterSlowPath::exponentialOperation(ExecutionState& sta
     double exp = rnum.first.asNumber();
 
     // The result of base ** exponent when base is 1 or -1 and exponent is +Infinity or -Infinity differs from IEEE 754-2008. The first edition of ECMAScript specified a result of NaN for this operation, whereas later versions of IEEE 754-2008 specified 1. The historical ECMAScript behaviour is preserved for compatibility reasons.
-    if ((base == -1 || base == 1) && (exp == std::numeric_limits<double>::infinity() || exp == -std::numeric_limits<double>::infinity())) {
+    if (std::isnan(exp) || ((base == -1 || base == 1) && std::isinf(exp))) {
         return Value(Value::NanInit);
     }
 
     return Value(Value::DoubleToIntConvertibleTestNeeds, pow(base, exp));
 }
 
-NEVER_INLINE void InterpreterSlowPath::instanceOfOperation(ExecutionState& state, BinaryInstanceOfOperation* code, Value* registerFile)
+NEVER_INLINE void InterpreterSlowPath::instanceOfOperation(ExecutionState& state, BinaryInstanceOfOperation* code, Value* registerFile, ByteCodeBlock* block)
 {
-    registerFile[code->m_dstIndex] = Value(registerFile[code->m_srcIndex0].instanceOf(state, registerFile[code->m_srcIndex1]));
+    publishProgramCounter(state, code);
+    const Value& lhs = registerFile[code->m_srcIndex0];
+    const Value& rhs = registerFile[code->m_srcIndex1];
+
+    if (code->m_cacheState == BinaryInstanceOfOperation::CacheState::Megamorphic) {
+        registerFile[code->m_dstIndex] = Value(lhs.instanceOf(state, rhs));
+        return;
+    }
+
+    if (code->m_cacheState == BinaryInstanceOfOperation::CacheState::Ready) {
+        bool result;
+        if (rhs.isObject() && tryInstanceOfInlineCache(state, code, rhs.asObject(), lhs, result)) {
+            registerFile[code->m_dstIndex] = Value(result);
+            return;
+        }
+        code->m_cacheState = BinaryInstanceOfOperation::CacheState::Megamorphic;
+        registerFile[code->m_dstIndex] = Value(lhs.instanceOf(state, rhs));
+        return;
+    }
+
+    code->m_cacheMissCount++;
+    if (code->m_cacheMissCount < BinaryInstanceOfOperation::MinCacheFillCount || !rhs.isObject()) {
+        registerFile[code->m_dstIndex] = Value(lhs.instanceOf(state, rhs));
+        return;
+    }
+
+    Object* C = rhs.asObject();
+    bool cacheable = C->isCallable() && !C->isBoundFunctionObject();
+    Object* globalFunctionPrototype = state.context()->globalObject()->functionPrototype();
+    VectorWithInlineStorage<BinaryInstanceOfOperation::MaxHasInstanceChainLength, ObjectStructure*, std::allocator<ObjectStructure*> > newChain;
+    Object* obj = C;
+    while (cacheable && obj != globalFunctionPrototype) {
+        if (UNLIKELY(!obj->isInlineCacheable()) || UNLIKELY(newChain.size() >= BinaryInstanceOfOperation::MaxHasInstanceChainLength)) {
+            cacheable = false;
+            break;
+        }
+        ObjectStructure* structure = obj->structure();
+        if (UNLIKELY(structure->hasSymbolPropertyName()
+                     && structure->findProperty(ObjectStructurePropertyName(state.context()->vmInstance()->globalSymbols().hasInstance)).first != SIZE_MAX)) {
+            cacheable = false;
+            break;
+        }
+        newChain.push_back(structure);
+        obj = interpreterOrdinaryPrototype(state, obj).unwrap();
+        if (!obj) {
+            cacheable = false;
+        }
+    }
+
+    if (cacheable && newChain.size()) {
+        ObjectStructure* cStructure = newChain[0];
+        auto property = cStructure->findProperty(ObjectStructurePropertyName(state.context()->staticStrings().prototype));
+        if (property.first != SIZE_MAX && property.first <= std::numeric_limits<uint16_t>::max()
+            && property.second->isDataProperty()) {
+            for (size_t i = 0; i < newChain.size(); i++) {
+                ObjectStructure* structure = newChain[i];
+                code->m_cachedHasInstanceChain[i] = structure;
+                if (!structure->inTransitionMode()) {
+                    block->m_otherLiteralData.push_back(structure);
+                    structure->markReferencedByInlineCache();
+                }
+            }
+            code->m_cachedHasInstanceChainLength = newChain.size();
+            code->m_cachedPrototypeIndex = property.first;
+            bool isPlainDataProperty = property.second->isPlainDataProperty();
+            code->m_canReadPrototypeDirectly = isPlainDataProperty
+                || property.second->nativeGetterSetterData()->m_getter == VMInstance::functionPrototypeNativeGetter;
+            code->m_cacheState = BinaryInstanceOfOperation::CacheState::Ready;
+            code->changeOpcode(Opcode::BinaryInstanceOfOperationInlineCacheOpcode);
+
+            bool result;
+            bool hit = tryInstanceOfInlineCache(state, code, C, lhs, result);
+            ASSERT(hit);
+            registerFile[code->m_dstIndex] = Value(result);
+            return;
+        }
+    }
+
+    code->m_cacheState = BinaryInstanceOfOperation::CacheState::Megamorphic;
+    registerFile[code->m_dstIndex] = Value(lhs.instanceOf(state, rhs));
 }
 
-NEVER_INLINE void InterpreterSlowPath::templateOperation(ExecutionState& state, LexicalEnvironment* env, TemplateOperation* code, Value* registerFile)
+static void appendValueToTemplateBuilder(StringBuilder& builder, const Value& val, ExecutionState& state)
 {
-    const Value& s1 = registerFile[code->m_src0Index];
-    const Value& s2 = registerFile[code->m_src1Index];
-
-    StringBuilder builder;
-    builder.appendString(s1.toString(state));
-    builder.appendString(s2.toString(state));
-    registerFile[code->m_dstIndex] = Value(builder.finalize(&state));
+    if (LIKELY(val.isNumber())) {
+        if (val.isInt32()) {
+            int32_t i = val.asInt32();
+            if (UNLIKELY(i < 0 || i >= ESCARGOT_STRINGS_NUMBERS_MAX)) {
+                builder.appendInt32(i, &state);
+                return;
+            }
+        } else {
+            double d = val.asNumber();
+            if (LIKELY(!std::isnan(d) && !std::isinf(d)) && !state.context()->vmInstance()->lookupDoubleStringCache(d)) {
+                builder.appendNumber(d, &state);
+                return;
+            }
+        }
+    }
+    builder.appendString(val.toString(state));
 }
 
-NEVER_INLINE Value InterpreterSlowPath::bitwiseOperationSlowCase(ExecutionState& state, const Value& left, const Value& right, Interpreter::BitwiseOperationKind kind)
+NEVER_INLINE void InterpreterSlowPath::templateOperation(ExecutionState& state, TemplateOperation* code, Value* registerFile)
 {
+    if (code->m_stage == TemplateOperation::PrepareSubstitution) {
+        // Primitive values other than symbols can be formatted by the builder.
+        Value& substitution = registerFile[code->m_substitutionIndex];
+        if (UNLIKELY(substitution.isObject() || substitution.isSymbol())) {
+            publishProgramCounter(state, code);
+            substitution = substitution.toString(state);
+        }
+        return;
+    }
+
+    publishProgramCounter(state, code);
+    if (code->m_stage == TemplateOperation::LegacyConcat) {
+        const Value& s1 = registerFile[code->m_src0Index];
+        const Value& s2 = registerFile[code->m_src1Index];
+
+        StringBuilder builder;
+        builder.appendString(s1.toString(state));
+        builder.appendString(s2.toString(state));
+        registerFile[code->m_dstIndex] = Value(builder.finalize(&state));
+    } else {
+        ASSERT(code->m_stage == TemplateOperation::Finalize);
+        StringBuilder builder;
+        size_t start = code->m_srcStartRegisterIndex;
+        size_t count = code->m_count;
+        for (size_t i = 0; i < count; ++i) {
+            const Value& val = registerFile[start + i];
+            appendValueToTemplateBuilder(builder, val, state);
+        }
+        registerFile[code->m_dstRegisterIndex] = Value(builder.finalize(&state));
+    }
+}
+
+NEVER_INLINE Value InterpreterSlowPath::bitwiseOperationSlowCase(ExecutionState& state, const Value& left, const Value& right, Interpreter::BitwiseOperationKind kind, size_t programCounter)
+{
+    publishProgramCounter(state, programCounter);
     auto lnum = left.toNumeric(state);
     auto rnum = right.toNumeric(state);
     if (UNLIKELY(lnum.second != rnum.second)) {
@@ -2104,8 +3722,9 @@ NEVER_INLINE Value InterpreterSlowPath::bitwiseOperationSlowCase(ExecutionState&
     return Value();
 }
 
-NEVER_INLINE Value InterpreterSlowPath::bitwiseNotOperationSlowCase(ExecutionState& state, const Value& a)
+NEVER_INLINE Value InterpreterSlowPath::bitwiseNotOperationSlowCase(ExecutionState& state, const Value& a, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     auto r = a.toNumeric(state);
     if (r.second) {
         return r.first.asBigInt()->bitwiseNot(state);
@@ -2114,8 +3733,9 @@ NEVER_INLINE Value InterpreterSlowPath::bitwiseNotOperationSlowCase(ExecutionSta
     }
 }
 
-NEVER_INLINE Value InterpreterSlowPath::shiftOperationSlowCase(ExecutionState& state, const Value& left, const Value& right, Interpreter::ShiftOperationKind kind)
+NEVER_INLINE Value InterpreterSlowPath::shiftOperationSlowCase(ExecutionState& state, const Value& left, const Value& right, Interpreter::ShiftOperationKind kind, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     auto lnum = left.toNumeric(state);
     auto rnum = right.toNumeric(state);
     if (UNLIKELY(lnum.second != rnum.second)) {
@@ -2136,10 +3756,12 @@ NEVER_INLINE Value InterpreterSlowPath::shiftOperationSlowCase(ExecutionState& s
     } else {
         switch (kind) {
         case Interpreter::ShiftOperationKind::Left: {
-            int32_t lnum32 = lnum.first.toInt32(state);
+            // See the comment on the fast-path BinaryLeftShift handler above --
+            // same unsigned-shift fix for the same UB.
+            uint32_t lnum32 = static_cast<uint32_t>(lnum.first.toInt32(state));
             int32_t rnum32 = rnum.first.toInt32(state);
             lnum32 <<= ((unsigned int)rnum32) & 0x1F;
-            return Value(lnum32);
+            return Value(static_cast<int32_t>(lnum32));
         }
         case Interpreter::ShiftOperationKind::SignedRight: {
             int32_t lnum32 = lnum.first.toInt32(state);
@@ -2164,6 +3786,7 @@ NEVER_INLINE Value InterpreterSlowPath::shiftOperationSlowCase(ExecutionState& s
 
 NEVER_INLINE void InterpreterSlowPath::deleteOperation(ExecutionState& state, LexicalEnvironment* env, UnaryDelete* code, Value* registerFile, ByteCodeBlock* byteCodeBlock)
 {
+    publishProgramCounter(state, code);
     if (code->m_id.string()->length()) {
         bool result;
         AtomicString arguments = state.context()->staticStrings().arguments;
@@ -2204,7 +3827,7 @@ NEVER_INLINE void InterpreterSlowPath::deleteOperation(ExecutionState& state, Le
     }
 }
 
-ALWAYS_INLINE bool InterpreterSlowPath::abstractLeftIsLessThanRight(ExecutionState& state, const Value& left, const Value& right, bool switched)
+ALWAYS_INLINE bool InterpreterSlowPath::abstractLeftIsLessThanRight(ExecutionState& state, const Value& left, const Value& right, bool switched, size_t programCounter)
 {
     // consume very fast case
     if (LIKELY(left.isInt32() && right.isInt32())) {
@@ -2215,10 +3838,10 @@ ALWAYS_INLINE bool InterpreterSlowPath::abstractLeftIsLessThanRight(ExecutionSta
         return left.asNumber() < right.asNumber();
     }
 
-    return abstractLeftIsLessThanRightSlowCase(state, left, right, switched);
+    return abstractLeftIsLessThanRightSlowCase(state, left, right, switched, programCounter);
 }
 
-ALWAYS_INLINE bool InterpreterSlowPath::abstractLeftIsLessThanEqualRight(ExecutionState& state, const Value& left, const Value& right, bool switched)
+ALWAYS_INLINE bool InterpreterSlowPath::abstractLeftIsLessThanEqualRight(ExecutionState& state, const Value& left, const Value& right, bool switched, size_t programCounter)
 {
     // consume very fast case
     if (LIKELY(left.isInt32() && right.isInt32())) {
@@ -2229,7 +3852,7 @@ ALWAYS_INLINE bool InterpreterSlowPath::abstractLeftIsLessThanEqualRight(Executi
         return left.asNumber() <= right.asNumber();
     }
 
-    return abstractLeftIsLessThanEqualRightSlowCase(state, left, right, switched);
+    return abstractLeftIsLessThanEqualRightSlowCase(state, left, right, switched, programCounter);
 }
 
 template <typename CompBigIntBigInt, typename CompBigIntBigIntData, typename CompBigIntDataBigInt, typename CompDoubleDouble>
@@ -2293,8 +3916,9 @@ ALWAYS_INLINE bool abstractLeftIsLessThanRightNumeric(ExecutionState& state, con
     }
 }
 
-NEVER_INLINE bool InterpreterSlowPath::abstractLeftIsLessThanRightSlowCase(ExecutionState& state, const Value& left, const Value& right, bool switched)
+NEVER_INLINE bool InterpreterSlowPath::abstractLeftIsLessThanRightSlowCase(ExecutionState& state, const Value& left, const Value& right, bool switched, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     Value lval, rval;
     if (switched) {
         rval = right.toPrimitive(state, Value::PreferNumber);
@@ -2313,8 +3937,9 @@ NEVER_INLINE bool InterpreterSlowPath::abstractLeftIsLessThanRightSlowCase(Execu
     }
 }
 
-NEVER_INLINE bool InterpreterSlowPath::abstractLeftIsLessThanEqualRightSlowCase(ExecutionState& state, const Value& left, const Value& right, bool switched)
+NEVER_INLINE bool InterpreterSlowPath::abstractLeftIsLessThanEqualRightSlowCase(ExecutionState& state, const Value& left, const Value& right, bool switched, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     Value lval, rval;
     if (switched) {
         rval = right.toPrimitive(state, Value::PreferNumber);
@@ -2335,12 +3960,13 @@ NEVER_INLINE bool InterpreterSlowPath::abstractLeftIsLessThanEqualRightSlowCase(
 
 NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(ExecutionState& state, GetObjectPreComputedCase* code, Value* registerFile, ByteCodeBlock* block)
 {
+    publishProgramCounter(state, code);
     const Value& receiver = registerFile[code->m_objectRegisterIndex];
     Object* orgObj;
     if (LIKELY(receiver.isObject())) {
         orgObj = receiver.asObject();
     } else {
-        orgObj = fastToObject(state, receiver);
+        orgObj = fastToObject(state, receiver, reinterpret_cast<size_t>(code));
     }
 
     if (code->m_inlineCacheMode == GetObjectPreComputedCase::Complex) {
@@ -2349,14 +3975,14 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
         const size_t cacheFillCount = inlineCache->m_cache.size();
         GetObjectInlineCacheData* const cacheData = inlineCache->m_cache.data();
         Object* objChain[GetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount];
-        ObjectStructure* objStructures[GetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount];
+        decltype(InterpreterSlowPath::structureKey(orgObj)) objStructures[GetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount];
         const auto& maxIndex = code->m_inlineCacheProtoTraverseMaxIndex;
         ASSERT(maxIndex <= GetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount);
         size_t fillCount;
         for (fillCount = 0; fillCount <= maxIndex && obj; fillCount++) {
             objChain[fillCount] = obj;
-            objStructures[fillCount] = obj->structure();
-            obj = obj->Object::getPrototypeObject(state);
+            objStructures[fillCount] = InterpreterSlowPath::structureKey(obj);
+            obj = interpreterOrdinaryPrototype(state, obj).unwrap();
         }
 
         for (unsigned currentCacheIndex = 0; currentCacheIndex < cacheFillCount; currentCacheIndex++) {
@@ -2364,9 +3990,11 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
             const size_t& cSiz = data.m_cachedhiddenClassChainLength;
             ASSERT(cSiz > 0);
             if (LIKELY(cSiz <= fillCount)) {
+                auto chain = interpreterPointer(data.m_cachedhiddenClassChain);
+                ASSERT(chain);
                 bool ok = true;
                 for (size_t i = 0; i < cSiz; i++) {
-                    if (objStructures[i] != data.m_cachedhiddenClassChain[i]) {
+                    if (objStructures[i] != cachedCompactStructureKey(chain.value()[i])) {
                         ok = false;
                         break;
                     }
@@ -2376,7 +4004,7 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
                     if (LIKELY(cachedIndex != GetObjectInlineCacheData::CachedIndexMax)) {
                         ASSERT(objChain[cSiz - 1]->structure()->findProperty(code->m_complexInlineCache->m_propertyName).first == cachedIndex);
                         if (LIKELY(data.m_isPlainDataProperty)) {
-                            registerFile[code->m_storeRegisterIndex] = objChain[cSiz - 1]->m_values[cachedIndex];
+                            registerFile[code->m_storeRegisterIndex] = interpreterValue(interpreterPropertySlot(objChain[cSiz - 1]->m_values, cachedIndex));
                         } else {
                             registerFile[code->m_storeRegisterIndex] = objChain[cSiz - 1]->getOwnNonPlainDataPropertyUtilForObject(state, cachedIndex, receiver);
                         }
@@ -2390,9 +4018,35 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
     }
 
     Object* obj = orgObj;
-    if (code->m_isLength && obj->isArrayObject()) {
-        registerFile[code->m_storeRegisterIndex] = Value(obj->asArrayObject()->arrayLength(state));
-        return;
+    if (code->m_isLength) {
+        // Retag to the dedicated Length opcode so future accesses to this callsite check
+        // Array/String directly in the main loop, without coming back through this slow path
+        // at all -- see GetObjectPreComputedCaseLengthOpcode in ByteCodeInterpreter.cpp's main
+        // dispatch loop. String is handled there without boxing; boxing still happens here via
+        // fastToObject() above, but only on this one (first-ever) call.
+        if (obj->hasArrayObjectTag()) {
+            // hasArrayObjectTag(), not isArrayObject() -- keep this in sync with the main-loop
+            // GetObjectPreComputedCaseLengthOpcode handler's check (see its comment): both must
+            // agree on what counts as "fast", or retagging here would promise a fast path that
+            // the dedicated opcode then never actually takes.
+            registerFile[code->m_storeRegisterIndex] = Value(obj->asArrayObject()->arrayLength(state));
+            code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
+            return;
+        } else if (obj->isTypedArrayObject() && InterpreterSlowPath::typedArrayLengthPropertyIsIntrinsic(state, obj)) {
+            // keep this in sync with the main-loop GetObjectPreComputedCaseLengthOpcode handler's
+            // check -- both must agree on what counts as "fast", or retagging here would promise
+            // a fast path the dedicated opcode then never actually takes. A false result here
+            // (own or one-hop-prototype "length" override) falls through to the general property
+            // lookup below, unretagged, instead of returning.
+            TypedArrayObject* ta = obj->asTypedArrayObject();
+            registerFile[code->m_storeRegisterIndex] = UNLIKELY(ta->buffer()->isDetachedBuffer()) ? Value(0) : Value(ta->arrayLength());
+            code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
+            return;
+        } else if (receiver.isString()) {
+            registerFile[code->m_storeRegisterIndex] = Value(receiver.asString()->length());
+            code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
+            return;
+        }
     }
 
 #if defined(ESCARGOT_SMALL_CONFIG)
@@ -2405,42 +4059,36 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
     if (code->m_inlineCacheMode == GetObjectPreComputedCase::None) {
         propertyName = code->m_propertyName;
     } else if (code->m_inlineCacheMode == GetObjectPreComputedCase::Simple) {
-        propertyName = code->m_simpleInlineCache->m_propertyName;
+        propertyName = interpreterPropertyName(code->m_simpleInlineCache->m_propertyName);
     } else {
         propertyName = code->m_complexInlineCache->m_propertyName;
     }
 
-    // cache miss.
-    if (code->m_cacheMissCount > GetObjectInlineCacheData::MaxCacheMissCount) {
+    // no more inline caching
+    ASSERT(code->m_cacheMissCount <= GetObjectInlineCacheData::MaxCacheMissCount);
+    if (code->m_cacheMissCount == GetObjectInlineCacheData::MaxCacheMissCount) {
         registerFile[code->m_storeRegisterIndex] = obj->get(state, ObjectPropertyName(state, propertyName)).value(state, receiver);
         return;
     }
 
+    // cache miss
     code->m_cacheMissCount++;
     if (code->m_cacheMissCount <= GetObjectInlineCacheData::MinCacheFillCount) {
         registerFile[code->m_storeRegisterIndex] = obj->get(state, ObjectPropertyName(state, propertyName)).value(state, receiver);
         return;
     }
 
-    if (UNLIKELY(!obj->isInlineCacheable())) {
-        code->m_cacheMissCount = GetObjectInlineCacheData::MaxCacheMissCount + 1;
-        registerFile[code->m_storeRegisterIndex] = obj->get(state, ObjectPropertyName(state, propertyName)).value(state, receiver);
-        return;
-    }
-
-    if (UNLIKELY(code->m_cacheMissCount == GetObjectInlineCacheData::MaxCacheMissCount)) {
-        registerFile[code->m_storeRegisterIndex] = obj->get(state, ObjectPropertyName(state, propertyName)).value(state, receiver);
-        return;
-    }
-
-    auto& currentCodeSizeTotal = state.context()->vmInstance()->compiledByteCodeSize();
     VectorWithInlineStorage<GetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount, ObjectStructure*, std::allocator<ObjectStructure*> > cachedhiddenClassChain;
     size_t cachedIndex = 0;
     bool isPlainDataProperty = 0;
 
+    ASSERT(!!obj);
     while (true) {
+        if (UNLIKELY(!obj->isInlineCacheable())) {
+            goto GiveUp;
+        }
+
         auto s = obj->structure();
-        s->markReferencedByInlineCache();
         cachedhiddenClassChain.push_back(s);
         auto result = s->findProperty(propertyName);
 
@@ -2449,19 +4097,16 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
                 goto GiveUp;
             }
             cachedIndex = result.first;
-            isPlainDataProperty = result.second->m_descriptor.isPlainDataProperty();
+            isPlainDataProperty = result.second->isPlainDataProperty();
             break;
         }
 
-        obj = obj->Object::getPrototypeObject(state);
+        obj = interpreterOrdinaryPrototype(state, obj).unwrap();
 
         if (!obj) {
+            // property not exist
             cachedIndex = GetObjectInlineCacheData::CachedIndexMax;
             break;
-        }
-
-        if (UNLIKELY(!obj->isInlineCacheable())) {
-            goto GiveUp;
         }
     }
 
@@ -2475,57 +4120,76 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
         goto GiveUp;
     }
 
-    if (isPlainDataProperty && cachedhiddenClassChain.size() == 1 && cachedIndex <= std::numeric_limits<uint8_t>::max()
+    // Before adding inline caching data,
+    // mark all cached hidden classes
+    for (size_t i = 0; i < cachedhiddenClassChain.size(); i++) {
+        cachedhiddenClassChain[i]->markReferencedByInlineCache();
+    }
+
+    if (isPlainDataProperty && (cachedhiddenClassChain.size() == 1 || cachedhiddenClassChain.size() == 2) && cachedIndex <= std::numeric_limits<uint8_t>::max()
         && code->m_inlineCacheMode <= GetObjectPreComputedCase::Simple) {
         if (code->m_inlineCacheMode != GetObjectPreComputedCase::Simple) {
             code->m_simpleInlineCache = new GetObjectInlineCacheSimpleCaseData(propertyName);
-            block->m_inlineCacheDataSize += sizeof(GetObjectInlineCacheSimpleCaseData);
-            currentCodeSizeTotal += sizeof(GetObjectInlineCacheSimpleCaseData);
             code->m_inlineCacheMode = GetObjectPreComputedCase::Simple;
             block->m_otherLiteralData.push_back(code->m_simpleInlineCache);
-            code->changeOpcode(Opcode::GetObjectPreComputedCaseSimpleInlineCacheOpcode);
         }
 
         auto inlineCache = code->m_simpleInlineCache;
 
         size_t targetIndex = 0;
         for (; targetIndex < GetObjectInlineCacheSimpleCaseData::inlineBufferSize; targetIndex++) {
-            if (inlineCache->m_cachedStructures[targetIndex] == nullptr) {
+            if (!inlineCache->m_cachedStructures[targetIndex]) {
                 break;
             }
         }
-        if (targetIndex == GetObjectInlineCacheSimpleCaseData::inlineBufferSize) {
+        const bool bufferWasFull = (targetIndex == GetObjectInlineCacheSimpleCaseData::inlineBufferSize);
+        if (bufferWasFull) {
             for (size_t i = GetObjectInlineCacheSimpleCaseData::inlineBufferSize - 1; i > 0; i--) {
                 inlineCache->m_cachedStructures[i] = inlineCache->m_cachedStructures[i - 1];
+                inlineCache->m_cachedProtoStructures[i] = inlineCache->m_cachedProtoStructures[i - 1];
                 inlineCache->m_cachedIndexes[i] = inlineCache->m_cachedIndexes[i - 1];
             }
             targetIndex = 0;
         }
         inlineCache->m_cachedStructures[targetIndex] = cachedhiddenClassChain[0];
+        inlineCache->m_cachedProtoStructures[targetIndex] = (cachedhiddenClassChain.size() == 2) ? cachedhiddenClassChain[1] : nullptr;
         inlineCache->m_cachedIndexes[targetIndex] = cachedIndex;
 
-        ASSERT(obj->structure() == cachedhiddenClassChain[0]);
-        ASSERT(obj->structure()->findProperty(code->m_simpleInlineCache->m_propertyName).first == cachedIndex);
-        registerFile[code->m_storeRegisterIndex] = obj->m_values[cachedIndex];
+        // Retag to the unrolled 2-slot handler while the callsite still fits in it. Slots are
+        // filled in order, so the entry just written at targetIndex makes the count
+        // targetIndex + 1 -- except after the shift above, which keeps the buffer full (and puts
+        // the newest entry in slot 0, so the generic handler's loop still probes MRU-first).
+        code->changeOpcode((LIKELY(!bufferWasFull) && targetIndex <= 1)
+                               ? Opcode::GetObjectPreComputedCaseSimpleInlineCache2Opcode
+                               : Opcode::GetObjectPreComputedCaseSimpleInlineCacheOpcode);
+
+        registerFile[code->m_storeRegisterIndex] = interpreterValue(interpreterPropertySlot(obj->m_values, cachedIndex));
     } else {
         if (code->m_inlineCacheMode == GetObjectPreComputedCase::Simple) {
-            code->changeOpcode(Opcode::GetObjectPreComputedCaseOpcode);
+            code->changeOpcode(Opcode::GetObjectPreComputedCaseComplexInlineCacheOpcode);
             // convert simple case to complex case
             GetObjectInlineCacheSimpleCaseData* old = code->m_simpleInlineCache;
             auto inlineCache = code->m_complexInlineCache = new GetObjectInlineCacheComplexCaseData(propertyName);
             block->m_otherLiteralData.push_back(code->m_complexInlineCache);
             code->m_inlineCacheMode = GetObjectPreComputedCase::Complex;
-            block->m_inlineCacheDataSize += sizeof(GetObjectInlineCacheComplexCaseData) - sizeof(GetObjectInlineCacheSimpleCaseData);
-            currentCodeSizeTotal += sizeof(GetObjectInlineCacheComplexCaseData) - sizeof(GetObjectInlineCacheSimpleCaseData);
             for (size_t i = 0; i < GetObjectInlineCacheSimpleCaseData::inlineBufferSize && old->m_cachedStructures[i]; i++) {
                 inlineCache->m_cache.pushBack(GetObjectInlineCacheData());
-                block->m_inlineCacheDataSize += sizeof(GetObjectInlineCacheData);
-                currentCodeSizeTotal += sizeof(GetObjectInlineCacheData);
 
                 auto& item = inlineCache->m_cache.back();
-                item.m_cachedhiddenClassChain = (ObjectStructure**)GC_MALLOC(sizeof(ObjectStructure*));
-                item.m_cachedhiddenClassChain[0] = old->m_cachedStructures[i];
-                item.m_cachedhiddenClassChainLength = 1;
+                if (old->m_cachedProtoStructures[i]) {
+                    item.m_cachedhiddenClassChain = CompressiblePointerAllocator<GetObjectInlineCacheStructure>().allocate(2);
+                    auto chain = interpreterPointer(item.m_cachedhiddenClassChain);
+                    ASSERT(chain);
+                    chain.value()[0] = old->m_cachedStructures[i];
+                    chain.value()[1] = old->m_cachedProtoStructures[i];
+                    item.m_cachedhiddenClassChainLength = 2;
+                } else {
+                    item.m_cachedhiddenClassChain = CompressiblePointerAllocator<GetObjectInlineCacheStructure>().allocate(1);
+                    auto chain = interpreterPointer(item.m_cachedhiddenClassChain);
+                    ASSERT(chain);
+                    chain.value()[0] = old->m_cachedStructures[i];
+                    item.m_cachedhiddenClassChainLength = 1;
+                }
                 item.m_cachedIndex = old->m_cachedIndexes[i];
                 item.m_isPlainDataProperty = true;
             }
@@ -2533,37 +4197,40 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
             code->m_complexInlineCache = new GetObjectInlineCacheComplexCaseData(propertyName);
             block->m_otherLiteralData.push_back(code->m_complexInlineCache);
             code->m_inlineCacheMode = GetObjectPreComputedCase::Complex;
-            block->m_inlineCacheDataSize += sizeof(GetObjectInlineCacheComplexCaseData);
-            currentCodeSizeTotal += sizeof(GetObjectInlineCacheComplexCaseData);
+            code->changeOpcode(Opcode::GetObjectPreComputedCaseComplexInlineCacheOpcode);
         }
 
         auto inlineCache = code->m_complexInlineCache;
+        Optional<GetObjectInlineCacheStructure*> evictedChain;
         if (inlineCache->m_cache.size() > GetObjectInlineCacheData::MaxCacheCount) {
+            evictedChain = interpreterPointer(inlineCache->m_cache.back().m_cachedhiddenClassChain);
             for (size_t i = inlineCache->m_cache.size() - 1; i > 0; i--) {
                 inlineCache->m_cache[i] = inlineCache->m_cache[i - 1];
             }
         } else {
             inlineCache->m_cache.insert(0, GetObjectInlineCacheData());
-            block->m_inlineCacheDataSize += sizeof(GetObjectInlineCacheData);
-            currentCodeSizeTotal += sizeof(GetObjectInlineCacheData);
         }
 
         auto& newItem = inlineCache->m_cache[0];
-        code->m_inlineCacheProtoTraverseMaxIndex = std::max(cachedhiddenClassChain.size() - 1, (size_t)code->m_inlineCacheProtoTraverseMaxIndex);
+        size_t newProtoTraverseIndex = std::min(cachedhiddenClassChain.size() - 1, GetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount - 1);
+        code->m_inlineCacheProtoTraverseMaxIndex = std::max(newProtoTraverseIndex, (size_t)code->m_inlineCacheProtoTraverseMaxIndex);
 
         newItem.m_cachedhiddenClassChainLength = cachedhiddenClassChain.size();
-        block->m_inlineCacheDataSize += sizeof(size_t) * cachedhiddenClassChain.size();
-        currentCodeSizeTotal += sizeof(size_t) * cachedhiddenClassChain.size();
-        newItem.m_cachedhiddenClassChain = (ObjectStructure**)GC_MALLOC(sizeof(ObjectStructure*) * cachedhiddenClassChain.size());
-        memcpy(newItem.m_cachedhiddenClassChain, cachedhiddenClassChain.data(), sizeof(ObjectStructure*) * cachedhiddenClassChain.size());
+        newItem.m_cachedhiddenClassChain = CompressiblePointerAllocator<GetObjectInlineCacheStructure>().allocate(cachedhiddenClassChain.size());
+        auto chain = interpreterPointer(newItem.m_cachedhiddenClassChain);
+        ASSERT(chain);
+        for (size_t i = 0; i < cachedhiddenClassChain.size(); i++) {
+            chain.value()[i] = cachedhiddenClassChain[i];
+        }
         newItem.m_cachedIndex = cachedIndex;
         newItem.m_isPlainDataProperty = isPlainDataProperty;
+        GC_FREE(evictedChain.unwrap());
 
         if (newItem.m_cachedIndex != GetObjectInlineCacheData::CachedIndexMax) {
             ASSERT(obj->structure() == cachedhiddenClassChain[cachedhiddenClassChain.size() - 1]);
             ASSERT(obj->structure()->findProperty(code->m_complexInlineCache->m_propertyName).first == cachedIndex);
             if (newItem.m_isPlainDataProperty) {
-                registerFile[code->m_storeRegisterIndex] = obj->m_values[newItem.m_cachedIndex];
+                registerFile[code->m_storeRegisterIndex] = interpreterValue(interpreterPropertySlot(obj->m_values, newItem.m_cachedIndex));
             } else {
                 registerFile[code->m_storeRegisterIndex] = obj->getOwnNonPlainDataPropertyUtilForObject(state, newItem.m_cachedIndex, receiver);
             }
@@ -2575,66 +4242,61 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
     return;
 
 GiveUp:
+    if (code->m_inlineCacheMode == GetObjectPreComputedCase::Complex) {
+#if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
+        code->m_complexInlineCache->clearWithBase(interpreterCageBase());
+#else
+        code->m_complexInlineCache->clear();
+#endif
+    }
     code->changeOpcode(Opcode::GetObjectPreComputedCaseOpcode);
     code->m_inlineCacheMode = GetObjectPreComputedCase::None;
     code->m_propertyName = propertyName;
-    code->m_cacheMissCount = GetObjectInlineCacheData::MaxCacheMissCount + 1;
+    code->m_cacheMissCount = GetObjectInlineCacheData::MaxCacheMissCount;
     registerFile[code->m_storeRegisterIndex] = orgObj->get(state, ObjectPropertyName(state, propertyName)).value(state, receiver);
 #endif
     // clang-format on
 }
 
+// Squeezing and layout optimization: Split into an ALWAYS_INLINE helper and a NEVER_INLINE slow-path helper.
+// Inlining the entire slow-path (which has multiple complex loops and prototype chain traversals)
+// would massively bloat the main 'interpret()' computed-goto function, polluting the instruction cache
+// (L1 i-cache overflow) and degrading performance.
+// Keeping this fast-path entry ALWAYS_INLINE, while offloading the cold prototype-chain searches to
+// a separate NEVER_INLINE slow-case function, maintains both small interpreter loop size and optimal branch predictability.
 ALWAYS_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperation(ExecutionState& state, const Value& willBeObject, const Value& value, SetObjectPreComputedCase* code, ByteCodeBlock* block)
 {
-    Object* obj;
     if (UNLIKELY(!willBeObject.isObject())) {
-        obj = willBeObject.toObject(state);
+        Object* obj = willBeObject.toObject(state);
         if (willBeObject.isPrimitive()) {
             obj->preventExtensions(state);
         }
+
+        obj->setThrowsExceptionWhenStrictMode(state, ObjectPropertyName(state, code->m_propertyName), value, willBeObject);
+        return;
+    }
+
+    Object* originalObject = willBeObject.asObject();
+    if (LIKELY(!!code->m_inlineCache) && code->m_inlineCacheProtoTraverseMaxIndex > 0) {
+        setObjectPreComputedCaseOperationSlowCase(state, originalObject, value, code, block);
     } else {
-        obj = willBeObject.asObject();
+        setObjectPreComputedCaseOperationCacheMiss(state, originalObject, willBeObject, value, code, block);
     }
-
-    Object* originalObject = obj;
-    SetObjectInlineCache* const inlineCache = code->m_inlineCache;
-
-    if (LIKELY(!!inlineCache)) {
-        // simple case
-        if (LIKELY(code->m_inlineCacheProtoTraverseMaxIndex == 0)) {
-            ObjectStructure* testItem = obj->structure();
-            const size_t cacheFillCount = inlineCache->m_cache.size();
-            SetObjectInlineCacheData* const cacheData = inlineCache->m_cache.data();
-            for (unsigned currentCacheIndex = 0; currentCacheIndex < cacheFillCount; currentCacheIndex++) {
-                const auto& item = cacheData[currentCacheIndex];
-                if (testItem == item.m_cachedHiddenClass) {
-                    // cache hit!
-                    obj->m_values[item.m_cachedIndex] = value;
-                    return;
-                }
-            }
-        } else if (setObjectPreComputedCaseOperationSlowCase(state, originalObject, willBeObject, value, code, block)) {
-            return;
-        }
-    }
-
-    setObjectPreComputedCaseOperationCacheMiss(state, originalObject, willBeObject, value, code, block);
 }
 
-NEVER_INLINE bool InterpreterSlowPath::setObjectPreComputedCaseOperationSlowCase(ExecutionState& state, Object* originalObject, const Value& willBeObject, const Value& value, SetObjectPreComputedCase* code, ByteCodeBlock* block)
+NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationSlowCase(ExecutionState& state, Object* originalObject, const Value& value, SetObjectPreComputedCase* code, ByteCodeBlock* block)
 {
-    ASSERT(code->m_inlineCacheProtoTraverseMaxIndex > 0);
+    publishProgramCounter(state, code);
     ASSERT(code->m_inlineCacheProtoTraverseMaxIndex < SetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount);
-
     Object* obj = originalObject;
     Object* objChain[SetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount];
-    ObjectStructure* objStructures[SetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount];
+    InterpreterStructureKey objStructures[SetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount];
     const auto& maxIndex = code->m_inlineCacheProtoTraverseMaxIndex;
     size_t fillCount;
     for (fillCount = 0; fillCount <= maxIndex && obj; fillCount++) {
         objChain[fillCount] = obj;
-        objStructures[fillCount] = obj->structure();
-        obj = obj->Object::getPrototypeObject(state);
+        objStructures[fillCount] = structureKey(obj);
+        obj = interpreterOrdinaryPrototype(state, obj).unwrap();
     }
 
     SetObjectInlineCache* const inlineCache = code->m_inlineCache;
@@ -2642,41 +4304,54 @@ NEVER_INLINE bool InterpreterSlowPath::setObjectPreComputedCaseOperationSlowCase
     SetObjectInlineCacheData* const cacheData = inlineCache->m_cache.data();
     for (unsigned currentCacheIndex = 0; currentCacheIndex < cacheFillCount; currentCacheIndex++) {
         const auto& item = cacheData[currentCacheIndex];
-        const auto& cSiz = item.m_cachedhiddenClassChainLength;
-        ASSERT(cSiz > 0);
+        const auto& cachedClassChainLength = item.m_cachedhiddenClassChainLength;
+        ASSERT(cachedClassChainLength > 0 && cachedClassChainLength <= SetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount);
+
         bool ok = true;
-        for (size_t i = 0; i < cSiz; i++) {
-            if (objStructures[i] != item.m_cachedHiddenClassChainData[i]) {
+        for (size_t i = 0; i < cachedClassChainLength; i++) {
+            if (objStructures[i] != cachedStructureKey(item.m_cachedHiddenClassChainData[i])) {
                 ok = false;
                 break;
             }
         }
         if (ok) {
             if (item.m_cachedIndex != SetObjectInlineCacheData::CachedIndexMax) {
-                ASSERT(cSiz == 1);
+                ASSERT(cachedClassChainLength == 1);
                 ASSERT(item.m_cachedIndex < originalObject->m_structure->propertyCount());
                 ASSERT(originalObject->structure()->findProperty(code->m_propertyName).first == item.m_cachedIndex);
-                originalObject->m_values[item.m_cachedIndex] = value;
+                if (LIKELY(item.m_isPlainDataProperty)) {
+                    interpreterStore(interpreterPropertySlot(originalObject->m_values, item.m_cachedIndex), value);
+                } else {
+                    originalObject->setOwnPropertyThrowsExceptionWhenStrictMode(state, item.m_cachedIndex, value, originalObject);
+                }
             } else {
                 ASSERT(originalObject->structure()->inTransitionMode());
-                ASSERT((originalObject->structure()->propertyCount() + 1) == item.m_cachedHiddenClassChainData[cSiz]->propertyCount());
-                ASSERT(item.m_cachedHiddenClassChainData[cSiz]->findProperty(code->m_propertyName).first == (item.m_cachedHiddenClassChainData[cSiz]->propertyCount() - 1));
-                // next object structure save in `item.m_cachedHiddenClassChainData[cSiz]`
-                originalObject->m_structure = item.m_cachedHiddenClassChainData[cSiz];
-                originalObject->m_values.push_back(value, originalObject->m_structure->propertyCount());
+                ASSERT((originalObject->structure()->propertyCount() + 1) == item.m_cachedHiddenClassChainData[cachedClassChainLength]->propertyCount());
+                ASSERT(item.m_cachedHiddenClassChainData[cachedClassChainLength]->findProperty(code->m_propertyName).first
+                       == item.m_cachedHiddenClassChainData[cachedClassChainLength]->stringPropertyCount()
+                           - 1);
+                // next object structure save in `item.m_cachedHiddenClassChainData[cachedClassChainLength]`
+                ObjectStructure* previousStructure = originalObject->m_structure;
+                size_t previousPropertyCount = previousStructure->propertyCount();
+                originalObject->m_structure = item.m_cachedHiddenClassChainData[cachedClassChainLength];
+                size_t newPropertyIndex = originalObject->m_structure->findProperty(code->m_propertyName).first;
+                ASSERT(newPropertyIndex != SIZE_MAX);
+                originalObject->addValueForNewProperty(previousStructure, previousPropertyCount, newPropertyIndex, value);
             }
-            return true;
+            return;
         }
     }
-    return false;
+
+    setObjectPreComputedCaseOperationCacheMiss(state, originalObject, originalObject, value, code, block);
 }
 
 NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationCacheMiss(ExecutionState& state, Object* originalObject, const Value& willBeObject, const Value& value, SetObjectPreComputedCase* code, ByteCodeBlock* block)
 {
+    publishProgramCounter(state, code);
     if (code->m_isLength && originalObject->isArrayObject()) {
         if (LIKELY(originalObject->asArrayObject()->isFastModeArray())) {
             if (!originalObject->asArrayObject()->setArrayLength(state, value) && state.inStrictMode()) {
-                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, code->m_propertyName.toExceptionString(), false, String::emptyString(), ErrorObject::Messages::DefineProperty_NotWritable);
+                Object::throwCannotWriteError(state, originalObject, code->m_propertyName);
             }
         } else {
             originalObject->setThrowsExceptionWhenStrictMode(state, ObjectPropertyName(state, code->m_propertyName), value, willBeObject);
@@ -2708,44 +4383,54 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationCacheMis
         return;
     }
 
-    auto& currentCodeSizeTotal = state.context()->vmInstance()->compiledByteCodeSize();
 
     if (code->m_inlineCache == nullptr) {
         // create a new cache data
         code->m_inlineCache = new SetObjectInlineCache();
-        block->m_inlineCacheDataSize += sizeof(SetObjectInlineCache);
-        currentCodeSizeTotal += sizeof(SetObjectInlineCache);
         block->m_otherLiteralData.push_back(code->m_inlineCache);
     }
 
     auto inlineCache = code->m_inlineCache;
     SetObjectInlineCacheData newItem;
+    Optional<ObjectStructure**> evictedChain;
 
     auto findResult = originalObject->structure()->findProperty(code->m_propertyName);
     if (findResult.first != SIZE_MAX) {
-        // Don't update the inline cache if the property is removed by a setter function.
-        /* example code
-            var o = { set foo (a) { var a = delete o.foo } };
-            o.foo = 0;
-            */
-        if (!findResult.second->m_descriptor.isPlainDataProperty() || !findResult.second->m_descriptor.isWritable()) {
-            goto GiveUp;
-        }
+        // Accessor / native-getter-setter / non-writable own properties are cached too (not just
+        // plain-data-and-writable) -- Object::setOwnPropertyThrowsExceptionWhenStrictMode()
+        // already dispatches correctly by kind given just the index, so a cache hit on any of
+        // these needs no findProperty() call, same as the plain-data case.
+        const bool isPlainDataProperty = findResult.second->isPlainDataProperty() && findResult.second->isWritable();
 
         // set own property
-#ifndef NDEBUG
         ObjectStructure* beforeStructure = originalObject->structure();
-#endif
 
         originalObject->setOwnPropertyThrowsExceptionWhenStrictMode(state, findResult.first, value, willBeObject);
+
+        // A setter can re-enter this site and discard its cache. Do not install
+        // a fast opcode using the stale cache retained by this invocation.
+        if (UNLIKELY(code->m_inlineCache != inlineCache)) {
+            return;
+        }
+
+        if (UNLIKELY(!isPlainDataProperty && originalObject->structure() != beforeStructure)) {
+            // Don't update the inline cache if the property was removed (or the receiver's shape
+            // otherwise changed) by the setter's own side effects.
+            /* example code
+                var o = { set foo (a) { var a = delete o.foo } };
+                o.foo = 0;
+                */
+            // The write above already took effect correctly -- just skip caching a now-stale index.
+            return;
+        }
 
 #ifndef NDEBUG
         ASSERT(originalObject->structure() == beforeStructure); // ObjectStructure should not be changed
         ASSERT(originalObject->structure()->findProperty(code->m_propertyName).first == findResult.first);
-        const auto& propertyData = originalObject->structure()->readProperty(findResult.first);
-        const auto& desc = propertyData.m_descriptor;
-        ASSERT(propertyData.m_propertyName == code->m_propertyName);
-        ASSERT(desc.isPlainDataProperty() && desc.isWritable());
+        const auto& desc = originalObject->structure()->propertyDescriptor(findResult.first);
+        ASSERT(!originalObject->structure()->isIndexProperty(findResult.first));
+        ASSERT(originalObject->structure()->nonIndexPropertyName(findResult.first) == code->m_propertyName);
+        ASSERT(isPlainDataProperty == (desc.isPlainDataProperty() && desc.isWritable()));
 #endif
 
         if (code->m_inlineCacheProtoTraverseMaxIndex == 0) {
@@ -2753,11 +4438,13 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationCacheMis
             newItem.m_cachedIndex = findResult.first;
             newItem.m_cachedhiddenClassChainLength = 1;
             newItem.m_cachedHiddenClass = originalObject->structure();
+            newItem.m_isPlainDataProperty = isPlainDataProperty;
         } else {
             // complex case: caching the entire ObjectStructure chain if necessary
             // this case stores only the current ObjectStructure in m_cachedHiddenClassChainData
             newItem.m_cachedIndex = findResult.first;
             newItem.m_cachedhiddenClassChainLength = 1;
+            newItem.m_isPlainDataProperty = isPlainDataProperty;
             newItem.m_cachedHiddenClassChainData = (ObjectStructure**)GC_MALLOC(sizeof(ObjectStructure*));
             newItem.m_cachedHiddenClassChainData[0] = originalObject->structure();
         }
@@ -2778,7 +4465,12 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationCacheMis
         while (proto.isObject()) {
             obj = proto.asObject();
 
-            if (!UNLIKELY(obj->isInlineCacheable() || cachedhiddenClassChain.size() >= SetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount)) {
+            // Bail if this prototype isn't safely inline-cacheable, OR if the chain has already
+            // hit the depth cap -- these are two independent reasons to give up, not one combined
+            // condition (a prior version of this line accidentally De Morgan'd them into
+            // `!(A || B)`, which only bails when NEITHER reason applies and otherwise lets the
+            // chain grow past inlineCacheProtoTraverseMaxCount unbounded).
+            if (UNLIKELY(!obj->isInlineCacheable() || cachedhiddenClassChain.size() == (SetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount - 1))) {
                 goto GiveUp;
             }
 
@@ -2788,31 +4480,44 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationCacheMis
 
         if (UNLIKELY(!originalObject->set(state, ObjectPropertyName(state, code->m_propertyName), value, willBeObject))) {
             // set a new property failed
-            // clear cache
-            inlineCache->m_cache.clear();
-            code->m_inlineCache = nullptr;
-            code->m_missCount = SetObjectInlineCacheData::MaxCacheMissCount + 1;
+            // giveup w/o set call
+            if (code->m_inlineCache == inlineCache) {
+                inlineCache->clear(code->m_inlineCacheProtoTraverseMaxIndex > 0);
+                code->m_inlineCache = nullptr;
+                code->m_missCount = SetObjectInlineCacheData::MaxCacheMissCount + 1;
+                code->m_inlineCacheProtoTraverseMaxIndex = 0;
+                code->changeOpcode(Opcode::SetObjectPreComputedCaseOpcode);
+            }
             if (state.inStrictMode()) {
                 // throw exception
-                originalObject->throwCannotWriteError(state, code->m_propertyName);
+                Object* tagObject = willBeObject.isObject() ? willBeObject.asObject() : originalObject;
+                bool isGetterOnlyAccessor = Object::isGetterOnlyAccessorProperty(state, originalObject, ObjectPropertyName(state, code->m_propertyName));
+                Object::throwCannotWriteError(state, tagObject, code->m_propertyName, isGetterOnlyAccessor);
             }
+            return;
+        }
+
+        if (UNLIKELY(code->m_inlineCache != inlineCache)) {
             return;
         }
 
         // check invalid case
         auto propertyResult = originalObject->structure()->findProperty(code->m_propertyName);
-        if (UNLIKELY(!originalObject->structure()->inTransitionMode() || propertyResult.first == SIZE_MAX || !propertyResult.second->m_descriptor.isWritable())) {
+        if (UNLIKELY(!originalObject->structure()->inTransitionMode() || propertyResult.first == SIZE_MAX || !propertyResult.second->isWritable())) {
             // clear cache
-            inlineCache->m_cache.clear();
+            // giveup w/o set call
+            inlineCache->clear(code->m_inlineCacheProtoTraverseMaxIndex > 0);
             code->m_inlineCache = nullptr;
             code->m_missCount = SetObjectInlineCacheData::MaxCacheMissCount + 1;
+            code->m_inlineCacheProtoTraverseMaxIndex = 0;
+            code->changeOpcode(Opcode::SetObjectPreComputedCaseOpcode);
             return;
         }
 
 #ifndef NDEBUG
         auto findResult = originalObject->structure()->findProperty(code->m_propertyName);
-        ASSERT(findResult.first == (originalObject->structure()->propertyCount() - 1));
-        ASSERT(findResult.second->m_descriptor.isPlainDataProperty() && findResult.second->m_descriptor.isWritable());
+        ASSERT(findResult.first == originalObject->structure()->stringPropertyCount() - 1);
+        ASSERT(findResult.second->isPlainDataProperty() && findResult.second->isWritable());
 #endif
 
         // set new cache item
@@ -2824,14 +4529,10 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationCacheMis
         // caching the newly generated ObjectStructure at the end of m_cachedHiddenClassChainData
         newItem.m_cachedHiddenClassChainData[newItem.m_cachedhiddenClassChainLength] = originalObject->structure();
 
-        block->m_inlineCacheDataSize += sizeof(size_t) * newItem.m_cachedhiddenClassChainLength;
-        currentCodeSizeTotal += sizeof(size_t) * newItem.m_cachedhiddenClassChainLength;
 
         if (code->m_inlineCacheProtoTraverseMaxIndex == 0) {
             // convert simple case to complex case
             for (size_t i = 0; i < inlineCache->m_cache.size(); i++) {
-                block->m_inlineCacheDataSize += sizeof(size_t);
-                currentCodeSizeTotal += sizeof(size_t);
 
                 // all previous cached data should be simple case
                 ASSERT(inlineCache->m_cache[i].m_cachedhiddenClassChainLength == 1);
@@ -2840,37 +4541,54 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationCacheMis
                 inlineCache->m_cache[i].m_cachedHiddenClassChainData[0] = oldClass;
             }
         }
+
+        ASSERT(cachedhiddenClassChain.size() <= SetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount);
         code->m_inlineCacheProtoTraverseMaxIndex = std::max(cachedhiddenClassChain.size() - 1, (size_t)code->m_inlineCacheProtoTraverseMaxIndex);
     }
 
     // finally, insert a valid new cache item at the end
     // because an exception could occur ahead which makes insertion of cache item invalid
     if (inlineCache->m_cache.size() > SetObjectInlineCacheData::MaxCacheCount) {
+        if (code->m_inlineCacheProtoTraverseMaxIndex > 0) {
+            evictedChain = inlineCache->m_cache.back().m_cachedHiddenClassChainData;
+        }
         for (size_t i = inlineCache->m_cache.size() - 1; i > 0; i--) {
             inlineCache->m_cache[i] = inlineCache->m_cache[i - 1];
         }
     } else {
         inlineCache->m_cache.insert(0, SetObjectInlineCacheData());
-        block->m_inlineCacheDataSize += sizeof(SetObjectInlineCacheData);
-        currentCodeSizeTotal += sizeof(SetObjectInlineCacheData);
     }
 
     inlineCache->m_cache[0] = newItem;
+    GC_FREE(evictedChain.unwrap());
+
+    // promote to a fast path opcode: Simple if every cached entry is an own-property write
+    // (no proto chain to verify), Complex once any entry needs chain verification -- see
+    // SetObjectPreComputedCaseComplexInlineCache's comment in ByteCode.h for why that covers
+    // property-transition writes as well as deep own-property lookups.
+    if (code->m_inlineCacheProtoTraverseMaxIndex == 0) {
+        code->changeOpcode(Opcode::SetObjectPreComputedCaseSimpleInlineCacheOpcode);
+    } else {
+        code->changeOpcode(Opcode::SetObjectPreComputedCaseComplexInlineCacheOpcode);
+    }
     return;
 
 GiveUp:
     // clear cache and then set the property value
-    inlineCache->m_cache.clear();
+    inlineCache->clear(code->m_inlineCacheProtoTraverseMaxIndex > 0);
     code->m_inlineCache = nullptr;
     code->m_missCount = SetObjectInlineCacheData::MaxCacheMissCount + 1;
+    code->m_inlineCacheProtoTraverseMaxIndex = 0;
+    code->changeOpcode(Opcode::SetObjectPreComputedCaseOpcode);
 
     originalObject->setThrowsExceptionWhenStrictMode(state, ObjectPropertyName(state, code->m_propertyName), value, willBeObject);
 #endif
     // clang-format on
 }
 
-NEVER_INLINE Object* InterpreterSlowPath::fastToObject(ExecutionState& state, const Value& obj)
+NEVER_INLINE Object* InterpreterSlowPath::fastToObject(ExecutionState& state, const Value& obj, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     if (LIKELY(obj.isString())) {
         StringObject* o = state.context()->globalObject()->stringProxyObject();
         o->setPrimitiveValue(state, obj.asString());
@@ -2883,8 +4601,10 @@ NEVER_INLINE Object* InterpreterSlowPath::fastToObject(ExecutionState& state, co
     return obj.toObject(state);
 }
 
-NEVER_INLINE Value InterpreterSlowPath::getGlobalVariableSlowCase(ExecutionState& state, Object* go, GlobalVariableAccessCacheItem* slot, ByteCodeBlock* block)
+template <bool canReturnUndefined>
+NEVER_INLINE Value InterpreterSlowPath::getGlobalVariableSlowCase(ExecutionState& state, GlobalObject* go, GlobalVariableAccessCacheItem* slot, const ByteCode* code)
 {
+    publishProgramCounter(state, code);
     Context* ctx = state.context();
     auto& records = *ctx->globalDeclarativeRecord();
     AtomicString name = slot->m_propertyName;
@@ -2904,7 +4624,10 @@ NEVER_INLINE Value InterpreterSlowPath::getGlobalVariableSlowCase(ExecutionState
     }
 
     auto findResult = go->structure()->findProperty(slot->m_propertyName);
-    if (UNLIKELY(findResult.first == SIZE_MAX)) {
+    // A native global such as Temporal can disappear during getOwnProperty.
+    // Let ordinary lookup continue on the prototype chain in that case.
+    if (UNLIKELY(findResult.first == SIZE_MAX)
+        || (canReturnUndefined && UNLIKELY(findResult.second.value()->isNativeAccessorProperty()))) {
         ObjectGetResult res = go->get(state, ObjectPropertyName(state, slot->m_propertyName));
         if (res.hasValue()) {
             return res.value(state, go);
@@ -2914,13 +4637,16 @@ NEVER_INLINE Value InterpreterSlowPath::getGlobalVariableSlowCase(ExecutionState
                 if (!virtialIdResult.isEmpty())
                     return virtialIdResult;
             }
+            if (canReturnUndefined) {
+                return Value();
+            }
             ErrorObject::throwBuiltinError(state, ErrorCode::ReferenceError, name.string(), false, String::emptyString(), ErrorObject::Messages::IsNotDefined);
             ASSERT_NOT_REACHED();
             return Value(Value::EmptyValue);
         }
     } else {
-        const ObjectStructureItem* item = findResult.second.value();
-        if (!item->m_descriptor.isPlainDataProperty() || !item->m_descriptor.isWritable()) {
+        const ObjectStructurePropertyDescriptor* descriptor = findResult.second.value();
+        if (!descriptor->isPlainDataProperty() || !descriptor->isWritable()) {
             slot->m_cachedStructure = nullptr;
             slot->m_cachedAddress = nullptr;
             slot->m_lexicalIndexCache = std::numeric_limits<size_t>::max();
@@ -2930,12 +4656,13 @@ NEVER_INLINE Value InterpreterSlowPath::getGlobalVariableSlowCase(ExecutionState
         slot->m_cachedAddress = &go->m_values.data()[findResult.first];
         slot->m_cachedStructure = go->structure();
         slot->m_lexicalIndexCache = siz;
-        return *((ObjectPropertyValue*)slot->m_cachedAddress);
+        return interpreterValue(*((ObjectPropertyValue*)slot->m_cachedAddress));
     }
 }
 
-NEVER_INLINE void InterpreterSlowPath::setGlobalVariableSlowCase(ExecutionState& state, Object* go, GlobalVariableAccessCacheItem* slot, const Value& value, ByteCodeBlock* block)
+NEVER_INLINE void InterpreterSlowPath::setGlobalVariableSlowCase(ExecutionState& state, Object* go, GlobalVariableAccessCacheItem* slot, const Value& value, ByteCodeBlock* block, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     Context* ctx = state.context();
     auto& records = *ctx->globalDeclarativeRecord();
     AtomicString name = slot->m_propertyName;
@@ -2966,8 +4693,8 @@ NEVER_INLINE void InterpreterSlowPath::setGlobalVariableSlowCase(ExecutionState&
         VirtualIdDisabler d(state.context());
         go->setThrowsExceptionWhenStrictMode(state, ObjectPropertyName(state, slot->m_propertyName), value, go);
     } else {
-        const ObjectStructureItem* item = findResult.second.value();
-        if (!item->m_descriptor.isPlainDataProperty() || !item->m_descriptor.isWritable()) {
+        const ObjectStructurePropertyDescriptor* descriptor = findResult.second.value();
+        if (!descriptor->isPlainDataProperty() || !descriptor->isWritable()) {
             slot->m_cachedStructure = nullptr;
             slot->m_cachedAddress = nullptr;
             slot->m_lexicalIndexCache = std::numeric_limits<size_t>::max();
@@ -2985,6 +4712,7 @@ NEVER_INLINE void InterpreterSlowPath::setGlobalVariableSlowCase(ExecutionState&
 
 NEVER_INLINE void InterpreterSlowPath::initializeGlobalVariable(ExecutionState& state, InitializeGlobalVariable* code, const Value& value)
 {
+    publishProgramCounter(state, code);
     Context* ctx = state.context();
     auto& records = *ctx->globalDeclarativeRecord();
     for (size_t i = 0; i < records.size(); i++) {
@@ -2998,11 +4726,12 @@ NEVER_INLINE void InterpreterSlowPath::initializeGlobalVariable(ExecutionState& 
 
 NEVER_INLINE void InterpreterSlowPath::createObjectOperation(ExecutionState& state, CreateObject* code, ByteCodeBlock* byteCodeBlock, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     if (code->m_dataRegisterIndex != REGISTER_LIMIT) {
         CreateObjectPrepare::CreateObjectData* data;
         bool isAsyncOrGenerator = byteCodeBlock->codeBlock()->isAsyncOrGenerator();
         if (isAsyncOrGenerator) {
-            data = reinterpret_cast<CreateObjectPrepare::CreateObjectData*>(registerFile[code->m_dataRegisterIndex].payload());
+            data = reinterpret_cast<CreateObjectPrepare::CreateObjectData*>(registerFile[code->m_dataRegisterIndex].asOpaquePointer());
         } else {
             data = reinterpret_cast<CreateObjectPrepare::CreateObjectData*>(&registerFile[code->m_dataRegisterIndex]);
         }
@@ -3021,18 +4750,45 @@ NEVER_INLINE void InterpreterSlowPath::createObjectOperation(ExecutionState& sta
                                                            ObjectStructureItemTightVector(data->m_properties.data(), data->m_properties.data() + propertyCount),
                                                            data->m_allPrecomputed);
                 if (data->m_canStoreStructureOnCode) {
-                    auto structure = obj->m_structure;
+                    ObjectStructure* structure = obj->m_structure;
                     data->m_initCode->m_cachedObjectStructure = structure;
                     state.context()->vmInstance()->addObjectStructureToRootSet(structure);
                 }
             }
         }
-        obj->m_values.reset(data->m_values.takeBuffer());
+        if (!data->m_wasStructureComputed && obj->m_structure->hasPartitionedNonIndexProperties()) {
+            size_t propertyCount = data->m_properties.size();
+            EncodedValueVector reorderedValues;
+            reorderedValues.resizeWithUninitializedValues(propertyCount);
+            for (size_t i = 0; i < propertyCount; i++) {
+                size_t valueIndex = obj->m_structure->findProperty(data->m_properties[i].m_propertyName).first;
+                ASSERT(valueIndex != SIZE_MAX);
+                reorderedValues[valueIndex] = data->m_values[i];
+            }
+            obj->m_values.reset(reorderedValues.takeBuffer());
+        } else {
+            obj->m_values.reset(data->m_values.takeBuffer());
+        }
+
+        if (UNLIKELY(data->m_needsToUseBigPropertyFilterOnInterpreter)) {
+            if (data->m_bigFilter) {
+                GC_FREE(data->m_bigFilter.value());
+            }
+        } else if (isAsyncOrGenerator && data->m_needsToUsePropertyFilterOnInterpreter) {
+            // Synchronous small filters live in the register file. Pausers
+            // allocate a separate, exclusively owned atomic filter instead.
+            GC_FREE(data->m_filter.unwrap());
+        }
+
+        // Descriptors are copied into the structure, and values are transferred
+        // or copied above. Release the remaining temporary GC buffers.
+        data->~CreateObjectData();
+
         if (isAsyncOrGenerator) {
             GC_FREE(data);
         } else {
             // reset creation area prevent leak from stack
-            memset(data, 0, sizeof(CreateObjectPrepare::CreateObjectData));
+            memset(reinterpret_cast<void*>(data), 0, sizeof(CreateObjectPrepare::CreateObjectData));
         }
     } else {
         registerFile[code->m_registerIndex] = new Object(state);
@@ -3040,6 +4796,48 @@ NEVER_INLINE void InterpreterSlowPath::createObjectOperation(ExecutionState& sta
         registerFile[code->m_registerIndex].asObject()->markThisObjectDontNeedStructureTransitionTable();
 #endif
     }
+}
+
+NEVER_INLINE void InterpreterSlowPath::createOnlyKeyValueObjectOperation(ExecutionState& state, CreateOnlyKeyValueObject* code, ByteCodeBlock* byteCodeBlock, Value* registerFile)
+{
+    publishProgramCounter(state, code);
+    size_t keyCount = code->m_count;
+    Object* obj = new Object(state);
+
+    // Use cached structure if available, otherwise build and cache it
+    if (code->m_cachedObjectStructure.hasValue()) {
+        obj->m_structure = code->m_cachedObjectStructure.value();
+    } else {
+        // Try to find a rooted structure first
+        ObjectStructureItemTightVector properties;
+        for (size_t i = 0; i < keyCount; i++) {
+            properties.pushBack(ObjectStructureItem(
+                ObjectStructurePropertyName(code->m_keys[i]),
+                ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::AllPresent)));
+        }
+
+        Optional<ObjectStructure*> cache = state.context()->vmInstance()->findRootedObjectStructure(properties.data(), keyCount);
+        if (cache) {
+            obj->m_structure = cache.value();
+        } else {
+            obj->m_structure = ObjectStructure::create(state.context(), std::move(properties), true);
+            state.context()->vmInstance()->addObjectStructureToRootSet(obj->m_structure);
+        }
+        code->m_cachedObjectStructure = obj->m_structure;
+    }
+
+    // Set the values from registers directly into the object's property storage!
+    obj->preparePropertyStorage(keyCount);
+    for (size_t i = 0; i < keyCount; i++) {
+        size_t valueIndex = i;
+        if (obj->m_structure->hasPartitionedNonIndexProperties()) {
+            valueIndex = obj->m_structure->findProperty(ObjectStructurePropertyName(code->m_keys[i])).first;
+            ASSERT(valueIndex != SIZE_MAX);
+        }
+        obj->uncheckedSetOwnDataProperty(valueIndex, registerFile[code->m_valueRegisterIndices[i]]);
+    }
+
+    registerFile[code->m_registerIndex] = obj;
 }
 
 static Value createObjectPropertyFunctionName(ExecutionState& state, const Value& name, const char* prefix, size_t prefixLength)
@@ -3062,43 +4860,61 @@ static Value createObjectPropertyFunctionName(ExecutionState& state, const Value
 
 NEVER_INLINE void InterpreterSlowPath::createObjectPrepareOperation(ExecutionState& state, CreateObjectPrepare* code, ByteCodeBlock* byteCodeBlock, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     if (code->m_stage == CreateObjectPrepare::Init) {
-        void* ptr;
+        uint8_t* ptr;
         if (byteCodeBlock->codeBlock()->isAsyncOrGenerator()) {
             // async or generator uses ValueVector alloctor for allocating registerFile
             // ValueVector allocator cannot track CreateObjectData if there is CreateObjectData on registerFile
-            ptr = GC_MALLOC(sizeof(CreateObjectPrepare::CreateObjectData));
+            ptr = reinterpret_cast<uint8_t*>(GC_MALLOC(sizeof(CreateObjectPrepare::CreateObjectData)));
             registerFile[code->m_dataRegisterIndex] = Value(Value::FromPayload, reinterpret_cast<intptr_t>(ptr));
         } else {
-            ptr = &registerFile[code->m_dataRegisterIndex];
+            ptr = reinterpret_cast<uint8_t*>(&registerFile[code->m_dataRegisterIndex]);
         }
         CreateObjectPrepare::CreateObjectData* data = new (ptr) CreateObjectPrepare::CreateObjectData(
             code->m_allPrecomputed, code->m_cachedObjectStructure.hasValue(), code->m_allPrecomputed,
+            code->m_needsToUsePropertyFilterOnInterpreter, code->m_needsToUseBigPropertyFilterOnInterpreter,
             code->m_propertyReserveSize, new Object(state), code);
         registerFile[code->m_objectIndex] = data->m_target;
         if (data->m_wasStructureComputed) {
             data->m_target->m_structure = code->m_cachedObjectStructure.value();
+            if (data->m_target->m_structure->hasPartitionedNonIndexProperties()) {
+                data->m_values.resizeWithUninitializedValues(data->m_target->m_structure->propertyCount());
+            }
+        }
+        if (UNLIKELY(data->m_needsToUsePropertyFilterOnInterpreter)) {
+            if (byteCodeBlock->codeBlock()->isAsyncOrGenerator()) {
+                data->m_filter = new (PointerFreeGC) CreateObjectPrepare::CreateObjectPropertyFilter();
+            } else {
+                size_t diff = sizeof(CreateObjectPrepare::CreateObjectData);
+                if (diff % sizeof(Value)) {
+                    diff += (sizeof(Value) - (diff % sizeof(Value)));
+                }
+                data->m_filter = new (reinterpret_cast<void*>(ptr + diff)) CreateObjectPrepare::CreateObjectPropertyFilter;
+            }
+        } else if (UNLIKELY(data->m_needsToUseBigPropertyFilterOnInterpreter)) {
+            data->m_bigFilter = new (PointerFreeGC) CreateObjectPrepare::CreateObjectBigPropertyFilter();
         }
     } else {
-        ASSERT(code->m_stage == CreateObjectPrepare::FillKeyValue || code->m_stage == CreateObjectPrepare::DefineGetterSetter);
+        ASSERT(code->m_stage == CreateObjectPrepare::FillKeyValue || code->m_stage == CreateObjectPrepare::DefineGetterSetter || code->m_stage == CreateObjectPrepare::SetPrototype);
         CreateObjectPrepare::CreateObjectData* data;
         if (byteCodeBlock->codeBlock()->isAsyncOrGenerator()) {
-            data = reinterpret_cast<CreateObjectPrepare::CreateObjectData*>(registerFile[code->m_dataRegisterIndex].payload());
+            data = reinterpret_cast<CreateObjectPrepare::CreateObjectData*>(registerFile[code->m_dataRegisterIndex].asOpaquePointer());
         } else {
             data = reinterpret_cast<CreateObjectPrepare::CreateObjectData*>(&registerFile[code->m_dataRegisterIndex]);
+        }
+
+        if (UNLIKELY(code->m_stage == CreateObjectPrepare::SetPrototype)) {
+            const Value& v = registerFile[code->m_valueIndex];
+            if (v.isObject() || v.isNull()) {
+                data->m_target->setPrototype(state, v);
+            }
+            return;
         }
 
         ObjectStructurePropertyName propertyName;
         if (code->m_hasPrecomputedKey) {
             propertyName = ObjectStructurePropertyName(AtomicString::fromPayload(registerFile[code->m_keyIndex].asString()));
-            // http://www.ecma-international.org/ecma-262/6.0/#sec-__proto__-property-names-in-object-initializers
-            if (UNLIKELY(propertyName.asAtomicString() == state.context()->staticStrings().__proto__ && code->m_stage == CreateObjectPrepare::FillKeyValue)) {
-                const Value& v = registerFile[code->m_valueIndex];
-                if (v.isObject() || v.isNull()) {
-                    data->m_target->setPrototype(state, v);
-                }
-                return;
-            }
         } else {
             propertyName = ObjectStructurePropertyName(state, registerFile[code->m_keyIndex]);
         }
@@ -3107,23 +4923,47 @@ NEVER_INLINE void InterpreterSlowPath::createObjectPrepareOperation(ExecutionSta
         if (UNLIKELY(code->m_needsToUpdateFunctionName)) {
             Value propertyStringOrSymbol(propertyName.isSymbol() ? Value(propertyName.symbol()) : Value(propertyName.toValue().toString(state)));
             Value fnName = createObjectPropertyFunctionName(state, propertyStringOrSymbol, "", 0);
-            newValue.asFunction()->defineOwnProperty(state, state.context()->staticStrings().name, ObjectPropertyDescriptor(fnName));
+            newValue.asFunctionObject()->defineOwnProperty(state, state.context()->staticStrings().name, ObjectPropertyDescriptor(fnName));
         }
 
         if (data->m_wasStructureComputed) {
-            data->m_values.pushBack(newValue);
+            if (data->m_target->m_structure->hasPartitionedNonIndexProperties()) {
+                size_t valueIndex = data->m_target->m_structure->findProperty(propertyName).first;
+                ASSERT(valueIndex != SIZE_MAX);
+                data->m_values[valueIndex] = newValue;
+            } else {
+                data->m_values.pushBack(newValue);
+            }
             return;
         }
 
+        bool needsPropertySearch = true;
         size_t lastPropertyCount = data->m_properties.size();
         size_t targetIndex = lastPropertyCount;
         bool updateProperty = false;
-        for (size_t i = 0; i < lastPropertyCount; i++) {
-            if (data->m_properties[i].m_propertyName == propertyName) {
-                targetIndex = i;
-                updateProperty = true;
-                data->m_canStoreStructureOnCode = false;
-                break;
+
+        if (UNLIKELY(data->m_needsToUsePropertyFilterOnInterpreter)) {
+            auto newPropertyNameHash = propertyName.hashValue();
+            if (!data->m_filter->mayContain(newPropertyNameHash)) {
+                data->m_filter->add(newPropertyNameHash);
+                needsPropertySearch = false;
+            }
+        } else if (UNLIKELY(data->m_needsToUseBigPropertyFilterOnInterpreter)) {
+            auto newPropertyNameHash = propertyName.hashValue() * 13;
+            if (!data->m_bigFilter->mayContain(newPropertyNameHash)) {
+                data->m_bigFilter->add(newPropertyNameHash);
+                needsPropertySearch = false;
+            }
+        }
+
+        if (LIKELY(needsPropertySearch)) {
+            for (size_t i = 0; i < lastPropertyCount; i++) {
+                if (data->m_properties[i].m_propertyName == propertyName) {
+                    targetIndex = i;
+                    updateProperty = true;
+                    data->m_canStoreStructureOnCode = false;
+                    break;
+                }
             }
         }
 
@@ -3132,7 +4972,7 @@ NEVER_INLINE void InterpreterSlowPath::createObjectPrepareOperation(ExecutionSta
             newDesc = ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::AllPresent);
         } else {
             data->m_canStoreStructureOnCode = false;
-            FunctionObject* fn = registerFile[code->m_valueIndex].asFunction();
+            FunctionObject* fn = registerFile[code->m_valueIndex].asFunctionObject();
             updateObjectGetterSetterFunctionName(state, fn, registerFile[code->m_keyIndex], code->m_isGetter);
             int flag = ObjectStructurePropertyDescriptor::ConfigurablePresent | ObjectStructurePropertyDescriptor::EnumerablePresent;
             if (code->m_isGetter) {
@@ -3151,7 +4991,7 @@ NEVER_INLINE void InterpreterSlowPath::createObjectPrepareOperation(ExecutionSta
                     } else {
                         flag = flag | ObjectStructurePropertyDescriptor::HasJSSetter;
                     }
-                    gs = Value(data->m_values[targetIndex]).asPointerValue()->asJSGetterSetter();
+                    gs = interpreterValue(data->m_values[targetIndex]).asPointerValue()->asJSGetterSetter();
                 }
             } else {
                 gs = new JSGetterSetter(Value(Value::EmptyValue), Value(Value::EmptyValue));
@@ -3178,11 +5018,13 @@ NEVER_INLINE void InterpreterSlowPath::createObjectPrepareOperation(ExecutionSta
 
 NEVER_INLINE void InterpreterSlowPath::createArrayOperation(ExecutionState& state, CreateArray* code, ByteCodeBlock* byteCodeBlock, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     registerFile[code->m_registerIndex] = new ArrayObject(state, (uint64_t)code->m_length);
 }
 
 NEVER_INLINE void InterpreterSlowPath::createFunctionOperation(ExecutionState& state, CreateFunction* code, ByteCodeBlock* byteCodeBlock, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     InterpretedCodeBlock* cb = code->m_codeBlock;
 
     LexicalEnvironment* outerLexicalEnvironment = state.mostNearestHeapAllocatedLexicalEnvironment().unwrap();
@@ -3221,8 +5063,9 @@ NEVER_INLINE void InterpreterSlowPath::createFunctionOperation(ExecutionState& s
     }
 }
 
-NEVER_INLINE ArrayObject* InterpreterSlowPath::createRestElementOperation(ExecutionState& state, ByteCodeBlock* byteCodeBlock)
+NEVER_INLINE ArrayObject* InterpreterSlowPath::createRestElementOperation(ExecutionState& state, ByteCodeBlock* byteCodeBlock, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     ASSERT(state.resolveCallee());
 
     ArrayObject* newArray;
@@ -3243,8 +5086,10 @@ NEVER_INLINE ArrayObject* InterpreterSlowPath::createRestElementOperation(Execut
     return newArray;
 }
 
-NEVER_INLINE Value InterpreterSlowPath::tryOperation(ExecutionState*& state, size_t& programCounter, ByteCodeBlock* byteCodeBlock, Value* registerFile)
+NEVER_INLINE InterpreterSlowPath::Continuation InterpreterSlowPath::tryOperation(ExecutionState* state, size_t programCounter, ByteCodeBlock* byteCodeBlock, Value* registerFile)
 {
+    publishProgramCounter(*state, programCounter);
+    ControlFlowRecordStackUnwindGuard unwindGuard(state->rareData()->ensureControlFlowRecordStack(state->context()->vmInstance()));
     uint8_t* codeBuffer = byteCodeBlock->m_code.data();
     TryOperation* code = (TryOperation*)programCounter;
 
@@ -3253,9 +5098,10 @@ NEVER_INLINE Value InterpreterSlowPath::tryOperation(ExecutionState*& state, siz
     // NOTE in msvc 2019, taking value of isTryResumeProcess is required by compiler bug
     // the value of `code` is changed if programCounter is changed in release mode :(
     const bool isTryResumeProcess = code->m_isTryResumeProcess;
+    const bool isCatchResumeProcess = code->m_isCatchResumeProcess;
 
     const bool shouldUseHeapAllocatedState = inPauserScope && !inPauserResumeProcess;
-    ExecutionState* newState;
+    ExtendedExecutionState* newState;
 
     if (UNLIKELY(shouldUseHeapAllocatedState)) {
         newState = new ExtendedExecutionState(state, state->lexicalEnvironment(), state->inStrictMode());
@@ -3268,13 +5114,40 @@ NEVER_INLINE Value InterpreterSlowPath::tryOperation(ExecutionState*& state, siz
 #endif /* ESCARGOT_DEBUGGER */
 
     if (LIKELY(!inPauserResumeProcess)) {
-        state->rareData()->ensureControlFlowRecordVector()->push_back(nullptr);
-        newState->rareData()->setControlFlowRecordVector(state->rareData()->controlFlowRecordVector());
+        state->rareData()->ensureControlFlowRecordStack(state->context()->vmInstance())->push();
+        newState->rareData()->setControlFlowRecordStack(state->rareData()->controlFlowRecordStack());
     }
 
+    // the trace of a caught exception, kept for the rethrow after the finally block, together with
+    // the StackTraceData already built from it so the rethrow does not build another
     StackTraceDataOnStackVector stackTraceDataVector;
+    Optional<StackTraceData*> stackTraceData;
 
     if (LIKELY(!code->m_isCatchResumeProcess && !code->m_isFinallyResumeProcess)) {
+        auto interpretCatch = [&]() -> bool {
+            try {
+#if defined(ENABLE_EXTENDED_API)
+                ExecutionStateVariableChanger<void (*)(ExecutionState&, bool)> changer(*state, [](ExecutionState& state, bool in) {
+                    state.m_onCatch = in;
+                });
+#endif
+#ifdef ESCARGOT_DEBUGGER
+                newState->context()->setStoppingOnExceptionInProgress(false);
+#endif /* ESCARGOT_DEBUGGER */
+                Interpreter::interpret(newState, byteCodeBlock, (size_t)codeBuffer + code->m_catchPosition, registerFile);
+                if (newState->inExecutionStopState()) {
+                    return true;
+                }
+            } catch (const Value& val) {
+                stackTraceDataVector = std::move(newState->context()->vmInstance()->currentSandBox()->stackTraceDataVector());
+                stackTraceData = newState->context()->vmInstance()->currentSandBox()->materializedStackTraceData(val);
+                newState->rareData()->controlFlowRecordStack()->setBack(ControlFlowRecord(ControlFlowRecord::NeedsThrow, val));
+            }
+            return false;
+        };
+#ifdef ASAN_ENABLED
+        bool shouldInterpretCatch = false;
+#endif
         try {
 #if defined(ENABLE_EXTENDED_API)
             ExecutionStateVariableChanger<void (*)(ExecutionState&, bool)> changer(*state, [](ExecutionState& state, bool in) {
@@ -3285,10 +5158,10 @@ NEVER_INLINE Value InterpreterSlowPath::tryOperation(ExecutionState*& state, siz
             size_t newPc = programCounter + sizeof(TryOperation);
             Interpreter::interpret(newState, byteCodeBlock, newPc, registerFile);
             if (newState->inExecutionStopState()) {
-                return Value();
+                return Continuation::returnValue(state, Value());
             }
             if (UNLIKELY(isTryResumeProcess && newState->parent()->inExecutionStopState())) {
-                return Value();
+                return Continuation::returnValue(state, Value());
             }
             clearStack<512>();
             if (UNLIKELY(isTryResumeProcess)) {
@@ -3296,10 +5169,10 @@ NEVER_INLINE Value InterpreterSlowPath::tryOperation(ExecutionState*& state, siz
                 Debugger::updateStopState(state->context()->debugger(), newState, ESCARGOT_DEBUGGER_ALWAYS_STOP);
 #endif /* ESCARGOT_DEBUGGER */
                 state = newState->parent();
-                state->m_programCounter = &programCounter;
                 code = (TryOperation*)(byteCodeBlock->m_code.data() + newState->rareData()->m_programCounterWhenItStoppedByYield);
+                publishProgramCounter(*state, code);
                 newState = new ExtendedExecutionState(state, state->lexicalEnvironment(), state->inStrictMode()); //
-                newState->rareData()->setControlFlowRecordVector(state->rareData()->controlFlowRecordVector());
+                newState->rareData()->setControlFlowRecordStack(state->rareData()->controlFlowRecordStack());
             }
         } catch (const Value& val) {
             if (UNLIKELY(code->m_isTryResumeProcess)) {
@@ -3307,10 +5180,10 @@ NEVER_INLINE Value InterpreterSlowPath::tryOperation(ExecutionState*& state, siz
                 Debugger::updateStopState(state->context()->debugger(), newState, ESCARGOT_DEBUGGER_ALWAYS_STOP);
 #endif /* ESCARGOT_DEBUGGER */
                 state = newState->parent();
-                state->m_programCounter = &programCounter;
                 code = (TryOperation*)(byteCodeBlock->m_code.data() + newState->rareData()->m_programCounterWhenItStoppedByYield);
+                publishProgramCounter(*state, code);
                 newState = new ExtendedExecutionState(state, state->lexicalEnvironment(), state->inStrictMode());
-                newState->rareData()->setControlFlowRecordVector(state->rareData()->controlFlowRecordVector());
+                newState->rareData()->setControlFlowRecordStack(state->rareData()->controlFlowRecordStack());
             }
 
             newState->context()->vmInstance()->currentSandBox()->fillStackDataIntoErrorObject(val);
@@ -3318,7 +5191,7 @@ NEVER_INLINE Value InterpreterSlowPath::tryOperation(ExecutionState*& state, siz
 #ifndef NDEBUG
             char* dumpErrorInTryCatch = getenv("DUMP_ERROR_IN_TRY_CATCH");
             if (dumpErrorInTryCatch && (strcmp(dumpErrorInTryCatch, "1") == 0)) {
-                StackTraceData* data = StackTraceData::create(newState->context()->vmInstance()->currentSandBox());
+                StackTraceData* data = StackTraceData::create(newState->context()->vmInstance()->currentSandBox(), val);
                 StringBuilder builder;
                 builder.appendString("Caught error in try-catch block\n");
                 data->buildStackTrace(newState->context(), builder);
@@ -3326,27 +5199,29 @@ NEVER_INLINE Value InterpreterSlowPath::tryOperation(ExecutionState*& state, siz
             }
 #endif
             stackTraceDataVector = std::move(newState->context()->vmInstance()->currentSandBox()->stackTraceDataVector());
+            stackTraceData = newState->context()->vmInstance()->currentSandBox()->materializedStackTraceData(val);
             if (!code->m_hasCatch) {
-                newState->rareData()->controlFlowRecordVector()->back() = new ControlFlowRecord(ControlFlowRecord::NeedsThrow, val);
+                newState->rareData()->controlFlowRecordStack()->setBack(ControlFlowRecord(ControlFlowRecord::NeedsThrow, val));
             } else {
                 stackTraceDataVector.clear();
+                stackTraceData = NullOption;
                 registerFile[code->m_catchedValueRegisterIndex] = val;
-                try {
-#if defined(ENABLE_EXTENDED_API)
-                    ExecutionStateVariableChanger<void (*)(ExecutionState&, bool)> changer(*state, [](ExecutionState& state, bool in) {
-                        state.m_onCatch = in;
-                    });
-#endif
-                    Interpreter::interpret(newState, byteCodeBlock, (size_t)codeBuffer + code->m_catchPosition, registerFile);
-                    if (newState->inExecutionStopState()) {
-                        return Value();
+#ifdef ASAN_ENABLED
+                shouldInterpretCatch = true;
+#else
+                    if (interpretCatch()) {
+                        return Continuation::returnValue(state, Value());
                     }
-                } catch (const Value& val) {
-                    stackTraceDataVector = std::move(newState->context()->vmInstance()->currentSandBox()->stackTraceDataVector());
-                    newState->rareData()->controlFlowRecordVector()->back() = new ControlFlowRecord(ControlFlowRecord::NeedsThrow, val);
-                }
+#endif
             }
         }
+#ifdef ASAN_ENABLED
+        // The caught value is rooted in registerFile. Leave the C++ handler
+        // and release its GC pause before executing arbitrary JS catch code.
+        if (shouldInterpretCatch && interpretCatch()) {
+            return Continuation::returnValue(state, Value());
+        }
+#endif
     } else if (code->m_isCatchResumeProcess) {
         try {
 #if defined(ENABLE_EXTENDED_API)
@@ -3356,16 +5231,16 @@ NEVER_INLINE Value InterpreterSlowPath::tryOperation(ExecutionState*& state, siz
 #endif
             Interpreter::interpret(newState, byteCodeBlock, programCounter + sizeof(TryOperation), registerFile);
             if (UNLIKELY(newState->inExecutionStopState() || newState->parent()->inExecutionStopState())) {
-                return Value();
+                return Continuation::returnValue(state, Value());
             }
             state = newState->parent();
-            state->m_programCounter = &programCounter;
             code = (TryOperation*)(byteCodeBlock->m_code.data() + newState->rareData()->m_programCounterWhenItStoppedByYield);
+            publishProgramCounter(*state, code);
         } catch (const Value& val) {
             state = newState->parent();
-            state->m_programCounter = &programCounter;
             code = (TryOperation*)(byteCodeBlock->m_code.data() + newState->rareData()->m_programCounterWhenItStoppedByYield);
-            state->rareData()->controlFlowRecordVector()->back() = new ControlFlowRecord(ControlFlowRecord::NeedsThrow, val);
+            publishProgramCounter(*state, code);
+            state->rareData()->controlFlowRecordStack()->setBack(ControlFlowRecord(ControlFlowRecord::NeedsThrow, val));
         }
     }
 
@@ -3377,21 +5252,20 @@ NEVER_INLINE Value InterpreterSlowPath::tryOperation(ExecutionState*& state, siz
 #endif
         Interpreter::interpret(newState, byteCodeBlock, programCounter + sizeof(TryOperation), registerFile);
         if (newState->inExecutionStopState() || newState->parent()->inExecutionStopState()) {
-            return Value();
+            return Continuation::returnValue(state, Value());
         }
         state = newState->parent();
-        state->m_programCounter = &programCounter;
         code = (TryOperation*)(byteCodeBlock->m_code.data() + newState->rareData()->m_programCounterWhenItStoppedByYield);
+        publishProgramCounter(*state, code);
     } else if (code->m_hasFinalizer) {
-        if (UNLIKELY(code->m_isTryResumeProcess || code->m_isCatchResumeProcess)) {
+        if (UNLIKELY(isCatchResumeProcess)) {
 #ifdef ESCARGOT_DEBUGGER
             Debugger::updateStopState(state->context()->debugger(), newState, ESCARGOT_DEBUGGER_ALWAYS_STOP);
 #endif /* ESCARGOT_DEBUGGER */
-            state = newState->parent();
-            state->m_programCounter = &programCounter;
-            code = (TryOperation*)(codeBuffer + newState->rareData()->m_programCounterWhenItStoppedByYield);
+            // The catch resume frame has finished. Run the finalizer in a state
+            // that shares the original try's completions and can suspend again.
             newState = new ExtendedExecutionState(state, state->lexicalEnvironment(), state->inStrictMode());
-            newState->rareData()->setControlFlowRecordVector(state->rareData()->controlFlowRecordVector());
+            newState->rareData()->setControlFlowRecordStack(state->rareData()->controlFlowRecordStack());
         }
 #if defined(ENABLE_EXTENDED_API)
         ExecutionStateVariableChanger<void (*)(ExecutionState&, bool)> changer(*state, [](ExecutionState& state, bool in) {
@@ -3400,7 +5274,7 @@ NEVER_INLINE Value InterpreterSlowPath::tryOperation(ExecutionState*& state, siz
 #endif
         Interpreter::interpret(newState, byteCodeBlock, (size_t)codeBuffer + code->m_tryCatchEndPosition, registerFile);
         if (newState->inExecutionStopState()) {
-            return Value();
+            return Continuation::returnValue(state, Value());
         }
     }
 
@@ -3410,34 +5284,32 @@ NEVER_INLINE Value InterpreterSlowPath::tryOperation(ExecutionState*& state, siz
     Debugger::updateStopState(state->context()->debugger(), newState, state);
 #endif /* ESCARGOT_DEBUGGER */
 
-    ControlFlowRecord* record = state->rareData()->controlFlowRecordVector()->back();
-    state->rareData()->controlFlowRecordVector()->pop_back();
+    auto record = state->rareData()->controlFlowRecordStack()->takeBack();
 
-    if (record != nullptr) {
+    if (record) {
         if (record->reason() == ControlFlowRecord::NeedsJump) {
             size_t pos = record->wordValue();
             record->m_count--;
             if (record->count() && (record->outerLimitCount() < record->count())) {
-                state->rareData()->controlFlowRecordVector()->back() = record;
-                return Value();
+                state->rareData()->controlFlowRecordStack()->setBack(record.value());
+                return Continuation::returnValue(state, Value());
             } else {
-                programCounter = jumpTo(codeBuffer, pos);
-                return Value(Value::EmptyValue);
+                return Continuation::resumeAt(state, jumpTo(codeBuffer, pos));
             }
         } else if (record->reason() == ControlFlowRecord::NeedsThrow) {
             if (UNLIKELY(inPauserResumeProcess)) {
-                state->m_programCounter = nullptr;
+                state->m_programCounter = 0;
             }
-            state->context()->vmInstance()->currentSandBox()->rethrowPreviouslyCaughtException(*state, record->value(), std::move(stackTraceDataVector));
+            state->context()->vmInstance()->currentSandBox()->rethrowPreviouslyCaughtException(*state, record->value(), std::move(stackTraceDataVector), stackTraceData);
             ASSERT_NOT_REACHED();
             // never get here. but I add return statement for removing compile warning
-            return Value(Value::EmptyValue);
+            return Continuation::resumeAt(state, programCounter);
         } else if (record->reason() == ControlFlowRecord::NeedsReturn) {
             record->m_count--;
             if (record->count()) {
-                state->rareData()->controlFlowRecordVector()->back() = record;
+                state->rareData()->controlFlowRecordStack()->setBack(record.value());
             }
-            return record->value();
+            return Continuation::returnValue(state, record->value());
         } else {
 #if defined(ENABLE_TCO)
             // NeedsRecursion should be allocated in one of catch or finally block
@@ -3471,23 +5343,20 @@ NEVER_INLINE Value InterpreterSlowPath::tryOperation(ExecutionState*& state, siz
                 state->m_argv[i] = registerFile[argStartIndex + i];
             }
 
-            // set programCounter
-            programCounter = reinterpret_cast<size_t>(byteCodeBlock->m_code.data());
-            ASSERT(state->m_programCounter == &programCounter);
-
-            return Value(Value::EmptyValue);
+            // continue at the first bytecode of the callee
+            return Continuation::resumeAt(state, reinterpret_cast<size_t>(byteCodeBlock->m_code.data()));
 #else
-                RELEASE_ASSERT_NOT_REACHED();
+                ASSERT_UNREACHABLE();
 #endif
         }
     } else {
-        programCounter = jumpTo(codeBuffer, code->m_finallyEndPosition);
-        return Value(Value::EmptyValue);
+        return Continuation::resumeAt(state, jumpTo(codeBuffer, code->m_finallyEndPosition));
     }
 }
 
 NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& state, InitializeClass* code, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     if (code->m_stage == InitializeClass::CreateClass) {
         Value protoParent;
         Value constructorParent;
@@ -3563,6 +5432,7 @@ NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& 
                 auto functionSource = FunctionObject::createDynamicFunctionScript(state, state.context()->staticStrings().constructor, 1, &argv[0], argv[1], true, false, false, true, true);
                 functionSource.codeBlock->setAsClassConstructor();
                 functionSource.codeBlock->setAsDerivedClassConstructor();
+                functionSource.codeBlock->setAsImplicitDerivedClassConstructor();
                 constructor = new ScriptClassConstructorFunctionObject(state, constructorParent.asObject(),
                                                                        functionSource.codeBlock, functionSource.outerEnvironment, proto,
                                                                        outerClassConstructor, code->m_classSrc, name);
@@ -3578,10 +5448,10 @@ NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& 
         registerFile[code->m_classConstructorRegisterIndex] = constructor;
         registerFile[code->m_classPrototypeRegisterIndex] = proto;
     } else {
-        auto classConstructor = registerFile[code->m_classConstructorRegisterIndex].asFunction()->asScriptClassConstructorFunctionObject();
+        auto classConstructor = registerFile[code->m_classConstructorRegisterIndex].asFunctionObject()->asScriptClassConstructorFunctionObject();
         if (code->m_stage == InitializeClass::SetFieldSize) {
             classConstructor->m_instanceFieldInitData.resize(code->m_fieldSize);
-            classConstructor->m_staticFieldInitData.resize(0, code->m_staticFieldSize);
+            classConstructor->m_staticFieldInitData.vector().resize(0, code->m_staticFieldSize);
         } else if (code->m_stage == InitializeClass::InitField) {
             registerFile[code->m_propertyInitRegisterIndex] = registerFile[code->m_propertyInitRegisterIndex].toPropertyKey(state);
             std::get<0>(classConstructor->m_instanceFieldInitData[code->m_initFieldIndex]) = registerFile[code->m_propertyInitRegisterIndex];
@@ -3595,7 +5465,7 @@ NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& 
         } else if (code->m_stage == InitializeClass::SetPrivateFieldData) {
             std::get<1>(classConstructor->m_instanceFieldInitData[code->m_setPrivateFieldIndex]) = registerFile[code->m_privatePropertySetRegisterIndex];
         } else if (code->m_stage == InitializeClass::InitStaticField) {
-            std::get<0>(classConstructor->m_staticFieldInitData[code->m_staticFieldInitIndex]) = registerFile[code->m_staticPropertyInitRegisterIndex];
+            std::get<0>(classConstructor->m_staticFieldInitData[code->m_staticFieldInitIndex]) = registerFile[code->m_staticPropertyInitRegisterIndex].toPropertyKey(state);
         } else if (code->m_stage == InitializeClass::InitStaticPrivateField) {
             std::get<0>(classConstructor->m_staticFieldInitData[code->m_staticPrivateFieldInitIndex]) = registerFile[code->m_staticPrivatePropertyInitRegisterIndex];
             std::get<1>(classConstructor->m_staticFieldInitData[code->m_staticPrivateFieldInitIndex]) = ScriptClassConstructorFunctionObject::PrivateFieldValue;
@@ -3618,9 +5488,9 @@ NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& 
             Object* contextObject = classConstructor->asScriptClassConstructorFunctionObject();
 
             if (isGetter || isSetter) {
-                classConstructor->addPrivateAccessor(state, contextObject, AtomicString(state, Value(std::get<0>(classConstructor->m_staticFieldInitData[code->m_staticPrivateFieldSetIndex])).asString()), v.asFunction(), isGetter, isSetter);
+                classConstructor->addPrivateAccessor(state, contextObject, AtomicString(state, Value(std::get<0>(classConstructor->m_staticFieldInitData[code->m_staticPrivateFieldSetIndex])).asString()), v.asFunctionObject(), isGetter, isSetter);
             } else if (type == ScriptClassConstructorFunctionObject::PrivateFieldMethod) {
-                classConstructor->addPrivateMethod(state, contextObject, AtomicString(state, Value(std::get<0>(classConstructor->m_staticFieldInitData[code->m_staticPrivateFieldSetIndex])).asString()), v.asFunction());
+                classConstructor->addPrivateMethod(state, contextObject, AtomicString(state, Value(std::get<0>(classConstructor->m_staticFieldInitData[code->m_staticPrivateFieldSetIndex])).asString()), v.asFunctionObject());
             } else {
                 classConstructor->addPrivateField(state, contextObject, AtomicString(state, Value(std::get<0>(classConstructor->m_staticFieldInitData[code->m_staticPrivateFieldSetIndex])).asString()), v);
             }
@@ -3636,6 +5506,7 @@ NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& 
 
 NEVER_INLINE void InterpreterSlowPath::superOperation(ExecutionState& state, SuperReference* code, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     if (code->m_isCall) {
         // Let newTarget be GetNewTarget().
         Object* newTarget = state.getNewTarget();
@@ -3651,6 +5522,7 @@ NEVER_INLINE void InterpreterSlowPath::superOperation(ExecutionState& state, Sup
 
 NEVER_INLINE void InterpreterSlowPath::complexSetObjectOperation(ExecutionState& state, ComplexSetObjectOperation* code, Value* registerFile, ByteCodeBlock* byteCodeBlock)
 {
+    publishProgramCounter(state, code);
     if (code->m_type == ComplexSetObjectOperation::Super) {
         // find `this` value for receiver
         Value thisValue(Value::ForceUninitialized);
@@ -3670,12 +5542,16 @@ NEVER_INLINE void InterpreterSlowPath::complexSetObjectOperation(ExecutionState&
         //    [...]
         //    Let succeeded be ? base.[[Set]](GetReferencedName(V), W, GetThisValue(V)).
         //    If succeeded is false and IsStrictReference(V) is true, throw a TypeError exception.
-        bool result = object.toObject(state)->set(state, ObjectPropertyName(state, registerFile[code->m_propertyNameIndex]), registerFile[code->m_loadRegisterIndex], thisValue);
+        Object* superBaseObject = object.toObject(state);
+        ObjectPropertyName superPropertyName(state, registerFile[code->m_propertyNameIndex]);
+        bool result = superBaseObject->set(state, superPropertyName, registerFile[code->m_loadRegisterIndex], thisValue);
         if (UNLIKELY(!result)) {
             // testing is strict mode || IsStrictReference(V)
             // IsStrictReference returns true if code is class method
             if (state.inStrictMode() || !state.resolveCallee()->codeBlock()->asInterpretedCodeBlock()->isObjectMethod()) {
-                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ObjectPropertyName(state, registerFile[code->m_propertyNameIndex]).toExceptionString(), false, String::emptyString(), ErrorObject::Messages::DefineProperty_NotWritable);
+                Object* tagObject = thisValue.isObject() ? thisValue.asObject() : superBaseObject;
+                bool isGetterOnlyAccessor = Object::isGetterOnlyAccessorProperty(state, superBaseObject, superPropertyName);
+                Object::throwCannotWriteError(state, tagObject, superPropertyName.toObjectStructurePropertyName(state), isGetterOnlyAccessor);
             }
         }
     } else {
@@ -3688,6 +5564,7 @@ NEVER_INLINE void InterpreterSlowPath::complexSetObjectOperation(ExecutionState&
 
 NEVER_INLINE void InterpreterSlowPath::complexGetObjectOperation(ExecutionState& state, ComplexGetObjectOperation* code, Value* registerFile, ByteCodeBlock* byteCodeBlock)
 {
+    publishProgramCounter(state, code);
     if (code->m_type == ComplexGetObjectOperation::Super) {
         // find `this` value for receiver
         Value thisValue(Value::ForceUninitialized);
@@ -3709,17 +5586,19 @@ NEVER_INLINE void InterpreterSlowPath::complexGetObjectOperation(ExecutionState&
     }
 }
 
-NEVER_INLINE Value InterpreterSlowPath::openLexicalEnvironment(ExecutionState*& state, size_t& programCounter, ByteCodeBlock* byteCodeBlock, Value* registerFile)
+NEVER_INLINE InterpreterSlowPath::Continuation InterpreterSlowPath::openLexicalEnvironment(ExecutionState* state, size_t programCounter, ByteCodeBlock* byteCodeBlock, Value* registerFile)
 {
+    publishProgramCounter(*state, programCounter);
+    ControlFlowRecordStackUnwindGuard unwindGuard(state->rareData()->ensureControlFlowRecordStack(state->context()->vmInstance()));
     OpenLexicalEnvironment* code = (OpenLexicalEnvironment*)programCounter;
     bool inWithStatement = code->m_kind == OpenLexicalEnvironment::WithStatement;
 
-    ExecutionState* newState = nullptr;
+    ExtendedExecutionState* newState = nullptr;
 
     if (LIKELY(inWithStatement)) {
         // with statement case
         LexicalEnvironment* env = state->lexicalEnvironment();
-        state->rareData()->ensureControlFlowRecordVector()->push_back(nullptr);
+        state->rareData()->ensureControlFlowRecordStack(state->context()->vmInstance())->push();
         size_t newPc = programCounter + sizeof(OpenLexicalEnvironment);
         uint8_t* codeBuffer = byteCodeBlock->m_code.data();
 
@@ -3728,7 +5607,7 @@ NEVER_INLINE Value InterpreterSlowPath::openLexicalEnvironment(ExecutionState*& 
         LexicalEnvironment* newEnv = new LexicalEnvironment(newRecord, env);
 
         newState = new ExtendedExecutionState(state, newEnv, state->inStrictMode());
-        newState->rareData()->setControlFlowRecordVector(state->rareData()->controlFlowRecordVector());
+        newState->rareData()->setControlFlowRecordStack(state->rareData()->controlFlowRecordStack());
     } else {
         // resume execution case
         ASSERT(code->m_kind == OpenLexicalEnvironment::ResumeExecution);
@@ -3745,49 +5624,47 @@ NEVER_INLINE Value InterpreterSlowPath::openLexicalEnvironment(ExecutionState*& 
     Interpreter::interpret(newState, byteCodeBlock, newPc, registerFile);
 
     if (newState->inExecutionStopState() || (!inWithStatement && newState->parent()->inExecutionStopState())) {
-        return Value();
+        return Continuation::returnValue(state, Value());
     }
 
     if (UNLIKELY(!inWithStatement)) {
         state = newState->parent();
-        state->m_programCounter = &programCounter;
         code = (OpenLexicalEnvironment*)(byteCodeBlock->m_code.data() + newState->rareData()->m_programCounterWhenItStoppedByYield);
+        publishProgramCounter(*state, code);
     }
 
 #ifdef ESCARGOT_DEBUGGER
     Debugger::updateStopState(state->context()->debugger(), newState, state);
 #endif /* ESCARGOT_DEBUGGER */
 
-    ControlFlowRecord* record = state->rareData()->controlFlowRecordVector()->back();
-    state->rareData()->controlFlowRecordVector()->pop_back();
+    auto record = state->rareData()->controlFlowRecordStack()->takeBack();
 
     if (record) {
         if (record->reason() == ControlFlowRecord::NeedsJump) {
             size_t pos = record->wordValue();
             record->m_count--;
             if (record->count() && (record->outerLimitCount() < record->count())) {
-                state->rareData()->controlFlowRecordVector()->back() = record;
-                return Value();
+                state->rareData()->controlFlowRecordStack()->setBack(record.value());
+                return Continuation::returnValue(state, Value());
             } else {
-                programCounter = jumpTo(codeBuffer, pos);
-                return Value(Value::EmptyValue);
+                return Continuation::resumeAt(state, jumpTo(codeBuffer, pos));
             }
         } else {
             ASSERT(record->reason() == ControlFlowRecord::NeedsReturn);
             record->m_count--;
             if (record->count()) {
-                state->rareData()->controlFlowRecordVector()->back() = record;
+                state->rareData()->controlFlowRecordStack()->setBack(record.value());
             }
-            return record->value();
+            return Continuation::returnValue(state, record->value());
         }
     } else {
-        programCounter = jumpTo(codeBuffer, code->m_endPostion);
-        return Value(Value::EmptyValue);
+        return Continuation::resumeAt(state, jumpTo(codeBuffer, code->m_endPostion));
     }
 }
 
 NEVER_INLINE void InterpreterSlowPath::replaceBlockLexicalEnvironmentOperation(ExecutionState& state, size_t programCounter, ByteCodeBlock* byteCodeBlock)
 {
+    publishProgramCounter(state, programCounter);
     ReplaceBlockLexicalEnvironmentOperation* code = (ReplaceBlockLexicalEnvironmentOperation*)programCounter;
     // setup new env
     EnvironmentRecord* newRecord;
@@ -3797,7 +5674,11 @@ NEVER_INLINE void InterpreterSlowPath::replaceBlockLexicalEnvironmentOperation(E
     InterpretedCodeBlock::BlockInfo* blockInfo = reinterpret_cast<InterpretedCodeBlock::BlockInfo*>(code->m_blockInfo);
     ASSERT(blockInfo && blockInfo->shouldAllocateEnvironment());
     if (LIKELY(shouldUseIndexedStorage)) {
-        newRecord = new DeclarativeEnvironmentRecordIndexed(state, blockInfo);
+        if (byteCodeBlock->m_codeBlock->canAllocateEnvironmentOnStack()) {
+            newRecord = new (alloca(sizeof(DeclarativeEnvironmentRecordIndexedOnStack))) DeclarativeEnvironmentRecordIndexedOnStack(state, blockInfo);
+        } else {
+            newRecord = new DeclarativeEnvironmentRecordIndexed(state, blockInfo);
+        }
     } else {
         newRecord = new DeclarativeEnvironmentRecordNotIndexed(state);
 
@@ -3813,10 +5694,13 @@ NEVER_INLINE void InterpreterSlowPath::replaceBlockLexicalEnvironmentOperation(E
     state.setLexicalEnvironment(newEnv, state.inStrictMode());
 }
 
-NEVER_INLINE Value InterpreterSlowPath::blockOperation(ExecutionState*& state, BlockOperation* code, size_t& programCounter, ByteCodeBlock* byteCodeBlock, Value* registerFile)
+NEVER_INLINE InterpreterSlowPath::Continuation InterpreterSlowPath::blockOperation(ExecutionState* state, BlockOperation* code, ByteCodeBlock* byteCodeBlock, Value* registerFile)
 {
-    state->rareData()->ensureControlFlowRecordVector()->push_back(nullptr);
-    size_t newPc = programCounter + sizeof(BlockOperation);
+    publishProgramCounter(*state, code);
+    ControlFlowRecordStackUnwindGuard unwindGuard(state->rareData()->ensureControlFlowRecordStack(state->context()->vmInstance()));
+    // Push an empty completion before sharing the stack with newState.
+    state->rareData()->ensureControlFlowRecordStack(state->context()->vmInstance())->push();
+    size_t newPc = reinterpret_cast<size_t>(code) + sizeof(BlockOperation);
     uint8_t* codeBuffer = byteCodeBlock->m_code.data();
 
     // setup new env
@@ -3830,25 +5714,44 @@ NEVER_INLINE Value InterpreterSlowPath::blockOperation(ExecutionState*& state, B
         InterpretedCodeBlock::BlockInfo* blockInfo = reinterpret_cast<InterpretedCodeBlock::BlockInfo*>(code->m_blockInfo);
         ASSERT(blockInfo->shouldAllocateEnvironment());
         if (LIKELY(shouldUseIndexedStorage)) {
-            newRecord = new DeclarativeEnvironmentRecordIndexed(*state, blockInfo);
+            if (byteCodeBlock->m_codeBlock->canAllocateEnvironmentOnStack()) {
+                newRecord = new (alloca(sizeof(DeclarativeEnvironmentRecordIndexedOnStack))) DeclarativeEnvironmentRecordIndexedOnStack(*state, blockInfo);
+            } else {
+                newRecord = new DeclarativeEnvironmentRecordIndexed(*state, blockInfo);
+            }
         } else {
-            newRecord = new DeclarativeEnvironmentRecordNotIndexed(*state, false, blockInfo->fromCatchClauseNode());
+            bool isParameterBodyScope = byteCodeBlock->m_codeBlock->functionBodyBlockIndex()
+                && blockInfo->blockIndex() == byteCodeBlock->m_codeBlock->functionBodyBlockIndex();
+            newRecord = new DeclarativeEnvironmentRecordNotIndexed(*state, isParameterBodyScope, blockInfo->fromCatchClauseNode());
 
             auto& iv = blockInfo->identifiers();
             auto siz = iv.size();
             for (size_t i = 0; i < siz; i++) {
-                newRecord->createBinding(*state, iv[i].m_name, false, iv[i].m_isMutable, false);
+                bool isParameterCopy = isParameterBodyScope && byteCodeBlock->m_codeBlock->isParameterName(iv[i].m_name);
+                bool isParameterEvalBodyArguments = isParameterBodyScope
+                    && byteCodeBlock->m_codeBlock->hasEvalInParameter() && byteCodeBlock->m_codeBlock->isArrowFunctionExpression()
+                    && iv[i].m_name == byteCodeBlock->m_codeBlock->context()->staticStrings().arguments;
+                newRecord->createBinding(*state, iv[i].m_name, false, iv[i].m_isMutable, isParameterCopy || isParameterEvalBodyArguments);
             }
         }
-        newEnv = new LexicalEnvironment(newRecord, state->lexicalEnvironment());
-        ASSERT(newEnv->isAllocatedOnHeap());
+        if (LIKELY(blockInfo->canAllocateEnvironmentOnStack())) {
+            newEnv = new (alloca(sizeof(LexicalEnvironment))) LexicalEnvironment(newRecord, state->lexicalEnvironment()
+#ifndef NDEBUG
+                                                                                                ,
+                                                                                 false
+#endif
+            );
+        } else {
+            newEnv = new LexicalEnvironment(newRecord, state->lexicalEnvironment());
+            ASSERT(newEnv->isAllocatedOnHeap());
+        }
     } else {
         newRecord = nullptr;
         newEnv = nullptr;
     }
 
     bool shouldUseHeapAllocatedState = inPauserScope && !inPauserResumeProcess;
-    ExecutionState* newState;
+    ExtendedExecutionState* newState;
     if (UNLIKELY(shouldUseHeapAllocatedState)) {
         newState = new ExtendedExecutionState(state, newEnv, state->inStrictMode());
     } else {
@@ -3860,54 +5763,68 @@ NEVER_INLINE Value InterpreterSlowPath::blockOperation(ExecutionState*& state, B
 #endif /* ESCARGOT_DEBUGGER */
 
     if (!LIKELY(inPauserResumeProcess)) {
-        newState->rareData()->setControlFlowRecordVector(state->rareData()->controlFlowRecordVector());
+        newState->rareData()->setControlFlowRecordStack(state->rareData()->controlFlowRecordStack());
     }
 
-    Interpreter::interpret(newState, byteCodeBlock, newPc, registerFile);
+    // Track the byte offset of the first instruction in this block so we can
+    // detect when a NeedsJump destination falls within our own block range.
+    size_t blockStartOffset = newPc - (size_t)codeBuffer;
+    size_t innerPc = newPc;
+
+interpretBlock:
+    Interpreter::interpret(newState, byteCodeBlock, innerPc, registerFile);
+
     if (newState->inExecutionStopState() || (inPauserResumeProcess && newState->parent()->inExecutionStopState())) {
-        return Value();
+        return Continuation::returnValue(state, Value());
     }
 
     if (UNLIKELY(inPauserResumeProcess)) {
         state = newState->parent();
-        state->m_programCounter = &programCounter;
         code = (BlockOperation*)(byteCodeBlock->m_code.data() + newState->rareData()->m_programCounterWhenItStoppedByYield);
+        publishProgramCounter(*state, code);
     }
 
 #ifdef ESCARGOT_DEBUGGER
     Debugger::updateStopState(state->context()->debugger(), newState, state);
 #endif /* ESCARGOT_DEBUGGER */
 
-    ControlFlowRecord* record = state->rareData()->controlFlowRecordVector()->back();
-    state->rareData()->controlFlowRecordVector()->pop_back();
+    auto record = state->rareData()->controlFlowRecordStack()->takeBack();
 
-    if (record != nullptr) {
+    if (record) {
         if (record->reason() == ControlFlowRecord::NeedsJump) {
             size_t pos = record->wordValue();
             record->m_count--;
+            // When the destination falls inside this block's range, handle it
+            // locally by re-running the inner interpreter from that position.
+            // This must be checked before the normal propagation/final-hop logic
+            // because the destination may be within this block regardless of count.
+            if (!inPauserResumeProcess && pos >= blockStartOffset && pos < code->m_blockEndPosition) {
+                innerPc = jumpTo(codeBuffer, pos);
+                state->rareData()->controlFlowRecordStack()->push();
+                goto interpretBlock;
+            }
             if (record->count() && (record->outerLimitCount() < record->count())) {
-                state->rareData()->controlFlowRecordVector()->back() = record;
-                return Value();
+                state->rareData()->controlFlowRecordStack()->setBack(record.value());
+                return Continuation::returnValue(state, Value());
             } else {
-                programCounter = jumpTo(codeBuffer, pos);
-                return Value(Value::EmptyValue);
+                return Continuation::resumeAt(state, jumpTo(codeBuffer, pos));
             }
         } else {
             ASSERT(record->reason() == ControlFlowRecord::NeedsReturn);
             record->m_count--;
             if (record->count()) {
-                state->rareData()->controlFlowRecordVector()->back() = record;
+                state->rareData()->controlFlowRecordStack()->setBack(record.value());
             }
-            return record->value();
+            return Continuation::returnValue(state, record->value());
         }
     } else {
-        programCounter = jumpTo(codeBuffer, code->m_blockEndPosition);
-        return Value(Value::EmptyValue);
+        return Continuation::resumeAt(state, jumpTo(codeBuffer, code->m_blockEndPosition));
     }
 }
 
 NEVER_INLINE void InterpreterSlowPath::binaryInOperation(ExecutionState& state, BinaryInOperation* code, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     const Value& left = registerFile[code->m_srcIndex0];
     const Value& right = registerFile[code->m_srcIndex1];
     if (!right.isObject()) {
@@ -3921,16 +5838,17 @@ NEVER_INLINE void InterpreterSlowPath::binaryInOperation(ExecutionState& state, 
     }
 }
 
-NEVER_INLINE Value InterpreterSlowPath::constructOperation(ExecutionState& state, const Value& constructor, const size_t argc, Value* argv)
+NEVER_INLINE Value InterpreterSlowPath::constructOperation(ExecutionState& state, const Value& constructor, const size_t argc, Value* argv, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     if (!constructor.isConstructor()) {
-        if (constructor.isFunction()) {
-            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::Not_Constructor_Function, constructor.asFunction()->codeBlock()->functionName());
+        if (constructor.isFunctionObject()) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::Not_Constructor_Function, constructor.asFunctionObject()->codeBlock()->functionName());
         }
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::Not_Constructor);
     }
 
-    return constructor.asPointerValue()->construct(state, argc, argv, constructor.asObject());
+    return constructor.asObject()->construct(state, argc, argv, constructor.asObject());
 }
 
 static Value callDynamicImportResolved(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
@@ -3947,7 +5865,7 @@ static Value callDynamicImportResolved(ExecutionState& state, Value thisValue, s
         }
         return Value(s->getModuleNamespace(state));
     },
-                         outerPromise->m_loadedScript);
+                         outerPromise->m_loadedScript.value());
 
     if (result.error.isEmpty()) {
         if (outerPromise->m_loadedScript->moduleData()->m_asyncEvaluating) {
@@ -3977,6 +5895,7 @@ static Value callDynamicImportRejected(ExecutionState& state, Value thisValue, s
 
 NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& state, CallComplexCase* code, Value* registerFile, ByteCodeBlock* byteCodeBlock)
 {
+    publishProgramCounter(state, code);
     switch (code->m_kind) {
     case CallComplexCase::InWithScope: {
         const AtomicString& calleeName = code->m_calleeName;
@@ -3997,7 +5916,7 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
         } else {
             if (code->m_hasSpreadElement) {
                 ValueVector spreadArgs;
-                spreadFunctionArguments(state, &registerFile[code->m_argumentsStartIndex], code->m_argumentCount, spreadArgs);
+                spreadFunctionArguments(state, &registerFile[code->m_argumentsStartIndex], code->m_argumentCount, spreadArgs, reinterpret_cast<size_t>(code));
                 registerFile[code->m_resultIndex] = Object::call(state, callee, receiverObj, spreadArgs.size(), spreadArgs.data());
             } else {
                 registerFile[code->m_resultIndex] = Object::call(state, callee, receiverObj, code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
@@ -4009,22 +5928,24 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
         ASSERT(!code->m_isOptional);
         const Value& callee = registerFile[code->m_calleeIndex];
         const Value& receiver = registerFile[code->m_receiverOrThisIndex];
-        if (UNLIKELY(!callee.isPointerValue() || !receiver.isPointerValue())) {
+        if (UNLIKELY(!callee.isObject() || !receiver.isObject())) {
             ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::NOT_Callable);
         }
 
         auto functionRecord = state.mostNearestFunctionLexicalEnvironment()->record()->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord();
 
-        if (callee.asPointerValue() == state.context()->globalObject()->functionApply()) {
+        if (callee.asObject() == state.context()->globalObject()->functionApply()) {
             if (!functionRecord->argumentsObject()) {
                 Value* v = ALLOCA(sizeof(Value) * state.argc(), Value);
-                memcpy(v, state.argv(), sizeof(Value) * state.argc());
-                registerFile[code->m_resultIndex] = receiver.asPointerValue()->call(state, registerFile[code->m_argumentsStartIndex], state.argc(), v);
+                if (state.argc()) {
+                    memcpy(v, state.argv(), sizeof(Value) * state.argc());
+                }
+                registerFile[code->m_resultIndex] = receiver.asObject()->call(state, registerFile[code->m_argumentsStartIndex], state.argc(), v);
                 return;
             }
         }
 
-        ensureArgumentsObjectOperation(state, byteCodeBlock, registerFile);
+        ensureArgumentsObjectOperation(state, byteCodeBlock, registerFile, reinterpret_cast<size_t>(code));
 
         const auto& idInfo = byteCodeBlock->m_codeBlock->identifierInfos();
         AtomicString argumentsAtomicString = state.context()->staticStrings().arguments;
@@ -4039,7 +5960,7 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
             }
         }
         Value argv[2] = { registerFile[code->m_argumentsStartIndex], argumentsValue };
-        registerFile[code->m_resultIndex] = callee.asPointerValue()->call(state, registerFile[code->m_receiverOrThisIndex], 2, argv);
+        registerFile[code->m_resultIndex] = callee.asObject()->call(state, registerFile[code->m_receiverOrThisIndex], 2, argv);
         break;
     }
     case CallComplexCase::MayBuiltinEval: {
@@ -4048,7 +5969,7 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
         ValueVector spreadArgs;
 
         if (code->m_hasSpreadElement) {
-            spreadFunctionArguments(state, &registerFile[code->m_argumentsStartIndex], code->m_argumentCount, spreadArgs);
+            spreadFunctionArguments(state, &registerFile[code->m_argumentsStartIndex], code->m_argumentCount, spreadArgs, reinterpret_cast<size_t>(code));
             argv = spreadArgs.data();
             argc = spreadArgs.size();
         } else {
@@ -4069,7 +5990,7 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
 
                 registerFile[code->m_resultIndex] = state.context()->globalObject()->evalLocal(state, arg, registerFile[code->m_receiverOrThisIndex],
                                                                                                byteCodeBlock->m_codeBlock->asInterpretedCodeBlock(),
-                                                                                               code->m_inWithScope);
+                                                                                               code->m_inWithScope, code->m_isDirectEvalInParameterScope);
             } else {
                 Value thisValue;
                 if (code->m_inWithScope) {
@@ -4095,22 +6016,42 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
         const Value& callee = registerFile[code->m_calleeIndex];
         const Value& receiver = code->m_receiverOrThisIndex == REGISTER_LIMIT ? Value() : registerFile[code->m_receiverOrThisIndex];
 
-        // if PointerValue is not callable, PointerValue::call function throws builtin error
+        // if the callee Object is not callable, Object::call function throws builtin error
         // https://www.ecma-international.org/ecma-262/6.0/#sec-call
         // If IsCallable(F) is false, throw a TypeError exception.
-        if (UNLIKELY(!callee.isPointerValue())) {
+        if (UNLIKELY(!callee.isObject())) {
             ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::NOT_Callable);
         }
 
         {
             ValueVector spreadArgs;
-            spreadFunctionArguments(state, &registerFile[code->m_argumentsStartIndex], code->m_argumentCount, spreadArgs);
+            spreadFunctionArguments(state, &registerFile[code->m_argumentsStartIndex], code->m_argumentCount, spreadArgs, reinterpret_cast<size_t>(code));
             // Return F.[[Call]](V, argumentsList).
-            registerFile[code->m_resultIndex] = callee.asPointerValue()->call(state, receiver, spreadArgs.size(), spreadArgs.data());
+            registerFile[code->m_resultIndex] = callee.asObject()->call(state, receiver, spreadArgs.size(), spreadArgs.data());
         }
         break;
     }
-    case CallComplexCase::Super: {
+    case CallComplexCase::SoleSpreadElement: {
+        ASSERT(!code->m_isOptional);
+        const Value& callee = registerFile[code->m_calleeIndex];
+        const Value& receiver = code->m_receiverOrThisIndex == REGISTER_LIMIT ? Value() : registerFile[code->m_receiverOrThisIndex];
+
+        // m_argumentsStartIndex holds the raw iterable directly (see CallExpressionNode's
+        // isSoleSpreadElement codegen) - no CreateSpreadArrayObject was built for it
+        ValueVector spreadArgs;
+        spreadSoleIterableArgument(state, registerFile[code->m_argumentsStartIndex], spreadArgs);
+
+        // ArgumentListEvaluation precedes the callable check (ECMA-262 EvaluateCall).
+        // The iterator must run, and its exception takes precedence over TypeError.
+        if (UNLIKELY(!callee.isObject())) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::NOT_Callable);
+        }
+
+        registerFile[code->m_resultIndex] = callee.asObject()->call(state, receiver, spreadArgs.size(), spreadArgs.data());
+        break;
+    }
+    case CallComplexCase::Super:
+    case CallComplexCase::SuperSoleSpreadElement: {
         ASSERT(!code->m_isOptional);
         // Let newTarget be GetNewTarget().
         Object* newTarget = state.getNewTarget();
@@ -4124,8 +6065,25 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
         Value* argv;
         ValueVector spreadArgs;
 
-        if (code->m_hasSpreadElement) {
-            spreadFunctionArguments(state, &registerFile[code->m_argumentsStartIndex], code->m_argumentCount, spreadArgs);
+        if (code->m_kind == CallComplexCase::SuperSoleSpreadElement) {
+            const Value& source = registerFile[code->m_argumentsStartIndex];
+            if (byteCodeBlock->m_codeBlock->isImplicitDerivedClassConstructor()
+                && source.isObject() && source.asObject()->isArrayObject()) {
+                // The synthesized constructor is specified in terms of the
+                // invocation's argument List, not an observable array spread.
+                ArrayObject* args = source.asObject()->asArrayObject();
+                const uint32_t length = args->arrayLength(state);
+                spreadArgs.reserve(length);
+                for (uint32_t i = 0; i < length; ++i) {
+                    spreadArgs.push_back(args->getOwnProperty(state, ObjectPropertyName(state, i)).value(state, args));
+                }
+            } else {
+                spreadSoleIterableArgument(state, source, spreadArgs);
+            }
+            argv = spreadArgs.data();
+            argc = spreadArgs.size();
+        } else if (code->m_hasSpreadElement) {
+            spreadFunctionArguments(state, &registerFile[code->m_argumentsStartIndex], code->m_argumentCount, spreadArgs, reinterpret_cast<size_t>(code));
             argv = spreadArgs.data();
             argc = spreadArgs.size();
         } else {
@@ -4138,7 +6096,7 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
         Value* stackStorage = registerFile + byteCodeBlock->m_requiredOperandRegisterNumber;
         // below if-statement is not spec
         // using this value on stack is trick for callConstructor util
-        if (stackStorage[0].isPointerValue() && stackStorage[0].asPointerValue()) {
+        if (stackStorage[0].isObject() && stackStorage[0].asObject()) {
             result = stackStorage[0].asObject();
             if (registerFile[code->m_calleeIndex].isObject() && registerFile[code->m_calleeIndex].asObject()->isScriptClassConstructorFunctionObject()) {
                 Object::callConstructor(state, registerFile[code->m_calleeIndex], result.asObject(), argc, argv, newTarget);
@@ -4221,19 +6179,25 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
         break;
     }
     default:
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
 }
 
-NEVER_INLINE void InterpreterSlowPath::spreadFunctionArguments(ExecutionState& state, const Value* argv, const size_t argc, ValueVector& argVector)
+NEVER_INLINE void InterpreterSlowPath::spreadFunctionArguments(ExecutionState& state, const Value* argv, const size_t argc, ValueVector& argVector, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     for (size_t i = 0; i < argc; i++) {
         Value arg = argv[i];
         if (arg.isObject() && arg.asObject()->isSpreadArray()) {
             ArrayObject* spreadArray = arg.asObject()->asArrayObject();
-            ASSERT(spreadArray->isFastModeArray());
-            for (size_t i = 0; i < spreadArray->arrayLength(state); i++) {
-                argVector.push_back(spreadArray->m_fastModeData[i]);
+            if (spreadArray->isFastModeArray()) {
+                for (size_t i = 0; i < spreadArray->arrayLength(state); i++) {
+                    argVector.push_back(interpreterValue(spreadArray->m_fastModeData[i]));
+                }
+            } else {
+                for (size_t i = 0; i < spreadArray->arrayLength(state); i++) {
+                    argVector.push_back(spreadArray->getOwnProperty(state, ObjectPropertyName(state, i)).value(state, spreadArray));
+                }
             }
         } else {
             argVector.push_back(arg);
@@ -4241,54 +6205,88 @@ NEVER_INLINE void InterpreterSlowPath::spreadFunctionArguments(ExecutionState& s
     }
 }
 
+NEVER_INLINE void InterpreterSlowPath::spreadSoleIterableArgument(ExecutionState& state, const Value& source, ValueVector& argVector)
+{
+    // `f(...args)` with nothing else in the argument list: unlike spreadFunctionArguments
+    // (which re-flattens an already-built spread ArrayObject), there is no
+    // CreateSpreadArrayObject here to unwrap - source is the raw iterable itself, so it can
+    // be scanned directly with the same fast-mode-array/Set bulk-copy checks the array/Set
+    // literal spread paths already use (IteratorObject::tryFastArrayIterationSource /
+    // tryFastSetIterationSource), falling back to the generic iterator protocol otherwise
+    Optional<ArrayObject*> fastArray = IteratorObject::tryFastArrayIterationSource(state, source);
+    if (LIKELY(fastArray)) {
+        ArrayObject* arr = fastArray.value();
+        uint32_t len = arr->arrayLength(state);
+        argVector.reserve(len);
+        for (uint32_t i = 0; i < len; i++) {
+            Value v = interpreterValue(arr->m_fastModeData[i]);
+            // a hole reads as undefined (indexed-prototype protector already checked)
+            argVector.push_back(LIKELY(!v.isEmpty()) ? v : Value());
+        }
+        return;
+    }
+
+    Optional<SetObject*> fastSet = IteratorObject::tryFastSetIterationSource(state, source);
+    if (LIKELY(fastSet)) {
+        const SetObject::SetObjectData& storage = fastSet.value()->storage();
+        argVector.reserve(storage.size());
+        for (size_t i = 0; i < storage.size(); i++) {
+            Value v = storage[i];
+            // deleted entries are tombstones left in place, not physically removed
+            if (LIKELY(!v.isEmpty())) {
+                argVector.push_back(v);
+            }
+        }
+        return;
+    }
+
+    IteratorRecord* iteratorRecord = IteratorObject::getIterator(state, source);
+    while (true) {
+        auto next = IteratorObject::iteratorStepValue(state, iteratorRecord);
+        if (!next.hasValue()) {
+            break;
+        }
+        argVector.push_back(next.value());
+    }
+}
+
 NEVER_INLINE void InterpreterSlowPath::createEnumerateObject(ExecutionState& state, CreateEnumerateObject* code, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     Object* obj = registerFile[code->m_objectRegisterIndex].toObject(state);
     bool isDestruction = code->m_isDestruction;
 
     EnumerateObject* enumObj;
     if (isDestruction) {
-        enumObj = new EnumerateObjectWithDestruction(state, obj);
+        enumObj = new EnumerateObjectWithDestruction(state, obj, code->m_isObjectRest);
     } else {
         enumObj = new EnumerateObjectWithIteration(state, obj);
     }
-    registerFile[code->m_dataRegisterIndex] = Value((PointerValue*)enumObj);
+    registerFile[code->m_dataRegisterIndex] = Value(enumObj);
 }
 
-NEVER_INLINE void InterpreterSlowPath::checkLastEnumerateKey(ExecutionState& state, CheckLastEnumerateKey* code, uint8_t* codeBuffer, size_t& programCounter, Value* registerFile)
+NEVER_INLINE size_t InterpreterSlowPath::checkLastEnumerateKey(ExecutionState& state, CheckLastEnumerateKey* code, uint8_t* codeBuffer, size_t programCounter, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     EnumerateObject* data = (EnumerateObject*)registerFile[code->m_registerIndex].asPointerValue();
     if (data->checkLastEnumerateKey(state)) {
+        registerFile[code->m_registerIndex] = Value();
         delete data;
-        programCounter = jumpTo(codeBuffer, code->m_exitPosition);
-    } else {
-        ADD_PROGRAM_COUNTER(CheckLastEnumerateKey);
+        return jumpTo(codeBuffer, code->m_exitPosition);
     }
+    return programCounter + sizeof(CheckLastEnumerateKey);
 }
 
 NEVER_INLINE void InterpreterSlowPath::markEnumerateKey(ExecutionState& state, MarkEnumerateKey* code, Value* registerFile)
 {
-    EnumerateObject* data = (EnumerateObject*)registerFile[code->m_dataRegisterIndex].asPointerValue();
-    Value key = registerFile[code->m_keyRegisterIndex];
-    bool mark = false;
-    for (size_t i = 0; i < data->m_keys.size(); i++) {
-        Value cachedKey = data->m_keys[i];
-        if (!cachedKey.isEmpty()) {
-            if (key.isString() && cachedKey.isString()) {
-                mark = key.asString()->equals(cachedKey.asString());
-            } else if (key.isSymbol() && cachedKey.isSymbol()) {
-                mark = (key.asSymbol() == cachedKey.asSymbol());
-            }
-        }
-        if (mark) {
-            data->m_keys[i] = Value(Value::EmptyValue);
-            break;
-        }
-    }
+    // record a key excluded from the rest element of an object pattern
+    EnumerateObjectWithDestruction* data = (EnumerateObjectWithDestruction*)registerFile[code->m_dataRegisterIndex].asPointerValue();
+    data->addExcludedKey(registerFile[code->m_keyRegisterIndex]);
 }
 
-NEVER_INLINE void InterpreterSlowPath::executionPauseOperation(ExecutionState& state, Value* registerFile, size_t& programCounter, uint8_t* codeBuffer)
+NEVER_INLINE void InterpreterSlowPath::executionPauseOperation(ExecutionState& state, Value* registerFile, size_t programCounter, uint8_t* codeBuffer)
 {
+    publishProgramCounter(state, programCounter);
     ExecutionPause* code = (ExecutionPause*)programCounter;
     if (code->m_reason == ExecutionPause::Yield) {
         // http://www.ecma-international.org/ecma-262/6.0/#sec-generator-function-definitions-runtime-semantics-evaluation
@@ -4301,26 +6299,45 @@ NEVER_INLINE void InterpreterSlowPath::executionPauseOperation(ExecutionState& s
 
         size_t nextProgramCounter = programCounter - (size_t)codeBuffer + sizeof(ExecutionPause) + code->m_yieldData.m_tailDataLength;
 
-        ExecutionPauser::pause(state, ret, programCounter + sizeof(ExecutionPause), code->m_yieldData.m_tailDataLength, nextProgramCounter, code->m_yieldData.m_dstIndex, code->m_yieldData.m_dstStateIndex, ExecutionPauser::PauseReason::Yield);
+        Optional<Value*> dstStore;
+        Optional<Value*> dstStateStore;
+        if (code->m_yieldData.m_dstIndex != REGISTER_LIMIT) {
+            dstStore = &registerFile[code->m_yieldData.m_dstIndex];
+        }
+        if (code->m_yieldData.m_dstStateIndex != REGISTER_LIMIT) {
+            dstStateStore = &registerFile[code->m_yieldData.m_dstStateIndex];
+        }
+        ExecutionPauser::pause(state, ret, programCounter + sizeof(ExecutionPause), code->m_yieldData.m_tailDataLength, nextProgramCounter,
+                               dstStore, dstStateStore, ExecutionPauser::PauseReason::Yield);
     } else if (code->m_reason == ExecutionPause::Await) {
         ExecutionPauser* executionPauser = state.executionPauser();
         const Value& awaitValue = registerFile[code->m_awaitData.m_awaitIndex];
         size_t nextProgramCounter = programCounter - (size_t)codeBuffer + sizeof(ExecutionPause) + code->m_awaitData.m_tailDataLength;
         size_t tailDataPosition = programCounter + sizeof(ExecutionPause);
         size_t tailDataLength = code->m_awaitData.m_tailDataLength;
+        Optional<Value*> dstStore;
+        Optional<Value*> dstStateStore;
+        if (code->m_awaitData.m_dstIndex != REGISTER_LIMIT) {
+            dstStore = &registerFile[code->m_awaitData.m_dstIndex];
+        }
+        if (code->m_awaitData.m_dstStateIndex != REGISTER_LIMIT) {
+            dstStateStore = &registerFile[code->m_awaitData.m_dstStateIndex];
+        }
 
         ScriptAsyncFunctionObject::awaitOperationBeforePause(state, executionPauser, awaitValue, executionPauser->sourceObject());
-        ExecutionPauser::pause(state, awaitValue, tailDataPosition, tailDataLength, nextProgramCounter, code->m_awaitData.m_dstIndex, code->m_awaitData.m_dstStateIndex, ExecutionPauser::PauseReason::Await);
+        ExecutionPauser::pause(state, awaitValue, tailDataPosition, tailDataLength, nextProgramCounter,
+                               dstStore, dstStateStore, ExecutionPauser::PauseReason::Await);
     } else if (code->m_reason == ExecutionPause::GeneratorsInitialize) {
         ExecutionPauser* executionPauser = state.executionPauser();
         size_t tailDataPosition = programCounter + sizeof(ExecutionPause);
         size_t nextProgramCounter = programCounter - (size_t)codeBuffer + sizeof(ExecutionPause) + code->m_asyncGeneratorInitializeData.m_tailDataLength;
-        ExecutionPauser::pause(state, Value(), tailDataPosition, code->m_asyncGeneratorInitializeData.m_tailDataLength, nextProgramCounter, REGISTER_LIMIT, REGISTER_LIMIT, ExecutionPauser::PauseReason::GeneratorsInitialize);
+        ExecutionPauser::pause(state, Value(), tailDataPosition, code->m_asyncGeneratorInitializeData.m_tailDataLength, nextProgramCounter, nullptr, nullptr, ExecutionPauser::PauseReason::GeneratorsInitialize);
     }
 }
 
-NEVER_INLINE Value InterpreterSlowPath::executionResumeOperation(ExecutionState*& state, size_t& programCounter, ByteCodeBlock* byteCodeBlock)
+NEVER_INLINE InterpreterSlowPath::Continuation InterpreterSlowPath::executionResumeOperation(ExecutionState* state, size_t programCounter, ByteCodeBlock* byteCodeBlock)
 {
+    publishProgramCounter(*state, programCounter);
     ExecutionResume* code = (ExecutionResume*)programCounter;
 
     bool needsReturn = code->m_needsReturn;
@@ -4358,33 +6375,34 @@ NEVER_INLINE Value InterpreterSlowPath::executionResumeOperation(ExecutionState*
 
     // sync ExecutionState
     state = data->m_executionState;
-    state->m_programCounter = &programCounter;
 
     // update program counter
     programCounter = data->m_byteCodePosition + (size_t)byteCodeBlock->m_code.data();
+    publishProgramCounter(*state, programCounter);
 
     if (data->m_registerFile == nullptr) { // released generator. return now.
-        return Value();
+        return Continuation::returnValue(state, Value());
     }
 
-    if (state->executionPauser()->m_resumeStateIndex == REGISTER_LIMIT) {
+    if (!state->executionPauser()->m_resumeStateStore) {
         if (needsReturn) {
-            if (state->rareData()->controlFlowRecordVector() && state->rareData()->controlFlowRecordVector()->size()) {
-                state->rareData()->controlFlowRecordVector()->back() = new ControlFlowRecord(ControlFlowRecord::NeedsReturn, data->m_resumeValue, state->rareData()->controlFlowRecordVector()->size());
+            if (state->rareData()->controlFlowRecordStack() && state->rareData()->controlFlowRecordStack()->size()) {
+                state->rareData()->controlFlowRecordStack()->setBack(ControlFlowRecord(ControlFlowRecord::NeedsReturn, data->m_resumeValue, state->rareData()->controlFlowRecordStack()->size()));
             }
-            return data->m_resumeValue;
+            return Continuation::returnValue(state, data->m_resumeValue);
         } else if (needsThrow) {
             state->throwException(data->m_resumeValue);
         }
 
-        return Value(Value::EmptyValue);
+        return Continuation::resumeAt(state, programCounter);
     } else {
-        return Value(Value::EmptyValue);
+        return Continuation::resumeAt(state, programCounter);
     }
 }
 
 NEVER_INLINE void InterpreterSlowPath::metaPropertyOperation(ExecutionState& state, MetaPropertyOperation* code, ByteCodeBlock* byteCodeBlock, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     if (code->m_type == MetaPropertyOperation::NewTarget) {
         auto newTarget = state.getNewTarget();
         if (newTarget) {
@@ -4402,6 +6420,7 @@ NEVER_INLINE void InterpreterSlowPath::metaPropertyOperation(ExecutionState& sta
 
 NEVER_INLINE void InterpreterSlowPath::objectDefineOwnPropertyOperation(ExecutionState& state, ObjectDefineOwnPropertyOperation* code, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     const Value& willBeObject = registerFile[code->m_objectRegisterIndex];
     const Value& property = registerFile[code->m_propertyRegisterIndex];
     const Value& value = registerFile[code->m_loadRegisterIndex];
@@ -4409,58 +6428,57 @@ NEVER_INLINE void InterpreterSlowPath::objectDefineOwnPropertyOperation(Executio
     Value propertyStringOrSymbol = property.isSymbol() ? property : property.toString(state);
 
     if (code->m_redefineFunctionOrClassName) {
-        ASSERT(value.isFunction());
+        ASSERT(value.isFunctionObject());
         Value fnName = createObjectPropertyFunctionName(state, propertyStringOrSymbol, "", 0);
-        value.asFunction()->defineOwnProperty(state, state.context()->staticStrings().name, ObjectPropertyDescriptor(fnName));
+        value.asFunctionObject()->defineOwnProperty(state, state.context()->staticStrings().name, ObjectPropertyDescriptor(fnName));
     }
 
-    willBeObject.asObject()->defineOwnProperty(state, ObjectPropertyName(state, propertyStringOrSymbol), ObjectPropertyDescriptor(value, code->m_presentAttribute));
+    willBeObject.asObject()->defineOwnPropertyThrowsException(state, ObjectPropertyName(state, propertyStringOrSymbol), ObjectPropertyDescriptor(value, code->m_presentAttribute));
 }
 
 NEVER_INLINE void InterpreterSlowPath::objectDefineOwnPropertyWithNameOperation(ExecutionState& state, ObjectDefineOwnPropertyWithNameOperation* code, ByteCodeBlock* byteCodeBlock, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     Object* object = registerFile[code->m_objectRegisterIndex].asObject();
     const Value& v = registerFile[code->m_loadRegisterIndex];
-    // http://www.ecma-international.org/ecma-262/6.0/#sec-__proto__-property-names-in-object-initializers
-    if (!object->isScriptClassConstructorPrototypeObject() && (code->m_propertyName == state.context()->staticStrings().__proto__)) {
-        if (v.isObject() || v.isNull()) {
-            object->setPrototype(state, v);
-        }
+    const size_t minCacheFillCount = 2;
+    if (object->structure() == code->m_inlineCachedStructureBefore) {
+        ObjectStructure* previousStructure = object->m_structure;
+        size_t previousPropertyCount = previousStructure->propertyCount();
+        object->m_structure = code->m_inlineCachedStructureAfter;
+        size_t newPropertyIndex = object->m_structure->findProperty(code->m_propertyName).first;
+        ASSERT(newPropertyIndex != SIZE_MAX);
+        object->addValueForNewProperty(previousStructure, previousPropertyCount, newPropertyIndex, v);
+    } else if (code->m_missCount > minCacheFillCount) {
+        // cache miss
+        object->defineOwnProperty(state, ObjectPropertyName(code->m_propertyName), ObjectPropertyDescriptor(v, code->m_presentAttribute));
     } else {
-        const size_t minCacheFillCount = 2;
-        if (object->structure() == code->m_inlineCachedStructureBefore) {
-            object->m_values.push_back(v, code->m_inlineCachedStructureAfter->propertyCount());
-            object->m_structure = code->m_inlineCachedStructureAfter;
-        } else if (code->m_missCount > minCacheFillCount) {
-            // cache miss
+        code->m_missCount++;
+        // should we fill cache?
+        if (minCacheFillCount == code->m_missCount) {
+            // try to fill cache
+            auto oldStructure = object->structure();
             object->defineOwnProperty(state, ObjectPropertyName(code->m_propertyName), ObjectPropertyDescriptor(v, code->m_presentAttribute));
-        } else {
-            code->m_missCount++;
-            // should we fill cache?
-            if (minCacheFillCount == code->m_missCount) {
-                // try to fill cache
-                auto oldStructure = object->structure();
-                object->defineOwnProperty(state, ObjectPropertyName(code->m_propertyName), ObjectPropertyDescriptor(v, code->m_presentAttribute));
-                auto newStructure = object->structure();
-                if (object->isInlineCacheable() && oldStructure != newStructure) {
-                    byteCodeBlock->m_otherLiteralData.push_back(oldStructure);
-                    byteCodeBlock->m_otherLiteralData.push_back(newStructure);
-                    code->m_inlineCachedStructureBefore = oldStructure;
-                    code->m_inlineCachedStructureAfter = newStructure;
-                    oldStructure->markReferencedByInlineCache();
-                    newStructure->markReferencedByInlineCache();
-                } else {
-                    // failed to cache
-                }
+            auto newStructure = object->structure();
+            if (object->isInlineCacheable() && oldStructure != newStructure) {
+                byteCodeBlock->m_otherLiteralData.push_back(oldStructure);
+                byteCodeBlock->m_otherLiteralData.push_back(newStructure);
+                code->m_inlineCachedStructureBefore = oldStructure;
+                code->m_inlineCachedStructureAfter = newStructure;
+                oldStructure->markReferencedByInlineCache();
+                newStructure->markReferencedByInlineCache();
             } else {
-                object->defineOwnProperty(state, ObjectPropertyName(code->m_propertyName), ObjectPropertyDescriptor(v, code->m_presentAttribute));
+                // failed to cache
             }
+        } else {
+            object->defineOwnProperty(state, ObjectPropertyName(code->m_propertyName), ObjectPropertyDescriptor(v, code->m_presentAttribute));
         }
     }
 }
 
 NEVER_INLINE void InterpreterSlowPath::arrayDefineOwnPropertyOperation(ExecutionState& state, ArrayDefineOwnPropertyOperation* code, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     ArrayObject* arr = registerFile[code->m_objectRegisterIndex].asObject()->asArrayObject();
     if (LIKELY(arr->isFastModeArray())) {
         for (size_t i = 0; i < code->m_count; i++) {
@@ -4480,6 +6498,7 @@ NEVER_INLINE void InterpreterSlowPath::arrayDefineOwnPropertyOperation(Execution
 
 NEVER_INLINE void InterpreterSlowPath::arrayDefineOwnPropertyBySpreadElementOperation(ExecutionState& state, ArrayDefineOwnPropertyBySpreadElementOperation* code, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     ArrayObject* arr = registerFile[code->m_objectRegisterIndex].asObject()->asArrayObject();
 
     if (LIKELY(arr->isFastModeArray())) {
@@ -4496,7 +6515,34 @@ NEVER_INLINE void InterpreterSlowPath::arrayDefineOwnPropertyBySpreadElementOper
 
         size_t newLength = baseIndex + elementLength;
         arr->setArrayLength(state, newLength);
-        ASSERT(arr->isFastModeArray());
+
+        // Check if the array is still in fast mode after setArrayLength
+        // setArrayLength can convert the array to non-fast mode when length exceeds thresholds
+        if (UNLIKELY(!arr->isFastModeArray())) {
+            // Array was converted to non-fast mode, use slow path
+            size_t elementIndex = 0;
+            for (size_t i = 0; i < code->m_count; i++) {
+                if (LIKELY(code->m_loadRegisterIndexs[i] != REGISTER_LIMIT)) {
+                    Value element = registerFile[code->m_loadRegisterIndexs[i]];
+                    if (element.isObject() && element.asObject()->isSpreadArray()) {
+                        ArrayObject* spreadArray = element.asObject()->asArrayObject();
+                        ASSERT(spreadArray->isFastModeArray());
+                        Value spreadElement;
+                        for (size_t spreadIndex = 0; spreadIndex < spreadArray->arrayLength(state); spreadIndex++) {
+                            spreadElement = interpreterValue(spreadArray->m_fastModeData[spreadIndex]);
+                            arr->defineOwnProperty(state, ObjectPropertyName(state, baseIndex + elementIndex), ObjectPropertyDescriptor(spreadElement, ObjectPropertyDescriptor::AllPresent));
+                            elementIndex++;
+                        }
+                    } else {
+                        arr->defineOwnProperty(state, ObjectPropertyName(state, baseIndex + elementIndex), ObjectPropertyDescriptor(element, ObjectPropertyDescriptor::AllPresent));
+                        elementIndex++;
+                    }
+                } else {
+                    elementIndex++;
+                }
+            }
+            return;
+        }
 
         size_t elementIndex = 0;
         for (size_t i = 0; i < code->m_count; i++) {
@@ -4535,10 +6581,9 @@ NEVER_INLINE void InterpreterSlowPath::arrayDefineOwnPropertyBySpreadElementOper
                 Value element = registerFile[loadRegisterIndexs[i]];
                 if (element.isObject() && element.asObject()->isSpreadArray()) {
                     ArrayObject* spreadArray = element.asObject()->asArrayObject();
-                    ASSERT(spreadArray->isFastModeArray());
                     Value spreadElement;
                     for (size_t spreadIndex = 0; spreadIndex < spreadArray->arrayLength(state); spreadIndex++) {
-                        spreadElement = spreadArray->m_fastModeData[spreadIndex];
+                        spreadElement = spreadArray->getOwnProperty(state, ObjectPropertyName(state, spreadIndex)).value(state, spreadArray);
                         arr->defineOwnProperty(state, ObjectPropertyName(state, baseIndex + elementIndex), ObjectPropertyDescriptor(spreadElement, ObjectPropertyDescriptor::AllPresent));
                         elementIndex++;
                     }
@@ -4553,20 +6598,65 @@ NEVER_INLINE void InterpreterSlowPath::arrayDefineOwnPropertyBySpreadElementOper
     }
 }
 
-NEVER_INLINE void InterpreterSlowPath::createSpreadArrayObject(ExecutionState& state, CreateSpreadArrayObject* code, Value* registerFile)
+NEVER_INLINE void InterpreterSlowPath::createArrayFromIterable(ExecutionState& state, CreateArrayFromIterable* code, Value* registerFile)
 {
-    ArrayObject* spreadArray = ArrayObject::createSpreadArray(state);
-    ASSERT(spreadArray->isFastModeArray());
+    publishProgramCounter(state, code);
+    const Value& source = registerFile[code->m_argumentIndex];
+    Optional<ArrayObject*> fastSource = IteratorObject::tryFastArrayIterationSource(state, source);
+    if (LIKELY(fastSource)) {
+        registerFile[code->m_registerIndex] = ArrayObject::createDenseCopy(state, fastSource.value());
+        return;
+    }
+    Optional<SetObject*> fastSet = IteratorObject::tryFastSetIterationSource(state, source);
+    if (LIKELY(fastSet)) {
+        registerFile[code->m_registerIndex] = SetObject::createDenseArrayCopy(state, fastSet.value());
+        return;
+    }
 
-    IteratorRecord* iteratorRecord = IteratorObject::getIterator(state, registerFile[code->m_argumentIndex]);
-    size_t i = 0;
+    // the array being built is not reachable from user code until it is stored,
+    // so the values can be collected first and installed in one bulk store
+    ValueVector buffer;
+    IteratorRecord* iteratorRecord = IteratorObject::getIterator(state, source);
     while (true) {
-        auto next = IteratorObject::iteratorStep(state, iteratorRecord);
+        auto next = IteratorObject::iteratorStepValue(state, iteratorRecord);
         if (!next.hasValue()) {
             break;
         }
-        Value value = IteratorObject::iteratorValue(state, next.value());
-        spreadArray->setIndexedProperty(state, Value(i++), value, spreadArray);
+        buffer.pushBack(next.value());
+    }
+    registerFile[code->m_registerIndex] = new ArrayObject(state, buffer.data(), buffer.size());
+}
+
+NEVER_INLINE void InterpreterSlowPath::createSpreadArrayObject(ExecutionState& state, CreateSpreadArrayObject* code, Value* registerFile)
+{
+    publishProgramCounter(state, code);
+    ArrayObject* spreadArray = ArrayObject::createSpreadArray(state);
+    ASSERT(spreadArray->isFastModeArray());
+
+    const Value& source = registerFile[code->m_argumentIndex];
+    Optional<ArrayObject*> fastSource = IteratorObject::tryFastArrayIterationSource(state, source);
+    if (LIKELY(fastSource)) {
+        uint32_t len = fastSource.value()->arrayLength(state);
+        spreadArray->setArrayLength(state, len, true, false);
+        if (LIKELY(spreadArray->isFastModeArray())) {
+            for (uint32_t i = 0; i < len; i++) {
+                Value v = interpreterValue(fastSource.value()->m_fastModeData[i]);
+                // a hole reads as undefined (indexed-prototype protector already checked)
+                spreadArray->defineOwnIndexedPropertyWithoutExpanding(state, i, LIKELY(!v.isEmpty()) ? v : Value());
+            }
+            registerFile[code->m_registerIndex] = spreadArray;
+            return;
+        }
+    }
+
+    IteratorRecord* iteratorRecord = IteratorObject::getIterator(state, source);
+    size_t i = 0;
+    while (true) {
+        auto next = IteratorObject::iteratorStepValue(state, iteratorRecord);
+        if (!next.hasValue()) {
+            break;
+        }
+        spreadArray->setIndexedProperty(state, Value(i++), next.value(), spreadArray);
     }
     registerFile[code->m_registerIndex] = spreadArray;
 }
@@ -4584,14 +6674,14 @@ NEVER_INLINE void InterpreterSlowPath::updateObjectGetterSetterFunctionName(Exec
 
 NEVER_INLINE void InterpreterSlowPath::defineObjectGetterSetterOperation(ExecutionState& state, ObjectDefineGetterSetter* code, ByteCodeBlock* byteCodeBlock, Value* registerFile, Object* object)
 {
-    FunctionObject* fn = registerFile[code->m_objectPropertyValueRegisterIndex].asFunction();
+    FunctionObject* fn = registerFile[code->m_objectPropertyValueRegisterIndex].asFunctionObject();
     Value pName = code->m_objectPropertyNameRegisterIndex == REGISTER_LIMIT ? fn->codeBlock()->functionName().string() : registerFile[code->m_objectPropertyNameRegisterIndex];
     updateObjectGetterSetterFunctionName(state, fn, pName, code->m_isGetter);
     JSGetterSetter* gs;
     if (code->m_isGetter) {
-        gs = new (alloca(sizeof(JSGetterSetter))) JSGetterSetter(registerFile[code->m_objectPropertyValueRegisterIndex].asFunction(), Value(Value::EmptyValue));
+        gs = new (alloca(sizeof(JSGetterSetter))) JSGetterSetter(registerFile[code->m_objectPropertyValueRegisterIndex].asFunctionObject(), Value(Value::EmptyValue));
     } else {
-        gs = new (alloca(sizeof(JSGetterSetter))) JSGetterSetter(Value(Value::EmptyValue), registerFile[code->m_objectPropertyValueRegisterIndex].asFunction());
+        gs = new (alloca(sizeof(JSGetterSetter))) JSGetterSetter(Value(Value::EmptyValue), registerFile[code->m_objectPropertyValueRegisterIndex].asFunctionObject());
     }
     ObjectPropertyDescriptor desc(*gs, code->m_presentAttribute);
     object->defineOwnPropertyThrowsException(state, ObjectPropertyName(state, pName), desc);
@@ -4599,10 +6689,11 @@ NEVER_INLINE void InterpreterSlowPath::defineObjectGetterSetterOperation(Executi
 
 NEVER_INLINE void InterpreterSlowPath::defineObjectGetterSetter(ExecutionState& state, ObjectDefineGetterSetter* code, ByteCodeBlock* byteCodeBlock, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     Object* object = registerFile[code->m_objectRegisterIndex].toObject(state);
     const size_t minCacheFillCount = 2;
     if (object->structure() == code->m_inlineCachedStructureBefore) {
-        FunctionObject* fn = registerFile[code->m_objectPropertyValueRegisterIndex].asFunction();
+        FunctionObject* fn = registerFile[code->m_objectPropertyValueRegisterIndex].asFunctionObject();
         updateObjectGetterSetterFunctionName(state, fn,
                                              code->m_objectPropertyNameRegisterIndex == REGISTER_LIMIT ? fn->codeBlock()->functionName().string() : registerFile[code->m_objectPropertyNameRegisterIndex], code->m_isGetter);
         JSGetterSetter* gs;
@@ -4611,8 +6702,13 @@ NEVER_INLINE void InterpreterSlowPath::defineObjectGetterSetter(ExecutionState& 
         } else {
             gs = new JSGetterSetter(Value(Value::EmptyValue), fn);
         }
-        object->m_values.push_back(Value(gs), code->m_inlineCachedStructureAfter->propertyCount());
+        ObjectStructure* previousStructure = object->m_structure;
+        size_t previousPropertyCount = previousStructure->propertyCount();
         object->m_structure = code->m_inlineCachedStructureAfter;
+        Value propertyName = code->m_objectPropertyNameRegisterIndex == REGISTER_LIMIT ? fn->codeBlock()->functionName().string() : registerFile[code->m_objectPropertyNameRegisterIndex];
+        size_t newPropertyIndex = object->m_structure->findProperty(ObjectStructurePropertyName(state, propertyName)).first;
+        ASSERT(newPropertyIndex != SIZE_MAX);
+        object->addValueForNewProperty(previousStructure, previousPropertyCount, newPropertyIndex, Value(gs));
     } else if (code->m_missCount > minCacheFillCount) {
         // cache miss
         defineObjectGetterSetterOperation(state, code, byteCodeBlock, registerFile, object);
@@ -4638,7 +6734,7 @@ NEVER_INLINE void InterpreterSlowPath::defineObjectGetterSetter(ExecutionState& 
     }
 }
 
-ALWAYS_INLINE Value InterpreterSlowPath::incrementOperation(ExecutionState& state, const Value& value)
+ALWAYS_INLINE Value InterpreterSlowPath::incrementOperation(ExecutionState& state, const Value& value, size_t programCounter)
 {
     if (LIKELY(value.isInt32())) {
         int32_t a = value.asInt32();
@@ -4651,12 +6747,13 @@ ALWAYS_INLINE Value InterpreterSlowPath::incrementOperation(ExecutionState& stat
             return Value(Value::EncodeAsDouble, (double)a + (double)b);
         }
     } else {
-        return incrementOperationSlowCase(state, value);
+        return incrementOperationSlowCase(state, value, programCounter);
     }
 }
 
-NEVER_INLINE Value InterpreterSlowPath::incrementOperationSlowCase(ExecutionState& state, const Value& value)
+NEVER_INLINE Value InterpreterSlowPath::incrementOperationSlowCase(ExecutionState& state, const Value& value, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     // https://www.ecma-international.org/ecma-262/#sec-postfix-increment-operator
     // https://www.ecma-international.org/ecma-262/#sec-prefix-increment-operator
     auto newVal = value.toNumeric(state);
@@ -4667,7 +6764,7 @@ NEVER_INLINE Value InterpreterSlowPath::incrementOperationSlowCase(ExecutionStat
     }
 }
 
-ALWAYS_INLINE Value InterpreterSlowPath::decrementOperation(ExecutionState& state, const Value& value)
+ALWAYS_INLINE Value InterpreterSlowPath::decrementOperation(ExecutionState& state, const Value& value, size_t programCounter)
 {
     if (LIKELY(value.isInt32())) {
         int32_t a = value.asInt32();
@@ -4680,72 +6777,264 @@ ALWAYS_INLINE Value InterpreterSlowPath::decrementOperation(ExecutionState& stat
             return Value(Value::EncodeAsDouble, (double)a - (double)b);
         }
     } else {
-        return decrementOperationSlowCase(state, value);
+        return decrementOperationSlowCase(state, value, programCounter);
     }
 }
 
-NEVER_INLINE Value InterpreterSlowPath::decrementOperationSlowCase(ExecutionState& state, const Value& value)
+NEVER_INLINE Value InterpreterSlowPath::decrementOperationSlowCase(ExecutionState& state, const Value& value, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     // https://www.ecma-international.org/ecma-262/#sec-postfix-decrement-operator
     // https://www.ecma-international.org/ecma-262/#sec-prefix-decrement-operator
     auto newVal = value.toNumeric(state);
     if (UNLIKELY(newVal.second)) {
         return Value(newVal.first.asBigInt()->decrement(state));
     } else {
-        return Value(Value::DoubleToIntConvertibleTestNeeds, value.toNumber(state) - 1);
+        return Value(Value::DoubleToIntConvertibleTestNeeds, newVal.first.asNumber() - 1);
     }
+}
+
+NEVER_INLINE size_t InterpreterSlowPath::initializeDisposable(ExecutionState& state, Value* registerFile, size_t programCounter)
+{
+    publishProgramCounter(state, programCounter);
+    InitializeDisposable* code = (InitializeDisposable*)programCounter;
+
+    if (registerFile[code->m_dstRegisterIndex].isUndefined()) {
+        registerFile[code->m_dstRegisterIndex] = new DisposableResourceRecord;
+    }
+    DisposableResourceRecord* record = registerFile[code->m_dstRegisterIndex].asPointerValue()->asDisposableResourceRecord();
+    record->m_records.pushBack(createDisposableResource(state, registerFile[code->m_srcRegisterIndex], code->m_isAsyncDisposable, NullOption));
+    return programCounter + sizeof(InitializeDisposable);
+}
+
+// A class definition is always strict mode code. This rarely-used opcode forces
+// the running execution state into strict mode while a class's heritage expression
+// and computed property names are evaluated, then restores the previous strict flag.
+// Kept out-of-line (and away from the hot opcodes) on purpose to keep it out of the
+// interpreter's hot path.
+NEVER_INLINE size_t InterpreterSlowPath::setExecutionStateInStrictModeOperation(ExecutionState& state, Value* registerFile, size_t programCounter)
+{
+    SetExecutionStateInStrictMode* code = (SetExecutionStateInStrictMode*)programCounter;
+    if (code->m_enter) {
+        registerFile[code->m_savedStrictRegisterIndex] = Value(state.inStrictMode());
+        state.setInStrictMode(true);
+    } else {
+        state.setInStrictMode(registerFile[code->m_savedStrictRegisterIndex].asBoolean());
+    }
+    return programCounter + sizeof(SetExecutionStateInStrictMode);
+}
+
+static void finalizeDisposableAwaitOperation(ExecutionState& state, ByteCodeBlock* byteCodeBlock, DisposableResourceRecord* data,
+                                             const Value& awaitValue, size_t programCounter, FinalizeDisposable* code, size_t nextStage)
+{
+    data->m_awaitResumeStage = nextStage;
+    ExecutionPauser* executionPauser = state.executionPauser();
+    size_t tailDataPosition = programCounter + sizeof(FinalizeDisposable);
+    size_t tailDataLength = code->m_tailDataLength;
+    size_t nextProgramCounter = programCounter - (size_t)byteCodeBlock->m_code.data();
+
+    ScriptAsyncFunctionObject::awaitOperationBeforePause(state, executionPauser, awaitValue, executionPauser->sourceObject());
+    ExecutionPauser::pause(state, awaitValue, tailDataPosition, tailDataLength, nextProgramCounter,
+                           &data->m_awaitResumeValueSlot, &data->m_awaitResumeStateSlot, ExecutionPauser::PauseReason::Await);
+}
+
+NEVER_INLINE Optional<size_t> InterpreterSlowPath::finalizeDisposable(ExecutionState& state, Value* registerFile, size_t programCounter, ByteCodeBlock* byteCodeBlock)
+{
+    publishProgramCounter(state, programCounter);
+    FinalizeDisposable* code = (FinalizeDisposable*)programCounter;
+    const Value& dataRegisterValue = registerFile[code->m_dataRegisterIndex];
+    // The data register can, in principle, hold something other than a DisposableResourceRecord
+    // if bytecode generation ever lets an unrelated value alias this register (register reuse
+    // bug, see issue #1617). Guard the cast so such a value is treated as "nothing to dispose"
+    // instead of being blindly reinterpreted as a DisposableResourceRecord.
+    if (!dataRegisterValue.isUndefined() && dataRegisterValue.isPointerValue() && dataRegisterValue.asPointerValue()->isDisposableResourceRecord()) {
+        DisposableResourceRecord* data = dataRegisterValue.asPointerValue()->asDisposableResourceRecord();
+        Value result;
+        bool resultIsError = false;
+        // Let needsAwait be false.
+        // Let hasAwaited be false.
+        // For each element resource of disposeCapability.[[DisposableResourceStack]], in reverse list order, do
+        while (data->m_records.size()) {
+            DisposableResourceRecord::Record record = data->m_records.back();
+            data->m_records.pop_back();
+            // Let value be resource.[[ResourceValue]].
+            Value value = record.m_resourceValue;
+            // Let hint be resource.[[Hint]].
+            // Let method be resource.[[DisposeMethod]].
+            Value method = record.m_disposbleMethod;
+
+            if (data->m_awaitResumeStage == 1) {
+                data->m_awaitResumeStage = 0;
+                goto FinalizeDisposableAwaitResumeStage1;
+            } else if (data->m_awaitResumeStage == 2) {
+                data->m_awaitResumeStage = 0;
+                goto FinalizeDisposableAwaitResumeStage2;
+            } else if (data->m_awaitResumeStage == 3) {
+                data->m_awaitResumeStage = 0;
+                goto FinalizeDisposableAwaitResumeStage3;
+            }
+
+
+            // If hint is sync-dispose and needsAwait is true and hasAwaited is false, then
+            if (!record.m_isAsyncDisposableResource && data->m_needsAwait) {
+                // Perform ! Await(undefined).
+                data->m_records.pushBack(record);
+                finalizeDisposableAwaitOperation(state, byteCodeBlock, data, Value(), programCounter, code, 1);
+                return NullOption;
+            FinalizeDisposableAwaitResumeStage1:
+                // Set needsAwait to false.
+                data->m_needsAwait = false;
+            }
+            // If method is not undefined, thenS
+            if (!method.isUndefined()) {
+                // Let result be Completion(Call(method, value)).
+                try {
+                    resultIsError = false;
+                    result = Object::call(state, method, value, 0, nullptr);
+                } catch (const Value& error) {
+                    result = error;
+                    resultIsError = true;
+                }
+
+                // If result is a normal completion and hint is async-dispose, then
+                if (!resultIsError && record.m_isAsyncDisposableResource) {
+                    // Set result to Completion(Await(result.[[Value]])).
+                    data->m_records.pushBack(record);
+                    finalizeDisposableAwaitOperation(state, byteCodeBlock, data, result, programCounter, code, 2);
+                    return NullOption;
+                    // Set hasAwaited to true.
+                FinalizeDisposableAwaitResumeStage2:
+                    result = data->m_awaitResumeValueSlot;
+                    resultIsError = data->m_awaitResumeStateSlot == Value(ExecutionPauser::ResumeState::Throw);
+                    data->m_hasAwaited = true;
+                }
+
+                // If result is a throw completion, then
+                if (resultIsError) {
+                    // If completion is a throw completion, then
+                    ASSERT(state.hasRareData());
+                    if (state.rareData()->controlFlowRecordStack()->back()
+                        && state.rareData()->controlFlowRecordStack()->back()->reason() == ControlFlowRecord::NeedsThrow) {
+                        // Set result to result.[[Value]].
+                        // Let suppressed be completion.[[Value]].
+                        // Let error be a newly created SuppressedError object.
+                        // Perform CreateNonEnumerableDataPropertyOrThrow(error, "error", result).
+                        // Perform CreateNonEnumerableDataPropertyOrThrow(error, "suppressed", suppressed).
+                        auto supressedError = new SuppressedErrorObject(state, state.context()->globalObject()->suppressedErrorPrototype(),
+                                                                        new ASCIIStringFromExternalMemory("An error was suppressed during disposal"),
+                                                                        true, true, result, state.rareData()->controlFlowRecordStack()->back()->value());
+                        // Set completion to ThrowCompletion(error).
+                        state.rareData()->controlFlowRecordStack()->setBack(ControlFlowRecord(ControlFlowRecord::NeedsThrow, supressedError));
+                    } else {
+                        // Else,
+                        // Set completion to result.
+                        state.rareData()->controlFlowRecordStack()->setBack(ControlFlowRecord(ControlFlowRecord::NeedsThrow, result));
+                    }
+                }
+            } else if (record.m_isAsyncDisposableResource) {
+                // Else,
+                // NOTE below assert could be wrong since method can be null
+                // so I added condition to this statement "record.m_isAsyncDisposableResource"
+                // Assert: hint is async-dispose.
+                ASSERT(record.m_isAsyncDisposableResource);
+                // Set needsAwait to true.
+                data->m_needsAwait = true;
+                // NOTE: This can only indicate a case where either null or undefined was the initialized value of an await using declaration.
+            }
+        }
+        // If needsAwait is true and hasAwaited is false, then
+        if (data->m_needsAwait && !data->m_hasAwaited) {
+            data->m_needsAwait = false;
+            // Perform ! Await(undefined).
+            finalizeDisposableAwaitOperation(state, byteCodeBlock, data, Value(), programCounter, code, 3);
+            return NullOption;
+        }
+    }
+// NOTE: After disposeCapability has been disposed, it will never be used again. The contents of disposeCapability.[[DisposableResourceStack]] can be discarded in implementations, such as by garbage collection, at this point.
+// Set disposeCapability.[[DisposableResourceStack]] to a new empty List.
+// Return ? completion.
+FinalizeDisposableAwaitResumeStage3:
+    return programCounter + sizeof(FinalizeDisposable) + code->m_tailDataLength;
 }
 
 NEVER_INLINE void InterpreterSlowPath::unaryTypeof(ExecutionState& state, UnaryTypeof* code, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     Value val;
     if (code->m_id.string()->length()) {
-        val = loadByName(state, state.lexicalEnvironment(), code->m_id, false);
+        val = loadByName(state, state.lexicalEnvironment(), code->m_id, reinterpret_cast<size_t>(code), false);
     } else {
         val = registerFile[code->m_srcIndex];
     }
+    registerFile[code->m_dstIndex] = typeofValue(state, val);
+}
+
+String* InterpreterSlowPath::typeofValue(ExecutionState& state, const Value& val)
+{
     if (val.isUndefined()) {
-        val = state.context()->staticStrings().undefined.string();
+        return state.context()->staticStrings().undefined.string();
     } else if (val.isNull()) {
-        val = state.context()->staticStrings().object.string();
+        return state.context()->staticStrings().object.string();
     } else if (val.isBoolean()) {
-        val = state.context()->staticStrings().boolean.string();
+        return state.context()->staticStrings().boolean.string();
     } else if (val.isNumber()) {
-        val = state.context()->staticStrings().number.string();
+        return state.context()->staticStrings().number.string();
     } else if (val.isString()) {
-        val = state.context()->staticStrings().string.string();
+        return state.context()->staticStrings().string.string();
     } else {
         ASSERT(val.isPointerValue());
         PointerValue* p = val.asPointerValue();
         if (p->isSymbol()) {
-            val = state.context()->staticStrings().symbol.string();
+            return state.context()->staticStrings().symbol.string();
         } else if (p->isBigInt()) {
-            val = state.context()->staticStrings().bigint.string();
+            return state.context()->staticStrings().bigint.string();
         } else {
             ASSERT(p->isObject());
-            if (!p->isCallable()) {
-                val = state.context()->staticStrings().object.string();
-#if defined(ESCARGOT_ENABLE_TEST)
-            } else if (UNLIKELY(p->asObject()->isHTMLDDA())) {
-                val = state.context()->staticStrings().undefined.string();
-#endif
+            Object* object = p->asObject();
+            if (UNLIKELY(object->isHTMLDDA())) {
+                return state.context()->staticStrings().undefined.string();
+            } else if (object->isCallable()) {
+                return state.context()->staticStrings().function.string();
             } else {
-                val = state.context()->staticStrings().function.string();
+                return state.context()->staticStrings().object.string();
             }
         }
     }
-
-    registerFile[code->m_dstIndex] = val;
 }
 
-NEVER_INLINE void InterpreterSlowPath::iteratorOperation(ExecutionState& state, size_t& programCounter, Value* registerFile, uint8_t* codeBuffer)
+NEVER_INLINE void InterpreterSlowPath::iteratorBindValueSlowCase(ExecutionState& state, IteratorBindValue* code, Value* registerFile)
 {
+    publishProgramCounter(state, code);
+    Value value;
+    IteratorRecord* iteratorRecord = registerFile[code->m_iteratorRecordRegisterIndex].asPointerValue()->asIteratorRecord();
+
+    if (!iteratorRecord->m_done) {
+        try {
+            auto stepped = IteratorObject::iteratorStepValue(state, iteratorRecord);
+            if (!stepped.hasValue()) {
+                iteratorRecord->m_done = true;
+            } else {
+                value = stepped.value();
+            }
+        } catch (const Value& e) {
+            Value exceptionValue = e;
+            iteratorRecord->m_done = true;
+            state.throwException(exceptionValue);
+        }
+    }
+
+    registerFile[code->m_dstRegisterIndex] = value;
+}
+
+NEVER_INLINE size_t InterpreterSlowPath::iteratorOperation(ExecutionState& state, size_t programCounter, Value* registerFile, uint8_t* codeBuffer)
+{
+    publishProgramCounter(state, programCounter);
     IteratorOperation* code = (IteratorOperation*)programCounter;
     if (code->m_operation == IteratorOperation::Operation::GetIterator) {
         const Value& obj = registerFile[code->m_getIteratorData.m_srcObjectRegisterIndex];
         registerFile[code->m_getIteratorData.m_dstIteratorRecordIndex] = IteratorObject::getIterator(state, obj, code->m_getIteratorData.m_isSyncIterator);
         if (code->m_getIteratorData.m_dstIteratorObjectIndex != REGISTER_LIMIT) {
-            registerFile[code->m_getIteratorData.m_dstIteratorObjectIndex] = registerFile[code->m_getIteratorData.m_dstIteratorRecordIndex].asPointerValue()->asIteratorRecord()->m_iterator;
+            registerFile[code->m_getIteratorData.m_dstIteratorObjectIndex] = registerFile[code->m_getIteratorData.m_dstIteratorRecordIndex].asPointerValue()->asIteratorRecord()->iterator(state);
         }
         ADD_PROGRAM_COUNTER(IteratorOperation);
     } else if (code->m_operation == IteratorOperation::Operation::IteratorClose) {
@@ -4753,27 +7042,42 @@ NEVER_INLINE void InterpreterSlowPath::iteratorOperation(ExecutionState& state, 
             IteratorRecord* iteratorRecord = registerFile[code->m_iteratorCloseData.m_iterRegisterIndex].asPointerValue()->asIteratorRecord();
             IteratorObject::iteratorClose(state, iteratorRecord, registerFile[code->m_iteratorCloseData.m_execeptionRegisterIndexIfExists], true);
         } else {
-            bool exceptionWasThrown = state.rareData()->controlFlowRecordVector() && state.rareData()->controlFlowRecordVector()->back() && state.rareData()->controlFlowRecordVector()->back()->reason() == ControlFlowRecord::NeedsThrow;
+            auto controlFlowRecordStack = state.rareData()->controlFlowRecordStack();
+            bool exceptionWasThrown = controlFlowRecordStack && controlFlowRecordStack->size()
+                && controlFlowRecordStack->back() && controlFlowRecordStack->back()->reason() == ControlFlowRecord::NeedsThrow;
             IteratorRecord* iteratorRecord = registerFile[code->m_iteratorCloseData.m_iterRegisterIndex].asPointerValue()->asIteratorRecord();
-            Object* iterator = iteratorRecord->m_iterator;
-            Value returnFunction = iterator->get(state, ObjectPropertyName(state.context()->staticStrings().stringReturn)).value(state, iterator);
-            if (returnFunction.isUndefined()) {
+            if (LIKELY(IteratorObject::directArrayIterationClosesWithoutReturn(state, iteratorRecord))) {
                 ADD_PROGRAM_COUNTER(IteratorOperation);
-                return;
+                return programCounter;
             }
-
+            Object* iterator = iteratorRecord->iterator(state);
+            Value returnFunction;
             Value innerResult;
             bool innerResultHasException = false;
             try {
-                innerResult = Object::call(state, returnFunction, iterator, 0, nullptr);
+                returnFunction = iterator->get(state, ObjectPropertyName(state.context()->staticStrings().stringReturn)).value(state, iterator);
             } catch (const Value& e) {
                 innerResult = e;
                 innerResultHasException = true;
             }
 
+            if (!innerResultHasException && returnFunction.isUndefinedOrNull()) {
+                ADD_PROGRAM_COUNTER(IteratorOperation);
+                return programCounter;
+            }
+
+            if (!innerResultHasException) {
+                try {
+                    innerResult = Object::call(state, returnFunction, iterator, 0, nullptr);
+                } catch (const Value& e) {
+                    innerResult = e;
+                    innerResultHasException = true;
+                }
+            }
+
             if (exceptionWasThrown) {
                 ADD_PROGRAM_COUNTER(IteratorOperation);
-                return;
+                return programCounter;
             }
 
             if (innerResultHasException) {
@@ -4788,29 +7092,21 @@ NEVER_INLINE void InterpreterSlowPath::iteratorOperation(ExecutionState& state, 
     } else if (code->m_operation == IteratorOperation::Operation::IteratorBind) {
         auto strings = &state.context()->staticStrings();
 
-        Optional<Object*> nextResult;
         Value value;
         IteratorRecord* iteratorRecord = registerFile[code->m_iteratorBindData.m_iterRegisterIndex].asPointerValue()->asIteratorRecord();
 
         if (!iteratorRecord->m_done) {
             try {
-                nextResult = IteratorObject::iteratorStep(state, iteratorRecord);
+                auto stepped = IteratorObject::iteratorStepValue(state, iteratorRecord);
+                if (!stepped.hasValue()) {
+                    iteratorRecord->m_done = true;
+                } else {
+                    value = stepped.value();
+                }
             } catch (const Value& e) {
                 Value exceptionValue = e;
                 iteratorRecord->m_done = true;
                 state.throwException(exceptionValue);
-            }
-
-            if (!nextResult.hasValue()) {
-                iteratorRecord->m_done = true;
-            } else {
-                try {
-                    value = IteratorObject::iteratorValue(state, nextResult.value());
-                } catch (const Value& e) {
-                    Value exceptionValue = e;
-                    iteratorRecord->m_done = true;
-                    state.throwException(exceptionValue);
-                }
             }
         }
 
@@ -4828,9 +7124,16 @@ NEVER_INLINE void InterpreterSlowPath::iteratorOperation(ExecutionState& state, 
     } else if (code->m_operation == IteratorOperation::Operation::IteratorNext) {
         auto record = registerFile[code->m_iteratorNextData.m_iteratorRecordRegisterIndex].asPointerValue()->asIteratorRecord();
         if (code->m_iteratorNextData.m_valueRegisterIndex == REGISTER_LIMIT) {
-            registerFile[code->m_iteratorNextData.m_returnRegisterIndex] = Object::call(state, record->m_nextMethod, record->m_iterator, 0, nullptr);
+            if (LIKELY(record->m_isFastBuiltinIterator)) {
+                // the builtin next takes no argument; stepping via advance()
+                // skips the call frame while producing the same result object
+                auto res = record->fastAdvance(state);
+                registerFile[code->m_iteratorNextData.m_returnRegisterIndex] = IteratorObject::createIterResultObject(state, res.first, res.second);
+            } else {
+                registerFile[code->m_iteratorNextData.m_returnRegisterIndex] = Object::call(state, record->nextMethod(), record->iterator(state), 0, nullptr);
+            }
         } else {
-            registerFile[code->m_iteratorNextData.m_returnRegisterIndex] = Object::call(state, record->m_nextMethod, record->m_iterator, 1, &registerFile[code->m_iteratorNextData.m_valueRegisterIndex]);
+            registerFile[code->m_iteratorNextData.m_returnRegisterIndex] = Object::call(state, record->nextMethod(), record->iterator(state), 1, &registerFile[code->m_iteratorNextData.m_valueRegisterIndex]);
         }
         ADD_PROGRAM_COUNTER(IteratorOperation);
     } else if (code->m_operation == IteratorOperation::Operation::IteratorTestResultIsObject) {
@@ -4842,7 +7145,7 @@ NEVER_INLINE void InterpreterSlowPath::iteratorOperation(ExecutionState& state, 
         registerFile[code->m_iteratorValueData.m_dstRegisterIndex] = IteratorObject::iteratorValue(state, registerFile[code->m_iteratorValueData.m_srcRegisterIndex].asObject());
         ADD_PROGRAM_COUNTER(IteratorOperation);
     } else if (code->m_operation == IteratorOperation::Operation::IteratorCheckOngoingExceptionOnAsyncIteratorClose) {
-        ControlFlowRecord* record = state.rareData()->controlFlowRecordVector()->back();
+        auto record = state.rareData()->controlFlowRecordStack()->back();
         if (record && record->reason() == ControlFlowRecord::NeedsThrow) {
             state.context()->throwException(state, record->value());
         }
@@ -4850,16 +7153,19 @@ NEVER_INLINE void InterpreterSlowPath::iteratorOperation(ExecutionState& state, 
     } else {
         ASSERT_NOT_REACHED();
     }
+    return programCounter;
 }
 
 NEVER_INLINE void InterpreterSlowPath::getMethodOperation(ExecutionState& state, size_t programCounter, Value* registerFile)
 {
+    publishProgramCounter(state, programCounter);
     GetMethod* code = (GetMethod*)programCounter;
     registerFile[code->m_resultRegisterIndex] = Object::getMethod(state, registerFile[code->m_objectRegisterIndex], code->m_propertyName);
 }
 
-NEVER_INLINE Object* InterpreterSlowPath::restBindOperation(ExecutionState& state, IteratorRecord* iteratorRecord)
+NEVER_INLINE Object* InterpreterSlowPath::restBindOperation(ExecutionState& state, IteratorRecord* iteratorRecord, size_t programCounter)
 {
+    publishProgramCounter(state, programCounter);
     auto strings = &state.context()->staticStrings();
 
     Object* result = new ArrayObject(state);
@@ -4900,7 +7206,7 @@ NEVER_INLINE Object* InterpreterSlowPath::restBindOperation(ExecutionState& stat
     return result;
 }
 
-NEVER_INLINE void InterpreterSlowPath::taggedTemplateOperation(ExecutionState& state, size_t& programCounter, Value* registerFile, uint8_t* codeBuffer, ByteCodeBlock* byteCodeBlock)
+NEVER_INLINE size_t InterpreterSlowPath::taggedTemplateOperation(ExecutionState& state, size_t programCounter, Value* registerFile, uint8_t* codeBuffer, ByteCodeBlock* byteCodeBlock)
 {
     TaggedTemplateOperation* code = (TaggedTemplateOperation*)programCounter;
     InterpretedCodeBlock* cb = byteCodeBlock->m_codeBlock;
@@ -4909,70 +7215,125 @@ NEVER_INLINE void InterpreterSlowPath::taggedTemplateOperation(ExecutionState& s
     if (code->m_operaton == TaggedTemplateOperation::TestCacheOperation) {
         if (cache.size() > code->m_testCacheOperationData.m_cacheIndex && cache[code->m_testCacheOperationData.m_cacheIndex]) {
             registerFile[code->m_testCacheOperationData.m_registerIndex] = cache[code->m_testCacheOperationData.m_cacheIndex].value();
-            programCounter = code->m_testCacheOperationData.m_jumpPosition;
-        } else {
-            ADD_PROGRAM_COUNTER(TaggedTemplateOperation);
+            return code->m_testCacheOperationData.m_jumpPosition;
         }
+        return programCounter + sizeof(TaggedTemplateOperation);
     } else {
         ASSERT(code->m_operaton == TaggedTemplateOperation::FillCacheOperation);
         if (cache.size() <= code->m_fillCacheOperationData.m_cacheIndex) {
             cache.resize(code->m_fillCacheOperationData.m_cacheIndex + 1);
         }
         cache[code->m_fillCacheOperationData.m_cacheIndex] = registerFile[code->m_fillCacheOperationData.m_registerIndex].asPointerValue()->asArrayObject();
-        ADD_PROGRAM_COUNTER(TaggedTemplateOperation);
+        return programCounter + sizeof(TaggedTemplateOperation);
     }
 }
 
 NEVER_INLINE void InterpreterSlowPath::getObjectOpcodeSlowCase(ExecutionState& state, GetObject* code, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     const Value& willBeObject = registerFile[code->m_objectRegisterIndex];
     const Value& property = registerFile[code->m_propertyRegisterIndex];
+    // Key conversion can run JavaScript, so do it before reusing a primitive wrapper.
+    Value key = UNLIKELY(property.isObject() && !willBeObject.isUndefinedOrNull()) ? property.toPropertyKey(state) : property;
     Object* obj;
     if (LIKELY(willBeObject.isObject())) {
         obj = willBeObject.asObject();
     } else {
-        obj = fastToObject(state, willBeObject);
+        obj = fastToObject(state, willBeObject, reinterpret_cast<size_t>(code));
     }
-    registerFile[code->m_storeRegisterIndex] = obj->getIndexedPropertyValue(state, property, willBeObject);
+    registerFile[code->m_storeRegisterIndex] = obj->getIndexedPropertyValue(state, key, willBeObject);
 }
 
 NEVER_INLINE void InterpreterSlowPath::setObjectOpcodeSlowCase(ExecutionState& state, SetObjectOperation* code, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     const Value& willBeObject = registerFile[code->m_objectRegisterIndex];
     const Value& property = registerFile[code->m_propertyRegisterIndex];
     Object* obj = willBeObject.toObject(state);
     if (willBeObject.isPrimitive()) {
         obj->preventExtensions(state);
-    } else {
+    } else if (!property.isString() && !property.isSymbol()) {
+        // String and symbol keys can both reuse structure transitions.
         obj->markThisObjectDontNeedStructureTransitionTable();
     }
-    bool result = obj->setIndexedProperty(state, property, registerFile[code->m_loadRegisterIndex]);
+    Value key = UNLIKELY(property.isObject()) ? property.toPropertyKey(state) : property;
+    bool result = obj->setIndexedProperty(state, key, registerFile[code->m_loadRegisterIndex]);
 
     if (UNLIKELY(!result) && state.inStrictMode()) {
-        Object::throwCannotWriteError(state, ObjectStructurePropertyName(state, property.toString(state)));
+        ObjectPropertyName name(state, key);
+        bool isGetterOnlyAccessor = Object::isGetterOnlyAccessorProperty(state, obj, name);
+        Object::throwCannotWriteError(state, obj, name.toObjectStructurePropertyName(state), isGetterOnlyAccessor);
     }
 }
 
-NEVER_INLINE void InterpreterSlowPath::ensureArgumentsObjectOperation(ExecutionState& state, ByteCodeBlock* byteCodeBlock, Value* registerFile)
+NEVER_INLINE FunctionEnvironmentRecord* InterpreterSlowPath::findNearestFunctionEnvironmentRecord(ExecutionState& state, ExecutionState*& es)
 {
-    FunctionEnvironmentRecord* funcRecord = nullptr;
-    ScriptFunctionObject* funcObject = nullptr;
-
-    // find the most nearest lexical function which is not an arrow function
-    ExecutionState* es = &state;
+    es = &state;
     while (es) {
         EnvironmentRecord* record = es->lexicalEnvironment()->record();
         if (record->isDeclarativeEnvironmentRecord() && record->asDeclarativeEnvironmentRecord()->isFunctionEnvironmentRecord() && !record->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord()->functionObject()->isScriptArrowFunctionObject()) {
-            funcRecord = record->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord();
-            funcObject = funcRecord->functionObject()->asScriptFunctionObject();
-            break;
+            return record->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord();
         }
         es = es->parent();
     }
+    return nullptr;
+}
 
-    ASSERT(!!funcRecord && !!funcObject && !funcObject->isScriptArrowFunctionObject());
-    bool isMapped = funcObject->interpretedCodeBlock()->shouldHaveMappedArguments();
+NEVER_INLINE void InterpreterSlowPath::ensureArgumentsObjectOperation(ExecutionState& state, ByteCodeBlock* byteCodeBlock, Value* registerFile, size_t programCounter)
+{
+    publishProgramCounter(state, programCounter);
+    ExecutionState* es;
+    FunctionEnvironmentRecord* funcRecord = findNearestFunctionEnvironmentRecord(state, es);
+
+    ASSERT(!!funcRecord);
+    ScriptFunctionObject* funcObject = funcRecord->functionObject()->asScriptFunctionObject();
+    bool isMapped = interpreterCodeBlock(funcObject)->shouldHaveMappedArguments();
     funcObject->generateArgumentsObject(state, es->argc(), es->argv(), funcRecord, registerFile + byteCodeBlock->m_requiredOperandRegisterNumber, isMapped);
+}
+
+NEVER_INLINE void InterpreterSlowPath::loadArgumentsElementOperation(ExecutionState& state, ByteCodeBlock* byteCodeBlock, LoadArgumentsElement* code, Value* registerFile)
+{
+    publishProgramCounter(state, code);
+    ExecutionState* es;
+    FunctionEnvironmentRecord* funcRecord = findNearestFunctionEnvironmentRecord(state, es);
+    ASSERT(!!funcRecord);
+
+    auto argumentsObjectOpt = funcRecord->argumentsObject();
+
+    if (code->isLengthQuery()) {
+        // If ArgumentsObject has already been created, read length from it
+        // (the user may have overwritten arguments.length)
+        if (argumentsObjectOpt) {
+            ArgumentsObject* argsObj = argumentsObjectOpt.value();
+            registerFile[code->m_dstRegisterIndex] = argsObj->get(state, ObjectPropertyName(state.context()->staticStrings().length)).value(state, argsObj);
+        } else {
+            // ArgumentsObject has not been created yet; return argc directly
+            registerFile[code->m_dstRegisterIndex] = Value((int)es->argc());
+        }
+        return;
+    }
+
+    const Value& indexValue = registerFile[code->m_indexRegisterIndex];
+
+    // Fast path: before the ArgumentsObject exists, arguments[index] for
+    // parameterCount <= index < argc can never alias a (possibly reassigned) named
+    // parameter via mapped arguments, and is guaranteed to be an own data property
+    // with no prototype-chain lookup needed -- see the comment on LoadArgumentsElement.
+    if (!argumentsObjectOpt && indexValue.isUInt32()) {
+        uint32_t index = indexValue.asUInt32();
+        if (index >= byteCodeBlock->m_codeBlock->parameterCount() && index < es->argc()) {
+            registerFile[code->m_dstRegisterIndex] = es->argv()[index];
+            return;
+        }
+    }
+
+    // Slow path: every other case (already materialized, mapped-argument range,
+    // out of range, non-integer key, deleted/redefined index) falls back to
+    // materializing (if needed) and doing a real indexed get, so it stays fully
+    // spec-correct.
+    ensureArgumentsObjectOperation(state, byteCodeBlock, registerFile, reinterpret_cast<size_t>(code));
+    ArgumentsObject* argsObj = funcRecord->argumentsObject().value();
+    registerFile[code->m_dstRegisterIndex] = argsObj->get(state, ObjectPropertyName(state, indexValue)).value(state, argsObj);
 }
 
 NEVER_INLINE int InterpreterSlowPath::evaluateImportWithOperation(ExecutionState& state, const Value& options)
@@ -5028,36 +7389,39 @@ NEVER_INLINE int InterpreterSlowPath::evaluateImportWithOperation(ExecutionState
 #if defined(ENABLE_TCO)
 NEVER_INLINE Value InterpreterSlowPath::tailRecursionSlowCase(ExecutionState& state, TailRecursion* code, ByteCodeBlock* byteCodeBlock, const Value& callee, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     // fail to tail recursion
     // fix the caller's call site to TailCall
     code->changeOpcode(Opcode::TailCallOpcode);
     byteCodeBlock->codeBlock()->disableTailRecursion();
 
-    // if PointerValue is not callable, PointerValue::call function throws builtin error
+    // if the callee Object is not callable, Object::call function throws builtin error
     // https://www.ecma-international.org/ecma-262/6.0/#sec-call
     // If IsCallable(F) is false, throw a TypeError exception.
-    if (UNLIKELY(!callee.isPointerValue())) {
+    if (UNLIKELY(!callee.isObject())) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::NOT_Callable);
     }
 
     const Value& receiver = (code->m_receiverIndex == REGISTER_LIMIT) ? Value() : registerFile[code->m_receiverIndex];
-    return callee.asPointerValue()->call(state, receiver, code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
+    return callee.asObject()->call(state, receiver, code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
 }
 
-NEVER_INLINE Value InterpreterSlowPath::prepareTailCallOptimization(ExecutionState*& state, TailCall* code, ScriptFunctionObject* callee, ByteCodeBlock*& callerByteBlock, size_t& programCounter, const Value* registerFile)
+NEVER_INLINE InterpreterSlowPath::TailCallPreparation InterpreterSlowPath::prepareTailCallOptimization(ExecutionState* state, TailCall* code, ScriptFunctionObject* callee, ByteCodeBlock* callerByteBlock, size_t programCounter, const Value* registerFile)
 {
     ASSERT(!callee->isScriptArrowFunctionObject() && !!callerByteBlock);
-    ASSERT(state->m_programCounter == &programCounter);
+    publishProgramCounter(*state, programCounter);
     ASSERT(ThreadLocal::tcoBuffer());
     ASSERT(code->m_argumentCount <= TCO_ARGUMENT_COUNT_LIMIT);
 
-    InterpretedCodeBlock* calleeBlock = callee->interpretedCodeBlock();
-    if (!calleeBlock->byteCodeBlock()) {
+    InterpretedCodeBlock* calleeBlock = interpreterCodeBlock(callee);
+    auto byteCode = interpreterByteCodeBlock(calleeBlock);
+    if (!byteCode) {
         // if callee doesn't have ByteCode yet, generate it
         callee->generateByteCodeBlock(*state);
+        byteCode = interpreterByteCodeBlock(calleeBlock);
     }
-
-    ByteCodeBlock* calleeByteBlock = calleeBlock->byteCodeBlock();
+    ASSERT(byteCode);
+    ByteCodeBlock* calleeByteBlock = byteCode.value();
     if (!calleeByteBlock->needsExtendedExecutionState() && (callerByteBlock->m_requiredTotalRegisterNumber >= calleeByteBlock->m_requiredTotalRegisterNumber)) {
         // Note) any element of registerFile should not be modified in this function
 
@@ -5070,10 +7434,7 @@ NEVER_INLINE Value InterpreterSlowPath::prepareTailCallOptimization(ExecutionSta
         // allocate a new ExecutionState for debugging purpose
         ExecutionState* newState = createExecutionStateForTailCall(state, callee, callerByteBlock);
 
-        // copy the current programCounter info
-        state->m_programCounter = (size_t*)GC_MALLOC(sizeof(size_t));
-        *state->m_programCounter = programCounter;
-        newState->m_programCounter = &programCounter;
+        // the caller's frame stays in the chain for debugging; its program counter is already published
         state = newState;
 
         if (isTailRecursion) {
@@ -5093,12 +7454,12 @@ NEVER_INLINE Value InterpreterSlowPath::prepareTailCallOptimization(ExecutionSta
                 // should create new environments
                 ASSERT(!callee->isScriptSimpleFunctionObject());
                 record = FunctionObjectProcessCallGenerator::createFunctionEnvironmentRecord<ScriptFunctionObject, false, false>(*state, callee, calleeBlock);
-                lexEnv = new LexicalEnvironment(record, callee->outerEnvironment());
+                lexEnv = new LexicalEnvironment(record, InterpreterSlowPath::outerEnvironment(callee).unwrap());
             } else if (callerByteBlock->codeBlock()->canAllocateEnvironmentOnStack()) {
                 // reuse caller's environment structures
                 ASSERT(state->lexicalEnvironment()->record()->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord()->isFunctionEnvironmentRecordOnStack());
                 record = new (state->lexicalEnvironment()->record()) FunctionEnvironmentRecordOnStack<false, false>(callee);
-                lexEnv = new (state->lexicalEnvironment()) LexicalEnvironment(record, callee->outerEnvironment()
+                lexEnv = new (state->lexicalEnvironment()) LexicalEnvironment(record, InterpreterSlowPath::outerEnvironment(callee).unwrap()
 #ifndef NDEBUG
                                                                                           ,
                                                                               false
@@ -5109,7 +7470,6 @@ NEVER_INLINE Value InterpreterSlowPath::prepareTailCallOptimization(ExecutionSta
             // this will be handled right after this slow path
 
             ExecutionState* newState = new (state) ExecutionState(context, state->parent(), lexEnv, 0, nullptr, isStrict);
-            newState->m_programCounter = &programCounter;
             ASSERT(state == newState);
         }
 #endif
@@ -5134,33 +7494,30 @@ NEVER_INLINE Value InterpreterSlowPath::prepareTailCallOptimization(ExecutionSta
             thisValue = isStrict ? receiver : (receiver.isUndefinedOrNull() ? context->globalObjectProxy() : receiver.toObject(*state));
         }
 
-        // rewrite call environment
-        ASSERT(state->m_programCounter == &programCounter);
-        callerByteBlock = calleeByteBlock;
-        programCounter = reinterpret_cast<size_t>(calleeByteBlock->m_code.data());
-
-        return thisValue;
+        // interpret() carries on at the first bytecode of the callee
+        return TailCallPreparation{ state, calleeByteBlock, thisValue };
     }
 
     // empty value represents invalid tail call
-    return Value(Value::EmptyValue);
+    return TailCallPreparation{ state, callerByteBlock, Value(Value::EmptyValue) };
 }
 
 NEVER_INLINE Value InterpreterSlowPath::tailCallSlowCase(ExecutionState& state, TailCall* code, const Value& callee, Value* registerFile)
 {
+    publishProgramCounter(state, code);
     // fail to tail Call
     // convert to CallReturn
     code->changeOpcode(Opcode::CallReturnOpcode);
 
-    // if PointerValue is not callable, PointerValue::call function throws builtin error
+    // if the callee Object is not callable, Object::call function throws builtin error
     // https://www.ecma-international.org/ecma-262/6.0/#sec-call
     // If IsCallable(F) is false, throw a TypeError exception.
-    if (UNLIKELY(!callee.isPointerValue())) {
+    if (UNLIKELY(!callee.isObject())) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::NOT_Callable);
     }
 
     const Value& receiver = (code->m_receiverIndex == REGISTER_LIMIT) ? Value() : registerFile[code->m_receiverIndex];
-    return callee.asPointerValue()->call(state, receiver, code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
+    return callee.asObject()->call(state, receiver, code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
 }
 
 #if defined(ENABLE_TCO_DEBUG)
@@ -5168,17 +7525,17 @@ ExecutionState* InterpreterSlowPath::createExecutionStateForTailCall(ExecutionSt
 {
     ASSERT(!callee->isScriptArrowFunctionObject());
 
-    InterpretedCodeBlock* calleeBlock = callee->interpretedCodeBlock();
+    InterpretedCodeBlock* calleeBlock = interpreterCodeBlock(callee);
     FunctionEnvironmentRecord* record = nullptr;
     LexicalEnvironment* lexEnv = nullptr;
     if (!calleeBlock->canAllocateEnvironmentOnStack()) {
         ASSERT(!callee->isScriptSimpleFunctionObject());
         record = FunctionObjectProcessCallGenerator::createFunctionEnvironmentRecord<ScriptFunctionObject, false, false>(*state, callee, calleeBlock);
-        lexEnv = new LexicalEnvironment(record, callee->outerEnvironment());
+        lexEnv = new LexicalEnvironment(record, InterpreterSlowPath::outerEnvironment(callee).unwrap());
     } else if (callerByteBlock->codeBlock()->canAllocateEnvironmentOnStack()) {
         ASSERT(state->lexicalEnvironment()->record()->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord()->isFunctionEnvironmentRecordOnStack());
         record = new FunctionEnvironmentRecordOnStack<false, false>(callee);
-        lexEnv = new LexicalEnvironment(record, callee->outerEnvironment(), false);
+        lexEnv = new LexicalEnvironment(record, InterpreterSlowPath::outerEnvironment(callee).unwrap(), false);
     }
 
     return new ExecutionState(calleeBlock->context(), state, lexEnv, 0, nullptr, calleeBlock->isStrict());

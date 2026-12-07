@@ -72,6 +72,8 @@
 
 #if defined(OS_WINDOWS)
 #define WTF_OS_WINDOWS 1
+#elif defined(OS_BAREMETAL)
+/* bare-metal / RTOS: no mmap, no errno */
 #else
 #define WTF_OS_LINUX 1
 #define WTF_OS_UNIX 1
@@ -241,6 +243,7 @@ bool findBitInWord(T word, size_t& startOrResultIndex, size_t endIndex, bool val
 }
 
 #include "runtime/String.h"
+#include "runtime/AtomicString.h"
 #include "CheckedArithmetic.h"
 
 namespace WTF {

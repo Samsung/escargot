@@ -22,8 +22,21 @@
 using namespace Escargot;
 
 #include "gtest/gtest.h"
+#include "gc/gc_mark.h"
+#include "gc/gc_disclaim.h"
+#if defined(ENABLE_RUNTIME_ICU_BINDER)
+#include "RuntimeICUBinder.h"
+#endif
 
+#include <algorithm>
 #include <vector>
+#if defined(ENABLE_THREADING)
+#include <chrono>
+#include <thread>
+#endif
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 static bool stringEndsWith(const std::string& str, const std::string& suffix)
 {
@@ -124,13 +137,13 @@ static std::string evalScript(ContextRef* context, StringRef* str, StringRef* fi
     std::string result;
     auto evalResult = Evaluator::execute(context, [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, scriptInitializeResult.script.get());
 
-    char str[256];
+    char strBuf[256];
     if (!evalResult.isSuccessful()) {
-        snprintf(str, sizeof(str), "Uncaught %s:\n", evalResult.resultOrErrorToString(context)->toStdUTF8String().data());
-        result += str;
+        snprintf(strBuf, sizeof(strBuf), "Uncaught %s:\n", evalResult.resultOrErrorToString(context)->toStdUTF8String().data());
+        result += strBuf;
         for (size_t i = 0; i < evalResult.stackTrace.size(); i++) {
-            snprintf(str, sizeof(str), "%s (%d:%d)\n", evalResult.stackTrace[i].srcName->toStdUTF8String().data(), (int)evalResult.stackTrace[i].loc.line, (int)evalResult.stackTrace[i].loc.column);
-            result += str;
+            snprintf(strBuf, sizeof(strBuf), "%s (%d:%d)\n", evalResult.stackTrace[i].srcName->toStdUTF8String().data(), (int)evalResult.stackTrace[i].loc.line, (int)evalResult.stackTrace[i].loc.column);
+            result += strBuf;
         }
         return result;
     }
@@ -226,6 +239,9 @@ public:
 
     virtual void markJSJobFromAnotherThreadExists(ContextRef* relatedContext) override
     {
+        // Embedders can query completion from this callback. Joining a worker
+        // while holding the VM completion mutex would deadlock here.
+        relatedContext->vmInstance()->hasCompletedJobFromAnotherThread();
     }
 
     static std::string dirnameOf(const std::string& fname)
@@ -372,8 +388,34 @@ PersistentRefHolder<ContextRef> createEscargotContext(VMInstanceRef* instance)
     return context;
 }
 
+#if defined(ENABLE_NAPI)
+// Defined in test/cctest/testnapi_suite.cpp: single-test CLI mode (task 2 of
+// the Node-integration milestone's uncaughtException/child_process wave).
+// Returns -1 if argv doesn't request it (`--napi-run <abs_test_js> [role]
+// [arg...]` not found), meaning the caller should fall through to the normal
+// gtest run below; otherwise it has already run exactly that one test.js and
+// this is the process exit code to use. Declared here (rather than via a
+// shared header) purely to keep this file buildable the same way regardless
+// of ENABLE_NAPI - the only thing this translation unit needs from it is this
+// one entrypoint.
+namespace Escargot {
+namespace Napi {
+int RunNapiSingleTestCli(int argc, char** argv);
+} // namespace Napi
+} // namespace Escargot
+#endif
+
 int main(int argc, char* argv[])
 {
+    setvbuf(stderr, NULL, _IONBF, 0);
+    setvbuf(stdout, NULL, _IONBF, 0);
+#if defined(ENABLE_NAPI)
+    int napiCliExitCode = Escargot::Napi::RunNapiSingleTestCli(argc, argv);
+    if (napiCliExitCode >= 0) {
+        return napiCliExitCode;
+    }
+#endif
+
     testing::InitGoogleTest(&argc, argv);
 
     Globals::initialize(new ShellPlatform());
@@ -383,13 +425,301 @@ int main(int argc, char* argv[])
     g_instance = VMInstanceRef::create();
     g_context = createEscargotContext(g_instance.get());
 
-    RUN_ALL_TESTS();
+    const int testResult = RUN_ALL_TESTS();
 
     g_context.release();
     g_instance.release();
     Globals::finalize();
 
-    return 0;
+    return testResult;
+}
+
+TEST(GlobalObject, SecurityCallbackSuppliesNamedChildProxy)
+{
+    auto context = createEscargotContext(g_instance.get());
+    auto childContext = createEscargotContext(g_instance.get());
+    eval(context.get(), StringRef::createFromASCII("Object.defineProperty(globalThis, 'child', { get() { throw new Error('target getter called'); } });"));
+
+    auto result = Evaluator::execute(context.get(), [](ExecutionStateRef* state, ContextRef* childContext) -> ValueRef* {
+        using Proxy = GlobalObjectProxyObjectRef;
+        auto* child = Proxy::create(state, childContext->globalObject(), [](ExecutionStateRef*, Proxy*, GlobalObjectRef*, Proxy::AccessOperationType, OptionalRef<AtomicStringRef>) {});
+        auto* proxy = Proxy::createWithSecurityCheckResult(state, state->context()->globalObject(), [](ExecutionStateRef*, Proxy* proxy, GlobalObjectRef*, Proxy::AccessOperationType op, OptionalRef<AtomicStringRef> name) -> OptionalRef<Proxy> {
+            if (op == Proxy::Read && name && (name->string()->equalsWithASCIIString("child", 5) || name->string()->equalsWithASCIIString("virtualChild", 12))) {
+                return static_cast<Proxy*>(proxy->extraData());
+            }
+            return {};
+        });
+        proxy->setExtraData(child);
+        auto key = [state](const char* name) { return AtomicStringRef::create(state->context(), name, strlen(name))->string(); };
+        EXPECT_EQ(proxy->get(state, key("child")), child);
+        EXPECT_EQ(proxy->getOwnProperty(state, key("child")), child);
+        EXPECT_FALSE(proxy->target()->has(state, key("virtualChild")));
+        EXPECT_TRUE(proxy->has(state, key("virtualChild")));
+        EXPECT_TRUE(proxy->set(state, key("ordinary"), ValueRef::create(42)));
+        EXPECT_TRUE(proxy->get(state, key("ordinary"))->equalsTo(state, ValueRef::create(42)));
+        EXPECT_FALSE(proxy->has(state, key("absent")));
+        return ValueRef::createUndefined(); }, childContext.get());
+    EXPECT_TRUE(result.isSuccessful());
+}
+
+static int g_proxyIndexReads;
+static int g_proxyUnnamedReads;
+
+TEST(GlobalObject, SecurityCallbackSeesIndexReads)
+{
+    auto context = createEscargotContext(g_instance.get());
+    g_proxyIndexReads = g_proxyUnnamedReads = 0;
+
+    auto result = Evaluator::execute(context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        using Proxy = GlobalObjectProxyObjectRef;
+        auto* proxy = Proxy::create(state, state->context()->globalObject(), [](ExecutionStateRef*, Proxy*, GlobalObjectRef*, Proxy::AccessOperationType op, OptionalRef<AtomicStringRef> name) {
+            if (op == Proxy::ReadIndex) {
+                EXPECT_FALSE(name.hasValue());
+                g_proxyIndexReads++;
+            } else if (op == Proxy::Read && !name) {
+                g_proxyUnnamedReads++;
+            }
+        });
+        proxy->get(state, ValueRef::create(0));
+        proxy->getOwnProperty(state, ValueRef::create(1));
+        proxy->has(state, ValueRef::create(2));
+        EXPECT_EQ(g_proxyIndexReads, 3);
+        EXPECT_EQ(g_proxyUnnamedReads, 0);
+
+        // A symbol key is not an index.
+        proxy->get(state, state->context()->vmInstance()->toStringTagSymbol());
+        EXPECT_EQ(g_proxyIndexReads, 3);
+        EXPECT_EQ(g_proxyUnnamedReads, 1);
+        return ValueRef::createUndefined(); });
+    EXPECT_TRUE(result.isSuccessful());
+}
+
+TEST(GlobalObject, PrototypePolicy)
+{
+    for (bool useProxy : { false, true }) {
+        auto context = createEscargotContext(g_instance.get());
+        if (useProxy) {
+            auto installed = Evaluator::execute(context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+                auto* proxy = GlobalObjectProxyObjectRef::create(state, state->context()->globalObject(),
+                                                                 [](ExecutionStateRef*, GlobalObjectProxyObjectRef*, GlobalObjectRef*, GlobalObjectProxyObjectRef::AccessOperationType, OptionalRef<AtomicStringRef>) {});
+                state->context()->setGlobalObjectProxy(proxy);
+                return ValueRef::createUndefined();
+            });
+            ASSERT_TRUE(installed.isSuccessful());
+        }
+        EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("!Reflect.setPrototypeOf(Object.prototype, {}) && "
+                                                                       "Reflect.setPrototypeOf(globalThis, Object.getPrototypeOf(globalThis))"),
+                             StringRef::createFromASCII("global-prototype-invariants.js"), false),
+                  "true");
+        const char source[] = R"JS(
+            (() => {
+                const original = Object.getPrototypeOf(globalThis);
+                const replacement = {};
+                const changed = Reflect.setPrototypeOf(globalThis, replacement);
+                let threw = false;
+                try { globalThis.__proto__ = replacement; }
+                catch (error) {
+                    if (!(error instanceof TypeError)) throw error;
+                    threw = true;
+                }
+                if (changed === threw) throw new Error('inconsistent prototype operations');
+                if (Object.getPrototypeOf(globalThis) !== (changed ? replacement : original))
+                    throw new Error('unexpected global prototype');
+                return changed;
+            })();
+        )JS";
+#if defined(ENABLE_MUTABLE_GLOBAL_PROTOTYPE)
+        const char* expected = "true";
+#else
+        const char* expected = "false";
+#endif
+        EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("global-prototype-policy.js"), false), expected);
+    }
+}
+
+#if defined(ENABLE_RUNTIME_ICU_BINDER)
+TEST(Evaluator, ICULoadFailuresBecomeExceptions)
+{
+    auto result = Evaluator::execute(g_context.get(), [](ExecutionStateRef*) -> ValueRef* {
+        throw RuntimeICUBinder::LoadError("missing test dependency");
+    });
+    ASSERT_FALSE(result.isSuccessful());
+    EXPECT_NE(result.resultOrErrorToString(g_context.get())->toStdUTF8String().find("ICU unavailable"), std::string::npos);
+
+    auto outer = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        auto nested = Evaluator::execute(state, [](ExecutionStateRef*) -> ValueRef* {
+            throw RuntimeICUBinder::LoadError("nested dependency");
+        });
+        EXPECT_FALSE(nested.isSuccessful());
+        return ValueRef::create(42);
+    });
+    ASSERT_TRUE(outer.isSuccessful());
+    EXPECT_EQ(outer.result->asInt32(), 42);
+}
+
+TEST(Evaluator, ICUFailureIsCatchableInsideJavaScript)
+{
+    auto context = createEscargotContext(g_instance.get());
+    auto installed = Evaluator::execute(context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        FunctionObjectRef::NativeFunctionInfo info(AtomicStringRef::create(state->context(), "missingICU"), [](ExecutionStateRef*, ValueRef*, size_t, ValueRef**, bool) -> ValueRef* { throw RuntimeICUBinder::LoadError("missing native symbol"); }, 0, true, false);
+        state->context()->globalObject()->defineDataProperty(state, StringRef::createFromASCII("missingICU"),
+                                                             FunctionObjectRef::create(state, info), true, true, true);
+        return ValueRef::createUndefined();
+    });
+    ASSERT_TRUE(installed.isSuccessful());
+    const char source[] = R"JS(
+        var finalized = false;
+        var caught = false;
+        try { missingICU(); }
+        catch (error) {
+            caught = error instanceof TypeError && error.message.includes('ICU unavailable');
+        } finally { finalized = true; }
+        caught && finalized;
+    )JS";
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("icu-failure.js"), false), "true");
+}
+#endif
+
+TEST(IteratorObject, CloseCompletionSurvivesGC)
+{
+    auto context = createEscargotContext(g_instance.get());
+    auto setup = Evaluator::execute(context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        FunctionObjectRef::NativeFunctionInfo info(AtomicStringRef::create(state->context(), "collect"), [](ExecutionStateRef*, ValueRef*, size_t, ValueRef**, bool) -> ValueRef* {
+                                                     GC_clear_stack(nullptr);
+                                                     Memory::gc();
+                                                     return ValueRef::createUndefined(); }, 0, true, false);
+        state->context()->globalObject()->defineDataProperty(state, StringRef::createFromASCII("collect"),
+                                                             FunctionObjectRef::create(state, info), true, true, true);
+        return ValueRef::createUndefined();
+    });
+    ASSERT_TRUE(setup.isSuccessful());
+
+    const char source[] = R"JS(
+(function () {
+    function collectAfterNestedThrow() {
+        // Catch another exception before collecting the original completion.
+        try { throw 1; } catch (ignored) {}
+        collect();
+        for (var i = 0; i < 50000; ++i) ({ s: "x" + i });
+    }
+    var factories = [
+        () => new Error("original error"),
+        () => ({ marker: "original object" }),
+        () => ["original array"],
+        () => "original string".repeat(100),
+        () => Symbol("original symbol"),
+        () => BigInt("123456789012345678901234567890")
+    ];
+    function check(value, kind) {
+        switch (kind) {
+        case 0: return value instanceof Error && value.message === "original error";
+        case 1: return value.marker === "original object";
+        case 2: return Array.isArray(value) && value[0] === "original array";
+        case 3: return value === "original string".repeat(100);
+        case 4: return typeof value === "symbol" && value.description === "original symbol";
+        case 5: return value === BigInt("123456789012345678901234567890");
+        }
+    }
+    for (var method of ["some", "every", "find", "forEach", "reduce"]) {
+        for (var kind = 0; kind < factories.length; ++kind) {
+            for (var mode = 0; mode < 5; ++mode) {
+                var closed = 0;
+                var iterator = {
+                    __proto__: Iterator.prototype,
+                    next() { return { value: 1, done: false }; },
+                    get return() {
+                        if (mode >= 3) {
+                            ++closed;
+                            collectAfterNestedThrow();
+                            return mode === 3 ? undefined : null;
+                        }
+                        return function () {
+                            ++closed;
+                            collectAfterNestedThrow();
+                            if (mode === 1) throw new Error("close error");
+                            return mode === 2 ? 1 : {};
+                        };
+                    }
+                };
+                var caught = false;
+                try {
+                    // Do not retain the thrown value in a JS variable.
+                    iterator[method](function () { throw factories[kind](); }, 0);
+                } catch (error) {
+                    caught = check(error, kind);
+                }
+                if (!caught || closed !== 1) {
+                    throw new Error("Lost completion: " + method + ":" + kind + ":" + mode);
+                }
+            }
+        }
+    }
+    // Constructors and fromEntries also close iterators from native catches.
+    for (var kind = 0; kind < factories.length; ++kind) {
+        var fail = function () { throw factories[kind](); };
+        var consumers = [
+            it => Array.from(it, fail),
+            it => new (class extends Set { add() { fail(); } })(it),
+            it => new (class extends Map { set() { fail(); } })(it),
+            it => new (class extends WeakSet { add() { fail(); } })(it),
+            it => new (class extends WeakMap { set() { fail(); } })(it),
+            it => Object.fromEntries(it)
+        ];
+        for (var consume of consumers) {
+            var closed = 0;
+            var iterator = {
+                [Symbol.iterator]() { return this; },
+                next() { return { value: [{ [Symbol.toPrimitive]: fail }, {}], done: false }; },
+                return() {
+                    ++closed;
+                    collectAfterNestedThrow();
+                    throw new Error("close error");
+                }
+            };
+            var caught = false;
+            try { consume(iterator); } catch (error) { caught = check(error, kind); }
+            if (!caught || closed !== 1) throw new Error("Lost constructor completion");
+        }
+    }
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("iterator-close-gc.js"), false),
+              "true");
+}
+
+TEST(ScriptParser, ChainedTaggedTemplates)
+{
+    std::string source = "(function() { let calls = 0; "
+                         "function tag(strings, value) { "
+                         "if (strings[0] !== 'x' || value !== calls) throw new Error('tag arguments'); "
+                         "++calls; return tag; } tag";
+    for (size_t i = 0; i < 128; i++) {
+        source += "`x${calls}`";
+    }
+    source += "; return calls; })()";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source.c_str(), source.length()), StringRef::createFromASCII("chained-tagged-templates.js"), false), "128");
+}
+
+TEST(ValueRef, GetVPreservesPrimitiveReceiver)
+{
+    auto context = createEscargotContext(g_instance.get());
+    eval(context.get(), StringRef::createFromASCII("Object.defineProperty(Number.prototype, 'receiver', { get() { 'use strict'; return this; } });"));
+    auto result = Evaluator::execute(context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        auto* value = ValueRef::create(42);
+        EXPECT_TRUE(value->getV(state, StringRef::createFromASCII("receiver"))->equalsTo(state, value));
+        EXPECT_TRUE(value->getV(state, StringRef::createFromASCII("absent"))->isUndefined());
+        return ValueRef::createUndefined();
+    });
+    EXPECT_TRUE(result.isSuccessful());
+
+    for (auto* value : { ValueRef::createNull(), ValueRef::createUndefined() }) {
+        auto failed = Evaluator::execute(context.get(), [](ExecutionStateRef* state, ValueRef* value) -> ValueRef* { return value->getV(state, StringRef::createFromASCII("receiver")); }, value);
+        ASSERT_TRUE(failed.error.hasValue());
+        EXPECT_TRUE(failed.error->isErrorObject());
+        EXPECT_EQ(failed.resultOrErrorToString(context.get())->toStdUTF8String().find("TypeError:"), 0u);
+    }
 }
 
 TEST(ValueRef, Basic1)
@@ -435,6 +765,75 @@ TEST(ValueRef, Basic1)
     });
 }
 
+static void expectCanonicalNaN(ValueRef* value)
+{
+    const double canonical = std::numeric_limits<double>::quiet_NaN();
+    ASSERT_TRUE(value->isNumber());
+    double number = value->asNumber();
+    EXPECT_EQ(0, memcmp(&canonical, &number, sizeof(number)));
+}
+
+TEST(ValueRef, CanonicalizesExternalNaNs)
+{
+    const double canonical = std::numeric_limits<double>::quiet_NaN();
+    for (auto* value : { ValueRef::create(-std::numeric_limits<float>::quiet_NaN()), ValueRef::create(-canonical) }) {
+        expectCanonicalNaN(value);
+    }
+}
+
+TEST(ValueRef, PreservesExternalNumbers)
+{
+    const double infinity = std::numeric_limits<double>::infinity();
+    for (double input : { 0.0, -0.0, -1.25, -2147483649.0, -2147483648.0, 2147483647.0, 2147483648.0,
+                          std::numeric_limits<double>::denorm_min(), std::numeric_limits<double>::max(), -infinity, infinity }) {
+        SCOPED_TRACE(input);
+        auto* value = ValueRef::create(input);
+        ASSERT_TRUE(value->isNumber());
+        double number = value->asNumber();
+        EXPECT_EQ(0, memcmp(&input, &number, sizeof(number)));
+    }
+}
+
+TEST(TypedArray, NormalizesFloatReadsAndPreservesCopyBytes)
+{
+    const char source[] = R"JS(
+(() => {
+    const littleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+    const output = new DataView(new ArrayBuffer(8));
+    function bits(number) {
+        output.setFloat64(0, number);
+        return output.getBigUint64(0);
+    }
+    const canonical = bits(NaN);
+    const buffers = [ArrayBuffer];
+    if (typeof SharedArrayBuffer === "function") buffers.push(SharedArrayBuffer);
+    for (const Buffer of buffers) {
+        for (const [Floats, getFloat] of [[Float16Array, "getFloat16"], [Float32Array, "getFloat32"], [Float64Array, "getFloat64"]]) {
+            const size = Floats.BYTES_PER_ELEMENT;
+            const src = new Floats(new Buffer(size));
+            src[0] = NaN;
+            const bytes = new Uint8Array(src.buffer);
+            bytes[littleEndian ? size - 1 : 0] ^= 0x80;
+            if (bits(src[0]) !== canonical) throw Error(Floats.name + " indexed read");
+
+            const copy = new Floats(1);
+            copy.set(src);
+            if (!new Uint8Array(copy.buffer).every((v, i) => v === bytes[i])) throw Error(Floats.name + " set");
+
+            const offset = Buffer === ArrayBuffer ? 1 : 0;
+            const view = new DataView(new Buffer(size + offset));
+            for (const little of [false, true]) {
+                new Uint8Array(view.buffer, offset).set(little === littleEndian ? bytes : bytes.slice().reverse());
+                if (bits(view[getFloat](offset, little)) !== canonical) throw Error(getFloat + " endian " + little);
+            }
+        }
+    }
+    return true;
+})()
+)JS";
+    EXPECT_EQ("true", evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("float-buffer-reads.js"), false));
+}
+
 TEST(ValueRef, Basic2)
 {
     Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {
@@ -470,6 +869,23 @@ TEST(ValueRef, Basic2)
 
         return ValueRef::createUndefined();
     });
+}
+
+TEST(ObjectRef, IsHTMLDDA)
+{
+    auto context = createEscargotContext(g_instance.get());
+    auto run = [&](const char* source) {
+        return eval(context.get(), StringRef::createFromASCII(source, strlen(source)));
+    };
+    run("var hostObject = {}; hostObject")->asObject()->setIsHTMLDDA();
+    run("function hostFunction() {} hostFunction")->asObject()->setIsHTMLDDA();
+
+    EXPECT_TRUE(run("[hostObject, hostFunction].every(x => "
+                    "typeof x !== 'object' && 'function' != typeof x && "
+                    "typeof x === 'undefined' && !x && x == null && null == x && "
+                    "x == undefined && undefined == x && x !== null && x !== undefined && (x ?? 1) === x)")
+                    ->asBoolean());
+    EXPECT_TRUE(run("[{}, function() {}].every(x => x && x != null && undefined != x)")->asBoolean());
 }
 
 TEST(Evaluator, Basic)
@@ -530,10 +946,615 @@ TEST(Evaluator, Basic)
     EXPECT_TRUE(result4.stackTrace[0].srcName->equalsWithASCIIString("test_name", 9));
 }
 
+#if defined(ENABLE_TEMPORAL)
+TEST(Temporal, TruncatedMonthDayStrings)
+{
+    const char source[] = R"JS(
+        (() => {
+            const truncated = ['', '-', '--', '0', '1', '--0', '--1'];
+            for (let month = 1; month <= 12; ++month) {
+                const digits = String(month).padStart(2, '0');
+                for (const prefix of ['', '--']) {
+                    for (const suffix of ['', '-', '0', '-0']) {
+                        truncated.push(prefix + digits + suffix);
+                    }
+                }
+            }
+            for (const input of truncated) {
+                let rejected = false;
+                try {
+                    Temporal.PlainMonthDay.from(input);
+                } catch (error) {
+                    if (!(error instanceof RangeError)) throw error;
+                    rejected = true;
+                }
+                if (!rejected) throw new Error('Accepted truncated month-day: ' + input);
+            }
+            for (const input of ['12-25', '1225', '--12-25', '--1225', '1972-12-25']) {
+                if (Temporal.PlainMonthDay.from(input).toString() !== '12-25')
+                    throw new Error('Invalid month-day result: ' + input);
+            }
+            for (const input of ['2024-12', '202412']) {
+                if (Temporal.PlainYearMonth.from(input).toString() !== '2024-12')
+                    throw new Error('Invalid year-month result: ' + input);
+            }
+            return true;
+        })()
+    )JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("temporal-monthday-eof.js"), false), "true");
+}
+#endif
+
+#if defined(ENABLE_THREADING)
+TEST(AtomicsWaitAsync, CompletedWaitsSettle)
+{
+    auto instance = VMInstanceRef::create();
+    auto context = createEscargotContext(instance.get());
+    const char source[] = R"JS(
+        var waitAsyncResults = [];
+        var waitAsyncArray = new Int32Array(new SharedArrayBuffer(4));
+        Atomics.waitAsync(waitAsyncArray, 0, 0).value.then(v => waitAsyncResults.push(v));
+        Atomics.waitAsync(waitAsyncArray, 0, 0, 10).value.then(v => waitAsyncResults.push(v));
+        Atomics.notify(waitAsyncArray, 0, 1);
+    )JS";
+    evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("waitasync.js"), false);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (instance->hasPendingJobFromAnotherThread() && std::chrono::steady_clock::now() < deadline) {
+        instance->waitEventFromAnotherThread(100);
+        instance->executePendingJobFromAnotherThread();
+    }
+    EXPECT_FALSE(instance->hasPendingJobFromAnotherThread());
+    while (instance->hasPendingJob()) {
+        EXPECT_TRUE(instance->executePendingJob().isSuccessful());
+    }
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("waitAsyncResults.sort().join(',')"), StringRef::createFromASCII("waitasync-result.js"), false), "ok,timed-out");
+}
+
+TEST(AtomicsWaitAsync, PendingWaitsAtThreadFinalize)
+{
+    std::thread owner([] {
+        for (size_t round = 0; round < 8; ++round) {
+            Globals::initializeThread();
+            auto instance = VMInstanceRef::create();
+            auto context = createEscargotContext(instance.get());
+            const char source[] = R"JS(
+                var array = new Int32Array(new SharedArrayBuffer(4));
+                for (let i = 0; i < 8; ++i) {
+                    Atomics.waitAsync(array, 0, 0);
+                    Atomics.waitAsync(array, 0, 0, NaN);
+                    Atomics.waitAsync(array, 0, 0, 1000000);
+                }
+                'started';
+            )JS";
+            EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("waitasync-thread.js"), false), "started");
+            EXPECT_TRUE(instance->hasPendingJobFromAnotherThread());
+            context.release();
+            instance.release();
+            Globals::finalizeThread();
+        }
+    });
+    owner.join();
+}
+
+#if GTEST_HAS_DEATH_TEST
+TEST(AtomicsWaitAsync, PendingWaitsAtGlobalFinalize)
+{
+    EXPECT_EXIT({
+        const char source[] = R"JS(
+            var array = new Int32Array(new SharedArrayBuffer(4));
+            for (let i = 0; i < 16; ++i) {
+                Atomics.waitAsync(array, 0, 0);
+                Atomics.waitAsync(array, 0, 0, NaN);
+                Atomics.waitAsync(array, 0, 0, 1000000);
+            }
+            'started';
+        )JS";
+        if (evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("waitasync-finalize.js"), false) != "started") {
+            std::_Exit(1);
+        }
+        g_context.release();
+        g_instance.release();
+        Globals::finalize();
+        std::_Exit(0); }, testing::ExitedWithCode(0), "");
+}
+
+TEST(AtomicsWaitAsync, NotifyDuringGlobalFinalize)
+{
+    EXPECT_EXIT({
+        const char source[] = R"JS(
+            var array = new Int32Array(new SharedArrayBuffer(4));
+            for (let i = 0; i < 64; ++i) Atomics.waitAsync(array, 0, 0);
+            Atomics.notify(array, 0, 32);
+            'started';
+        )JS";
+        if (evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("waitasync-notify-finalize.js"), false) != "started") {
+            std::_Exit(1);
+        }
+        g_context.release();
+        g_instance.release();
+        Globals::finalize();
+        std::_Exit(0); }, testing::ExitedWithCode(0), "");
+}
+#endif
+#endif
+
+TEST(JSON, DeepNestingIsControlled)
+{
+    const char source[] = R"JS(
+        (() => {
+            for (const objects of [false, true]) {
+                for (const reviver of [undefined, (key, value) => value]) {
+                    for (const leaf of ['0', '"\uD55C"']) {
+                        const open = objects ? '{"x":' : '[';
+                        const close = objects ? '}' : ']';
+                        for (const depth of [32, 32768]) {
+                            const text = open.repeat(depth) + leaf + close.repeat(depth);
+                            let parsed;
+                            try {
+                                parsed = JSON.parse(text, reviver);
+                            } catch (error) {
+                                if (depth === 32 || !(error instanceof RangeError)) throw error;
+                                continue;
+                            }
+                            for (let i = 0; i < depth; ++i) parsed = objects ? parsed.x : parsed[0];
+                            if (parsed !== (leaf === '0' ? 0 : '한')) throw new Error('Wrong JSON leaf');
+                        }
+                    }
+                }
+            }
+            return true;
+        })()
+    )JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromUTF8(source, sizeof(source) - 1), StringRef::createFromASCII("json-deep-nesting.js"), false), "true");
+}
+
 TEST(EvalScript, Run)
 {
     auto s = evalScript(g_context.get(), StringRef::createFromASCII("1 + 1"), StringRef::createFromASCII("test.js"), false);
     EXPECT_EQ(s, "2");
+}
+
+TEST(AtomicString, InternTableRehashKeepsCanonicalStrings)
+{
+    constexpr size_t count = 2048;
+    // Keep only tagged addresses in native storage; the intern table must own
+    // the strings even after the allocation callback's stack has gone away.
+    std::vector<uintptr_t> identities(count * 2);
+    auto inserted = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, std::vector<uintptr_t>* identities) -> ValueRef* {
+        for (size_t i = 0; i < count; ++i) {
+            std::string name = "compact-intern-collection-ascii-" + std::to_string(i);
+            identities->at(i * 2) = reinterpret_cast<uintptr_t>(AtomicStringRef::create(state->context(), name.data(), name.size())) | 1;
+            std::u16string wide(name.begin(), name.end());
+            wide.push_back(u'\u03a9');
+            identities->at(i * 2 + 1) = reinterpret_cast<uintptr_t>(AtomicStringRef::create(state->context(), StringRef::createFromUTF16(wide.data(), wide.size()))) | 1;
+        }
+        return ValueRef::createUndefined(); }, &identities);
+    ASSERT_TRUE(inserted.isSuccessful());
+
+    Memory::gc();
+    Memory::gc();
+
+    auto checked = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, std::vector<uintptr_t>* identities) -> ValueRef* {
+        for (size_t i = 0; i < count; ++i) {
+            std::string name = "compact-intern-collection-ascii-" + std::to_string(i);
+            AtomicStringRef* ascii = AtomicStringRef::create(state->context(), name.data(), name.size());
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(ascii) | 1, identities->at(i * 2));
+            EXPECT_EQ(ascii->string()->toStdUTF8String(), name);
+            std::u16string wide(name.begin(), name.end());
+            wide.push_back(u'\u03a9');
+            AtomicStringRef* unicode = AtomicStringRef::create(state->context(), StringRef::createFromUTF16(wide.data(), wide.size()));
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(unicode) | 1, identities->at(i * 2 + 1));
+            EXPECT_TRUE(unicode->string()->equals(StringRef::createFromUTF16(wide.data(), wide.size())));
+        }
+        return ValueRef::createUndefined(); }, &identities);
+    EXPECT_TRUE(checked.isSuccessful());
+}
+
+TEST(EvalScript, VariableMapSurvivesLazyCompilationAndCollection)
+{
+    std::string source = "function compactVarMapOuter(seed) {";
+    for (size_t i = 0; i < 96; ++i) {
+        source += "var local" + std::to_string(i) + "=" + std::to_string(i) + ";";
+    }
+    source += "return function() { return eval('local0 + local35 + local36 + local95 + seed'); }; } 'ready';";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source.data(), source.size()),
+                         StringRef::createFromASCII("compact-var-map.js"), false),
+              "ready");
+    Memory::gc();
+    Memory::gc();
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("globalThis.compactVarMapClosure = compactVarMapOuter(7); 'ready';"),
+                         StringRef::createFromASCII("compact-var-map-call.js"), false),
+              "ready");
+    Memory::gc();
+    Memory::gc();
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("compactVarMapClosure();"),
+                         StringRef::createFromASCII("compact-var-map-read.js"), false),
+              "173");
+    evalScript(g_context.get(), StringRef::createFromASCII("delete globalThis.compactVarMapClosure; delete globalThis.compactVarMapOuter;"),
+               StringRef::createFromASCII("compact-var-map-cleanup.js"), false);
+}
+
+TEST(EvalScript, CompressibleStructureAndReadCacheSurviveCollection)
+{
+    const char setup[] = R"JS(
+        globalThis.compactCacheObjects = [];
+        globalThis.compactCacheRead = function(o) { return o.compactValue; };
+        globalThis.compactCacheSymbol = Symbol('compact-structure-key');
+        for (let i = 0; i < 4; ++i) {
+            let o = {};
+            o['compact-branch-' + i] = i;
+            o[compactCacheSymbol] = i + 100;
+            o.compactValue = i + 1;
+            compactCacheObjects.push(o);
+        }
+        for (let i = 0; i < 80; ++i) {
+            compactCacheRead(compactCacheObjects[i % 4]);
+        }
+        'ready';
+    )JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(setup),
+                         StringRef::createFromASCII("compact-cache-own.js"), false),
+              "ready");
+    Memory::gc();
+    Memory::gc();
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("compactCacheObjects.reduce((s, o) => s + compactCacheRead(o) + o[compactCacheSymbol], 0);"),
+                         StringRef::createFromASCII("compact-cache-own-read.js"), false),
+              "416");
+
+    const char extend[] = R"JS(
+        for (let i = 0; i < 4; ++i) {
+            let base = {};
+            Object.defineProperty(base, 'compactValue', {get() { return this.offset + 10; }});
+            let middle = Object.create(base);
+            middle['compact-middle-' + i] = i;
+            let o = Object.create(middle);
+            o.offset = i;
+            o['compact-leaf-' + i] = i;
+            compactCacheObjects.push(o);
+        }
+        for (let i = 0; i < 120; ++i) {
+            compactCacheRead(compactCacheObjects[i % 8]);
+        }
+        globalThis.compactCacheBranches = [];
+        for (let i = 0; i < 72; ++i) {
+            let o = {sharedPrefix: 1};
+            o['compact-transition-branch-' + i] = i;
+            for (let j = 0; j < 24; ++j) o['compact-property-' + j] = j;
+            o[compactCacheSymbol] = i;
+            compactCacheBranches.push(o);
+        }
+        'ready';
+    )JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(extend),
+                         StringRef::createFromASCII("compact-cache-prototype.js"), false),
+              "ready");
+    Memory::gc();
+    Memory::gc();
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("compactCacheObjects.reduce((s, o) => s + compactCacheRead(o), 0) + compactCacheBranches.reduce((s, o) => s + o['compact-property-23'] + o[compactCacheSymbol], 0);"),
+                         StringRef::createFromASCII("compact-cache-prototype-read.js"), false),
+              "4268");
+    evalScript(g_context.get(), StringRef::createFromASCII("delete globalThis.compactCacheObjects; delete globalThis.compactCacheRead; delete globalThis.compactCacheSymbol; delete globalThis.compactCacheBranches;"),
+               StringRef::createFromASCII("compact-cache-cleanup.js"), false);
+}
+
+TEST(EvalScript, ScriptSourceUTF8)
+{
+    const char source[] = "let marker = \"\xF0\x9F\x98\x80\"; function outer() { return function inner(a) { return a + marker.length; }; } const f = outer(); f.toString();";
+    ScriptSourceRef* scriptSource = ScriptSourceRef::createFromUTF8(source, sizeof(source) - 1);
+    EXPECT_EQ(scriptSource->length(), 128u);
+    EXPECT_EQ(scriptSource->storageLength(), sizeof(source) - 1);
+    EXPECT_EQ(scriptSource->encoding(), ScriptSourceRef::Encoding::UTF8);
+
+    auto parseResult = g_context->scriptParser()->initializeScript(scriptSource, StringRef::createFromASCII("raw-utf8.js"), false);
+    ASSERT_TRUE(parseResult.script.hasValue());
+    EXPECT_EQ(parseResult.script.value()->sourceCode()->toStdUTF8String(), std::string(source, sizeof(source) - 1));
+    EXPECT_EQ(parseResult.script.value()->source(), scriptSource);
+
+    auto execution = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, parseResult.script.get());
+    ASSERT_TRUE(execution.isSuccessful());
+    EXPECT_EQ(execution.result->asString()->toStdUTF8String(), "function inner(a) { return a + marker.length; }");
+}
+
+TEST(EvalScript, ScriptSourceOwnedUTF8Buffer)
+{
+    for (size_t length : { size_t(0), size_t(1), size_t(65535), size_t(65536), size_t(8 * 1024 * 1024 - 1), size_t(8 * 1024 * 1024) }) {
+        void* buffer = ScriptSourceRef::allocateUTF8Buffer(length);
+        memset(buffer, ' ', length);
+        ScriptSourceRef* source = ScriptSourceRef::createFromAlreadyAllocatedUTF8Buffer(g_context->vmInstance(), buffer, length);
+        EXPECT_EQ(source->length(), length);
+        EXPECT_EQ(source->storageLength(), length);
+        EXPECT_EQ(source->encoding(), ScriptSourceRef::Encoding::UTF8);
+        EXPECT_EQ(source->string()->isCompressibleString(), length >= 8 * 1024 * 1024 && StringRef::isCompressibleStringEnabled());
+        if (length >= 8 * 1024 * 1024 && StringRef::isCompressibleStringEnabled()) {
+            auto access = source->string()->stringBufferAccessData();
+            EXPECT_EQ(access.buffer, buffer);
+        }
+        auto parsed = g_context->scriptParser()->initializeScript(source, StringRef::createFromASCII("owned-ascii.js"));
+        ASSERT_TRUE(parsed.isSuccessful());
+    }
+    void* unused = ScriptSourceRef::allocateUTF8Buffer(65536);
+    ScriptSourceRef::deallocateUTF8Buffer(unused, 65536);
+}
+
+TEST(EvalScript, ScriptSourceOwnedInvalidUTF8)
+{
+    const char text[] = { '\'', static_cast<char>(0xff), '\'', ';' };
+    void* buffer = ScriptSourceRef::allocateUTF8Buffer(sizeof(text));
+    memcpy(buffer, text, sizeof(text));
+    ScriptSourceRef* source = ScriptSourceRef::createFromAlreadyAllocatedUTF8Buffer(g_context->vmInstance(), buffer, sizeof(text));
+    auto parsed = g_context->scriptParser()->initializeScript(source, StringRef::createFromASCII("owned-invalid-utf8.js"));
+    ASSERT_TRUE(parsed.isSuccessful());
+    auto executed = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, parsed.script.get());
+    ASSERT_TRUE(executed.isSuccessful());
+    EXPECT_EQ(executed.result->asString()->toStdUTF8String(), "\xEF\xBF\xBD");
+}
+
+TEST(EvalScript, ScriptSourceOwnedUTF8CompressionAndLazyFunction)
+{
+    std::string text = "/*" + std::string(8 * 1024 * 1024, ' ') + "*/ (function ownedUTF8() { return '\xF0\x9F\x98\x80'; });";
+    void* buffer = ScriptSourceRef::allocateUTF8Buffer(text.size());
+    memcpy(buffer, text.data(), text.size());
+    ScriptSourceRef* source = ScriptSourceRef::createFromAlreadyAllocatedUTF8Buffer(g_context->vmInstance(), buffer, text.size());
+    auto parsed = g_context->scriptParser()->initializeScript(source, StringRef::createFromASCII("owned-utf8.js"));
+    ASSERT_TRUE(parsed.isSuccessful());
+    auto executed = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, parsed.script.get());
+    ASSERT_TRUE(executed.isSuccessful());
+    PersistentRefHolder<FunctionObjectRef> function(executed.result->asFunctionObject());
+    g_context->vmInstance()->enterIdleMode();
+    GC_gcollect();
+    auto called = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, FunctionObjectRef* function) -> ValueRef* {
+        EXPECT_EQ(function->toString(state)->toStdUTF8String(), "function ownedUTF8() { return '\xF0\x9F\x98\x80'; }");
+        return function->call(state, ValueRef::createUndefined(), 0, nullptr); }, function.get());
+    ASSERT_TRUE(called.isSuccessful());
+    EXPECT_EQ(called.result->asString()->toStdUTF8String(), "\xF0\x9F\x98\x80");
+}
+
+TEST(EvalScript, ScriptSourceReloadableUTF8)
+{
+    if (!StringRef::isReloadableStringEnabled()) {
+        GTEST_SKIP();
+    }
+    struct Data {
+        const char* bytes;
+        size_t length;
+        size_t loads;
+        size_t unloads;
+    };
+    std::string text = "/*" + std::string(509, ' ') + "\xF0\x9F\x98\x80*/ (function reloadableUTF8() { return '\xF0\x9F\x98\x80'; });";
+    Data* data = static_cast<Data*>(GC_MALLOC(sizeof(Data)));
+    char* bytes = static_cast<char*>(GC_MALLOC_ATOMIC(text.size()));
+    memcpy(bytes, text.data(), text.size());
+    *data = { bytes, text.size(), 0, 0 };
+    ScriptSourceRef* source = ScriptSourceRef::createReloadableUTF8(g_context->vmInstance(), data->length, data, [](void* opaque) -> void* {
+            Data* data = static_cast<Data*>(opaque);
+            void* buffer = ScriptSourceRef::allocateUTF8Buffer(data->length);
+            memcpy(buffer, data->bytes, data->length);
+            data->loads++;
+            return buffer; }, [](void* buffer, void* opaque) {
+            Data* data = static_cast<Data*>(opaque);
+            data->unloads++;
+            ScriptSourceRef::deallocateUTF8Buffer(buffer, data->length); });
+    EXPECT_EQ(source->length(), text.size() - 4);
+    EXPECT_EQ(source->storageLength(), text.size());
+    EXPECT_EQ(source->encoding(), ScriptSourceRef::Encoding::UTF8);
+    auto parsed = g_context->scriptParser()->initializeScript(source, StringRef::createFromASCII("reloadable-utf8.js"));
+    ASSERT_TRUE(parsed.isSuccessful());
+    EXPECT_GE(data->unloads, 1u);
+    auto executed = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, parsed.script.get());
+    ASSERT_TRUE(executed.isSuccessful());
+    PersistentRefHolder<FunctionObjectRef> function(executed.result->asFunctionObject());
+    g_context->vmInstance()->enterIdleMode();
+    size_t loads = data->loads;
+    auto called = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, FunctionObjectRef* function) -> ValueRef* {
+        EXPECT_EQ(function->toString(state)->toStdUTF8String(), "function reloadableUTF8() { return '\xF0\x9F\x98\x80'; }");
+        return function->call(state, ValueRef::createUndefined(), 0, nullptr); }, function.get());
+    ASSERT_TRUE(called.isSuccessful());
+    EXPECT_EQ(called.result->asString()->toStdUTF8String(), "\xF0\x9F\x98\x80");
+    EXPECT_GT(data->loads, loads);
+    g_context->vmInstance()->enterIdleMode();
+    EXPECT_EQ(data->loads, data->unloads);
+    EXPECT_EQ(source->string()->toStdUTF8String(), text);
+}
+
+TEST(EvalScript, ScriptSourceUTF8ClassToString)
+{
+    const char source[] = "/* \xF0\x9F\x98\x80 */ class RawUTF8ClassForToString { value() { return 1; } } RawUTF8ClassForToString;";
+    ScriptSourceRef* scriptSource = ScriptSourceRef::createFromUTF8(source, sizeof(source) - 1);
+    auto parseResult = g_context->scriptParser()->initializeScript(scriptSource, StringRef::createFromASCII("raw-class.js"), false);
+    ASSERT_TRUE(parseResult.script.hasValue());
+
+    auto execution = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, parseResult.script.get());
+    ASSERT_TRUE(execution.isSuccessful());
+    GC_gcollect();
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("RawUTF8ClassForToString.toString()"), StringRef::createFromASCII("class-to-string.js"), false),
+              "class RawUTF8ClassForToString { value() { return 1; } }");
+}
+
+TEST(EvalScript, ScriptSourceInvalidUTF8)
+{
+    const char source[] = { '\'', static_cast<char>(0xff), '\'', ';', '\0' };
+    ScriptSourceRef* scriptSource = ScriptSourceRef::createFromUTF8(source, sizeof(source) - 1);
+    auto parseResult = g_context->scriptParser()->initializeScript(scriptSource, StringRef::createFromASCII("invalid-utf8.js"), false);
+    ASSERT_TRUE(parseResult.script.hasValue());
+
+    auto execution = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, parseResult.script.get());
+    ASSERT_TRUE(execution.isSuccessful());
+    EXPECT_EQ(execution.result->asString()->toStdUTF8String(), "\xEF\xBF\xBD");
+}
+
+TEST(EvalScript, ScriptSourceUTF16LoneSurrogate)
+{
+    const char16_t source[] = { u'\'', static_cast<char16_t>(0xd800), u'\'', u'.', u'c', u'h', u'a', u'r', u'C', u'o', u'd', u'e', u'A', u't', u'(', u'0', u')', u';' };
+    ScriptSourceRef* scriptSource = ScriptSourceRef::createFromUTF16(source, sizeof(source) / sizeof(source[0]));
+    EXPECT_EQ(scriptSource->storageLength(), scriptSource->length());
+    EXPECT_EQ(scriptSource->encoding(), ScriptSourceRef::Encoding::UTF16);
+    auto parseResult = g_context->scriptParser()->initializeScript(scriptSource, StringRef::createFromASCII("lone-surrogate.js"), false);
+    ASSERT_TRUE(parseResult.script.hasValue());
+    EXPECT_EQ(parseResult.script.value()->source(), scriptSource);
+
+    auto execution = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, parseResult.script.get());
+    ASSERT_TRUE(execution.isSuccessful());
+    EXPECT_TRUE(execution.result->isNumber());
+    EXPECT_EQ(execution.result->asNumber(), 0xd800);
+}
+
+TEST(EvalScript, ScriptSourceEncodingIndependentExecution)
+{
+    const char ascii[] = "40 + 2";
+    const char utf8[] = "'\xF0\x9F\x98\x80'.length + 40";
+    const char16_t utf16[] = { u'\'', 0xd83d, 0xde00, u'\'', u'.', u'l', u'e', u'n', u'g', u't', u'h', u' ', u'+', u' ', u'4', u'0' };
+    ScriptSourceRef* sources[] = {
+        ScriptSourceRef::createFromASCII(ascii, sizeof(ascii) - 1),
+        ScriptSourceRef::createFromUTF8(utf8, sizeof(utf8) - 1),
+        ScriptSourceRef::createFromUTF16(utf16, sizeof(utf16) / sizeof(utf16[0])),
+    };
+
+    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); ++i) {
+        auto parseResult = g_context->scriptParser()->initializeScript(sources[i], StringRef::createFromASCII("encoding.js"), false);
+        ASSERT_TRUE(parseResult.script.hasValue());
+        auto execution = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, parseResult.script.get());
+        ASSERT_TRUE(execution.isSuccessful());
+        EXPECT_TRUE(execution.result->isNumber());
+        EXPECT_EQ(execution.result->asNumber(), 42);
+    }
+}
+
+TEST(EvalScript, ScriptSourceUTF8BoundaryAndLazyFunction)
+{
+    std::string source;
+    for (size_t i = 0; i < 160; ++i) {
+        source += "// \xF0\x9F\x98\x80\n";
+    }
+    source += "function outer() { return function inner() { return 42; }; } outer()();";
+
+    ScriptSourceRef* scriptSource = ScriptSourceRef::createFromUTF8(source.data(), source.length());
+    ASSERT_GT(scriptSource->length(), 256u);
+    auto parseResult = g_context->scriptParser()->initializeScript(scriptSource, StringRef::createFromASCII("utf8-boundary.js"), false);
+    ASSERT_TRUE(parseResult.script.hasValue());
+
+    auto execution = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, parseResult.script.get());
+    ASSERT_TRUE(execution.isSuccessful());
+    EXPECT_EQ(execution.result->asNumber(), 42);
+}
+
+TEST(EvalScript, CodeBlockMetadataSurvivesLazyCompilationAndCollection)
+{
+    const std::string nestedSource = "function nested({x}, ...rest) { return captured + x + rest.length; }";
+    std::string source;
+    for (size_t i = 0; i < 160; ++i) {
+        source += "// \xF0\x9F\x98\x80\n";
+    }
+    source += "function compactCodeBlockOuter(a, b) { arguments[0] = a + 1; let captured = a + b; "
+              "class Box { #value = captured; read() { return this.#value; } } ";
+    source += nestedSource + " return {nested, Box}; } 'ready';";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromUTF8(source.data(), source.size()),
+                         StringRef::createFromASCII("compact-code-block.js"), false),
+              "ready");
+    Memory::gc();
+    Memory::gc();
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("globalThis.compactCodeBlockKeep = compactCodeBlockOuter(10, 20); 'ready';"),
+                         StringRef::createFromASCII("compact-code-block-call.js"), false),
+              "ready");
+    Memory::gc();
+    Memory::gc();
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("compactCodeBlockKeep.nested({x: 7}, 8, 9) + '|' + new compactCodeBlockKeep.Box().read();"),
+                         StringRef::createFromASCII("compact-code-block-read.js"), false),
+              "40|31");
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("compactCodeBlockKeep.nested.toString();"),
+                         StringRef::createFromASCII("compact-code-block-source.js"), false),
+              nestedSource);
+    evalScript(g_context.get(), StringRef::createFromASCII("delete globalThis.compactCodeBlockKeep; delete globalThis.compactCodeBlockOuter;"),
+               StringRef::createFromASCII("compact-code-block-cleanup.js"), false);
+}
+
+TEST(EvalScript, ScriptSourceUTF8KeywordAcrossWindow)
+{
+    std::string source = "// \xC3\xA9\n";
+    const std::string beforeClass = "globalThis.WindowClass = class { ";
+    // Put "static" across the 1024-code-unit decoding window boundary.
+    source += std::string(1022 - 5 - beforeClass.length(), ' ');
+    source += beforeClass;
+    source += "static get value() { return 42; } }; WindowClass.value;";
+
+    ScriptSourceRef* scriptSource = ScriptSourceRef::createFromUTF8(source.data(), source.length());
+    auto parseResult = g_context->scriptParser()->initializeScript(scriptSource, StringRef::createFromASCII("utf8-keyword-boundary.js"), false);
+    ASSERT_TRUE(parseResult.script.hasValue());
+    auto execution = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, parseResult.script.get());
+    ASSERT_TRUE(execution.isSuccessful());
+    EXPECT_EQ(execution.result->asNumber(), 42);
+}
+
+TEST(EvalScript, ScriptSourceUTF8IndexBoundary)
+{
+    // A source whose text is mostly ASCII is kept as the UTF-8 bytes it came from, and a
+    // range of it is decoded by walking those bytes from the nearest entry of an index
+    // that holds one byte offset per 512 code units. The comment below is 511 code units
+    // long("//" plus 509 characters), so the surrogate pair of the emoji behind it covers
+    // the code units 511 and 512 -- the second index entry lands on a trail surrogate,
+    // the one position a cursor cannot be rebuilt from the byte offset alone.
+    std::string text = "//" + std::string(509, 'c') + "\xF0\x9F\x98\x80\n";
+    // a class expression rather than a declaration, the text below is run twice in the
+    // same context and a lexical declaration cannot be repeated there
+    text += "globalThis.Boxed = class Boxed { constructor(v) { this.v = v; } get doubled() { return this.v * 2; } };\n";
+    text += "function lazy(a) { return `${a}\xC3\xA9`; }\n";
+    text += "lazy(new Boxed(21).doubled) + '|' + lazy.toString() + '|' + Boxed.toString();";
+
+    ScriptSourceRef* scriptSource = ScriptSourceRef::createFromUTF8(text.data(), text.length());
+    // the emoji costs two bytes more than its two code units and the accent one more than
+    // its one, which is what makes the bytes the smaller of the two representations
+    EXPECT_EQ(scriptSource->storageLength(), scriptSource->length() + 3);
+
+    auto parseResult = g_context->scriptParser()->initializeScript(scriptSource, StringRef::createFromASCII("utf8-index-boundary.js"), false);
+    ASSERT_TRUE(parseResult.script.hasValue());
+    auto execution = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, parseResult.script.get());
+    ASSERT_TRUE(execution.isSuccessful());
+
+    // the very same text given as a string is stored flat, and both storages have to
+    // produce the same text for a lazily parsed function body and for a class source
+    auto expected = evalScript(g_context.get(), StringRef::createFromUTF8(text.data(), text.length()), StringRef::createFromASCII("utf8-index-boundary-flat.js"), false);
+    EXPECT_EQ(execution.result->asString()->toStdUTF8String(), expected);
+    EXPECT_NE(expected.find("function lazy(a) { return `${a}\xC3\xA9`; }"), std::string::npos);
+}
+
+TEST(EvalScript, ScriptSourceFromString)
+{
+    StringRef* text = StringRef::createFromUTF8("'\xF0\x9F\x98\x80'.length + 40", strlen("'\xF0\x9F\x98\x80'.length + 40"));
+    ScriptSourceRef* scriptSource = ScriptSourceRef::createFromString(text);
+    // createFromString keeps the given string as is, it reports how the content is stored
+    EXPECT_EQ(scriptSource->string(), text);
+    EXPECT_EQ(scriptSource->length(), text->length());
+    EXPECT_EQ(scriptSource->storageLength(), text->length());
+    EXPECT_EQ(scriptSource->encoding(), ScriptSourceRef::Encoding::UTF16);
+
+    auto parseResult = g_context->scriptParser()->initializeScript(scriptSource, StringRef::createFromASCII("from-string.js"), false);
+    ASSERT_TRUE(parseResult.script.hasValue());
+    EXPECT_EQ(parseResult.script.value()->source(), scriptSource);
+    EXPECT_EQ(parseResult.script.value()->sourceCode(), text);
+
+    auto execution = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, parseResult.script.get());
+    ASSERT_TRUE(execution.isSuccessful());
+    EXPECT_EQ(execution.result->asNumber(), 42);
+}
+
+TEST(EvalScript, ScriptSourceNestedEvalAndFunctionConstructor)
+{
+    // eval and `new Function` inside a ScriptSource backed script build their own sources
+    // the names are unique because every test shares one global object
+    const char source[] = "var nestedMarker = '\xF0\x9F\x98\x80';"
+                          "var nestedFromEval = eval('nestedMarker.length + 1');"
+                          "var nestedMade = new Function('a', 'return a + nestedMarker.length;');"
+                          "nestedFromEval + nestedMade(10) + ':' + nestedMade.toString();";
+    ScriptSourceRef* scriptSource = ScriptSourceRef::createFromUTF8(source, sizeof(source) - 1);
+    auto parseResult = g_context->scriptParser()->initializeScript(scriptSource, StringRef::createFromASCII("nested-eval.js"), false);
+    ASSERT_TRUE(parseResult.script.hasValue());
+
+    auto execution = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, parseResult.script.get());
+    ASSERT_TRUE(execution.isSuccessful());
+
+    // the same script parsed from a plain string must give the very same result,
+    // Function.prototype.toString of the generated function included
+    auto expected = evalScript(g_context.get(), StringRef::createFromUTF8(source, sizeof(source) - 1), StringRef::createFromASCII("nested-eval-plain.js"), false);
+    EXPECT_EQ(execution.result->asString()->toStdUTF8String(), expected);
 }
 
 TEST(EvalScript, Run2)
@@ -562,6 +1583,99 @@ TEST(EvalScript, Run3)
     EXPECT_EQ(s2, "Uncaught Error:\neval code (1:22)\neval code (1:39)\n");
 }
 
+TEST(EvalScript, ArrayPrototypeDoesNotHaveFromAsync)
+{
+    auto result = evalScript(g_context.get(), StringRef::createFromASCII("Object.prototype.hasOwnProperty.call(Array.prototype, 'fromAsync')"), StringRef::createFromASCII("array-from-async.js"), false);
+    EXPECT_EQ(result, "false");
+}
+
+TEST(EvalScript, ClassInitializerThisBinding)
+{
+    const char source[] = R"JS(
+        (() => {
+            function check(value) { if (!value) throw new Error('initializer this'); }
+            class Base {
+                static get self() { return this; }
+                get self() { return this; }
+            }
+            function make() {
+                class D extends Base {
+                    static direct = this;
+                    static inherited = super.self;
+                    static computed = super['self'];
+                    static arrow = () => this;
+                    static superArrow = () => super.self;
+                    static evaluated = eval('this');
+                    static {
+                        check(this === D);
+                        check(super.self === D);
+                        check((() => (() => this)())() === D);
+                        check((() => super['self'])() === D);
+                        check(eval('this') === D);
+                        this.blockArrow = () => this;
+                    }
+                    direct = this;
+                    inherited = super.self;
+                    arrow = () => this;
+                    superArrow = () => super.self;
+                    evaluated = eval('this');
+                }
+                check(D.direct === D && D.inherited === D && D.computed === D);
+                check(D.arrow() === D && D.superArrow() === D);
+                check(D.evaluated === D && D.blockArrow() === D);
+                const instance = new D;
+                check(instance.direct === instance && instance.inherited === instance);
+                check(instance.arrow() === instance && instance.superArrow() === instance);
+                check(instance.evaluated === instance);
+            }
+            // Keep the initializer's syntactic parent a class constructor.
+            const body = make.toString().slice(make.toString().indexOf('{') + 1, -1);
+            const Outer = eval('(class { constructor() {' + body + '} })');
+            new Outer;
+            const Derived = eval('(class extends Base { constructor() {' + body + '; super();} })');
+            new Derived;
+            new class { constructor() { class D { static { this; } } } };
+            new class { constructor() { class D { static x = this; } } };
+            return true;
+        })();
+    )JS";
+    auto* script = StringRef::createFromASCII(source);
+    auto* fileName = StringRef::createFromASCII("class-initializer-this.js");
+    EXPECT_EQ(evalScript(g_context.get(), script, fileName, false), "true");
+#if defined(ENABLE_CODE_CACHE)
+    auto freshContext = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(freshContext.get(), script, fileName, false), "true");
+#endif
+}
+
+TEST(EvalScript, ClassInitializerPreservesConstructorThisTDZ)
+{
+    const char source[] = R"JS(
+        (() => {
+            let checks = 0;
+            class C extends Object {
+                constructor() {
+                    const read = () => (() => this)();
+                    try { read(); } catch (e) {
+                        if (!(e instanceof ReferenceError)) throw e;
+                        ++checks;
+                    }
+                    class D { static self = (() => this)(); }
+                    if (D.self !== D) throw new Error('static this before super');
+                    super();
+                    if (read() !== this) throw new Error('constructor arrow this');
+                    ++checks;
+                }
+            }
+            new C;
+            return checks === 2;
+        })();
+    )JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("class-initializer-this-tdz.js"), false),
+              "true");
+}
+
 TEST(EvalScript, ParseError)
 {
     auto s = evalScript(g_context.get(), StringRef::createFromASCII("."), StringRef::createFromASCII("test.js"), false);
@@ -572,6 +1686,26 @@ TEST(EvalScript, RuntimeError)
 {
     auto s = evalScript(g_context.get(), StringRef::createFromASCII("throw 1"), StringRef::createFromASCII("test.js"), false);
     EXPECT_TRUE(s.find("Uncaught 1") == 0);
+}
+
+TEST(EvalScript, SloppyModeTailCallKeepsCallerFrame)
+{
+    // ECMA-262 IsInTailPosition only recognizes tail calls in strict mode code,
+    // so a sloppy mode caller stays on the stack even with TCO enabled: it is
+    // still reported by Function.prototype.caller and appears in stack traces.
+    const char* callerSource = "function inner() { return inner.caller.name; }\n"
+                               "function outer() { return inner(); }\n"
+                               "outer();";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(callerSource, strlen(callerSource)), StringRef::createFromASCII("sloppy-tail-call-caller.js"), false), "outer");
+
+    const char* stackSource = "function thrower() { throw new Error('x'); }\n"
+                              "function tail() { return thrower(); }\n"
+                              "tail();";
+    auto s = evalScript(g_context.get(), StringRef::createFromASCII(stackSource, strlen(stackSource)), StringRef::createFromASCII("sloppy-tail-call-stack.js"), false);
+    EXPECT_TRUE(s.find("Uncaught Error: x") == 0);
+    EXPECT_TRUE(s.find("sloppy-tail-call-stack.js (1:") != std::string::npos);
+    EXPECT_TRUE(s.find("sloppy-tail-call-stack.js (2:") != std::string::npos);
+    EXPECT_TRUE(s.find("sloppy-tail-call-stack.js (3:") != std::string::npos);
 }
 
 TEST(Object, ConstructorName)
@@ -1717,6 +2851,49 @@ TEST(FunctionTemplate, Basic6)
     });
 }
 
+TEST(ArrayBufferView, BoundsFollowResizeAndDetach)
+{
+    auto result = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        auto* buffer = ArrayBufferObjectRef::create(state);
+        buffer->allocateBuffer(state, 8);
+        EXPECT_FALSE(buffer->isResizable());
+        EXPECT_EQ(buffer->maxByteLength(), 8u);
+
+        buffer->allocateResizableBuffer(state, 8, 16);
+        EXPECT_TRUE(buffer->isResizable());
+        EXPECT_EQ(buffer->byteLength(), 8u);
+        EXPECT_EQ(buffer->maxByteLength(), 16u);
+        auto* fixed = Uint16ArrayObjectRef::create(state);
+        auto* tracking = Uint16ArrayObjectRef::create(state);
+        fixed->setBuffer(buffer, 2, 4, 2);
+        tracking->setLengthTrackingBuffer(buffer, 2, 6, 3);
+        EXPECT_FALSE(fixed->isLengthTracking());
+        EXPECT_TRUE(tracking->isLengthTracking());
+        auto* resize = buffer->get(state, StringRef::createFromASCII("resize"))->asFunctionObject();
+        auto resizeTo = [&](int length) {
+            auto* arg = ValueRef::create(length);
+            resize->call(state, buffer, 1, &arg);
+        };
+        resizeTo(2);
+        EXPECT_TRUE(fixed->isOutOfBounds());
+        EXPECT_FALSE(tracking->isOutOfBounds());
+        EXPECT_EQ(tracking->arrayLength(), 0u);
+        resizeTo(0);
+        EXPECT_TRUE(tracking->isOutOfBounds());
+        resizeTo(12);
+        EXPECT_FALSE(fixed->isOutOfBounds());
+        EXPECT_FALSE(tracking->isOutOfBounds());
+        EXPECT_EQ(fixed->arrayLength(), 2u);
+        EXPECT_EQ(tracking->arrayLength(), 5u);
+        buffer->detachArrayBuffer();
+        EXPECT_EQ(buffer->maxByteLength(), 0u);
+        EXPECT_TRUE(fixed->isOutOfBounds());
+        EXPECT_TRUE(tracking->isOutOfBounds());
+        return ValueRef::createUndefined();
+    });
+    EXPECT_TRUE(result.isSuccessful());
+}
+
 TEST(BackingStore, Basic1)
 {
     Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {
@@ -1893,14 +3070,134 @@ TEST(EnumerateObjectOwnProperties, Basic1)
         EXPECT_TRUE(strings->size() == 2);
         EXPECT_TRUE(symbols->size() == 1);
 
-        EXPECT_TRUE(indexes[0] == 100);
-        EXPECT_TRUE(indexes[1] == 10);
+        EXPECT_EQ(indexes[0], 10u);
+        EXPECT_EQ(indexes[1], 100u);
         EXPECT_TRUE(strings->at(0)->equalsTo(state, StringRef::createFromASCII("a_enum")));
         EXPECT_TRUE(strings->at(1)->equalsTo(state, StringRef::createFromASCII("-20")));
         EXPECT_TRUE(symbols->at(0)->asSymbol()->descriptionString()->equalsTo(state, StringRef::createFromASCII("sym_enum")));
 
         return ValueRef::createUndefined();
     });
+}
+
+TEST(EnumerateObjectOwnProperties, ExposableObject)
+{
+    auto result = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        ObjectRef* object = ObjectRef::createExposableObject(
+            state, [](ExecutionStateRef* state, ObjectRef*, ValueRef* name) -> ExposableObjectGetOwnPropertyCallbackResult {
+                auto string = name->toString(state);
+                if (string->equalsWithASCIIString("id-", 3)) {
+                    return ExposableObjectGetOwnPropertyCallbackResult(ValueRef::create(42), true, true, true);
+                }
+                if (string->equalsWithASCIIString("hidden", 6)) {
+                    return ExposableObjectGetOwnPropertyCallbackResult(ValueRef::create(7), true, false, true);
+                }
+                return ExposableObjectGetOwnPropertyCallbackResult(); },
+            [](ExecutionStateRef*, ObjectRef*, ValueRef*, ValueRef*) -> bool { return false; },
+            [](ExecutionStateRef*, ObjectRef*) -> ExposableObjectEnumerationCallbackResultVector {
+                ExposableObjectEnumerationCallbackResultVector names(2);
+                names[0] = ExposableObjectEnumerationCallbackResult(StringRef::createFromASCII("id-"));
+                names[1] = ExposableObjectEnumerationCallbackResult(StringRef::createFromASCII("hidden"), true, false, true);
+                return names; },
+            [](ExecutionStateRef*, ObjectRef*, ValueRef*) -> bool { return false; });
+
+        auto enumerate = eval(state->context(), StringRef::createFromASCII(R"(
+            (function(object) {
+                return JSON.stringify([
+                    Object.getOwnPropertyNames(object), Object.keys(object),
+                    Object.values(object), Object.entries(object),
+                    Reflect.ownKeys(object).map(String)
+                ]);
+            })
+        )"))
+                             ->asFunctionObject();
+        ValueRef* arguments[] = { object };
+        EXPECT_EQ(enumerate->call(state, ValueRef::createUndefined(), 1, arguments)->asString()->toStdUTF8String(),
+                  R"json([["id-","hidden"],["id-"],[42],[["id-",42]],["id-","hidden"]])json");
+
+        EXPECT_TRUE(object->defineDataProperty(state, StringRef::createFromASCII("stored"), ValueRef::create(9), true, true, true));
+        EXPECT_TRUE(object->defineDataProperty(state, StringRef::createFromASCII("2"), ValueRef::create(2), true, true, true));
+        EXPECT_TRUE(object->defineDataProperty(state, SymbolRef::create(StringRef::createFromASCII("exposed")), ValueRef::create(10), true, true, true));
+        EXPECT_EQ(enumerate->call(state, ValueRef::createUndefined(), 1, arguments)->asString()->toStdUTF8String(),
+                  R"json([["2","id-","hidden","stored"],["2","id-","stored"],[2,42,9],[["2",2],["id-",42],["stored",9]],["2","id-","hidden","stored","Symbol(exposed)"]])json");
+        return ValueRef::createUndefined();
+    });
+    EXPECT_TRUE(result.isSuccessful());
+}
+
+TEST(EnumerateObjectOwnProperties, TransitionGrowth)
+{
+    Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        for (bool useSymbols : { false, true }) {
+            for (size_t prefix : { 3, 60 }) {
+                auto* parent = ObjectRef::create(state);
+                auto* child = ObjectRef::create(state);
+                auto* sibling = ObjectRef::create(state);
+                auto* keys = ValueVectorRef::create();
+                if (useSymbols) {
+                    keys->pushBack(StringRef::createFromASCII("transition_growth"));
+                }
+                for (size_t i = keys->size(); i < 128; i++) {
+                    std::string name = "transition_growth_" + std::to_string(prefix) + "_" + std::to_string(i);
+                    auto* string = StringRef::createFromASCII(name.data(), name.size());
+                    keys->pushBack(useSymbols ? static_cast<ValueRef*>(SymbolRef::create(string)) : string);
+                }
+                for (size_t i = 0; i < prefix; i++) {
+                    for (auto* object : { parent, child, sibling }) {
+                        EXPECT_TRUE(object->defineDataProperty(state, keys->at(i), ValueRef::create(static_cast<int>(i)), true, true, true));
+                    }
+                }
+                size_t visited = 0;
+                parent->enumerateObjectOwnProperties(state, [&](ExecutionStateRef* state, ValueRef* name, bool writable, bool enumerable, bool configurable) -> bool {
+                    EXPECT_TRUE(name->equalsTo(state, keys->at(visited)));
+                    EXPECT_TRUE(writable && enumerable && configurable);
+                    if (visited == static_cast<size_t>(useSymbols)) {
+                        // Grow the captured buffer and its shared lookup index
+                        // while the parent enumeration is suspended.
+                        for (size_t i = prefix; i < keys->size(); i++) {
+                            EXPECT_TRUE(child->defineDataProperty(state, keys->at(i), ValueRef::create(static_cast<int>(i)), true, true, true));
+                            EXPECT_TRUE(child->hasOwnProperty(state, keys->at(i)));
+                        }
+                        Memory::gc();
+                    }
+                    visited++;
+                    return true; }, false);
+                EXPECT_EQ(visited, prefix);
+                EXPECT_FALSE(parent->hasOwnProperty(state, keys->at(prefix)));
+                // Hit the lookup cache from both its full view and an ancestor
+                // before creating a different transition branch.
+                EXPECT_TRUE(child->hasOwnProperty(state, keys->at(prefix)));
+                EXPECT_FALSE(parent->hasOwnProperty(state, keys->at(prefix)));
+                auto* branchName = StringRef::createFromASCII("transition_growth_branch");
+                EXPECT_TRUE(sibling->defineDataProperty(state, branchName, ValueRef::create(1), true, true, true));
+                EXPECT_FALSE(child->hasOwnProperty(state, branchName));
+                EXPECT_FALSE(sibling->hasOwnProperty(state, keys->at(prefix)));
+                EXPECT_TRUE(parent->hasOwnProperty(state, keys->at(prefix - 1)));
+            }
+        }
+        return ValueRef::createUndefined();
+    });
+}
+
+TEST(ErrorObject, NativeStackSkipsScriptAccessors)
+{
+    auto context = createEscargotContext(g_instance.get());
+    const char source[] = R"JS(
+        const captured = new Error("original");
+        let getterCalls = 0;
+        for (const key of ["stack", "name", "message"]) {
+            Object.defineProperty(captured, key, { get() { ++getterCalls; return "script getter"; } });
+        }
+        void 0;
+    )JS";
+    ASSERT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("native-stack.js"), false), "undefined");
+    auto* error = eval(context.get(), StringRef::createFromASCII("captured"));
+    ASSERT_TRUE(error->isErrorObject());
+    auto stack = Evaluator::execute(context.get(), [](ExecutionStateRef* state, ErrorObjectRef* error) -> ValueRef* { return error->stackString(state); }, error->asErrorObject());
+    ASSERT_TRUE(stack.isSuccessful());
+    auto text = stack.result->asString()->toStdUTF8String();
+    EXPECT_NE(text.find("at native-stack.js:"), std::string::npos);
+    EXPECT_EQ(eval(context.get(), StringRef::createFromASCII("getterCalls"))->asInt32(), 0);
 }
 
 TEST(ErrorCallback, Basic1)
@@ -2274,97 +3571,110 @@ TEST(PromiseRejectCallback, Basic1)
     });
 }
 
+TEST(Serializer, CanonicalizesExternalNaN)
+{
+    std::string record;
+    ASSERT_TRUE(SerializerRef::serializeInto(ValueRef::create(0), record));
+    const double input = -std::numeric_limits<double>::quiet_NaN();
+    ASSERT_EQ(1 + sizeof(input), record.size());
+    memcpy(&record[1], &input, sizeof(input));
+    size_t offset = 0;
+    auto* restored = SerializerRef::deserializeFrom(g_context.get(), record.data(), record.size(), offset);
+    EXPECT_EQ(record.size(), offset);
+    expectCanonicalNaN(restored);
+}
+
 TEST(Serializer, Basic1)
 {
-    std::ostringstream ostream;
+    std::string obuf;
     ValueRef* v1 = ValueRef::createUndefined();
-    SerializerRef::serializeInto(v1, ostream);
-    std::istringstream istream(ostream.str());
-    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), istream);
+    SerializerRef::serializeInto(v1, obuf);
+    size_t offset = 0;
+    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), obuf.data(), obuf.length(), offset);
     EXPECT_TRUE(v2->isUndefined());
 }
 
 TEST(Serializer, Basic2)
 {
-    std::ostringstream ostream;
+    std::string obuf;
     ValueRef* v1 = ValueRef::createNull();
-    SerializerRef::serializeInto(v1, ostream);
-    std::istringstream istream(ostream.str());
-    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), istream);
+    SerializerRef::serializeInto(v1, obuf);
+    size_t offset = 0;
+    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), obuf.data(), obuf.length(), offset);
     EXPECT_TRUE(v2->isNull());
 }
 
 TEST(Serializer, Basic3)
 {
-    std::ostringstream ostream;
+    std::string obuf;
     ValueRef* v1 = ValueRef::create(true);
-    SerializerRef::serializeInto(v1, ostream);
-    std::istringstream istream(ostream.str());
-    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), istream);
+    SerializerRef::serializeInto(v1, obuf);
+    size_t offset = 0;
+    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), obuf.data(), obuf.length(), offset);
     EXPECT_TRUE(v2->asBoolean());
 }
 
 TEST(Serializer, Basic4)
 {
-    std::ostringstream ostream;
+    std::string obuf;
     ValueRef* v1 = ValueRef::create(123123.0);
-    SerializerRef::serializeInto(v1, ostream);
-    std::istringstream istream(ostream.str());
-    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), istream);
+    SerializerRef::serializeInto(v1, obuf);
+    size_t offset = 0;
+    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), obuf.data(), obuf.length(), offset);
     EXPECT_TRUE(v2->asNumber() == 123123.0);
 }
 
 TEST(Serializer, Basic5)
 {
-    std::ostringstream ostream;
+    std::string obuf;
     ValueRef* v1 = StringRef::createFromUTF8("asdfhelohellohellohelloasdfasdflksadjf;laksvn;lasdkf;lkjasd;lfkj");
-    SerializerRef::serializeInto(v1, ostream);
-    std::istringstream istream(ostream.str());
-    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), istream);
+    SerializerRef::serializeInto(v1, obuf);
+    size_t offset = 0;
+    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), obuf.data(), obuf.length(), offset);
     EXPECT_TRUE(v2->asString()->equals(v1->asString()));
 }
 
 TEST(Serializer, Basic6)
 {
-    std::ostringstream ostream;
+    std::string obuf;
     ValueRef* v1 = BigIntRef::create(StringRef::createFromASCII("123123123123123123123123123123123123123123321"));
-    SerializerRef::serializeInto(v1, ostream);
-    std::istringstream istream(ostream.str());
-    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), istream);
+    SerializerRef::serializeInto(v1, obuf);
+    size_t offset = 0;
+    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), obuf.data(), obuf.length(), offset);
     EXPECT_TRUE(v2->asBigInt()->equals(v1->asBigInt()));
 }
 
 TEST(Serializer, Basic7)
 {
-    std::ostringstream ostream;
+    std::string obuf;
     ValueRef* v1 = SymbolRef::create(nullptr);
-    SerializerRef::serializeInto(v1, ostream);
-    std::istringstream istream(ostream.str());
-    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), istream);
+    SerializerRef::serializeInto(v1, obuf);
+    size_t offset = 0;
+    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), obuf.data(), obuf.length(), offset);
     EXPECT_TRUE(v2->asSymbol()->descriptionValue()->isUndefined());
 }
 
 TEST(Serializer, Basic8)
 {
-    std::ostringstream ostream;
+    std::string obuf;
     ValueRef* v1 = SymbolRef::create(StringRef::createFromASCII("asdfasdfasdf"));
-    SerializerRef::serializeInto(v1, ostream);
-    std::istringstream istream(ostream.str());
-    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), istream);
+    SerializerRef::serializeInto(v1, obuf);
+    size_t offset = 0;
+    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), obuf.data(), obuf.length(), offset);
     EXPECT_TRUE(v2->asSymbol()->descriptionString()->equalsWithASCIIString("asdfasdfasdf", 12));
 }
 
 TEST(Serializer, Basic9)
 {
-    std::ostringstream ostream;
+    std::string obuf;
     ValueRef* v1 = ValueRef::create(123123.0);
-    SerializerRef::serializeInto(v1, ostream);
+    SerializerRef::serializeInto(v1, obuf);
     v1 = StringRef::createFromUTF8("asdfhelohellohellohelloasdfasdflksadjf;laksvn;lasdkf;lkjasd;lfkj");
-    SerializerRef::serializeInto(v1, ostream);
-    std::istringstream istream(ostream.str());
-    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), istream);
+    SerializerRef::serializeInto(v1, obuf);
+    size_t offset = 0;
+    ValueRef* v2 = SerializerRef::deserializeFrom(g_context.get(), obuf.data(), obuf.length(), offset);
     EXPECT_TRUE(v2->asNumber() == 123123.0);
-    v2 = SerializerRef::deserializeFrom(g_context.get(), istream);
+    v2 = SerializerRef::deserializeFrom(g_context.get(), obuf.data(), obuf.length(), offset);
     EXPECT_TRUE(v2->asString()->equals(v1->asString()));
 }
 
@@ -2499,12 +3809,1160 @@ TEST(ReloadableString, Basic)
         return ValueRef::createUndefined(); }, string, &d);
 }
 
+TEST(ReloadableString, StringBufferAccessDataHoldsBuffer)
+{
+    char reloadableStringTestSource[] = "reloadable string buffer access test";
+    EXPECT_TRUE(StringRef::isReloadableStringEnabled());
+
+    struct Data {
+        const char* string;
+        bool loaded;
+    };
+
+    Data d;
+    d.string = reloadableStringTestSource;
+    d.loaded = false;
+
+    StringRef* string = StringRef::createReloadableString(g_context->vmInstance(), true, strlen(reloadableStringTestSource), &d, [](void* callbackData) -> void* {
+        Data* d = static_cast<Data*>(callbackData);
+        size_t len = strlen(d->string);
+        void* ptr = malloc(len);
+        memcpy(ptr, d->string, len);
+        d->loaded = true;
+        return ptr; }, [](void* memoryPtr, void* callbackData) {
+        Data* d = static_cast<Data*>(callbackData);
+        d->loaded = false;
+        free(memoryPtr); });
+
+    {
+        auto accessData = string->stringBufferAccessData();
+        EXPECT_TRUE(d.loaded);
+        EXPECT_TRUE(accessData.has8BitContent);
+        EXPECT_EQ(accessData.length, strlen(reloadableStringTestSource));
+
+        // the buffer of a reloadable string must stay loaded while someone
+        // holds its StringBufferAccessDataRef
+        g_context->vmInstance()->enterIdleMode();
+        EXPECT_TRUE(d.loaded);
+        EXPECT_TRUE(memcmp(accessData.buffer, reloadableStringTestSource, accessData.length) == 0);
+
+        {
+            // a copy owns a reference of its own
+            auto copiedAccessData = accessData;
+            g_context->vmInstance()->enterIdleMode();
+            EXPECT_TRUE(d.loaded);
+            EXPECT_TRUE(memcmp(copiedAccessData.buffer, reloadableStringTestSource, copiedAccessData.length) == 0);
+        }
+
+        g_context->vmInstance()->enterIdleMode();
+        EXPECT_TRUE(d.loaded);
+    }
+
+    // the last reference is released, so the buffer can be unloaded again
+    g_context->vmInstance()->enterIdleMode();
+    EXPECT_FALSE(d.loaded);
+}
+
+TEST(Array, FlattenStackOverflow)
+{
+    const char source[] = R"JS(
+(function () {
+    var cyclic = [];
+    cyclic[0] = cyclic;
+    var threw = false;
+    try { cyclic.flat(Infinity); }
+    catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        threw = true;
+    }
+    if (!threw) throw new Error("Missing flatten stack overflow exception");
+    for (var depth of [0, 1, 2]) {
+        var result = cyclic.flat(depth);
+        if (result.length !== 1 || result[0] !== cyclic) throw new Error("Incorrect finite flatten result");
+    }
+    var mapped = cyclic.flatMap(value => value);
+    if (mapped.length !== 1 || mapped[0] !== cyclic) throw new Error("Incorrect flatMap result");
+    if ([1, [2, [3]]].flat(Infinity).join() !== "1,2,3") throw new Error("Incorrect nested flatten result");
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("array-flat-stack-overflow.js"), false),
+              "true");
+}
+
+TEST(Array, ShrinkAfterExactAllocation)
+{
+    const char source[] = R"JS(
+(function () {
+    for (var size of [32, 64, 86, 1024, 10000]) {
+        var array = [];
+        for (var i = 0; i < 17; ++i) array.push(i);
+        array.length = size;
+        array.splice(17);
+        if (array.length !== 17) throw new Error("Incorrect truncated length");
+        for (var i = 0; i < 17; ++i) {
+            if (array[i] !== i) throw new Error("Lost element during shrink");
+        }
+        array.push(17);
+        if (array.length !== 18 || array[17] !== 17) throw new Error("Invalid capacity after shrink");
+    }
+    // Exercise both bytecode sites while repeatedly discarding fitted storage.
+    const mixed = [-8];
+    for (let length = 0; length < 25; ++length) {
+        mixed["length"] = length;
+        if (mixed.length !== length) throw new Error("Incorrect computed length write");
+        mixed.length = 10000;
+        if (mixed.length !== 10000) throw new Error("Incorrect named length write");
+    }
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("array-exact-capacity-shrink.js"), false),
+              "true");
+}
+
+TEST(Array, SortComparatorResizesArray)
+{
+    const char source[] = R"JS(
+(function () {
+    function check(value) { if (!value) throw new Error("Incorrect sort result"); }
+    for (var newLength of [0, 8, 10000]) {
+        var array = [];
+        for (var i = 0; i < 17; ++i) array.push(16 - i);
+        check(array.sort((a, b) => { array.length = newLength; return a - b; }) === array);
+        check(array.length === Math.max(17, newLength));
+        for (var i = 0; i < 17; ++i) check(array[i] === i);
+    }
+    // Restoring sorted elements must not restore holes removed by the comparator.
+    var sparse = [2, 1, , , ];
+    sparse.sort((a, b) => { sparse.length = 0; return a - b; });
+    check(sparse.length === 2 && sparse[0] === 1 && sparse[1] === 2);
+    var extended = [2, 1];
+    extended.sort((a, b) => { extended[100] = 42; return a - b; });
+    check(extended.length === 101 && extended[100] === 42 && extended[0] === 1 && extended[1] === 2);
+    var frozen = [2, 1];
+    var threw = false;
+    try { frozen.sort((a, b) => { Object.freeze(frozen); return a - b; }); }
+    catch (error) { check(error instanceof TypeError); threw = true; }
+    check(threw);
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("array-sort-comparator-resize.js"), false),
+              "true");
+}
+
+TEST(Array, SparseIndicesAfterCachedStructureCopy)
+{
+    const char source[] = R"JS(
+(function () {
+    function check(value) { if (!value) throw new Error("Inconsistent indexed properties"); }
+    function checkKeys(object) {
+        var keys = Reflect.ownKeys(object);
+        check(new Set(keys).size === keys.length);
+        for (var key of keys) check(Object.getOwnPropertyDescriptor(object, key) !== undefined);
+        return keys;
+    }
+    for (var fail of [
+        a => a.forEach(), a => a.reduce(), a => a.reduceRight(),
+        a => a.map(), a => a.at(Symbol())
+    ]) {
+        var array = [3, 2, 1];
+        for (var i = 0; i < 12; ++i) {
+            Object.defineProperty(array, 99, {configurable: true, set() {}});
+            array.sort();
+            array[7] = i;
+            array.reverse();
+            var threw = false;
+            try { fail(array); }
+            catch (error) { check(error instanceof TypeError); threw = true; }
+            check(threw);
+            checkKeys(array);
+        }
+    }
+    // A map keeps value slots in append order even after deletion takes the
+    // index count below its creation threshold. Warm a named-property cache
+    // so each mutation copies the structure instead of moving its storage.
+    for (var count of [1, 2, 4, 7, 8, 9, 64, 65]) {
+        for (var mutation = 0; mutation < 4; ++mutation) {
+            var object = {marker: true};
+            for (var i = 0; i < 100 + count; ++i) object[i] = i;
+            for (var i = 0; i < 100; ++i) delete object[i];
+            object[1] = 1;
+            for (var warm = 0; warm < 16; ++warm) check(object.marker);
+            var expected = ["1"];
+            var symbol = Symbol();
+            if (mutation === 0) Object.defineProperty(object, 100, {enumerable: false});
+            if (mutation === 1) object.extra = true;
+            if (mutation === 2) object[symbol] = true;
+            if (mutation === 3) { object[2] = 2; expected.push("2"); }
+            check(object[1] === 1 && object.marker);
+            for (var i = 100; i < 100 + count; ++i) {
+                check(object[i] === i);
+                expected.push(String(i));
+            }
+            expected.push("marker");
+            if (mutation === 1) expected.push("extra");
+            if (mutation === 2) expected.push(symbol);
+            var keys = checkKeys(object);
+            check(keys.length === expected.length);
+            for (var i = 0; i < keys.length; ++i) check(keys[i] === expected[i]);
+            if (mutation === 0) check(!Object.getOwnPropertyDescriptor(object, 100).enumerable);
+            if (mutation === 1) check(object.extra);
+            if (mutation === 2) check(object[symbol]);
+            if (mutation === 3) check(object[2] === 2);
+        }
+    }
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("array-sparse-cached-structure.js"), false),
+              "true");
+}
+
+TEST(Generator, DelegateThrowAfterCompletedTry)
+{
+    const char source[] = R"JS(
+(function () {
+    function check(value) { if (!value) throw new Error("Incorrect iterator completion"); }
+    for (var factory of [
+        function* () { try {} catch (error) {} yield* [1]; },
+        function* () { try {} finally {} yield* [1]; },
+        function* () { try { throw 1; } catch (error) {} yield* [1]; },
+        function* () { try { yield* [1]; } finally {} }
+    ]) {
+        var generator = factory();
+        check(generator.next().value === 1);
+        var threw = false;
+        try { generator.throw(42); }
+        catch (error) { check(error instanceof TypeError); threw = true; }
+        check(threw && generator.next().done);
+    }
+    // Missing throw() must still close the delegate and propagate close errors.
+    for (var failClose of [false, true]) {
+        var closed = 0;
+        var closeError = {};
+        var delegate = {
+            [Symbol.iterator]() { return this; },
+            next() { return {value: 1, done: false}; },
+            return() { ++closed; if (failClose) throw closeError; return {}; }
+        };
+        var generator = (function* () { try {} catch (error) {} yield* delegate; })();
+        check(generator.next().value === 1);
+        var threw = false;
+        try { generator.throw(42); }
+        catch (error) { check(failClose ? error === closeError : error instanceof TypeError); threw = true; }
+        check(threw && closed === 1 && generator.next().done);
+    }
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("generator-delegate-throw-completed-try.js"), false),
+              "true");
+}
+
+TEST(ByteCode, TypedArrayLengthAfterInlineCache)
+{
+    const char source[] = R"JS(
+(function () {
+    function check(actual, expected) {
+        if (actual !== expected) throw new Error("Expected length " + expected + ", got " + actual);
+    }
+    // Each function needs a fresh bytecode site. Cover no cache, simple own
+    // property caches, and complex missing/accessor/deep-prototype caches.
+    var inherited = Object.create(Object.create({length: 23}));
+    var warmups = [null, {}, {length: 23}, {get length() { return 23; }}, inherited];
+    for (var warmup of warmups) {
+        for (var intrinsicFirst of [false, true]) {
+            var read = new Function("object", "return object.length;");
+            if (warmup !== null) {
+                for (var i = 0; i < 8; i++) check(read(warmup), warmup.length);
+            }
+            if (intrinsicFirst) {
+                // Retag to the Length opcode while preserving the installed cache.
+                check(read(new Uint8Array(3)), 3);
+                check(read(new Int8Array(4)), 4);
+            }
+            var array = new Uint8Array(1);
+            Object.defineProperty(array, "length", {value: 7, configurable: true});
+            check(read(array), 7);
+            check(read(array), 7);
+            delete array.length;
+            check(read(array), 1);
+            var calls = 0;
+            Object.defineProperty(array, "length", {
+                configurable: true,
+                get: function () {
+                    if (this !== array) throw new Error("Wrong accessor receiver");
+                    calls++;
+                    return 9;
+                }
+            });
+            check(read(array), 9);
+            check(read(array), 9);
+            check(calls, 2);
+            delete array.length;
+            var proto = Object.create(Uint8Array.prototype);
+            Object.defineProperty(proto, "length", {value: 11, configurable: true});
+            Object.setPrototypeOf(array, proto);
+            check(read(array), 11);
+            check(read(array), 11);
+            delete proto.length;
+            check(read(array), 1);
+            check(read(new Uint8Array(0)), 0);
+            check(read([1, 2]), 2);
+            check(read("abc"), 3);
+            if (warmup !== null) check(read(warmup), warmup.length);
+        }
+    }
+    // Original crash reproducer: the second TypedArray hit used a cached
+    // pointer as a property name stored by the first hit.
+    for (var i = 0; i < 9; i++) (i < 4 ? {} : new Int8Array()).length;
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("typed-array-length-inline-cache.js"), false),
+              "true");
+}
+
+TEST(Object, DeepPrototypeIteration)
+{
+    const char source[] = R"JS(
+(function () {
+    function C() {}
+    var root = { inherited: 17 };
+    var object = root;
+    for (var i = 0; i < 100000; i++) {
+        C.prototype = object;
+        object = new C();
+    }
+    object.x = 1;
+    object[5] = 2;
+    if (!Reflect.set(object, "y", 3)) throw new Error('set failed');
+    if (object.x !== 1 || object[5] !== 2 || object.y !== 3) throw new Error('lost write');
+    if (!("inherited" in object) || "missing" in object) throw new Error('has failed');
+    if (!Reflect.set(object, "inherited", 42) || root.inherited !== 17 || object.inherited !== 42) throw new Error('receiver changed');
+    var setterReceiver;
+    Object.defineProperty(root, "setter", { set(value) { setterReceiver = this; this.value = value; } });
+    object.setter = 19;
+    if (setterReceiver !== object || object.value !== 19) throw new Error('setter receiver changed');
+    Object.defineProperty(root, "readonly", { value: 1 });
+    if (Reflect.set(object, "readonly", 2)) throw new Error('readonly write accepted');
+    // Exercise a prototype walk when JavaScript has already exhausted its stack.
+    function F() {
+        F.prototype = this;
+        try { new F(); } catch (error) {
+            if (!(error instanceof RangeError)) throw error;
+        }
+        this[42] = 1;
+    }
+    try { new F(); } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+    }
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("deep-prototype-stack.js"), false),
+              "true");
+}
+
+TEST(Object, DeepProxyTargetStackOverflow)
+{
+    const char source[] = R"JS(
+(function () {
+    var target = { x: 1 };
+    var proxy = target;
+    for (var i = 0; i < 100000; ++i) proxy = new Proxy(proxy, {});
+    var operations = [
+        () => Object.getOwnPropertyDescriptor(proxy, "x").value === 1,
+        () => Object.defineProperty(proxy, "x", { value: 2 }) === proxy && target.x === 2,
+        () => Reflect.deleteProperty(proxy, "x") && !Object.prototype.hasOwnProperty.call(target, "x"),
+        () => Object.preventExtensions(proxy) === proxy && !Object.isExtensible(target),
+        () => new Proxy(proxy, { get() { return 1; } }).x === 1
+    ];
+    // Native frame sizes and stack budgets vary. If the chain fits on the
+    // stack, the operation must complete with the expected result instead.
+    for (var operation of operations) {
+        var result;
+        try { result = operation(); } catch (error) {
+            if (error instanceof RangeError) continue;
+            throw error;
+        }
+        if (!result) throw new Error("Incorrect Proxy operation result");
+    }
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("deep-proxy-target-stack.js"), false),
+              "true");
+}
+
+TEST(Object, CachedMissingPropertyWithProxyReceiver)
+{
+    const char source[] = R"JS(
+(() => {
+    const plain = {};
+    const forwarding = new Proxy({ value: 1 }, {});
+    const trapping = new Proxy({}, {
+        get(target, key) {
+            return key === "value" ? 2 : Reflect.get(target, key);
+        }
+    });
+    const receivers = [plain, forwarding, plain, trapping];
+    const expected = [undefined, 1, undefined, 2];
+    for (let i = 0; i < 20; ++i) {
+        const index = i % receivers.length;
+        if (receivers[index].value !== expected[index])
+            return false;
+    }
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("proxy-property-cache.js"), false),
+              "true");
+}
+
+TEST(AsyncGenerator, StackOverflowDuringCompletion)
+{
+    const char source[] = R"JS(
+(function () {
+    function F() {
+        try { new F(); } catch (error) {}
+        async function* g() {}
+        g().next();
+    }
+    new F();
+    new F();
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("async-generator-stack.js"), false),
+              "true");
+}
+
+TEST(AsyncGenerator, CompletionExceptionPreservesNextRequest)
+{
+    eval(g_context.get(), StringRef::createFromASCII(R"JS(
+        var release1734;
+        var gate1734 = new Promise(resolve => { release1734 = resolve; });
+        var generator1734 = (async function* () { await gate1734; return 1; })();
+        var first1734 = generator1734.next();
+        var second1734 = generator1734.next();
+    )JS"));
+    g_instance.get()->registerPromiseHook([](ExecutionStateRef* state, VMInstanceRef::PromiseHookType type, PromiseObjectRef* promise, ValueRef* parent) {
+        if (type == VMInstanceRef::PromiseHookType::Resolve
+            && promise == state->context()->globalObject()->get(state, StringRef::createFromASCII("first1734"))) {
+            // Fail after the first request is dequeued, with another still pending.
+            g_instance.get()->unregisterPromiseHook();
+            state->throwException(RangeErrorObjectRef::create(state, StringRef::createFromASCII("completion failure")));
+        }
+    });
+    eval(g_context.get(), StringRef::createFromASCII("release1734()"));
+    bool sawException = false;
+    while (g_instance.get()->hasPendingJob()) {
+        auto result = g_instance.get()->executePendingJob();
+        if (!result.isSuccessful()) {
+            sawException = true;
+            EXPECT_EQ(result.resultOrErrorToString(g_context.get())->toStdUTF8String(), "RangeError: completion failure");
+        }
+    }
+    g_instance.get()->unregisterPromiseHook();
+    EXPECT_TRUE(sawException);
+    EXPECT_EQ(eval(g_context.get(), StringRef::createFromASCII("second1734"))->asPromiseObject()->state(), PromiseObjectRef::Pending);
+    // The remaining request can still complete normally on the next enqueue.
+    eval(g_context.get(), StringRef::createFromASCII("generator1734.next()"));
+    EXPECT_EQ(eval(g_context.get(), StringRef::createFromASCII("second1734"))->asPromiseObject()->state(), PromiseObjectRef::FulFilled);
+    eval(g_context.get(), StringRef::createFromASCII("delete globalThis.release1734; delete globalThis.gate1734; delete globalThis.generator1734; delete globalThis.first1734; delete globalThis.second1734;"));
+}
+
+TEST(AsyncGenerator, QueuedRequestsPreservePausedScopes)
+{
+    const char source[] = R"JS(
+        var queuedScopes1744;
+        (function () {
+            let afterBlock = 0, finalized = 0;
+            async function* withFinally() {
+                try { { let v = 1; () => v; yield v; } }
+                finally { await 0; }
+                return 2;
+            }
+            async function* withBlock() {
+                { let v = 1; () => v; yield v; }
+                await 0;
+                return 2;
+            }
+            async function* withAwait() {
+                yield 1;
+                { let v; () => v; await 0; }
+                ++afterBlock;
+                return 2;
+            }
+            async function* withReturn() {
+                try { { let v = 1; () => v; yield v; } }
+                finally { await 0; ++finalized; }
+            }
+            async function* withThrow() {
+                try { { let v = 1; () => v; yield v; } }
+                finally { await 0; ++finalized; }
+            }
+            function queue(generator, abrupt) {
+                const first = generator.next();
+                const second = abrupt ? abrupt(generator) : generator.next();
+                const third = generator.next();
+                return Promise.all([first, second, third]).then(([a, b, c]) =>
+                    [a.value, a.done, b.value, b.done, c.value, c.done]);
+            }
+            Promise.all([
+                queue(withFinally()), queue(withBlock()), queue(withAwait()),
+                queue(withReturn(), generator => generator.return(9)),
+                queue(withThrow(), generator => generator.throw(8).catch(error => ({ value: error, done: true })))
+            ]).then(results => {
+                queuedScopes1744 = JSON.stringify(results) + ";" + afterBlock + ";" + finalized;
+            });
+        })();
+        "ready";
+    )JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("async-generator-queued-scopes.js"), false),
+              "ready");
+    while (g_instance.get()->hasPendingJob()) {
+        auto result = g_instance.get()->executePendingJob();
+        ASSERT_TRUE(result.isSuccessful()) << result.resultOrErrorToString(g_context.get())->toStdUTF8String();
+    }
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("queuedScopes1744"),
+                         StringRef::createFromASCII("async-generator-queued-results.js"), false),
+              "[[1,false,2,true,null,true],[1,false,2,true,null,true],[1,false,2,true,null,true],[1,false,9,true,null,true],[1,false,8,true,null,true]];1;2");
+}
+
+TEST(AsyncGenerator, StackOverflowAfterYieldReleaseSafety)
+{
+    const char source[] = R"JS(
+        var result1755 = "";
+        (function () {
+            async function* g() { yield 1; return 2; }
+            const it = g();
+            it.next();
+            function rec(n) {
+                try {
+                    rec(n + 1);
+                } catch (e) {
+                }
+            }
+            rec(0);
+            it["throw"](new Error("x")).then(
+                () => { result1755 = "fulfilled"; },
+                e => { result1755 = e.message; }
+            );
+        })();
+        "ready";
+    )JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("async-generator-stack-overflow-release.js"), false),
+              "ready");
+    while (g_instance.get()->hasPendingJob()) {
+        auto result = g_instance.get()->executePendingJob();
+        ASSERT_TRUE(result.isSuccessful()) << result.resultOrErrorToString(g_context.get())->toStdUTF8String();
+    }
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("result1755"),
+                         StringRef::createFromASCII("async-generator-stack-overflow-result.js"), false),
+              "x");
+    eval(g_context.get(), StringRef::createFromASCII("delete globalThis.result1755;"));
+}
+
+TEST(AsyncGenerator, StackOverflowMultiplePendingGenerators)
+{
+    const char source[] = R"JS(
+        var passed1755 = true;
+        (function () {
+            async function* g() { yield 1; return 2; }
+            const gens = [];
+            for (let i = 0; i < 40; i++) {
+                const it = g();
+                it.next();
+                gens.push(it);
+            }
+            function rec(n) {
+                try {
+                    rec(n + 1);
+                } catch (e) {}
+            }
+            rec(0);
+            for (const it of gens) {
+                it["throw"](new Error("x")).catch(e => {});
+            }
+        })();
+        passed1755 ? "ok" : "fail";
+    )JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("async-generator-multi-stack.js"), false),
+              "ok");
+}
+
+TEST(Object, PrototypeIterationPreservesExoticDispatch)
+{
+    const char source[] = R"JS(
+        (() => {
+            let receiver, sets = 0, has = 0;
+            const proxy = new Proxy({}, {
+                has(target, name) { ++has; return name === 'virtual'; },
+                set(target, name, value, actualReceiver) { ++sets; receiver = actualReceiver; return name === 'virtual' && value === 42; }
+            });
+            let object = Object.create(proxy);
+            for (let i = 0; i < 100; ++i) object = Object.create(object);
+            if (!('virtual' in object) || 'missing' in object || has !== 2) throw new Error('has trap bypassed');
+            if (!Reflect.set(object, 'virtual', 42) || receiver !== object || sets !== 1) throw new Error('set trap bypassed');
+            if (Reflect.set(object, 'missing', 0)) throw new Error('set trap result ignored');
+
+            const typed = new Uint8Array(1);
+            const parent = Object.create(Uint8Array.prototype);
+            parent[9] = 99;
+            Object.setPrototypeOf(typed, parent);
+            object = Object.create(typed);
+            for (let i = 0; i < 100; ++i) object = Object.create(object);
+            if ('9' in object) throw new Error('integer-indexed has bypassed');
+            if (!Reflect.set(object, '9', 42) || Object.hasOwn(object, '9')) throw new Error('integer-indexed set bypassed');
+            if (!Reflect.set(object, '0', 7) || object[0] !== 7 || typed[0] !== 0) throw new Error('typed-array receiver changed');
+            return true;
+        })();
+    )JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("prototype-exotic-dispatch.js"), false),
+              "true");
+}
+
+#if defined(ENABLE_WASM)
+TEST(WebAssembly, NormalizesFloatingPointGlobals)
+{
+    // The module exports one f32 and one f64 global initialized to negative quiet NaN.
+    const char source[] = R"JS(
+    new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([
+        0, 97, 115, 109, 1, 0, 0, 0,
+        6, 21, 2,
+        0x7d, 0, 0x43, 0, 0, 0xc0, 0xff, 0x0b,
+        0x7c, 0, 0x44, 0, 0, 0, 0, 0, 0, 0xf8, 0xff, 0x0b,
+        7, 9, 2, 1, 102, 3, 0, 1, 100, 3, 1
+    ]))).exports
+)JS";
+    for (const char* member : { ".f.value", ".d.value" }) {
+        SCOPED_TRACE(member);
+        std::string expression = std::string(source) + member;
+        expectCanonicalNaN(eval(g_context.get(), StringRef::createFromASCII(expression.data(), expression.size())));
+    }
+}
+
+TEST(WebAssembly, RejectNonFunctionReferences)
+{
+    const char source[] = R"JS(
+(function () {
+    function section(id, bytes) { return [id, bytes.length].concat(bytes); }
+    function module(parts) {
+        return new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(
+            [0,97,115,109,1,0,0,0].concat(...parts)))).exports;
+    }
+    function throws(f) {
+        try { f(); } catch (error) { if (error instanceof TypeError) return; throw error; }
+        throw new Error("Missing TypeError for non-function reference");
+    }
+    // Store a nofunc argument in funcref containers and return it as funcref.
+    // Reject invalid nofunc arguments before the function can store them.
+    var body = [0,65,0,32,0,38,0,32,0,36,0,35,0,11];
+    var exports = module([
+        section(1, [1,96,1,99,115,1,99,112]), section(3, [1,0]),
+        section(4, [1,112,0,1]), section(6, [1,112,1,208,112,11]),
+        section(7, [3,1,102,0,0,1,116,1,0,1,103,3,0]),
+        section(10, [1,body.length].concat(body))
+    ]);
+    var invalid = [undefined, {}, [], 1, "s", true, Symbol("s"), 1n, function () {}, exports.f,
+        new WebAssembly.Memory({initial: 1}),
+        new WebAssembly.Table({element: "anyfunc", initial: 1}),
+        new WebAssembly.Global({value: "i32"}, 1),
+        new WebAssembly.Tag({parameters: []})];
+    for (var value of invalid) {
+        throws(() => exports.f(value));
+        if (exports.t.get(0) !== null || exports.g.value !== null)
+            throw new Error("Invalid nofunc argument reached wasm");
+    }
+    throws(() => exports.f());
+    if (exports.f(null) !== null || exports.t.get(0) !== null || exports.g.value !== null)
+        throw new Error("Rejected null function reference");
+
+    // Mixed function/null results must retain owning wrappers correctly.
+    var multi = module([
+        section(1, [2,96,0,1,127,96,1,99,115,2,112,112]), section(3, [2,0,1]),
+        section(4, [1,112,0,1]), section(7, [1,1,102,0,1]),
+        section(9, [1,0,65,0,11,1,0]),
+        section(10, [2,4,0,65,42,11,6,0,210,0,32,0,11])
+    ]).f;
+    for (var i = 0; i < 100; ++i) {
+        throws(() => multi({}));
+        var results = multi(null);
+        if (results[0]() !== 42 || results[1] !== null)
+            throw new Error("Lost mixed function/null results");
+    }
+
+    // Previously unexported, real wasm functions must still be wrapped.
+    var table = module([
+        section(1, [1,96,0,1,127]), section(3, [1,0]),
+        section(4, [1,112,0,1]), section(7, [1,1,116,1,0]),
+        section(9, [1,0,65,0,11,1,0]), section(10, [1,4,0,65,42,11])
+    ]).t;
+    var f = table.get(0);
+    if (f() !== 42 || table.get(0) !== f) throw new Error("Lost real function reference");
+    if (new WebAssembly.Global({value: "anyfunc"}, f).value !== f)
+        throw new Error("Lost cached function reference");
+    for (var value of invalid) {
+        if (new WebAssembly.Global({value: "externref"}, value).value !== value)
+            throw new Error("Rejected valid externref");
+    }
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("wasm-reference-type-guards.js"), false),
+              "true");
+}
+
+TEST(WebAssembly, I31TableValues)
+{
+    const char source[] = R"JS(
+(function () {
+    function signedLEB(value) {
+        var bytes = [];
+        while (true) {
+            var byte = value & 127;
+            value >>= 7;
+            var done = (value === 0 && !(byte & 64)) || (value === -1 && (byte & 64));
+            bytes.push(byte | (done ? 0 : 128));
+            if (done) return bytes;
+        }
+    }
+    function instance(table64, value) {
+        // (table 10 (ref null i31)), grown by a function using ref.i31.
+        var body = [0,65].concat(signedLEB(value), [251,28,32,0,252,15,0,26,11]);
+        var bytes = [0,97,115,109,1,0,0,0,
+            1,5,1,96,1,table64 ? 126 : 127,0,3,2,1,0,
+            4,5,1,99,108,table64 ? 4 : 0,10,
+            7,12,2,2,119,50,0,0,3,119,116,48,1,0,
+            10,body.length + 2,1,body.length].concat(body);
+        return new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes))).exports;
+    }
+    for (var table64 of [false, true]) {
+        for (var value of [0,256,-1,1073741823,-1073741824]) {
+            var exports = instance(table64, value);
+            if (exports.wt0.get(0) !== null) throw new Error("Lost null i31");
+            exports.w2(table64 ? 1n : 1);
+            for (var repeat = 0; repeat < 3; ++repeat) {
+                if (exports.wt0.get(10) !== value) throw new Error("Lost signed i31 value");
+            }
+            exports.wt0.set(10, null);
+            if (exports.wt0.get(10) !== null) throw new Error("Failed to clear i31 table");
+            var outOfBounds = false;
+            try { exports.wt0.get(11); } catch (error) { outOfBounds = error instanceof RangeError; }
+            if (!outOfBounds) throw new Error("Missing table bounds check");
+        }
+    }
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("wasm-i31-table-values.js"), false),
+              "true");
+}
+
+TEST(WebAssembly, GlobalCacheAfterArrayResize)
+{
+    const char source[] = R"JS(
+(function () {
+    var module = new WebAssembly.Module(Uint8Array.of(
+        0, 97, 115, 109, 1, 0, 0, 0, 6, 6, 1, 127, 1, 65, 0, 11, 7, 5, 1, 1, 97, 3, 0));
+    var array = [];
+    var globals = [];
+    for (var i = 0; i < 25; ++i) {
+        var global = new WebAssembly.Instance(module).exports.a;
+        global.value = i;
+        globals.push(global);
+        array.splice(0, i);
+        array.length = 86;
+    }
+    for (var i = 0; i < globals.length; ++i) {
+        if (globals[i].value !== i) throw new Error("Lost global value or identity");
+    }
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("wasm-global-cache-array-resize.js"), false),
+              "true");
+}
+
+TEST(WebAssembly, TagImportsAndExports)
+{
+    const char source[] = R"JS(
+(function () {
+    function check(value) { if (!value) throw new Error("Tag check failed"); }
+    function throws(type, f) {
+        try { f(); } catch (error) { check(error instanceof type); return; }
+        throw new Error("Missing " + type.name);
+    }
+    var header = [0,97,115,109,1,0,0,0,1,4,1,96,0,0];
+    var exported = new WebAssembly.Module(new Uint8Array(header.concat([
+        13,3,1,0,0,7,9,2,1,116,4,0,1,117,4,0
+    ])));
+    check(WebAssembly.Module.exports(exported).every(e => e.kind === "tag"));
+    var exports = new WebAssembly.Instance(exported).exports;
+    check(exports.t instanceof WebAssembly.Tag);
+    check(exports.t === exports.u);
+    check(Object.prototype.toString.call(exports.t) === "[object WebAssembly.Tag]");
+    var imported = new WebAssembly.Module(new Uint8Array(header.concat([
+        2,8,1,1,109,1,116,4,0,0,7,5,1,1,116,4,0
+    ])));
+    check(JSON.stringify(WebAssembly.Module.imports(imported)) === '[{"module":"m","name":"t","kind":"tag"}]');
+    for (var tag of [exports.t, new WebAssembly.Tag({parameters: []})]) {
+        for (var i = 0; i < 3; i++) {
+            check(new WebAssembly.Instance(imported, {m: {t: tag}}).exports.t === tag);
+        }
+    }
+    throws(TypeError, () => new WebAssembly.Instance(imported));
+    throws(TypeError, () => new WebAssembly.Instance(imported, {}));
+    throws(WebAssembly.LinkError, () => new WebAssembly.Instance(imported, {m: {t: {}}}));
+    throws(WebAssembly.LinkError, () => new WebAssembly.Instance(imported,
+        {m: {t: new WebAssembly.Tag({parameters: ["i32"]})}}));
+    throws(TypeError, () => WebAssembly.Tag({parameters: []}));
+    for (var desc of [undefined, null, {}, {parameters: "i32"}, {parameters: ["bad"]}]) {
+        throws(TypeError, () => new WebAssembly.Tag(desc));
+    }
+    class Derived extends WebAssembly.Tag {}
+    check(new Derived({parameters: []}) instanceof Derived);
+    check(new WebAssembly.Tag({parameters: new Set(["i32", "externref"])}) instanceof WebAssembly.Tag);
+    check(new WebAssembly.Tag({parameters: [{toString() { return "i32"; }}]}) instanceof WebAssembly.Tag);
+    globalThis.wasmTagRegression = {tag: exports.t, module: imported};
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("wasm-tags.js"), false),
+              "true");
+    g_context->vmInstance()->enterIdleMode();
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("(() => { const s = wasmTagRegression; delete globalThis.wasmTagRegression; return new WebAssembly.Instance(s.module, {m: {t: s.tag}}).exports.t === s.tag; })()"),
+                         StringRef::createFromASCII("wasm-tags-after-gc.js"), false),
+              "true");
+}
+
+TEST(WebAssembly, V128AndExnRefJavaScriptBoundary)
+{
+    const char source[] = R"JS(
+(function () {
+    function section(id, bytes) { return [id, bytes.length].concat(bytes); }
+    function signature(params, results) { return [96, params.length].concat(params, [results.length], results); }
+    function module(parts, imports) {
+        return new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(
+            [0,97,115,109,1,0,0,0].concat(...parts))), imports).exports;
+    }
+    function throws(f) {
+        try { f(); } catch (error) { if (error instanceof TypeError) return; throw error; }
+        throw new Error("Missing TypeError");
+    }
+    for (var type of [123, 105]) {
+        var constant = type === 123 ? [253,12].concat(Array(16).fill(0)) : [208,105];
+        for (var returnsVector of [false, true]) {
+            var sig = returnsVector ? signature([], [type]) : signature([127,type], []);
+            var body = [0].concat(returnsVector ? constant : [], [11]);
+            var f = module([
+                section(1, [1].concat(sig)), section(3, [1,0]),
+                section(7, [1,1,102,0,0]), section(10, [1,body.length].concat(body))
+            ]).f;
+            var converted = false;
+            throws(() => f({valueOf() { converted = true; return 0; }}, 0));
+            if (converted) throw new Error("Converted an argument before rejecting v128 or exnref");
+            // The same restriction applies before invoking a JS import callback.
+            var hostSig = returnsVector ? signature([], [type]) : signature([type], []);
+            var wrapper = [0].concat(returnsVector ? [] : constant, [16,0], returnsVector ? [26] : [], [11]);
+            var called = false;
+            var wrapperFunction = module([
+                section(1, [2].concat(hostSig, signature([], []))),
+                section(2, [1,1,109,1,102,0,0]), section(3, [1,1]),
+                section(7, [1,1,102,0,1]), section(10, [1,wrapper.length].concat(wrapper))
+            ], {m: {f() { called = true; }}}).f;
+            throws(() => wrapperFunction());
+            if (called) throw new Error("Called a JS callback with a v128 or exnref signature");
+        }
+    }
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("wasm-v128-exnref-boundary.js"), false),
+              "true");
+}
+
+TEST(WebAssembly, ExnRefContainers)
+{
+    const char source[] = R"JS(
+(function () {
+    function section(id, bytes) { return [id, bytes.length].concat(bytes); }
+    function module(parts, imports) {
+        return new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(
+            [0,97,115,109,1,0,0,0].concat(...parts))), imports).exports;
+    }
+    function check(value) { if (!value) throw new Error("exnref container mismatch"); }
+    function throws(f) {
+        try { f(); } catch (error) { if (error instanceof TypeError) return; throw error; }
+        throw new Error("Missing TypeError");
+    }
+    var types = section(1, [1,96,1,105,0]);
+    var exports = module([
+        types, section(4, [1,105,1,1,2]), section(13, [1,0,0]),
+        section(6, [2,105,0,208,105,11,105,1,208,105,11]),
+        section(7, [4,1,116,1,0,1,103,3,0,1,104,3,1,1,120,4,0])
+    ]);
+    check(exports.x instanceof WebAssembly.Tag);
+    var imported = module([
+        types, section(2, [1,1,109,1,120,4,0,0]), section(7, [1,1,120,4,0])
+    ], {m: {x: exports.x}});
+    check(imported.x === exports.x);
+    check(exports.t.length === 1);
+    for (var operation of [() => exports.t.get(0), () => exports.t.get(9),
+                          () => exports.t.set(0), () => exports.t.set(0, null),
+                          () => exports.t.grow(0), () => exports.t.grow(1, null)]) {
+        throws(operation);
+    }
+    check(exports.t.length === 1);
+    for (var global of [exports.g, exports.h]) {
+        throws(() => global.value);
+        throws(() => global.valueOf());
+        throws(() => { global.value = null; });
+    }
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("wasm-exnref-containers.js"), false),
+              "true");
+}
+
+TEST(WebAssembly, LargeMemoryBuffers)
+{
+    const char source[] = R"JS(
+(function () {
+    function section(id, bytes) { return [id, bytes.length].concat(bytes); }
+    function check(value) { if (!value) throw new Error("large memory buffer mismatch"); }
+    function throwsRange(f) {
+        try { f(); } catch (error) { if (error instanceof RangeError) return; throw error; }
+        throw new Error("Missing RangeError");
+    }
+    const page = 65536;
+    for (var shared of typeof SharedArrayBuffer === "function" ? [false, true] : [false]) {
+        var memory = new WebAssembly.Memory({initial: 0, maximum: 3206, shared});
+        var expected = 0, calls = 0, throwHost = false, sentinel = {};
+        var bytes = [0,97,115,109,1,0,0,0].concat(
+            section(1, [2,96,0,0,96,0,1,127]),
+            section(2, [2,1,109,1,102,0,0,1,109,3,109,101,109,2,shared ? 3 : 1,0,134,25]),
+            section(3, [2,1,0]), section(7, [2,1,103,0,1,1,99,0,2]),
+            section(10, [2,8,0,65,1,64,0,16,0,11,4,0,16,0,11]));
+        var exports = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes)),
+            {m: {mem: memory, f() {
+                check(memory.buffer.byteLength === expected);
+                ++calls;
+                if (throwHost) throw sentinel;
+            }}}).exports;
+        var empty = memory.buffer;
+        check(memory.grow(3204) === 0);
+        check(empty.byteLength === 0);
+        expected = 3205 * page;
+        check(exports.g() === 3204);
+        check(calls === 1 && memory.buffer.byteLength === expected);
+        var old = memory.buffer;
+        check(memory.grow(1) === 3205);
+        expected = 3206 * page;
+        check(old.byteLength === (shared ? 3205 * page : 0));
+        var tail = new Uint8Array(memory.buffer, expected - 1, 1);
+        tail[0] = 73;
+        exports.c();
+        check(calls === 2 && tail[0] === 73);
+        var buffer = memory.buffer;
+        throwsRange(() => memory.grow(1));
+        check(memory.buffer === buffer && buffer.byteLength === expected && tail[0] === 73);
+        check(exports.g() === -1);
+        check(calls === 3 && memory.buffer === buffer);
+        throwHost = true;
+        try { exports.c(); throw new Error("Missing host exception"); }
+        catch (error) { check(error === sentinel); }
+        check(calls === 4 && memory.buffer === buffer);
+    }
+    throwsRange(() => new ArrayBuffer(210000000));
+    if (typeof SharedArrayBuffer === "function") throwsRange(() => new SharedArrayBuffer(210000000));
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("wasm-large-memory-buffers.js"), false),
+              "true");
+}
+
+TEST(WebAssembly, HostCallbackExceptionCleanup)
+{
+    const char source[] = R"JS(
+(function () {
+    var reference = {};
+    var sentinel = {};
+    var mode = 0;
+    var f = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([
+        0,97,115,109,1,0,0,0,
+        1,6,1,96,0,2,111,127,
+        2,7,1,1,109,1,102,0,0,
+        3,2,1,0,
+        7,5,1,1,102,0,1,
+        10,6,1,4,0,16,0,11
+    ])), {m: {f() {
+        if (mode === 0) throw sentinel;
+        return [reference, mode === 1 ? Symbol() : 7];
+    }}}).exports.f;
+    for (var i = 0; i < 100; ++i) {
+        mode = 0;
+        try { f(); throw new Error('missing host exception'); }
+        catch (error) { if (error !== sentinel) throw error; }
+        mode = 1;
+        try { f(); throw new Error('missing conversion exception'); }
+        catch (error) { if (!(error instanceof TypeError)) throw error; }
+        mode = 2;
+        var result = f();
+        if (result[0] !== reference || result[1] !== 7) throw new Error('reference ownership changed');
+    }
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("wasm-host-callback-cleanup.js"), false),
+              "true");
+}
+
+TEST(WebAssembly, ReferenceValues)
+{
+    const char source[] = R"JS(
+(function () {
+    function check(actual, expected) {
+        if (!Object.is(actual, expected)) throw new Error("Reference round trip failed");
+    }
+    function module(type, host, pair) {
+        var bytes = [0,97,115,109,1,0,0,0];
+        bytes = bytes.concat(pair ? [1,7,1,96,1,type,2,type,type] : [1,6,1,96,1,type,1,type]);
+        if (host) {
+            bytes = bytes.concat([2,7,1,1,109,1,102,0,0]); // import m.f
+        } else {
+            bytes = bytes.concat([3,2,1,0]);
+        }
+        bytes = bytes.concat([7,5,1,1,102,0,0]); // export f
+        if (!host) bytes = bytes.concat([10,6,1,4,0,32,0,11]); // local.get 0
+        return new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes)),
+            host ? { m: { f: host } } : {}).exports.f;
+    }
+    function nullResult(type) {
+        return new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([
+            0,97,115,109,1,0,0,0,1,5,1,96,0,1,type,3,2,1,0,
+            7,5,1,1,102,0,0,10,6,1,4,0,208,type,11
+        ]))).exports.f();
+    }
+    var identity = module(111);
+    var callback = module(111, function (value) { return value; });
+    var pair = module(111, function (value) { return [value, value]; }, true);
+    var object = {};
+    var values = [undefined, null, object, function () {}, Symbol("ref"),
+        "text", 42, -0, NaN, true, 123n, identity,
+        new WebAssembly.Memory({initial: 0}),
+        new WebAssembly.Table({element: "externref", initial: 0})];
+    var global = new WebAssembly.Global({value: "externref", mutable: true});
+    var table = new WebAssembly.Table({element: "externref", initial: 1});
+    check(global.value, undefined);
+    check(nullResult(111), null);
+    check(nullResult(112), null);
+    for (var value of values) {
+        for (var repeat = 0; repeat < 3; repeat++) {
+            check(identity(value), value);
+            check(callback(value), value);
+            var results = pair(value);
+            check(results[0], value);
+            check(results[1], value);
+            check(new WebAssembly.Global({value: "externref"}, value).value, value);
+            global.value = value;
+            check(global.value, value);
+            table.set(0, value);
+            check(table.get(0), value);
+        }
+        var filled = new WebAssembly.Table({element: "externref", initial: 1}, value);
+        check(filled.get(0), value);
+        filled.grow(1, value);
+        check(filled.get(1), value);
+    }
+    var functionIdentity = module(112);
+    var functionCallback = module(112, function (value) { return value; });
+    for (var value of [null, identity]) {
+        for (var repeat = 0; repeat < 3; repeat++) {
+            check(functionIdentity(value), value);
+            check(functionCallback(value), value);
+        }
+    }
+    check(new WebAssembly.Global({value: "anyfunc"}).value, null);
+    var rejected = false;
+    try { functionIdentity({}); } catch (error) { rejected = error instanceof TypeError; }
+    check(rejected, true);
+    global.value = object;
+    table.set(0, object);
+    // Retain references across a full collection between script evaluations.
+    globalThis.wasmReferenceRegressionState = {object, global, table, identity, callback};
+    return true;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("wasm-reference-values.js"), false),
+              "true");
+    g_context->vmInstance()->enterIdleMode();
+    const char afterGC[] = R"JS(
+(function () {
+    var state = globalThis.wasmReferenceRegressionState;
+    var result = state.global.value === state.object
+        && state.table.get(0) === state.object
+        && state.identity(state.object) === state.object
+        && state.callback(state.object) === state.object;
+    delete globalThis.wasmReferenceRegressionState;
+    return result;
+})()
+)JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(afterGC),
+                         StringRef::createFromASCII("wasm-reference-values-after-gc.js"), false),
+              "true");
+}
+#endif
+
+// records the native stack address seen at the bottom of the calibration/real
+// recursion below, so DisabledStackOverflow.Basic can measure real stack cost
+// per recursion level instead of relying on a guessed depth constant
+static void* g_disabledStackOverflowProbeAddress;
+
 TEST(DisabledStackOverflow, Basic)
 {
     Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        {
+            FunctionObjectRef::NativeFunctionInfo probeInfo(AtomicStringRef::create(state->context(), "stack_probe"), [](ExecutionStateRef* state, ValueRef* thisValue, size_t argc, ValueRef** argv, bool isConstructCall) -> ValueRef* {
+                int marker;
+                g_disabledStackOverflowProbeAddress = &marker;
+                return ValueRef::createUndefined(); }, 0, true, false);
+            FunctionObjectRef* probeRef = FunctionObjectRef::create(state, probeInfo);
+            state->context()->globalObject()->defineDataProperty(state, StringRef::createFromASCII("stack_probe"), probeRef, true, true, true);
+        }
+
         // generate a recursive function that triggers a stack overflow exception
         ValueRef* argv[1] = { StringRef::createFromASCII("n") };
-        StringRef* funcBody = StringRef::createFromASCII("if (n == 0) { return; } else { return stack_func(n - 1); }");
+        StringRef* funcBody = StringRef::createFromASCII("if (n == 0) { stack_probe(); return; } else { return stack_func(n - 1); }");
         FunctionObjectRef* funcRef = FunctionObjectRef::create(state, AtomicStringRef::create(state->context(), "stack_func"), 1, argv, funcBody);
         state->context()->globalObject()->defineDataProperty(state, StringRef::createFromASCII("stack_func"), funcRef, true, true, true);
         return ValueRef::createUndefined();
@@ -2514,9 +4972,39 @@ TEST(DisabledStackOverflow, Basic)
         state->checkStackOverflow();
         // Block stack overflow, but should be carefully used
         // StackOverflowDisabler just unlocks the stack limit (3MB) predefined in Escargot
-        // It cannot prevent system stack overflow
+        // It cannot prevent system stack overflow, so the depth used below must stay
+        // safely inside the real native stack. That cost-per-level isn't a fixed
+        // number -- it depends on build type (Debug vs Release), optimization, and
+        // arch -- so measure it live with a small calibration run instead of guessing.
         StackOverflowDisabler disabler(state);
-        ValueRef* argv[1] = { ValueRef::create(2000) };
+
+#if defined(__linux__)
+        int topMarker;
+        const uintptr_t spAtTop = reinterpret_cast<uintptr_t>(&topMarker);
+
+        const size_t calibrationDepth = 100;
+        ValueRef* calibrationArgv[1] = { ValueRef::create((size_t)calibrationDepth) };
+        state->context()->globalObject()->getOwnProperty(state, StringRef::createFromASCII("stack_func"))->call(state, ValueRef::createUndefined(), 1, calibrationArgv);
+        const uintptr_t bytesPerLevel = (spAtTop - reinterpret_cast<uintptr_t>(g_disabledStackOverflowProbeAddress)) / calibrationDepth;
+        EXPECT_GT(bytesPerLevel, (uintptr_t)0);
+
+        // use only half of this process' real stack budget for the recursion below,
+        // which leaves a large safety margin below the point of an actual OS-level
+        // stack overflow while still going far deeper than Escargot's own soft limit
+        struct rlimit rl;
+        getrlimit(RLIMIT_STACK, &rl);
+        // RLIMIT_STACK may report "unlimited" (e.g. some CI containers); the actual
+        // backing stack region is never really unbounded, so clamp to a sane cap
+        rlim_t stackBudget = std::min<rlim_t>(rl.rlim_cur, 64 * 1024 * 1024);
+        const size_t safeDepth = (stackBudget / 2) / bytesPerLevel;
+#else
+        // RLIMIT_STACK-based calibration above is Linux-only (the only platform
+        // cctest actually runs on in CI); elsewhere fall back to a small depth that
+        // comfortably clears Escargot's soft limit but stays cheap on any real stack
+        const size_t safeDepth = 300;
+#endif
+
+        ValueRef* argv[1] = { ValueRef::create((size_t)safeDepth) };
         state->context()->globalObject()->getOwnProperty(state, StringRef::createFromASCII("stack_func"))->call(state, ValueRef::createUndefined(), 1, argv);
         return ValueRef::createUndefined();
     });
@@ -2526,11 +5014,22 @@ TEST(DisabledStackOverflow, Basic)
 
     Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {
         state->checkStackOverflow();
-        // delete 'stack_func' property from GlobalObject
+        // delete 'stack_func' and 'stack_probe' properties from GlobalObject
         EXPECT_TRUE(state->context()->globalObject()->deleteOwnProperty(state, StringRef::createFromASCII("stack_func")));
+        EXPECT_TRUE(state->context()->globalObject()->deleteOwnProperty(state, StringRef::createFromASCII("stack_probe")));
         return ValueRef::createUndefined();
     });
 }
+
+// The tests below drive DebuggerOperationsRef, whose implementation only exists when the
+// library is built with ESCARGOT_DEBUGGER. Without it the calls resolve to the link-time
+// stubs in debugger_stubs.cpp, which do nothing, so the tests cannot pass and would not
+// mean anything anyway. CI covers both sides: the x86 cctest build enables the debugger,
+// while the x64 build is made the way the engine ships -- without it -- which is the only
+// configuration in which the GC tests below (GCLeak.*, LeakCheck.*) are meaningful, since
+// enabling the debugger turns ByteCodeBlock into an ordinary traced object and disables
+// bytecode pruning entirely.
+#if defined(ESCARGOT_DEBUGGER)
 
 class DebuggerTest : public DebuggerOperationsRef::DebuggerClient {
 public:
@@ -2752,7 +5251,7 @@ TEST(Debugger, Basic)
     DebuggerTest* debuggerTest = new DebuggerTest();
     StringRef* fileName = StringRef::createFromUTF8(debuggerFileNameString, sizeof(debuggerFileNameString) - 1);
 
-    context->initDebugger(debuggerTest);
+    context->initDebuggerClient(debuggerTest);
 
     StringRef* source = StringRef::createFromUTF8(debuggerSourceString1, sizeof(debuggerSourceString1) - 1);
     evalScript(context, source, fileName, false);
@@ -2778,7 +5277,7 @@ TEST(Debugger, RemoteOption)
     PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
     PersistentRefHolder<ContextRef> context = createEscargotContext(instance.get());
     // 100ms
-    EXPECT_FALSE(context->initDebuggerRemote("--accept-timeout=100"));
+    EXPECT_FALSE(context->initDebugger("--accept-timeout=100"));
     EXPECT_FALSE(context->isDebuggerRunning());
     EXPECT_FALSE(context->isWaitBeforeExit());
 
@@ -2873,7 +5372,7 @@ TEST(Debugger, ObjectStore)
     DebuggerTest* debuggerTest = new DebuggerTest();
     StringRef* fileName = StringRef::createFromUTF8(debuggerFileNameString, sizeof(debuggerFileNameString) - 1);
 
-    context->initDebugger(debuggerTest);
+    context->initDebuggerClient(debuggerTest);
 
     StringRef* source = StringRef::createFromUTF8(debuggerSourceString1, sizeof(debuggerSourceString1) - 1);
     evalScript(context, source, fileName, false);
@@ -2885,6 +5384,22 @@ TEST(Debugger, ObjectStore)
 
     context.release();
     instance.release();
+}
+
+#endif /* ESCARGOT_DEBUGGER */
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+clearWeakTestStack()
+{
+    // Reuse the stack occupied by Evaluator::execute before checking weak roots.
+    volatile char cleared[128 * 1024];
+    for (size_t i = 0; i < sizeof(cleared); ++i) {
+        cleared[i] = 0;
+    }
+    GC_clear_stack(nullptr);
 }
 
 TEST(WeakPtr, Basic)
@@ -2908,10 +5423,12 @@ TEST(WeakPtr, Basic)
     Evaluator::execute(context.get(), [](ExecutionStateRef* state, PersistentRefHolder<ObjectRef>* weak2) -> ValueRef* {
         *weak2 = ObjectRef::create(state);
         weak2->setWeak();
-        return weak2->get(); }, &weak2);
+        return ValueRef::createUndefined(); }, &weak2);
 
     EXPECT_TRUE(weak.get() != nullptr);
     EXPECT_TRUE(weak2.get() != nullptr);
+
+    clearWeakTestStack();
 
     for (size_t i = 0; i < 100; i++) {
         PersistentRefHolder<StringRef> dummy = StringRef::createFromUTF8("asdf");
@@ -2934,16 +5451,17 @@ TEST(WeakPtr, WeakSet)
     PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
     PersistentRefHolder<ContextRef> context = createEscargotContext(instance.get());
 
-    PersistentRefHolder<ValueRef> weakTarget = SymbolRef::create(StringRef::createFromUTF8("asdf"));
-    Evaluator::execute(context.get(), [](ExecutionStateRef* state, ValueRef* s) -> ValueRef* {
-        auto ws = WeakSetObjectRef::create(state);
-        EXPECT_TRUE(ws->add(state, s));
-        return ws; }, weakTarget.get());
+    PersistentRefHolder<ValueRef> weakTarget;
+    PersistentRefHolder<WeakSetObjectRef> weakSet;
+    Evaluator::execute(context.get(), [](ExecutionStateRef* state, PersistentRefHolder<ValueRef>* target, PersistentRefHolder<WeakSetObjectRef>* set) -> ValueRef* {
+        target->reset(SymbolRef::create(StringRef::createFromUTF8("asdf")));
+        set->reset(WeakSetObjectRef::create(state));
+        EXPECT_TRUE(set->get()->add(state, target->get()));
+        target->setWeak();
+        return ValueRef::createUndefined(); }, &weakTarget, &weakSet);
 
-    // clear stack
-    Evaluator::execute(context.get(), [](ExecutionStateRef* state, StringRef* s) -> ValueRef* { return ValueRef::create(100); }, StringRef::createFromUTF8("qwer"));
-
-    weakTarget.setWeak();
+    // Clear stale references left in the evaluator's returned stack frames.
+    clearWeakTestStack();
 
     for (size_t i = 0; i < 100; i++) {
         PersistentRefHolder<StringRef> dummy = StringRef::createFromUTF8("asdf");
@@ -2965,18 +5483,20 @@ TEST(WeakPtr, WeakMap)
     PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
     PersistentRefHolder<ContextRef> context = createEscargotContext(instance.get());
 
-    PersistentRefHolder<ValueRef> weakTarget = SymbolRef::create(StringRef::createFromUTF8("asdf"));
-    PersistentRefHolder<ValueRef> weakTargetValue = SymbolRef::create(StringRef::createFromUTF8("asdf"));
-    Evaluator::execute(context.get(), [](ExecutionStateRef* state, ValueRef* s, ValueRef* s2) -> ValueRef* {
-        auto ws = WeakMapObjectRef::create(state);
-        ws->set(state, s, s2);
-        return ws; }, weakTarget.get(), weakTargetValue.get());
+    PersistentRefHolder<ValueRef> weakTarget;
+    PersistentRefHolder<ValueRef> weakTargetValue;
+    PersistentRefHolder<WeakMapObjectRef> weakMap;
+    Evaluator::execute(context.get(), [](ExecutionStateRef* state, PersistentRefHolder<ValueRef>* target, PersistentRefHolder<ValueRef>* value, PersistentRefHolder<WeakMapObjectRef>* map) -> ValueRef* {
+        target->reset(SymbolRef::create(StringRef::createFromUTF8("asdf")));
+        value->reset(SymbolRef::create(StringRef::createFromUTF8("asdf")));
+        map->reset(WeakMapObjectRef::create(state));
+        map->get()->set(state, target->get(), value->get());
+        target->setWeak();
+        value->setWeak();
+        return ValueRef::createUndefined(); }, &weakTarget, &weakTargetValue, &weakMap);
 
-    // clear stack
-    Evaluator::execute(context.get(), [](ExecutionStateRef* state, StringRef* s, StringRef* s2) -> ValueRef* { return ValueRef::create(100); }, StringRef::createFromUTF8("qwer"), StringRef::createFromUTF8("qwer"));
-
-    weakTarget.setWeak();
-    weakTargetValue.setWeak();
+    // Clear stale references left in the evaluator's returned stack frames.
+    clearWeakTestStack();
 
     for (size_t i = 0; i < 100; i++) {
         PersistentRefHolder<StringRef> dummy = StringRef::createFromUTF8("asdf");
@@ -2994,6 +5514,80 @@ TEST(WeakPtr, WeakMap)
     instance.release();
 }
 
+
+TEST(WeakPtr, WeakMapValueDoesNotRetainKey)
+{
+    PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
+    PersistentRefHolder<ContextRef> context = createEscargotContext(instance.get());
+    PersistentRefHolder<WeakMapObjectRef> weakMap;
+    PersistentRefHolder<ObjectRef> weakKey;
+
+    Evaluator::execute(context.get(), [](ExecutionStateRef* state, PersistentRefHolder<WeakMapObjectRef>* weakMap, PersistentRefHolder<ObjectRef>* weakKey) -> ValueRef* {
+        WeakMapObjectRef* map = WeakMapObjectRef::create(state);
+        ObjectRef* key = ObjectRef::create(state);
+        ObjectRef* value = ObjectRef::create(state);
+        value->set(state, StringRef::createFromASCII("key"), key);
+        map->set(state, key, value);
+        weakMap->reset(map);
+        weakKey->reset(key);
+        weakKey->setWeak();
+        return ValueRef::createUndefined(); }, &weakMap, &weakKey);
+
+    clearWeakTestStack();
+    for (size_t i = 0; i < 100; i++) {
+        PersistentRefHolder<StringRef> dummy = StringRef::createFromUTF8("asdf");
+    }
+    for (size_t i = 0; i < 5; i++) {
+        Memory::gc();
+    }
+
+    EXPECT_EQ(weakKey.get(), nullptr);
+}
+
+#if defined(ESCARGOT_64) && defined(ESCARGOT_USE_32BIT_IN_64BIT) && defined(__x86_64__) && defined(__GLIBC__)
+static volatile int packedRegisterRootFinalized;
+
+static void packedRegisterRootFinalizer(void*, void*)
+{
+    ++packedRegisterRootFinalized;
+}
+
+__attribute__((noinline)) static uint64_t makePackedRegisterRoot()
+{
+    void* object = GC_MALLOC(64);
+    GC_REGISTER_FINALIZER_NO_ORDER(object, packedRegisterRootFinalizer, nullptr, nullptr, nullptr);
+    const uintptr_t base = GC_get_cage_base();
+    EXPECT_EQ(base & 0xffffffffULL, 0u);
+    EXPECT_GE(uintptr_t(object), base);
+    EXPECT_LT(uintptr_t(object) - base, 1ULL << 32);
+    return (uint64_t(uint32_t(uintptr_t(object) - base)) << 32) | 1;
+}
+
+__attribute__((noinline)) static int collectWithPackedRegisterRoot(uint64_t packed)
+{
+    register uint64_t root __asm__("rbx") = packed;
+    __asm__ __volatile__("" : "+r"(root) : : "memory");
+    for (int i = 0; i < 5; ++i) {
+        GC_gcollect();
+        GC_invoke_finalizers();
+    }
+    __asm__ __volatile__("" : "+r"(root) : : "memory");
+    return packedRegisterRootFinalized;
+}
+
+TEST(WeakPtr, CompressedPointerInRegisterHighHalf)
+{
+    GC_INIT();
+    packedRegisterRootFinalized = 0;
+    uint64_t packed = makePackedRegisterRoot();
+    clearWeakTestStack();
+    for (int i = 0; i < 13; ++i) {
+        GC_clear_stack(nullptr);
+    }
+    EXPECT_EQ(collectWithPackedRegisterRoot(packed), 0);
+}
+#endif
+
 static void finalizerTester(void* obj, void* data)
 {
     (*((size_t*)data))++;
@@ -3010,7 +5604,7 @@ TEST(Finalizer, Basic)
 
     Evaluator::execute(context.get(), [](ExecutionStateRef* state, PersistentRefHolder<ObjectRef>* target2) -> ValueRef* {
         *target2 = ObjectRef::create(state);
-        return target2->get(); }, &target2);
+        return ValueRef::createUndefined(); }, &target2);
 
     size_t counter = 0;
     EXPECT_FALSE(Memory::gcHasFinalizer(target.get()));
@@ -3044,6 +5638,7 @@ TEST(Finalizer, Basic)
     target.setWeak();
     target2.setWeak();
     target3.setWeak();
+    clearWeakTestStack();
     for (size_t i = 0; i < 100; i++) {
         PersistentRefHolder<StringRef> dummy = StringRef::createFromUTF8("asdf");
     }
@@ -3061,4 +5656,1251 @@ TEST(Finalizer, Basic)
 
     context.release();
     instance.release();
+}
+
+// ---------------------------------------------------------------------------
+// GC leak regression tests
+//
+// A ByteCodeBlock must never keep its owner InterpretedCodeBlock alive. The GC kind of
+// ByteCodeBlock is registered with mark-unconditionally, so the collector runs its mark
+// procedure even for blocks that are already garbage; a block that traced its owner from
+// there would resurrect the owner, the owner would trace the block right back through
+// InterpretedCodeBlock::m_byteCodeBlock, and the pair -- plus the Script, the Context and
+// the whole VMInstance behind it -- would stay alive for the rest of the process.
+//
+// The test below observes that from the outside: a function whose compiled ByteCodeBlock
+// is pruned while the function itself stays reachable has to keep working, which is only
+// possible if a pruned block fully disconnects itself from its owner CodeBlock.
+// ---------------------------------------------------------------------------
+
+static PersistentRefHolder<ScriptRef> parseAndRunScript(ContextRef* context, const std::string& source, const std::string& srcName)
+{
+    auto parseResult = context->scriptParser()->initializeScript(StringRef::createFromUTF8(source.data(), source.length()),
+                                                                 StringRef::createFromUTF8(srcName.data(), srcName.length()), false);
+    EXPECT_TRUE(parseResult.isSuccessful());
+
+    PersistentRefHolder<ScriptRef> script(parseResult.script.value());
+    auto executeResult = Evaluator::execute(context, [](ExecutionStateRef* state, ScriptRef* s) -> ValueRef* { return s->execute(state); }, script.get());
+    EXPECT_TRUE(executeResult.isSuccessful());
+
+    return script;
+}
+
+// Overwrites the part of the native stack the interpreter has just been using: the
+// collector scans the stack conservatively, so a stale word left behind by a frame that
+// has already returned would keep the objects under test alive and make the assertions
+// below meaningless.
+static size_t scribbleNativeStack(size_t depth)
+{
+    volatile size_t buffer[64];
+    for (size_t i = 0; i < 64; i++) {
+        buffer[i] = depth + i;
+    }
+    if (depth == 0) {
+        return buffer[0];
+    }
+    return scribbleNativeStack(depth - 1) + buffer[63];
+}
+
+static void collectEverythingUnreachable()
+{
+    EXPECT_TRUE(scribbleNativeStack(48) != 0);
+    // allocating in between moves the free lists away from the objects that are expected
+    // to die, and gives pending finalizers a chance to run (same idiom as the WeakPtr
+    // tests above)
+    for (size_t i = 0; i < 100; i++) {
+        PersistentRefHolder<StringRef> dummy = StringRef::createFromUTF8("asdf");
+    }
+    for (size_t i = 0; i < 5; i++) {
+        Memory::gc();
+    }
+}
+
+TEST(GCLeak, FinalizationRegistryCollectsPrivateSelfCycles)
+{
+    PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
+    PersistentRefHolder<ContextRef> context = createEscargotContext(instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(R"(
+        var collected = 0;
+        var registry = new FinalizationRegistry(() => { collected++; });
+        class Target { #self = this; }
+        function makeTargets() {
+            for (let i = 0; i < 32; i++) registry.register(new Target(), i);
+        }
+        makeTargets();
+        'ready';
+    )"),
+                         StringRef::createFromASCII("private-finalizer-cycle.js"), false),
+              "ready");
+
+    clearWeakTestStack();
+    collectEverythingUnreachable();
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("registry.cleanupSome(); collected;"),
+                         StringRef::createFromASCII("private-finalizer-cleanup.js"), false),
+              "32");
+    collectEverythingUnreachable();
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("registry.cleanupSome(); collected;"),
+                         StringRef::createFromASCII("private-finalizer-cleanup-again.js"), false),
+              "32");
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+createObjectFinalizerCycles(ContextRef* context, size_t* counter)
+{
+    auto result = Evaluator::execute(context, [](ExecutionStateRef* state, size_t* counter) -> ValueRef* {
+        for (size_t i = 0; i < 32; i++) {
+            ObjectRef* target = ObjectRef::create(state);
+            // Native extra data can also refer back to its owning object.
+            target->setExtraData(target);
+            Memory::gcRegisterFinalizer(target, finalizerTester, counter);
+            Memory::gcUnregisterFinalizer(target, finalizerTester, counter);
+            EXPECT_FALSE(Memory::gcHasFinalizer(target));
+            Memory::gcRegisterFinalizer(target, finalizerTester, counter);
+        }
+        return ValueRef::createUndefined(); }, counter);
+    EXPECT_TRUE(result.isSuccessful());
+}
+
+TEST(GCLeak, ObjectFinalizersCollectExtraDataSelfCycles)
+{
+    PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
+    PersistentRefHolder<ContextRef> context = createEscargotContext(instance.get());
+    size_t counter = 0;
+    createObjectFinalizerCycles(context.get(), &counter);
+    clearWeakTestStack();
+    collectEverythingUnreachable();
+    EXPECT_EQ(counter, 32u);
+    collectEverythingUnreachable();
+    EXPECT_EQ(counter, 32u);
+}
+
+struct SymbolFinalizerCycle {
+    SymbolRef* target;
+    size_t* counter;
+};
+
+static void symbolCycleFinalizer(void*, void* data)
+{
+    auto* cycle = static_cast<SymbolFinalizerCycle*>(data);
+    ++*cycle->counter;
+    cycle->target = nullptr;
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+createSymbolFinalizerCycles(ContextRef* context, size_t* counter)
+{
+    // Return an undefined value through the evaluator, not the last allocation
+    // left in a native return register. A stale cycle pointer would conservatively
+    // retain its Symbol even after this helper's stack has been cleared.
+    auto result = Evaluator::execute(context, [](ExecutionStateRef*, size_t* counter) -> ValueRef* {
+        for (size_t i = 0; i < 32; ++i) {
+            auto* target = SymbolRef::create(StringRef::createFromASCII("self-cycle"));
+            auto* cycle = static_cast<SymbolFinalizerCycle*>(Memory::gcMalloc(sizeof(SymbolFinalizerCycle)));
+            cycle->target = target;
+            cycle->counter = counter;
+            Memory::gcRegisterFinalizer(static_cast<ValueRef*>(target), symbolCycleFinalizer, cycle);
+        }
+        return ValueRef::createUndefined(); }, counter);
+    EXPECT_TRUE(result.isSuccessful());
+}
+
+TEST(GCLeak, SymbolFinalizersCollectCallbackDataSelfCycles)
+{
+    PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
+    PersistentRefHolder<ContextRef> context = createEscargotContext(instance.get());
+    size_t counter = 0;
+    createSymbolFinalizerCycles(context.get(), &counter);
+    clearWeakTestStack();
+    collectEverythingUnreachable();
+    EXPECT_EQ(counter, 32u);
+    collectEverythingUnreachable();
+    EXPECT_EQ(counter, 32u);
+}
+
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT) && defined(ENABLE_ICU) && defined(ENABLE_INTL)
+struct NativeFinalizerCounter {
+    GC_finalizer_closure cleanup = { nullptr, nullptr };
+    size_t nativeCount = 0;
+    size_t objectCount = 0;
+};
+
+static void countedNativeFinalizer(void* object, void* data)
+{
+    auto* counter = static_cast<NativeFinalizerCounter*>(data);
+    ++counter->nativeCount;
+    counter->cleanup.proc(object, counter->cleanup.cd);
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+createIntlFinalizerTargets(ContextRef* context, NativeFinalizerCounter* counter)
+{
+    auto result = Evaluator::execute(context, [](ExecutionStateRef* state, NativeFinalizerCounter* counter) -> ValueRef* {
+        auto constructor = state->context()->globalObject()->get(state, StringRef::createFromASCII("Intl"))
+                               ->asObject()->get(state, StringRef::createFromASCII("DateTimeFormat"));
+        for (size_t i = 0; i < 32; i++) {
+            ObjectRef* target = constructor->construct(state, 0, nullptr)->asObject();
+            // Observe the actual Intl resource cleanup, rather than substituting
+            // an unrelated finalizer or inferring cleanup from RSS.
+            GC_REGISTER_FINALIZER_NO_ORDER(target, countedNativeFinalizer, counter,
+                                           &counter->cleanup.proc, &counter->cleanup.cd);
+            EXPECT_NE(counter->cleanup.proc, nullptr);
+            Memory::gcRegisterFinalizer(target, finalizerTester, &counter->objectCount);
+            Memory::gcUnregisterFinalizer(target, finalizerTester, &counter->objectCount);
+            EXPECT_FALSE(Memory::gcHasFinalizer(target));
+            if (i % 2 == 0) {
+                Memory::gcRegisterFinalizer(target, finalizerTester, &counter->objectCount);
+            }
+            auto registry = state->context()->globalObject()->get(state, StringRef::createFromASCII("registry"))->asObject();
+            ValueRef* args[] = { target, ValueRef::create(i) };
+            registry->get(state, StringRef::createFromASCII("register"))->call(state, registry, 2, args);
+        }
+        return ValueRef::createUndefined(); }, counter);
+    EXPECT_TRUE(result.isSuccessful());
+}
+
+TEST(GCLeak, IntlNativeCleanupSurvivesObjectFinalizers)
+{
+    PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
+    PersistentRefHolder<ContextRef> context = createEscargotContext(instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("var collected = 0; var registry = new FinalizationRegistry(() => { collected++; }); 'ready';"),
+                         StringRef::createFromASCII("intl-finalizer.js"), false),
+              "ready");
+    NativeFinalizerCounter counter;
+    createIntlFinalizerTargets(context.get(), &counter);
+    clearWeakTestStack();
+    collectEverythingUnreachable();
+    EXPECT_EQ(counter.nativeCount, 32u);
+    EXPECT_EQ(counter.objectCount, 16u);
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("registry.cleanupSome(); collected;"),
+                         StringRef::createFromASCII("intl-finalizer-cleanup.js"), false),
+              "32");
+    collectEverythingUnreachable();
+    EXPECT_EQ(counter.nativeCount, 32u);
+    EXPECT_EQ(counter.objectCount, 16u);
+}
+#endif
+
+TEST(GCLeak, PrunedByteCodeOfLiveFunctionIsRecompiled)
+{
+    PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
+    instance->setConfig(instance->config()
+                        | (size_t)VMInstanceRef::ConfigFlag::PruneCompiledByteCodesWhileGC
+                        | (size_t)VMInstanceRef::ConfigFlag::PruneCompiledByteCodesEnterIdle);
+    instance->setMaxCompiledByteCodeSize(1);
+    PersistentRefHolder<ContextRef> context = createEscargotContext(instance.get());
+
+    // the function itself stays reachable through the global object, so only its
+    // ByteCodeBlock is thrown away by the pruning cycles below. if a dying block failed to
+    // disconnect itself from its owner CodeBlock, the next call would run through a
+    // pointer to reclaimed memory
+    PersistentRefHolder<ScriptRef> script = parseAndRunScript(context.get(),
+                                                              "var keepMe = function (a) { var s = 0; for (var j = 0; j < 4; j++) { s += a + j; } return s; };\n"
+                                                              "if (keepMe(1) !== 10) { throw new Error('unexpected result'); }\n",
+                                                              "gcLeakTestKeepMe.js");
+
+    for (size_t round = 0; round < 3; round++) {
+        collectEverythingUnreachable();
+        instance->enterIdleMode();
+
+        PersistentRefHolder<ScriptRef> check = parseAndRunScript(context.get(),
+                                                                 "if (keepMe(1) !== 10) { throw new Error('unexpected result after pruning'); }\n",
+                                                                 "gcLeakTestCheck.js");
+    }
+
+    context.release();
+    instance.release();
+}
+
+// Parses and runs a script without handing the ScriptRef back, so that after the call
+// nothing but the global object can reach anything the script produced.
+static void runScriptWithoutKeepingIt(ContextRef* context, ScriptSourceRef* source, const char* srcName)
+{
+    auto parseResult = context->scriptParser()->initializeScript(source, StringRef::createFromASCII(srcName, strlen(srcName)), false);
+    EXPECT_TRUE(parseResult.isSuccessful());
+    auto executeResult = Evaluator::execute(context, [](ExecutionStateRef* state, ScriptRef* s) -> ValueRef* { return s->execute(state); }, parseResult.script.value());
+    EXPECT_TRUE(executeResult.isSuccessful());
+}
+
+// A script whose text is almost entirely comment, and whose only lasting product is one
+// long string literal put on the global object. A literal longer than the inline buffer
+// limit used to be handed out as a StringView over the source, and such a view keeps the
+// whole source text alive -- here more than an order of magnitude more than the literal
+// itself -- even though no code block of the script survives. The literal is reached as a
+// plain property of the global object, so nothing else of the script is kept: in
+// particular it is not declared with `var`, which would make it a non-configurable global
+// and pin the whole code block tree for good.
+static std::string makeEscapingLiteralScript(size_t commentLength, size_t literalLength, size_t serial)
+{
+    std::string source = "// " + std::string(commentLength, 'c') + "\n";
+    source += "globalThis.keptLiteral" + std::to_string(serial) + " = '" + std::string(literalLength, 'x') + "';\n";
+    return source;
+}
+
+TEST(GCLeak, SourceIsNotRetainedByALiteralThatOutlivesIt)
+{
+    PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
+    PersistentRefHolder<ContextRef> context = createEscargotContext(instance.get());
+
+    // the assertion is on the slope, not on the fate of one object: each run gets a source
+    // of its own and keeps only its literal, so retaining a source per run grows the heap
+    // in proportion to the number of runs. a stale pointer left on the native stack -- what
+    // makes a single weak-reference assertion unusable here, see the LeakCheck tests -- can
+    // pin at most the last run or two, which the margin below absorbs
+    const size_t iterations = 16;
+    const size_t commentLength = 4 * 1024 * 1024;
+    const size_t literalLength = 256 * 1024;
+
+    // one run up front, so that whatever the first script of a context allocates for good
+    // is already in the baseline
+    std::string warmUpSource = makeEscapingLiteralScript(commentLength, literalLength, 0);
+    runScriptWithoutKeepingIt(context.get(), ScriptSourceRef::createFromUTF8(warmUpSource.data(), warmUpSource.length()), "escapingLiteral0.js");
+    collectEverythingUnreachable();
+    size_t baseline = Memory::heapSize();
+
+    for (size_t i = 1; i <= iterations; i++) {
+        std::string source = makeEscapingLiteralScript(commentLength, literalLength, i);
+        std::string srcName = "escapingLiteral" + std::to_string(i) + ".js";
+        runScriptWithoutKeepingIt(context.get(), ScriptSourceRef::createFromUTF8(source.data(), source.length()), srcName.data());
+    }
+    collectEverythingUnreachable();
+    size_t growth = Memory::heapSize() > baseline ? Memory::heapSize() - baseline : 0;
+
+    // the literals themselves are expected to stay, the sources they came from are not.
+    // halfway between the two: `iterations * literalLength` if only the literals are kept,
+    // `iterations * commentLength` if every source is pinned
+    EXPECT_LT(growth, iterations * (literalLength + commentLength / 4));
+
+    // and the literals really are still there, so the run above is not vacuous
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("String(keptLiteral1.length) + ',' + keptLiteral16.length"), StringRef::createFromASCII("literalCheck.js"), false),
+              std::to_string(literalLength) + "," + std::to_string(literalLength));
+
+    context.release();
+    instance.release();
+}
+
+TEST(GCLeak, SourceStaysAliveWhileAFunctionNeedsIt)
+{
+    PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
+    PersistentRefHolder<ContextRef> context = createEscargotContext(instance.get());
+
+    const char* text = "function keepMeAlive(a) { return a + 1; }\nkeepMeAlive(1);\n";
+    runScriptWithoutKeepingIt(context.get(), ScriptSourceRef::createFromUTF8(text, strlen(text)), "sourceRetained.js");
+
+    collectEverythingUnreachable();
+
+    // the counterpart of the test above, and the reason the source cannot simply be dropped
+    // once the bytecode is generated: Function.prototype.toString has to return the original
+    // text, so a reachable function keeps the source alive even though the script object
+    // itself is already gone
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("keepMeAlive.toString()"), StringRef::createFromASCII("toString.js"), false),
+              "function keepMeAlive(a) { return a + 1; }");
+
+    context.release();
+    instance.release();
+}
+
+// A script that keeps one function alive on the global object, with a comment that is
+// almost all ASCII but for a single accented character. That one character used to make
+// the whole text be decoded into UTF-16 and kept that way -- twice the size of the bytes
+// it came from -- for as long as any function of the script lived, because the source
+// text is what Function.prototype.toString has to return.
+static std::string makeMostlyASCIIUTF8Script(size_t commentLength, size_t serial)
+{
+    std::string source = "// \xC3\xA9" + std::string(commentLength, 'c') + "\n";
+    source += "globalThis.keptFn" + std::to_string(serial) + " = function () { return " + std::to_string(serial) + "; };\n";
+    return source;
+}
+
+TEST(GCLeak, MostlyASCIIUTF8ParsingUsesBoundedDecodedStorage)
+{
+    PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
+    PersistentRefHolder<ContextRef> context = createEscargotContext(instance.get());
+
+    const size_t commentLength = 4 * 1024 * 1024;
+    std::string text = makeMostlyASCIIUTF8Script(commentLength, 1);
+    ScriptSourceRef* source = ScriptSourceRef::createFromUTF8(text.data(), text.length());
+    size_t beforeParse = GC_get_total_bytes();
+
+    runScriptWithoutKeepingIt(context.get(), source, "streaming-source.js");
+
+    // The source bytes were allocated before the counter was read. Parsing this
+    // mostly ASCII source should not allocate another four-megabyte string.
+    EXPECT_LT(GC_get_total_bytes() - beforeParse, 3 * 1024 * 1024u);
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("keptFn1()"), StringRef::createFromASCII("streaming-check.js"), false), "1");
+
+    context.release();
+    instance.release();
+}
+
+TEST(GCLeak, LargeUTF8SourceRemainsReadableAfterCompaction)
+{
+    PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
+    PersistentRefHolder<ContextRef> context = createEscargotContext(instance.get());
+
+    std::string text = makeMostlyASCIIUTF8Script(9 * 1024 * 1024, 42);
+    runScriptWithoutKeepingIt(context.get(), ScriptSourceRef::createFromUTF8(text.data(), text.length()), "compact-source.js");
+    GC_gcollect();
+
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("keptFn42() + ',' + keptFn42.toString()"), StringRef::createFromASCII("compact-check.js"), false),
+              "42,function () { return 42; }");
+
+    context.release();
+    instance.release();
+}
+
+TEST(GCLeak, MostlyASCIIUTF8SourceIsKeptAsBytes)
+{
+    PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
+    PersistentRefHolder<ContextRef> context = createEscargotContext(instance.get());
+
+    // a slope test for the same reason as the tests above: the assertion is on how much
+    // the heap grows per run, not on the fate of one object
+    const size_t iterations = 8;
+    const size_t commentLength = 1024 * 1024;
+
+    std::string warmUpSource = makeMostlyASCIIUTF8Script(commentLength, 0);
+    runScriptWithoutKeepingIt(context.get(), ScriptSourceRef::createFromUTF8(warmUpSource.data(), warmUpSource.length()), "mostlyASCII0.js");
+    collectEverythingUnreachable();
+    size_t baseline = Memory::heapSize();
+
+    for (size_t i = 1; i <= iterations; i++) {
+        std::string source = makeMostlyASCIIUTF8Script(commentLength, i);
+        std::string srcName = "mostlyASCII" + std::to_string(i) + ".js";
+        runScriptWithoutKeepingIt(context.get(), ScriptSourceRef::createFromUTF8(source.data(), source.length()), srcName.data());
+    }
+    collectEverythingUnreachable();
+    size_t growth = Memory::heapSize() > baseline ? Memory::heapSize() - baseline : 0;
+
+    // every source has to stay, the functions on the global object need it. halfway
+    // between the two representations: about `iterations * commentLength` if the bytes are
+    // kept, twice that if the text is kept decoded into UTF-16
+    EXPECT_LT(growth, iterations * commentLength * 3 / 2);
+
+    // and the functions really are still there, so the run above is not vacuous
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("keptFn1() + keptFn8() + ',' + keptFn8.toString()"), StringRef::createFromASCII("fnCheck.js"), false),
+              "9,function () { return 8; }");
+
+    context.release();
+    instance.release();
+}
+
+TEST(EvaluateJob, Job)
+{
+    PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
+    PersistentRefHolder<ContextRef> context = createEscargotContext(instance.get());
+
+    int check = 0;
+
+    instance->enqueueEvaluateJob(context, [](ExecutionStateRef* state, void* data) -> ValueRef* {
+        int* check = (int*)data;
+        *check = 1;
+        return ValueRef::createUndefined(); }, &check);
+
+    evalScript(context.get(), StringRef::createFromASCII("1 + 1"), StringRef::createFromASCII("test.js"), false);
+
+    EXPECT_TRUE(check == 1);
+
+    context.release();
+    instance.release();
+}
+
+TEST(GlobalObject, CrossRealmVirtualIdentifier)
+{
+    PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
+    PersistentRefHolder<ContextRef> callerContext = createEscargotContext(instance.get());
+    PersistentRefHolder<ContextRef> targetContext = createEscargotContext(instance.get());
+
+    callerContext->setVirtualIdentifierCallback([](ExecutionStateRef* state, ValueRef* name) -> OptionalRef<ValueRef> {
+        StringRef* key = name->toString(state);
+        if (key->equalsWithASCIIString("0", 1)) {
+            return ValueRef::create(StringRef::createFromASCII("caller-0"));
+        }
+        if (key->equalsWithASCIIString("sharedVirtual", 13)) {
+            return ValueRef::create(StringRef::createFromASCII("caller-shared"));
+        }
+        if (key->equalsWithASCIIString("callerOnly", 10)) {
+            return ValueRef::create(StringRef::createFromASCII("caller-only"));
+        }
+        return OptionalRef<ValueRef>();
+    });
+
+    targetContext->setVirtualIdentifierCallback([](ExecutionStateRef* state, ValueRef* name) -> OptionalRef<ValueRef> {
+        StringRef* key = name->toString(state);
+        ValueRef* realmTag = state->context()->globalObject()->getOwnProperty(state, StringRef::createFromASCII("realmTag"));
+        if (!realmTag->isString() || !realmTag->asString()->equalsWithASCIIString("target", 6)) {
+            return ValueRef::create(StringRef::createFromASCII("wrong-context"));
+        }
+        if (key->equalsWithASCIIString("0", 1)) {
+            return ValueRef::create(StringRef::createFromASCII("target-0"));
+        }
+        if (key->equalsWithASCIIString("sharedVirtual", 13)) {
+            return ValueRef::create(StringRef::createFromASCII("target-shared"));
+        }
+        if (key->equalsWithASCIIString("targetOnly", 10)) {
+            return ValueRef::create(StringRef::createFromASCII("target-only"));
+        }
+        return OptionalRef<ValueRef>();
+    });
+
+    Evaluator::execute(targetContext.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        state->context()->globalObject()->defineDataProperty(state, StringRef::createFromASCII("realmTag"), StringRef::createFromASCII("target"), true, true, true);
+        return ValueRef::createUndefined();
+    });
+
+    Evaluator::execute(callerContext.get(), [](ExecutionStateRef* state, ContextRef* targetCtx) -> ValueRef* {
+        state->context()->globalObject()->defineDataProperty(state, StringRef::createFromASCII("realmTag"), StringRef::createFromASCII("caller"), true, true, true);
+        state->context()->globalObject()->defineDataProperty(state, StringRef::createFromASCII("frameWindow"), targetCtx->globalObjectProxy(), true, true, true);
+        return ValueRef::createUndefined(); }, targetContext.get());
+
+    const char script[] = "testAssert(frameWindow[0], 'target-0');\n"
+                          "testAssert(frameWindow.sharedVirtual, 'target-shared');\n"
+                          "testAssert(frameWindow.targetOnly, 'target-only');\n"
+                          "testAssert(frameWindow.callerOnly, undefined);\n"
+                          "testAssert(0 in frameWindow, true);\n"
+                          "testAssert('targetOnly' in frameWindow, true);\n"
+                          "testAssert('callerOnly' in frameWindow, false);\n"
+                          "testAssert(Object.prototype.hasOwnProperty.call(frameWindow, 'targetOnly'), true);\n"
+                          "testAssert(Object.prototype.hasOwnProperty.call(frameWindow, 'callerOnly'), false);\n"
+                          "testAssert(sharedVirtual, 'caller-shared');\n"
+                          "testAssert(callerOnly, 'caller-only');\n";
+
+    eval(callerContext.get(), StringRef::createFromASCII(script));
+
+    // Also verify when the caller realm has no virtual identifier callback registered.
+    callerContext->setVirtualIdentifierCallback(nullptr);
+    const char noCallerCallbackScript[] = "testAssert(frameWindow[0], 'target-0');\n"
+                                          "testAssert(frameWindow.targetOnly, 'target-only');\n"
+                                          "testAssert(0 in frameWindow, true);\n"
+                                          "testAssert('targetOnly' in frameWindow, true);\n";
+
+    eval(callerContext.get(), StringRef::createFromASCII(noCallerCallbackScript));
+
+    targetContext.release();
+    callerContext.release();
+    instance.release();
+}
+
+#if defined(ENABLE_C_API)
+#include "api/EscargotC.h"
+#include "api/internal/CBinding.h"
+
+TEST(CAPI, ContextReentryPreservesRealmAndVMIsolation)
+{
+    auto first = ContextRef::create(g_instance.get());
+    auto second = ContextRef::create(g_instance.get());
+    auto otherVM = VMInstanceRef::create();
+    auto third = ContextRef::create(otherVM.get());
+    auto result = CAPI::Evaluator::execute(first.get(), [](ExecutionStateRef* parent, ContextRef* sameVM, ContextRef* otherVM) -> ValueRef* {
+        auto nested = CAPI::Evaluator::execute(sameVM, [](ExecutionStateRef* state, ExecutionStateRef* expectedParent, ContextRef* expectedContext) -> ValueRef* {
+            EXPECT_EQ(state->context(), expectedContext);
+            EXPECT_TRUE(state->parent().hasValue());
+            EXPECT_EQ(state->parent().get(), expectedParent);
+            // Object creation must use the requested realm's prototype.
+            auto* object = ObjectRef::create(state);
+            auto* prototype = expectedContext->globalObject()->get(state, StringRef::createFromASCII("Object"))->asObject()->get(state, StringRef::createFromASCII("prototype"));
+            EXPECT_EQ(object->getPrototype(state), prototype);
+            return ValueRef::createUndefined();
+        }, parent, sameVM);
+        EXPECT_TRUE(nested.isSuccessful());
+        auto isolated = CAPI::Evaluator::execute(otherVM, [](ExecutionStateRef* state, ContextRef* expectedContext) -> ValueRef* {
+            EXPECT_EQ(state->context(), expectedContext);
+            EXPECT_FALSE(state->parent().hasValue());
+            return ValueRef::createUndefined();
+        }, otherVM);
+        EXPECT_TRUE(isolated.isSuccessful());
+        return ValueRef::createUndefined(); }, second.get(), third.get());
+    EXPECT_TRUE(result.isSuccessful());
+}
+
+TEST(CAPI, ResultsRootExceptionsAndRemainIndependent)
+{
+    auto ctx = CAPI::toC(g_context.get());
+    escargot_result first = nullptr;
+    const char* source = "function fail() { throw { message: 'retained' }; } fail()";
+    ASSERT_EQ(escargot_context_eval(ctx, source, strlen(source), "first.js", 8, &first), ESCARGOT_PENDING_EXCEPTION);
+    ASSERT_NE(escargot_result_exception(first), nullptr);
+    EXPECT_GT(escargot_result_stack_size(first), 0u);
+    escargot_result second = nullptr;
+    ASSERT_EQ(escargot_context_eval(ctx, "throw 7", 7, "second.js", 9, &second), ESCARGOT_PENDING_EXCEPTION);
+    Memory::gc();
+    escargot_value key = nullptr;
+    ASSERT_EQ(escargot_string_create_utf8("message", 7, &key), ESCARGOT_OK);
+    escargot_result property = nullptr;
+    ASSERT_EQ(escargot_object_get_property(ctx, escargot_result_exception(first), key, &property), ESCARGOT_OK);
+    char buffer[8];
+    size_t length = 0;
+    ASSERT_EQ(escargot_string_copy_utf8(escargot_result_value(property), buffer, sizeof(buffer), &length), ESCARGOT_OK);
+    EXPECT_EQ(std::string(buffer, length), "retained");
+    double number = 0;
+    EXPECT_EQ(escargot_value_get_number(escargot_result_exception(second), &number), ESCARGOT_OK);
+    EXPECT_EQ(number, 7);
+    escargot_result_release(property);
+    escargot_result_release(second);
+    escargot_result_release(first);
+}
+
+TEST(CAPI, ReferencesScopesAndStrings)
+{
+    escargot_handle_scope outer = nullptr, inner = nullptr;
+    ASSERT_EQ(escargot_handle_scope_open(&outer), ESCARGOT_OK);
+    ASSERT_EQ(escargot_handle_scope_open(&inner), ESCARGOT_OK);
+    escargot_value text = nullptr;
+    const uint16_t units[] = { 'a', 0, 0xd800, 'z' };
+    ASSERT_EQ(escargot_string_create_utf16(units, 4, &text), ESCARGOT_OK);
+    ASSERT_EQ(escargot_handle_scope_add(inner, text), ESCARGOT_OK);
+    EXPECT_EQ(escargot_handle_scope_close(outer), ESCARGOT_SCOPE_MISMATCH);
+    EXPECT_EQ(escargot_handle_scope_escape(inner, text), ESCARGOT_OK);
+    EXPECT_EQ(escargot_handle_scope_escape(inner, text), ESCARGOT_SCOPE_MISMATCH);
+    ASSERT_EQ(escargot_handle_scope_close(inner), ESCARGOT_OK);
+    Memory::gc();
+    size_t length = 0;
+    uint16_t copied[4] = {};
+    EXPECT_EQ(escargot_string_copy_utf16(text, copied, 3, &length), ESCARGOT_BUFFER_TOO_SMALL);
+    EXPECT_EQ(length, 4u);
+    EXPECT_EQ(copied[0], 0);
+    EXPECT_EQ(escargot_string_copy_utf16(text, copied, 4, &length), ESCARGOT_OK);
+    EXPECT_TRUE(std::equal(units, units + 4, copied));
+    escargot_reference reference = nullptr;
+    ASSERT_EQ(escargot_reference_create(text, &reference), ESCARGOT_OK);
+    EXPECT_EQ(escargot_reference_retain(reference), ESCARGOT_OK);
+    escargot_reference_release(reference);
+    ASSERT_EQ(escargot_handle_scope_close(outer), ESCARGOT_OK);
+    Memory::gc();
+    EXPECT_EQ(escargot_reference_get(reference), text);
+    escargot_reference_release(reference);
+    escargot_value failed = text;
+    EXPECT_EQ(escargot_string_create_utf8(nullptr, 2, &failed), ESCARGOT_INVALID_ARGUMENT);
+    EXPECT_EQ(failed, nullptr);
+}
+
+TEST(CAPI, CallbackReentryAndLifetime)
+{
+    escargot_vm instance = nullptr;
+    escargot_context ctx = nullptr;
+    ASSERT_EQ(escargot_vm_create(nullptr, nullptr, &instance), ESCARGOT_OK);
+    ASSERT_EQ(escargot_context_create(instance, &ctx), ESCARGOT_OK);
+    EXPECT_EQ(escargot_vm_destroy(instance), ESCARGOT_INVALID_STATE);
+    escargot_result fn = nullptr;
+    ASSERT_EQ(escargot_function_create(ctx, "reenter", 7, 0, 0, [](escargot_context ctx, escargot_value, size_t, const escargot_value*, escargot_value, void*, escargot_value* out) -> escargot_status {
+            escargot_result nested = nullptr;
+            const char* source = "new Error('inside').stack";
+            auto status = escargot_context_eval(ctx, source, strlen(source), "inner.js", 8, &nested);
+            EXPECT_EQ(status, ESCARGOT_OK);
+            *out = escargot_result_value(nested);
+            // The returned value remains in this active native stack until
+            // the caller acquires it. No collection occurs in result_release.
+            escargot_result_release(nested);
+            return status; }, nullptr, &fn), ESCARGOT_OK);
+    escargot_value key = nullptr;
+    ASSERT_EQ(escargot_string_create_utf8("reenter", 7, &key), ESCARGOT_OK);
+    escargot_result set = nullptr;
+    ASSERT_EQ(escargot_object_set_property(ctx, escargot_context_get_global(ctx), key, escargot_result_value(fn), &set), ESCARGOT_OK);
+    escargot_result_release(set);
+    escargot_result_release(fn);
+    escargot_result call = nullptr;
+    const char* source = "function outer() { return reenter(); } outer()";
+    ASSERT_EQ(escargot_context_eval(ctx, source, strlen(source), "outer.js", 8, &call), ESCARGOT_OK);
+    size_t length = 0;
+    EXPECT_EQ(escargot_string_copy_utf8(escargot_result_value(call), nullptr, 0, &length), ESCARGOT_OK);
+    std::string stack(length, '\0');
+    EXPECT_EQ(escargot_string_copy_utf8(escargot_result_value(call), &stack[0], length, &length), ESCARGOT_OK);
+    EXPECT_NE(stack.find("inner.js"), std::string::npos);
+    EXPECT_NE(stack.find("outer.js"), std::string::npos);
+    escargot_result_release(call);
+    EXPECT_EQ(escargot_context_destroy(ctx), ESCARGOT_OK);
+    EXPECT_EQ(escargot_vm_destroy(instance), ESCARGOT_OK);
+}
+TEST(CAPI, TemplatesAndBackingStores)
+{
+    escargot_template templ = nullptr;
+    auto ctx = CAPI::toC(g_context.get());
+    ASSERT_EQ(escargot_function_template_create(ctx, "sample", 6, 0, 1, [](escargot_context, escargot_value receiver, size_t, const escargot_value*, escargot_value, void*, escargot_value* out) -> escargot_status {
+            *out = receiver;
+            return ESCARGOT_OK; }, nullptr, &templ), ESCARGOT_OK);
+    escargot_result first = nullptr, second = nullptr;
+    ASSERT_EQ(escargot_template_instantiate(ctx, templ, &first), ESCARGOT_OK);
+    ASSERT_EQ(escargot_template_instantiate(ctx, templ, &second), ESCARGOT_OK);
+    EXPECT_EQ(escargot_result_value(first), escargot_result_value(second));
+    escargot_result constructed = nullptr;
+    EXPECT_EQ(escargot_function_construct(ctx, escargot_result_value(first), 0, nullptr, &constructed), ESCARGOT_OK);
+    escargot_result_release(constructed);
+    escargot_template_release(templ);
+    escargot_result_release(first);
+    escargot_result_release(second);
+
+    escargot_backing_store store = nullptr;
+    ASSERT_EQ(escargot_backing_store_create(16, &store), ESCARGOT_OK);
+    static_cast<unsigned char*>(escargot_backing_store_data(store))[0] = 42;
+    escargot_result buffer = nullptr;
+    ASSERT_EQ(escargot_array_buffer_create(ctx, store, &buffer), ESCARGOT_OK);
+    escargot_backing_store_release(store);
+    Memory::gc();
+    ASSERT_EQ(escargot_array_buffer_get_backing_store(escargot_result_value(buffer), &store), ESCARGOT_OK);
+    EXPECT_EQ(escargot_backing_store_size(store), 16u);
+    EXPECT_EQ(static_cast<unsigned char*>(escargot_backing_store_data(store))[0], 42);
+    EXPECT_EQ(escargot_array_buffer_detach(escargot_result_value(buffer)), ESCARGOT_OK);
+    EXPECT_EQ(static_cast<unsigned char*>(escargot_backing_store_data(store))[0], 42);
+    escargot_result_release(buffer);
+    escargot_backing_store_release(store);
+}
+
+#endif
+
+TEST(Evaluator, TypeOfUnresolvedIdentifier)
+{
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("typeof __non_existent__"), StringRef::createFromASCII("typeof-unresolved.js"), false), "undefined");
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("(function() { var a = 1; return (function() { return typeof __non_existent_inner__; })(); })()"), StringRef::createFromASCII("typeof-unresolved.js"), false), "undefined");
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("typeof undefined"), StringRef::createFromASCII("typeof-undefined.js"), false), "undefined");
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("(function() { return typeof undefined; })()"), StringRef::createFromASCII("typeof-undefined-inner.js"), false), "undefined");
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("globalThis.__test_global_var__ = 123; typeof __test_global_var__;"), StringRef::createFromASCII("typeof-global.js"), false), "number");
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("delete globalThis.__test_global_var__; typeof __test_global_var__;"), StringRef::createFromASCII("typeof-deleted.js"), false), "undefined");
+}
+
+TEST(Evaluator, TypeOfAndReadMissingGlobal)
+{
+    const char source[] = R"JS(
+        function read() { return missingGlobalForTypeof; }
+        function type() { return typeof missingGlobalForTypeof; }
+        globalThis.missingGlobalForTypeof = 42;
+        const cached = read() === 42 && type() === "number";
+        delete globalThis.missingGlobalForTypeof;
+        try {
+            read();
+        } catch (e) {
+            cached && e instanceof ReferenceError && type() === "undefined";
+        }
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("typeof-and-read.js"), false), "true");
+}
+
+TEST(Evaluator, TypeOfLiteralComparisons)
+{
+    const char source[] = R"JS(
+        (function () {
+            const tests = [undefined, null, false, 1, "", Symbol(), 1n, {}, function () {}];
+            const kinds = ["undefined", "object", "boolean", "number", "string", "symbol", "bigint", "function", "invalid"];
+            for (const kind of kinds) {
+                for (const op of ["==", "===", "!=", "!=="]) {
+                    for (const reversed of [false, true]) {
+                        const lit = JSON.stringify(kind);
+                        const expr = reversed ? lit + op + "typeof v" : "typeof v" + op + lit;
+                        const check = Function("v", "if (" + expr + ") return [" + expr + ", true]; return [" + expr + ", false]");
+                        for (const v of tests) {
+                            const expected = (typeof v === kind) !== op.startsWith("!");
+                            const pair = check(v);
+                            if (pair[0] !== expected || pair[1] !== expected) return false;
+                        }
+                    }
+                }
+            }
+            const sequence = [1, 2, null];
+            let index = 0;
+            while (typeof sequence[index] === "number") {
+                if (++index > sequence.length) return false;
+            }
+            if (index !== 2) return false;
+            let reads = 0;
+            const obj = { get key() { ++reads; return 42; } };
+            for (let i = 0; typeof i === "number"; i = null) {
+                if ("number" != typeof obj.key) return false;
+            }
+            try { typeof x === "undefined"; let x; return false; } catch (e) {
+                if (!(e instanceof ReferenceError)) return false;
+            }
+            const throwing = { get value() { throw 17; } };
+            try { "number" == typeof throwing.value; return false; } catch (e) {
+                if (e !== 17) return false;
+            }
+            let converted = 0;
+            const stringObject = { toString() { ++converted; return "number"; } };
+            if (!(typeof obj.key == stringObject) || converted !== 1) return false;
+            with ({ absentTypeofTest: 1 }) {
+                if (typeof absentTypeofTest !== "number") return false;
+            }
+            return reads === 2 && typeof absentTypeofTest === "undefined";
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("typeof-test.js"), false), "true");
+}
+
+TEST(Evaluator, TypeOfLazyGlobal)
+{
+    auto context = ContextRef::create(g_instance.get());
+    const char source[] = "Object.prototype.Temporal = 1;"
+                          "typeof Temporal === typeof globalThis.Temporal;";
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("typeof-temporal.js"), false), "true");
+}
+
+TEST(Evaluator, StringComputedPropertyConvertsObjectKeyOnce)
+{
+    const char source[] = R"JS(
+        (() => {
+            const text = "abcd";
+            const marker = Symbol();
+            Object.defineProperty(String.prototype, marker, {
+                get() { "use strict"; return this; }
+            });
+
+            for (const receiver of [text, new String(text)]) {
+                let calls = 0;
+                const lengthKey = { toString() { return ++calls === 1 ? "length" : "0"; } };
+                if (receiver[lengthKey] !== 4 || calls !== 1) return false;
+
+                calls = 0;
+                const missingKey = { toString() { return ++calls === 1 ? "99" : "0"; } };
+                if (receiver[missingKey] !== undefined || calls !== 1) return false;
+
+                calls = 0;
+                const symbolKey = { [Symbol.toPrimitive](hint) {
+                    if (hint !== "string") throw new Error(hint);
+                    ++calls;
+                    return marker;
+                } };
+                if (receiver[symbolKey] !== receiver || calls !== 1) return false;
+            }
+
+            const reentrantKey = { toString() {
+                const innerKey = 0;
+                if ("x"[innerKey] !== "x") throw new Error("inner read");
+                return "0";
+            } };
+            if (text[reentrantKey] !== "a") return false;
+
+            let conversions = 0;
+            const indexKey = { toString() { ++conversions; return "0"; } };
+            if ([42][indexKey] !== 42 || conversions !== 1) return false;
+
+            for (const receiver of [null, undefined]) {
+                try {
+                    void receiver[indexKey];
+                    return false;
+                } catch (error) {
+                    if (!(error instanceof TypeError) || conversions !== 1) return false;
+                }
+            }
+            return true;
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1837.js"), false), "true");
+}
+
+TEST(Evaluator, MathPowNegativeSubnormalBase)
+{
+    const char source[] = R"JS(
+        Number.isNaN(Math.pow(-4e-309, 0.5))
+            && Number.isNaN(Math.pow(-Number.MIN_VALUE, -0.5))
+            && Object.is(Math.pow(-0, 0.5), 0)
+            && Math.pow(-0, -0.5) === Infinity
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1821.js"), false), "true");
+}
+
+TEST(Evaluator, BigIntComparisonTrimsStrings)
+{
+    const char source[] = R"JS(
+        " 5 " == 5n && 5n == "\t5\n"
+            && " 16 " > 0n && 0n < "\u00a016\u2029"
+            && " 16 " >= 16n && 16n <= " 16 "
+            && "" == 0n && "\t\uFEFF " == 0n && "0x10 " == 16n
+            && !(" 1 6 " >= 0n) && !(" 1\u00a06 " == 16n)
+            && !(" inf " > 0n) && !("-inf " < 0n)
+            && BigInt("\t 16\n") === 16n
+            && BigInt("\u00a00x10\u2029") === 16n
+            && BigInt("\t\uFEFF ") === 0n
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1823.js"), false), "true");
+}
+
+TEST(Evaluator, ArrayJoinReadsIndicesInOrder)
+{
+    const char source[] = R"JS(
+        (() => {
+            let reads = 0;
+            const array = [undefined];
+            Object.defineProperty(array, 1, { get() { return "v" + ++reads; } });
+            if (array.join("-") !== "-v1" || reads !== 1) return false;
+
+            const order = [];
+            const prototype = {
+                get 1() { order.push(1); this[3] = "end"; },
+                get 2() { order.push(2); return "middle"; }
+            };
+            const arrayLike = Object.create(prototype);
+            arrayLike.length = 4;
+            if (Array.prototype.join.call(arrayLike, "/") !== "//middle/end"
+                || order.join() !== "1,2") return false;
+
+            const proxyReads = [];
+            const proxy = new Proxy({ length: 3, 2: "last" }, {
+                get(target, key) {
+                    proxyReads.push(key);
+                    return target[key];
+                }
+            });
+            return Array.prototype.join.call(proxy, "-") === "--last"
+                && proxyReads.join() === "length,0,1,2"
+                && Array.prototype.join.call({ length: 100000, 99999: "last" }, "") === "last";
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1829.js"), false), "true");
+}
+
+TEST(Evaluator, BigIntConvertsNumbersAtInt64Limits)
+{
+    const char source[] = R"JS(
+        BigInt(2 ** 63) === 9223372036854775808n
+            && BigInt(2 ** 63 - 1024) === 9223372036854774784n
+            && BigInt(-(2 ** 63)) === -9223372036854775808n
+            && BigInt(-(2 ** 63) - 2048) === -9223372036854777856n
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1831.js"), false), "true");
+}
+
+TEST(Evaluator, MathPowPreservesSignsForLargeExponents)
+{
+    const char source[] = R"JS(
+        Math.pow(-0, -2147483649) === -Infinity
+            && Object.is(Math.pow(-0, 2147483649), -0)
+            && Math.pow(-Infinity, 2147483649) === -Infinity
+            && Object.is(Math.pow(-Infinity, -2147483649), -0)
+            && Math.pow(-0, -2147483648) === Infinity
+            && Math.pow(-0, -2147483650) === Infinity
+            && Math.pow(-0, -9007199254740991) === -Infinity
+            && Object.is(Math.pow(-0, 9007199254740992), 0)
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1836.js"), false), "true");
+}
+
+TEST(Evaluator, ObjectPropertyNameInferencePreservesExplicitNames)
+{
+    const char source[] = R"JS(
+        (() => {
+            const symbol = Symbol("symbol");
+            const computed = "method";
+            const obj = {
+                ["a"]: function named() {},
+                ["b"]: function* generator() {},
+                ["c"]: async function asyncName() {},
+                ["d"]: async function* asyncGenerator() {},
+                ["e"]: class NamedClass {},
+                "quoted": function explicit() {},
+                [symbol]: () => {},
+                [computed]() {},
+                ["anonymousFunction"]: function() {},
+                ["anonymousClass"]: class {}
+            };
+            return obj.a.name === "named" && obj.b.name === "generator"
+                && obj.c.name === "asyncName" && obj.d.name === "asyncGenerator"
+                && obj.e.name === "NamedClass" && obj.quoted.name === "explicit"
+                && obj[symbol].name === "[symbol]" && obj.method.name === "method"
+                && obj.anonymousFunction.name === "anonymousFunction"
+                && obj.anonymousClass.name === "anonymousClass";
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1838.js"), false), "true");
+}
+
+TEST(Evaluator, StrictAssignmentErrorsSkipObservableLookups)
+{
+    const char source[] = R"JS(
+        (() => {
+            "use strict";
+            let sets = 0;
+            const unexpected = () => { throw new Error("unexpected lookup"); };
+            const traps = {
+                set() { ++sets; return false; },
+                getPrototypeOf: unexpected,
+                getOwnPropertyDescriptor: unexpected
+            };
+            const proxy = new Proxy({}, traps);
+            const inherited = Object.create(proxy);
+            Object.defineProperty(inherited, "x", { value: 1 });
+
+            const accessor = Object.create({ get constructor() { return unexpected(); } });
+            Object.defineProperty(accessor, "x", { get() { return 1; } });
+
+            class Named {}
+            Object.defineProperty(Named, "name", { get: unexpected });
+            const instance = new Named();
+            Object.defineProperty(instance, "x", { value: 1 });
+
+            const child = { __proto__: proxy, write() { super.x = 2; } };
+            const key = "x";
+            function throwsTypeError(write) {
+                try { write(); } catch (error) { return error instanceof TypeError; }
+                return false;
+            }
+
+            return throwsTypeError(() => { proxy.x = 2; })
+                && throwsTypeError(() => { proxy[key] = 2; })
+                && throwsTypeError(() => { inherited.x = 2; })
+                && throwsTypeError(() => { accessor.x = 2; })
+                && throwsTypeError(() => { instance.x = 2; })
+                && throwsTypeError(() => child.write())
+                && sets === 3;
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1840.js"), false), "true");
+}
+
+TEST(Evaluator, MapPrototypeHasNoMapData)
+{
+    const char source[] = R"JS(
+        (() => {
+            const prototype = Map.prototype;
+            const sizeGetter = Object.getOwnPropertyDescriptor(prototype, "size").get;
+            const map = new Map([["key", 1]]);
+            class DerivedMap extends Map {}
+            const derived = new DerivedMap();
+            derived.set("derived", 2);
+
+            for (const usePrototype of [
+                () => prototype.size,
+                () => sizeGetter.call(prototype),
+                () => prototype.get("key"),
+                () => prototype.has("key"),
+                () => prototype.set("key", 1),
+                () => prototype.entries()
+            ]) {
+                try { usePrototype(); } catch (error) {
+                    if (error instanceof TypeError) continue;
+                }
+                return false;
+            }
+
+            return Object.getPrototypeOf(prototype) === Object.prototype
+                && Object.getPrototypeOf(map) === prototype
+                && sizeGetter.call(map) === 1 && map.get("key") === 1
+                && derived.size === 1 && derived.get("derived") === 2;
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1841.js"), false), "true");
+}
+
+TEST(Evaluator, DataViewPrototypeHasNoViewInternals)
+{
+    const char source[] = R"JS(
+        (() => {
+            const prototype = DataView.prototype;
+            const buffer = new ArrayBuffer(8);
+            const view = new DataView(buffer, 2, 4);
+            if (ArrayBuffer.isView(prototype) || !ArrayBuffer.isView(view)) return false;
+            if (Object.getPrototypeOf(prototype) !== Object.prototype
+                || Object.getPrototypeOf(view) !== prototype
+                || Object.prototype.toString.call(prototype) !== "[object DataView]") return false;
+            if (view.buffer !== buffer || view.byteOffset !== 2 || view.byteLength !== 4) return false;
+
+            for (const read of [
+                () => prototype.buffer,
+                () => prototype.byteOffset,
+                () => prototype.byteLength,
+                () => prototype.getInt8(0)
+            ]) {
+                try { read(); } catch (error) {
+                    if (error instanceof TypeError) continue;
+                }
+                return false;
+            }
+            return true;
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1822.js"), false), "true");
+}
+
+TEST(Evaluator, TrackingTypedArraysCountOnlyWholeElements)
+{
+    const char source[] = R"JS(
+        (() => {
+            const buffer = new ArrayBuffer(30, { maxByteLength: 69 });
+            const existing = new Int16Array(buffer);
+            buffer.resize(19);
+
+            const tracking = new Int16Array(buffer);
+            const offset = new Int32Array(buffer, 4);
+            const fixed = new Int16Array(buffer, 2, 3);
+            if (existing.length !== 9 || existing.byteLength !== 18
+                || tracking.length !== 9 || tracking.byteLength !== 18
+                || offset.length !== 3 || offset.byteLength !== 12
+                || offset.byteOffset !== 4) return false;
+
+            buffer.resize(7);
+            if (tracking.length !== 3 || tracking.byteLength !== 6
+                || offset.length !== 0 || offset.byteLength !== 0
+                || fixed.byteLength !== 0) return false;
+
+            buffer.resize(21);
+            return tracking.length === 10 && tracking.byteLength === 20
+                && offset.length === 4 && offset.byteLength === 16
+                && fixed.length === 3 && fixed.byteLength === 6;
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1825.js"), false), "true");
+}
+
+TEST(Evaluator, JSONParsePreservesSurrogateCodeUnits)
+{
+    const char source[] = R"JS(
+        (() => {
+            const parseWithReviver = source => JSON.parse(source, (key, value) => value);
+            for (const parse of [JSON.parse, parseWithReviver]) {
+                if (parse('"\\ud800"') !== "\ud800"
+                    || parse('"\\udc00"') !== "\udc00"
+                    || parse('"\\ud800\\u0041\\udfff"') !== "\ud800A\udfff"
+                    || parse('"\\ud83d\\ude00"') !== "\ud83d\ude00"
+                    || parse('"\u0100\\ud800\\n"') !== "\u0100\ud800\n"
+                    || parse('{"\\ud800":"\\udc00"}')["\ud800"] !== "\udc00") return false;
+                try { parse('"\\ud800\\u00xz"'); } catch (error) {
+                    if (error instanceof SyntaxError) continue;
+                }
+                return false;
+            }
+            return true;
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1826.js"), false), "true");
+}
+
+TEST(Evaluator, TemplateSubstitutionsConvertInEvaluationOrder)
+{
+    const char source[] = R"JS(
+        (() => {
+            const log = [];
+            function sub(name) {
+                log.push("eval " + name);
+                return { toString() { log.push("convert " + name); return name; } };
+            }
+            if (`${sub("a")}-${sub("b")}` !== "a-b"
+                || log.join(",") !== "eval a,convert a,eval b,convert b") return false;
+
+            log.length = 0;
+            if (`${sub("a")}${sub("b")}${sub("c")}${sub("d")}${sub("e")}` !== "abcde"
+                || log.join(",") !== "eval a,convert a,eval b,convert b,eval c,convert c,eval d,convert d,eval e,convert e") return false;
+
+            const stop = new Error("stop");
+            log.length = 0;
+            function fail() { throw stop; }
+            try {
+                void `${sub("a")}${fail()}`;
+                return false;
+            } catch (error) {
+                if (error !== stop || log.join(",") !== "eval a,convert a") return false;
+            }
+
+            log.length = 0;
+            try {
+                void `${{ toString: fail }}${sub("later")}`;
+                return false;
+            } catch (error) {
+                if (error !== stop || log.length !== 0) return false;
+            }
+
+            try {
+                void `${Symbol()}${sub("later")}`;
+                return false;
+            } catch (error) {
+                if (!(error instanceof TypeError) || log.length !== 0) return false;
+            }
+
+            const unconverted = { toString: fail };
+            function tag(strings, value) { return value; }
+            return tag`${unconverted}` === unconverted && `${1.25}/${123456}` === "1.25/123456";
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1848.js"), false), "true");
+}
+
+TEST(Evaluator, ArrayEnumerationKeepsNonIndexStringsInOrder)
+{
+    const char source[] = R"JS(
+        (() => {
+            function keysOf(object) {
+                const keys = [];
+                for (const key in object) keys.push(key);
+                return keys.join(",");
+            }
+
+            const array = [];
+            array[31] = 2;
+            array[0] = 1;
+            array.y = 4;
+            array[4294967295] = 5;
+            array.c = 6;
+            if (keysOf(array) !== "0,31,y,4294967295,c") return false;
+
+            array[4294967294] = 3;
+            array["4294967296"] = 7;
+            array["01"] = 8;
+            const expected = "0,31,4294967294,y,4294967295,c,4294967296,01";
+            if (keysOf(array) !== expected || Object.keys(array).join(",") !== expected) return false;
+
+            const reads = [];
+            const source = [];
+            for (const key of ["first", "4294967295", "last", "0"]) {
+                Object.defineProperty(source, key, {
+                    enumerable: true,
+                    get() { reads.push(key); return key; }
+                });
+            }
+            const { ...rest } = source;
+            if (reads.join(",") !== "0,first,4294967295,last") return false;
+            return rest[4294967295] === "4294967295";
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1854.js"), false), "true");
+}
+
+TEST(Evaluator, StringWrapperToNumberUsesPrimitiveConversion)
+{
+    const char source[] = R"JS(
+        (() => {
+            const wrapper = new String("5");
+            let calls = 0;
+            wrapper.valueOf = function () { ++calls; return this === wrapper ? 6 : 0; };
+            if (+wrapper !== 6 || Math.abs(wrapper) !== 6 || calls !== 2) return false;
+            if (+new String(" 8 ") !== 8 || +" 8 " !== 8) return false;
+
+            String.prototype[Symbol.toPrimitive] = function (hint) {
+                ++calls;
+                if (hint !== "number" || this !== wrapper) throw new Error("wrong conversion");
+                return "-9";
+            };
+            if (+wrapper !== -9 || Math.abs(wrapper) !== 9 || calls !== 4) return false;
+
+            const stop = new Error("stop");
+            wrapper[Symbol.toPrimitive] = () => { throw stop; };
+            try { Math.abs(wrapper); } catch (error) {
+                return error === stop;
+            }
+            return false;
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1856.js"), false), "true");
 }

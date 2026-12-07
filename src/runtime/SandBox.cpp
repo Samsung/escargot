@@ -20,16 +20,25 @@
 #include "Escargot.h"
 #include "SandBox.h"
 #include "runtime/Context.h"
+#include "runtime/ErrorObject.h"
 #include "runtime/Environment.h"
 #include "runtime/EnvironmentRecord.h"
 #include "runtime/NativeFunctionObject.h"
 #include "runtime/VMInstance.h"
 #include "parser/Script.h"
+#include "parser/ScriptSource.h"
 #include "parser/ast/Node.h"
 #include "interpreter/ByteCode.h"
 #include "interpreter/ByteCodeInterpreter.h"
 
+#include "runtime/ExceptionValue.h"
+
 namespace Escargot {
+
+String* StackTraceDataOnStack::materializedSourceCode() const
+{
+    return scriptSource ? scriptSource->string() : sourceCode;
+}
 
 SandBox::SandBox(Context* s)
     : m_context(s)
@@ -100,7 +109,25 @@ void SandBox::processCatch(const Value& error, SandBoxResult& result)
 
         debugger->exceptionCaught(message, exceptionTrace);
     }
+
+    m_context->setStoppingOnExceptionInProgress(false);
 #endif /* ESCARGOT_DEBUGGER */
+}
+
+static Value runWithDependencyErrors(ExecutionState& state, Value (*runner)(ExecutionState&, void*), void* data)
+{
+#if defined(ENABLE_RUNTIME_ICU_BINDER)
+    try {
+#endif
+        return runner(state, data);
+#if defined(ENABLE_RUNTIME_ICU_BINDER)
+    } catch (const RuntimeICUBinder::LoadError& error) {
+        // Parsing and direct embedding operations can use ICU without going
+        // through a native JS function. Keep them inside the Evaluator result.
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, String::fromUTF8(error.what(), strlen(error.what())));
+        return Value();
+    }
+#endif
 }
 
 SandBox::SandBoxResult SandBox::run(Value (*scriptRunner)(ExecutionState&, void*), void* data)
@@ -108,7 +135,7 @@ SandBox::SandBoxResult SandBox::run(Value (*scriptRunner)(ExecutionState&, void*
     SandBox::SandBoxResult result;
     try {
         ExecutionState state(m_context);
-        result.result = scriptRunner(state, data);
+        result.result = runWithDependencyErrors(state, scriptRunner, data);
     } catch (const Value& err) {
         processCatch(err, result);
     }
@@ -120,7 +147,7 @@ SandBox::SandBoxResult SandBox::run(ExecutionState& parentState, Value (*runner)
     SandBox::SandBoxResult result;
     try {
         ExecutionState state(m_context, &parentState, reinterpret_cast<LexicalEnvironment*>(NULL), 0, nullptr, false);
-        result.result = runner(state, data);
+        result.result = runWithDependencyErrors(state, runner, data);
     } catch (const Value& err) {
         processCatch(err, result);
     }
@@ -194,22 +221,24 @@ bool SandBox::createStackTrace(StackTraceDataOnStackVector& stackTraceDataVector
             ByteCodeBlock* b = cb->byteCodeBlock();
 
             ExtendedNodeLOC loc(SIZE_MAX, SIZE_MAX, SIZE_MAX);
-            if (curState->m_programCounter != nullptr) {
-                if ((*curState->m_programCounter >= (size_t)b->m_code.data()) && (*curState->m_programCounter < (size_t)b->m_code.data() + b->m_code.size())) {
-                    loc.byteCodePosition = *curState->m_programCounter - (size_t)b->m_code.data();
+            if (curState->m_programCounter != 0) {
+                if ((curState->m_programCounter >= (size_t)b->m_code.data()) && (curState->m_programCounter < (size_t)b->m_code.data() + b->m_code.size())) {
+                    loc.byteCodePosition = curState->m_programCounter - (size_t)b->m_code.data();
                     loc.actualCodeBlock = b;
                 }
             }
             StackTraceDataOnStack data;
             data.loc = loc;
             data.srcName = cb->script()->srcName();
-            data.sourceCode = cb->script()->sourceCode();
+            data.scriptSource = cb->script()->source();
             data.isEval = true;
             data.isFunction = false;
             data.isAssociatedWithJavaScriptCode = true;
             data.isConstructor = false;
 #ifdef ESCARGOT_DEBUGGER
             data.executionStateDepth = executionStateDepthIndex;
+            data.executionState = pState;
+            data.lexicalEnvironment = pState->lexicalEnvironment();
 #endif /* ESCARGOT_DEBUGGER */
 
             stackTraceDataVector.pushBack(data);
@@ -235,16 +264,16 @@ bool SandBox::createStackTrace(StackTraceDataOnStackVector& stackTraceDataVector
             ByteCodeBlock* b = cb->byteCodeBlock();
             ExtendedNodeLOC loc(SIZE_MAX, SIZE_MAX, SIZE_MAX);
             ASSERT(!curState->isNativeFunctionObjectExecutionContext());
-            if (curState->m_programCounter != nullptr) {
-                if ((*curState->m_programCounter >= (size_t)b->m_code.data()) && (*curState->m_programCounter < (size_t)b->m_code.data() + b->m_code.size())) {
-                    loc.byteCodePosition = *curState->m_programCounter - (size_t)b->m_code.data();
+            if (curState->m_programCounter != 0) {
+                if ((curState->m_programCounter >= (size_t)b->m_code.data()) && (curState->m_programCounter < (size_t)b->m_code.data() + b->m_code.size())) {
+                    loc.byteCodePosition = curState->m_programCounter - (size_t)b->m_code.data();
                     loc.actualCodeBlock = b;
                 }
             }
             StackTraceDataOnStack data;
             data.loc = loc;
             data.srcName = cb->script()->srcName();
-            data.sourceCode = cb->script()->sourceCode();
+            data.scriptSource = cb->script()->source();
 
             data.functionName = cb->functionName().string();
             data.isEval = false;
@@ -254,6 +283,8 @@ bool SandBox::createStackTrace(StackTraceDataOnStackVector& stackTraceDataVector
             data.isConstructor = isFunction ? record->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord()->functionObject()->isConstructor() : false;
 #ifdef ESCARGOT_DEBUGGER
             data.executionStateDepth = executionStateDepthIndex;
+            data.executionState = pState;
+            data.lexicalEnvironment = pState->lexicalEnvironment();
 #endif /* ESCARGOT_DEBUGGER */
 
             stackTraceDataVector.pushBack(data);
@@ -282,6 +313,8 @@ bool SandBox::createStackTrace(StackTraceDataOnStackVector& stackTraceDataVector
             data.isConstructor = cb->isNativeConstructor();
 #ifdef ESCARGOT_DEBUGGER
             data.executionStateDepth = executionStateDepthIndex;
+            data.executionState = pState;
+            data.lexicalEnvironment = pState->lexicalEnvironment();
 #endif /* ESCARGOT_DEBUGGER */
 
             stackTraceDataVector.pushBack(data);
@@ -304,31 +337,33 @@ bool SandBox::createStackTrace(StackTraceDataOnStackVector& stackTraceDataVector
 
 void SandBox::throwException(ExecutionState& state, const Value& exception)
 {
+    ExceptionValue rootedException(exception);
     m_stackTraceDataVector.clear();
     createStackTrace(m_stackTraceDataVector, state);
+    m_materializedStackTraceData = NullOption;
 
-    // We MUST save thrown exception Value.
-    // because bdwgc cannot track `thrown value`(may turned off by GC_DONT_REGISTER_MAIN_STATIC_DATA)
-    m_exception = exception;
-    throw exception;
+    throw rootedException;
 }
 
-void SandBox::rethrowPreviouslyCaughtException(ExecutionState& state, Value exception, StackTraceDataOnStackVector&& stackTraceDataVector)
+void SandBox::rethrowPreviouslyCaughtException(ExecutionState& state, Value exception, StackTraceDataOnStackVector&& stackTraceDataVector, Optional<StackTraceData*> materializedStackTraceData)
 {
-    m_stackTraceDataVector = stackTraceDataVector;
-    // update stack trace data if needs
-    createStackTrace(m_stackTraceDataVector, state);
+    ExceptionValue rootedException(exception);
+    m_stackTraceDataVector = std::move(stackTraceDataVector);
+    m_materializedStackTraceData = materializedStackTraceData;
+    if (m_stackTraceDataVector.empty()) {
+        // the frame had no record of the original throw (e.g. it caught the exception while
+        // resuming a paused function), so the rethrow is the best site there is
+        createStackTrace(m_stackTraceDataVector, state);
+        m_materializedStackTraceData = NullOption;
+    }
 
-    // We MUST save thrown exception Value.
-    // because bdwgc cannot track `thrown value`(may turned off by GC_DONT_REGISTER_MAIN_STATIC_DATA)
-    m_exception = exception;
-    throw exception;
+    throw rootedException;
 }
 
-StackTraceData* StackTraceData::create(SandBox* sandBox)
+StackTraceData* StackTraceData::create(SandBox* sandBox, const Value& exception)
 {
     StackTraceData* data = create(sandBox->stackTraceDataVector());
-    data->exception = sandBox->exception();
+    data->exception = exception;
     return data;
 }
 
@@ -352,9 +387,9 @@ StackTraceData* StackTraceData::create(StackTraceDataOnStackVector& stackData)
     return data;
 }
 
-void StackTraceData::buildStackTrace(Context* context, StringBuilder& builder)
+void StackTraceData::buildStackTrace(Context* context, StringBuilder& builder, bool includeException)
 {
-    if (exception.isObject()) {
+    if (includeException && exception.isObject()) {
         ExecutionState state(context);
         try {
             auto getResult = exception.asObject()->get(state, state.context()->staticStrings().name);
@@ -398,22 +433,25 @@ void StackTraceData::buildStackTrace(Context* context, StringBuilder& builder)
             builder.appendChar(':');
             builder.appendString(String::fromDouble(loc.column));
 
-            String* src = block->m_codeBlock->script()->sourceCode();
-            if (src->length() && loc.index != SIZE_MAX) {
+            ScriptSource* src = block->m_codeBlock->script()->source();
+            if (src->length() && loc.index != SIZE_MAX && loc.index < src->length()) {
                 const size_t preLineMax = 40;
                 const size_t afterLineMax = 40;
 
                 size_t preLineSoFar = 0;
                 size_t afterLineSoFar = 0;
 
-                auto bad = src->bufferAccessData();
                 size_t start = loc.index;
+                size_t windowStart = start > preLineMax ? start - preLineMax : 0;
+                size_t windowEnd = std::min(src->length(), start + afterLineMax + 1);
+                String* window = src->substring(windowStart, windowEnd);
                 int64_t idx = (int64_t)start;
                 while (start - idx < preLineMax) {
                     if (idx == 0) {
                         break;
                     }
-                    if (bad.charAt((size_t)idx) == '\r' || bad.charAt((size_t)idx) == '\n') {
+                    char16_t ch = window->charAt((size_t)idx - windowStart);
+                    if (ch == '\r' || ch == '\n') {
                         idx++;
                         break;
                     }
@@ -423,19 +461,20 @@ void StackTraceData::buildStackTrace(Context* context, StringBuilder& builder)
 
                 idx = start;
                 while (idx - start < afterLineMax) {
-                    if ((size_t)idx == bad.length - 1) {
+                    if ((size_t)idx == src->length() - 1) {
                         break;
                     }
-                    if (bad.charAt((size_t)idx) == '\r' || bad.charAt((size_t)idx) == '\n') {
+                    char16_t ch = window->charAt((size_t)idx - windowStart);
+                    if (ch == '\r' || ch == '\n') {
                         break;
                     }
                     idx++;
                 }
                 afterLineSoFar = idx;
 
-                if (preLineSoFar <= afterLineSoFar && preLineSoFar <= bad.length && afterLineSoFar <= bad.length) {
+                if (preLineSoFar <= afterLineSoFar && preLineSoFar <= src->length() && afterLineSoFar <= src->length()) {
                     builder.appendChar('\n');
-                    builder.appendSubString(src, preLineSoFar, afterLineSoFar);
+                    builder.appendSubString(window, preLineSoFar - windowStart, afterLineSoFar - windowStart);
                     builder.appendChar('\n');
                     std::string sourceCodePosition;
                     for (size_t i = preLineSoFar; i < start; i++) {
@@ -459,9 +498,10 @@ void StackTraceData::buildStackTrace(Context* context, StringBuilder& builder)
 void SandBox::fillStackDataIntoErrorObject(const Value& e)
 {
     if (e.isObject() && e.asObject()->isErrorObject()) {
-        ErrorObject* obj = e.asObject()->asErrorObject();
-
-        obj->setStackTraceData(StackTraceData::create(this));
+        if (!materializedStackTraceData(e)) {
+            m_materializedStackTraceData = StackTraceData::create(this, e);
+        }
+        e.asObject()->asErrorObject()->setStackTraceData(m_materializedStackTraceData.value());
     }
 }
 } // namespace Escargot

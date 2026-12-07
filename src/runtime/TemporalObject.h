@@ -21,257 +21,460 @@
 #ifndef __EscargotTemporalObject__
 #define __EscargotTemporalObject__
 
-#include "Escargot.h"
-#include "Context.h"
+#include "runtime/Context.h"
 #include "runtime/Object.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/DateObject.h"
 #include "intl/Intl.h"
+#include "util/Int128.h"
+#include "util/ISO8601.h"
 
 namespace Escargot {
 
-struct TimeRecord {
-    static TimeRecord noonTimeRecord()
+template <typename T>
+T nonNegativeModulo(T x, int y)
+{
+    T result = x % y;
+    if (!result)
+        return 0;
+    if (result < 0)
+        result += y;
+    return result;
+}
+
+template <typename T>
+T intFloor(T x, int64_t y)
+{
+    if (x > 0) {
+        return x / y;
+    }
+    if (x % y) {
+        return x / y - 1;
+    } else {
+        return x / y;
+    }
+}
+
+class TimeZone {
+public:
+    TimeZone()
     {
-        return TimeRecord(0, 12, 0, 0, 0, 0, 0);
     }
 
-    TimeRecord(int d, int h, int m, int s, int ms, int microsec, int ns)
-        : days(d)
-        , hour(h)
-        , minute(m)
-        , second(s)
-        , millisecond(ms)
-        , microsecond(microsec)
-        , nanosecond(ns)
+    TimeZone(String* timeZone)
+        : m_timeZoneName(timeZone)
     {
     }
 
-    int days = 0;
-    int hour = 12;
-    int minute = 0;
-    int second = 0;
-    int millisecond = 0;
-    int microsecond = 0;
-    int nanosecond = 0;
+    TimeZone(int64_t offset)
+        : m_offset(offset)
+    {
+    }
+
+    bool empty() const
+    {
+        return !hasTimeZoneName() && !hasOffset();
+    }
+
+    bool hasTimeZoneName() const
+    {
+        return !!m_timeZoneName;
+    }
+
+    bool hasOffset() const
+    {
+        return !!m_offset;
+    }
+
+    String* timeZoneName()
+    {
+        return m_timeZoneName.value();
+    }
+
+    int64_t offset()
+    {
+        return m_offset.value();
+    }
+
+private:
+    Optional<String*> m_timeZoneName;
+    Optional<int64_t> m_offset;
 };
 
-struct ISODate {
-    ISODate(int y, int m, int d)
-        : year(y)
-        , month(m)
-        , day(d)
-    {
-    }
-
-    int year = 0;
-    int month = 0;
-    int day = 0;
+enum class TemporalUnit : uint8_t {
+#define DEFINE_TYPE(name, Name, names, Names, index, category) Name,
+    PLAIN_DATETIME_UNITS(DEFINE_TYPE)
+#undef DEFINE_TYPE
+        Auto
 };
 
-struct ISODateTime {
-    ISODateTime(const ISODate& d, const TimeRecord& t)
-        : date(d)
-        , time(t)
-    {
+inline ISO8601::DateTimeUnit toDateTimeUnit(TemporalUnit u)
+{
+    ASSERT(u != TemporalUnit::Auto);
+    return static_cast<ISO8601::DateTimeUnit>(u);
+}
+
+inline Optional<ISO8601::DateTimeUnit> toDateTimeUnit(Optional<TemporalUnit> u)
+{
+    if (u) {
+        return toDateTimeUnit(u.value());
     }
+    return NullOption;
+}
 
-    MAKE_STACK_ALLOCATED();
+inline TemporalUnit toTemporalUnit(ISO8601::DateTimeUnit u)
+{
+    return static_cast<TemporalUnit>(u);
+}
 
-    ISODate date;
-    TimeRecord time;
+#define CALENDAR_FIELD_RECORDS(F)                   \
+    F(era, Era, Optional<String*>)                  \
+    F(eraYear, EraYear, Optional<int>)              \
+    F(year, Year, Optional<int>)                    \
+    F(month, Month, Optional<unsigned>)             \
+    F(monthCode, MonthCode, Optional<MonthCode>)    \
+    F(day, Day, Optional<unsigned>)                 \
+    F(hour, Hour, Optional<unsigned>)               \
+    F(minute, Minute, Optional<unsigned>)           \
+    F(second, Second, Optional<unsigned>)           \
+    F(millisecond, Millisecond, Optional<unsigned>) \
+    F(microsecond, Microsecond, Optional<unsigned>) \
+    F(nanosecond, Nanosecond, Optional<unsigned>)   \
+    F(offset, Offset, Optional<String*>)            \
+    F(timeZone, TimeZone, Optional<TimeZone>)
+
+enum class CalendarField {
+#define DEFINE_FIELD(name, Name, type) Name,
+    CALENDAR_FIELD_RECORDS(DEFINE_FIELD)
+#undef DEFINE_FIELD
 };
 
-struct YearWeek {
-    static const int UndefinedValue = std::numeric_limits<int>::max();
+struct CalendarFieldsRecord {
+#define DEFINE_FIELD(name, Name, type) type name;
+    CALENDAR_FIELD_RECORDS(DEFINE_FIELD)
+#undef DEFINE_FIELD
 
-    YearWeek(int w, int y)
-        : week(w)
-        , year(y)
-    {
-    }
-
-    Value weekValue() const
-    {
-        if (week == UndefinedValue) {
-            return Value();
-        }
-        return Value(week);
-    }
-
-    Value yearValue() const
-    {
-        if (year == UndefinedValue) {
-            return Value();
-        }
-        return Value(year);
-    }
-
-    int week = UndefinedValue;
-    int year = UndefinedValue;
+    void setValue(ExecutionState& state, CalendarField f, Value value);
 };
 
-struct CalendarDate {
-    static const int EraYearUndefinedValue = std::numeric_limits<int>::max();
+enum class TemporalOverflowOption : uint8_t {
+    Constrain,
+    Reject
+};
 
-    CalendarDate(int y, int mon, String* monCode, int d, int dow, int doy, const YearWeek& yw, int diw, int dim, int diy, int miy, bool leapYear)
-        : era(nullptr)
-        , eraYear(EraYearUndefinedValue)
-        , year(y)
-        , month(mon)
-        , monthCode(monCode)
-        , day(d)
-        , dayOfWeek(dow)
-        , dayOfYear(doy)
-        , weekOfYear(yw)
-        , daysInWeek(diw)
-        , daysInMonth(dim)
-        , daysInYear(diy)
-        , monthsInYear(miy)
-        , inLeapYear(leapYear)
-    {
-    }
+enum class TemporalShowCalendarNameOption : uint8_t {
+    Auto,
+    Always,
+    Never,
+    Critical
+};
 
-    MAKE_STACK_ALLOCATED();
+enum class TemporalDisambiguationOption : uint8_t {
+    Compatible,
+    Earlier,
+    Later,
+    Reject,
+};
 
-    Value eraValue() const
-    {
-        if (!era) {
-            return Value();
-        }
-        return Value(era);
-    }
+enum class TemporalShowOffsetOption : uint8_t {
+    Auto,
+    Never
+};
 
-    Value eraYearValue() const
-    {
-        if (eraYear == EraYearUndefinedValue) {
-            return Value();
-        }
-        return Value(eraYear);
-    }
+enum class TemporalShowTimeZoneNameOption : uint8_t {
+    Auto,
+    Never,
+    Critical
+};
 
-    // FIXME types of members could be changed to smaller types
-    // these members could be rearranged for better alignment as well
-    String* era = nullptr;
-    int eraYear = EraYearUndefinedValue;
-    int year = 0;
-    int month = 0;
-    String* monthCode = nullptr;
-    int day = 0;
-    int dayOfWeek = 0;
-    int dayOfYear = 0;
-    YearWeek weekOfYear;
-    int daysInWeek = 0;
-    int daysInMonth = 0;
-    int daysInYear = 0;
-    int monthsInYear = 0;
-    bool inLeapYear = false;
+enum class TemporalOffsetOption : uint8_t {
+    Prefer,
+    Use,
+    Ignore,
+    Reject,
+};
+
+enum class TemporalOffsetBehaviour : uint8_t {
+    Exact,
+    Wall,
+    Option
+};
+
+enum class TemporalMatchBehaviour : uint8_t {
+    MatchExactly,
+    MatchMinutes
+};
+
+enum class TemporalDirectionOption : uint8_t {
+    Next,
+    Previous
+};
+
+enum class TemporalKind : uint8_t {
+    PlainDate,
+    PlainYearMonth,
+    PlainMonthDay,
+    PlainTime,
+    PlainDateTime,
+    Instant,
+    ZonedDateTime
 };
 
 class Temporal {
 public:
-    /* TODO ParseISODateTime
-    struct ParseResult {
-        Optional<char> sign;
+    static TimeZone parseTimeZone(ExecutionState& state, String* input, bool allowISODateTimeString = true);
+    static void formatSecondsStringFraction(StringBuilder& builder, Int128 fraction, Value precision);
+    static ISO8601::PlainDateTime toPlainDateTime(Int128 epochNanoseconds);
+    static int timeDurationSign(Int128 t)
+    {
+        if (t < 0) {
+            return -1;
+        } else if (t > 0) {
+            return 1;
+        }
+        return 0;
+    }
 
-        Optional<String*> dateYear;
-        Optional<String*> dateMonth;
-        Optional<String*> dateDay;
-        Optional<String*> timeHour;
-        Optional<String*> timeMinute;
-        Optional<String*> timeSecond;
-        Optional<String*> timeFraction;
+    static int64_t computeTimeZoneOffset(ExecutionState& state, String* name, int64_t epochMilli);
+    static int64_t computeTimeZoneOffset(ExecutionState& state, String* name, const ISO8601::PlainDate& localDate, Optional<ISO8601::PlainTime> localTime, bool duplicateTimeAsDST = false);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-systemutcepochnanoseconds
+    static Int128 systemUTCEpochNanoseconds();
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-systemdatetime
+    static ISO8601::PlainDateTime systemDateTime(ExecutionState& state, Value temporalTimeZoneLike);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-totemporalduration
+    static TemporalDurationObject* toTemporalDuration(ExecutionState& state, const Value& item);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-totemporalinstant
+    static TemporalInstantObject* toTemporalInstant(ExecutionState& state, Value item);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-totemporaltime
+    static TemporalPlainTimeObject* toTemporalTime(ExecutionState& state, Value item, Value options);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-totemporaldate
+    static TemporalPlainDateObject* toTemporalDate(ExecutionState& state, Value item, Value options);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-totemporaldatetime
+    static TemporalPlainDateTimeObject* toTemporalDateTime(ExecutionState& state, Value item, Value options);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-totemporalyearmonth
+    static TemporalPlainYearMonthObject* toTemporalYearMonth(ExecutionState& state, Value item, Value options);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-totemporalmonthday
+    static TemporalPlainMonthDayObject* toTemporalMonthDay(ExecutionState& state, Value item, Value options);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-totemporalzoneddatetime
+    static TemporalZonedDateTimeObject* toTemporalZonedDateTime(ExecutionState& state, Value item, Value options, bool allowOutOfRangeWallClock = false);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-totimerecordormidnight
+    static ISO8601::PlainTime toTimeRecordOrMidnight(ExecutionState& state, Value item);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-gettemporalfractionalseconddigitsoption
+    // NullOption means AUTO
+    static Optional<unsigned> getTemporalFractionalSecondDigitsOption(ExecutionState& state, Optional<Object*> resolvedOptions);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-getroundingmodeoption
+    static ISO8601::RoundingMode getRoundingModeOption(ExecutionState& state, Optional<Object*> resolvedOptions, String* fallback);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-gettemporalunitvaluedoption
+    static Optional<TemporalUnit> getTemporalUnitValuedOption(ExecutionState& state, Optional<Object*> resolvedOptions, String* key, Optional<Value> defaultValue /* give DefaultValue to EmptyValue means Required = true*/);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-gettemporalshowoffsetoption
+    static TemporalShowOffsetOption getTemporalShowOffsetOption(ExecutionState& state, Optional<Object*> resolvedOptions);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-gettemporalshowtimezonenameoption
+    static TemporalShowTimeZoneNameOption getTemporalShowTimeZoneNameOption(ExecutionState& state, Optional<Object*> resolvedOptions);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-gettemporaldisambiguationoption
+    static TemporalDisambiguationOption getTemporalDisambiguationOption(ExecutionState& state, Optional<Object*> resolvedOptions);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-gettemporaloffsetoption
+    static TemporalOffsetOption getTemporalOffsetOption(ExecutionState& state, Optional<Object*> resolvedOptions, TemporalOffsetOption fallback);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-getdirectionoption
+    static TemporalDirectionOption getTemporalDirectionOption(ExecutionState& state, Optional<Object*> resolvedOptions);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-validatetemporalunitvaluedoption
+    static void validateTemporalUnitValue(ExecutionState& state, Optional<TemporalUnit> value, ISO8601::DateTimeUnitCategory unitGroup, Optional<TemporalUnit*> extraValues, size_t extraValueSize);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-totemporaltimezoneidentifier
+    static TimeZone toTemporalTimezoneIdentifier(ExecutionState& state, const Value& temporalTimeZoneLike);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-tosecondsstringprecisionrecord
+    struct StringPrecisionRecord {
+        Value precision;
+        ISO8601::DateTimeUnit unit;
+        unsigned increment;
     };
+    static StringPrecisionRecord toSecondsStringPrecisionRecord(ExecutionState& state, Optional<ISO8601::DateTimeUnit> smallestUnit, Optional<unsigned> fractionalDigitCount);
 
-    enum class Production {
-        AnnotationValue,
-        DateMonth,
-        TemporalDateTimeString,
-        TemporalDurationString,
-        TemporalInstantString,
-        TemporalMonthDayString,
-        TemporalTimeString,
-        TemporalYearMonthString,
-        TemporalZonedDateTimeString,
-        TimeZoneIdentifier,
+    // https://tc39.es/proposal-temporal/#sec-validatetemporalroundingincrement
+    static void validateTemporalRoundingIncrement(ExecutionState& state, unsigned increment, Int128 dividend, bool inclusive);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-getroundingincrementoption
+    static unsigned getRoundingIncrementOption(ExecutionState& state, Optional<Object*> options);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-getdifferencesettings
+    struct DifferenceSettingsRecord {
+        ISO8601::DateTimeUnit smallestUnit;
+        ISO8601::DateTimeUnit largestUnit;
+        ISO8601::RoundingMode roundingMode;
+        unsigned roundingIncrement;
     };
-    */
+    static DifferenceSettingsRecord getDifferenceSettings(ExecutionState& state, bool isSinceOperation, Optional<Object*> options, ISO8601::DateTimeUnitCategory unitGroup,
+                                                          Optional<TemporalUnit*> disallowedUnits, size_t disallowedUnitsLength, TemporalUnit fallbackSmallestUnit, TemporalUnit smallestLargestDefaultUnit);
 
-    static double epochDayNumberForYear(const double year);
-    static int epochTimeToEpochYear(const double time);
-    static double epochTimeForYear(const double year);
-    static int mathematicalInLeapYear(const double time);
-    static int mathematicalDaysInYear(const int year);
+    // https://tc39.es/proposal-temporal/#sec-temporal-negateroundingmode
+    static ISO8601::RoundingMode negateRoundingMode(ExecutionState& state, ISO8601::RoundingMode roundingMode);
 
-    static bool isValidISODate(ExecutionState& state, const int year, const int month, const int day);
-    static int ISODayOfWeek(const ISODate& date);
-    static int ISODayOfYear(const ISODate& date);
-    static int ISODaysInMonth(const int year, const int month);
-    static YearWeek ISOWeekOfYear(const ISODate& date);
-    static bool ISODateWithinLimits(ExecutionState& state, const ISODate& date);
-    static bool ISODateTimeWithinLimits(ExecutionState& state, const ISODateTime& dateTime);
+    // https://tc39.es/proposal-temporal/#sec-temporal-largeroftwotemporalunits
+    static ISO8601::DateTimeUnit largerOfTwoTemporalUnits(ISO8601::DateTimeUnit u1, ISO8601::DateTimeUnit u2);
 
-    static BigInt* nsMaxInstant();
-    static BigInt* nsMinInstant();
-    static BigInt* nsMaxConstant();
-    static BigInt* nsMinConstant();
-    static int64_t nsPerDay();
+    // https://tc39.es/proposal-temporal/#sec-temporal-maximumtemporaldurationroundingincrement
+    static Optional<unsigned> maximumTemporalDurationRoundingIncrement(ISO8601::DateTimeUnit unit);
 
-    static Value createTemporalDate(ExecutionState& state, const ISODate& isoDate, String* calendar, Optional<Object*> newTarget);
-    static Value toTemporalDate(ExecutionState& state, Value item, Value options = Value());
-};
+    // https://tc39.es/proposal-temporal/#sec-temporal-timedurationfromepochnanosecondsdifference
+    static Int128 timeDurationFromEpochNanosecondsDifference(Int128 one, Int128 two);
 
-class TemporalObject : public DerivedObject {
-public:
-    explicit TemporalObject(ExecutionState& state);
-    explicit TemporalObject(ExecutionState& state, Object* proto);
+    // https://tc39.es/proposal-temporal/#sec-temporal-iscalendarunit
+    static bool isCalendarUnit(ISO8601::DateTimeUnit unit);
 
-    virtual bool isTemporalObject() const override
-    {
-        return true;
-    }
-};
+    // https://tc39.es/proposal-temporal/#sec-temporal-isvalidtime
+    static bool isValidTime(int64_t hour, int64_t minute, int64_t second, int64_t millisecond, int64_t microsecond, int64_t nanosecond);
 
-class TemporalPlainDateObject : public TemporalObject {
-public:
-    explicit TemporalPlainDateObject(ExecutionState& state, Object* proto, const ISODate& date, String* calendar);
+    // https://tc39.es/proposal-temporal/#sec-temporal-gettemporaloverflowoption
+    static TemporalOverflowOption getTemporalOverflowOption(ExecutionState& state, Optional<Object*> options);
 
-    void* operator new(size_t size);
-    void* operator new[](size_t size) = delete;
+    // https://tc39.es/proposal-temporal/#sec-temporal-ispartialtemporalobject
+    static bool isPartialTemporalObject(ExecutionState& state, Value value);
 
-    virtual bool isTemporalPlainDateObject() const override
-    {
-        return true;
-    }
+    // https://tc39.es/proposal-temporal/#sec-temporal-balancetime
+    static ISO8601::Duration balanceTime(double hour, double minute, double second, double millisecond, double microsecond, double nanosecond);
+    static ISO8601::Duration balanceTime(int64_t hour, int64_t minute, int64_t second, int64_t millisecond, int64_t microsecond, int64_t nanosecond);
+    static ISO8601::Duration balanceTime(Int128 hour, Int128 minute, Int128 second, Int128 millisecond, Int128 microsecond, Int128 nanosecond);
 
-    int year() const
-    {
-        return m_date.year;
-    }
+    // https://tc39.es/proposal-temporal/#sec-temporal-differencetime
+    static Int128 differenceTime(ISO8601::PlainTime time1, ISO8601::PlainTime time2);
 
-    int month() const
-    {
-        return m_date.month;
-    }
+    // https://tc39.es/proposal-temporal/#sec-temporal-timedurationfromcomponents
+    static Int128 timeDurationFromComponents(double hours, double minutes, double seconds, double milliseconds, double microseconds, double nanoseconds);
 
-    int day() const
-    {
-        return m_date.day;
-    }
+    // https://tc39.es/proposal-temporal/#sec-temporal-gettemporalcalendarslotvaluewithisodefault
+    static Calendar getTemporalCalendarIdentifierWithISODefault(ExecutionState& state, Value item);
 
-    String* calendar() const
-    {
-        return m_calendar;
-    }
+    // https://tc39.es/proposal-temporal/#sec-temporal-totemporalcalendaridentifier
+    static Calendar toTemporalCalendarIdentifier(ExecutionState& state, Value temporalCalendarLike);
 
-    const ISODate& date()
-    {
-        return m_date;
-    }
+    // https://tc39.es/proposal-temporal/#sec-temporal-preparecalendarfields
+    static CalendarFieldsRecord prepareCalendarFields(ExecutionState& state, Calendar calendar, Object* fields, CalendarField* calendarFieldNames, size_t calendarFieldNamesLength,
+                                                      CalendarField* nonCalendarFieldNames, size_t nonCalendarFieldNamesLength, CalendarField* requiredFieldNames, size_t requiredFieldNamesLength /* SIZE_MAX means PARTIAL */);
 
-private:
-    String* m_calendar;
-    ISODate m_date;
+    // https://tc39.es/proposal-temporal/#sec-temporal-calendardatefromfields
+    enum class CalendarDateFromFieldsMode {
+        Date,
+        YearMonth,
+        MonthDay
+    };
+    static std::pair<UCalendar*, Optional<ISO8601::PlainDate>> calendarDateFromFields(ExecutionState& state, Calendar calendar, CalendarFieldsRecord fields, TemporalOverflowOption overflow, CalendarDateFromFieldsMode mode = CalendarDateFromFieldsMode::Date);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-calendarresolvefields
+    static std::pair<UCalendar*, Optional<ISO8601::PlainDate>> calendarResolveFields(ExecutionState& state, Calendar calendar, CalendarFieldsRecord fields, TemporalOverflowOption overflow, CalendarDateFromFieldsMode mode);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-calendarmergefields
+    static CalendarFieldsRecord calendarMergeFields(ExecutionState& state, Calendar calendar, const CalendarFieldsRecord& fields, const CalendarFieldsRecord& additionalFields);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-interprettemporaldatetimefields
+    static ISO8601::PlainDateTime interpretTemporalDateTimeFields(ExecutionState& state, Calendar calendar, const CalendarFieldsRecord& fields, TemporalOverflowOption overflow);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-interpretisodatetimeoffset
+    static Int128 interpretISODateTimeOffset(ExecutionState& state, ISO8601::PlainDate isoDate, Optional<ISO8601::PlainTime> time,
+                                             TemporalOffsetBehaviour offsetBehaviour, int64_t offsetNanoseconds, TimeZone timeZone, bool hasUTCDesignator, TemporalDisambiguationOption disambiguation,
+                                             TemporalOffsetOption offsetOption, TemporalMatchBehaviour matchBehaviour);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-getstartofday
+    static Int128 getStartOfDay(ExecutionState& state, TimeZone timeZone, ISO8601::PlainDate isoDate);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-gettemporalshowcalendarnameoption
+    static TemporalShowCalendarNameOption getTemporalShowCalendarNameOption(ExecutionState& state, Optional<Object*> options);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-calendardateadd
+    // returns new "UCalendar*, ISODate"
+    static std::pair<UCalendar*, ISO8601::PlainDate> calendarDateAdd(ExecutionState& state, Calendar calendar, ISO8601::PlainDate isoDate, UCalendar* icuDate, const ISO8601::Duration& duration, TemporalOverflowOption overflow);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-calendardateuntil
+    static ISO8601::Duration calendarDateUntil(ExecutionState& state, Calendar calendar, ISO8601::PlainDate one, ISO8601::PlainDate two, TemporalUnit largestUnit);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-balanceisoyearmonth
+    static ISO8601::PlainYearMonth balanceISOYearMonth(double year, double month);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-regulateisodate
+    static Optional<ISO8601::PlainDate> regulateISODate(double year, double month, double day, TemporalOverflowOption overflow);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-roundrelativeduration
+    static ISO8601::InternalDuration roundRelativeDuration(ExecutionState& state, ISO8601::InternalDuration duration, Int128 originEpochNs, Int128 destEpochNs, ISO8601::PlainDateTime isoDateTime, Optional<TimeZone> timeZone, Calendar calendar, TemporalUnit largestUnit, double increment, TemporalUnit smallestUnit, ISO8601::RoundingMode roundingMode);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-addisodate
+    static ISO8601::PlainDate isoDateAdd(ExecutionState& state, const ISO8601::PlainDate& plainDate, const ISO8601::Duration& duration, TemporalOverflowOption overflow, bool allowOutOfRange = false);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-getepochnanosecondsfor
+    static Int128 getEpochNanosecondsFor(ExecutionState& state, Optional<TimeZone> timeZone, ISO8601::PlainDateTime isoDateTime, TemporalDisambiguationOption disambiguation);
+    static Int128 getEpochNanosecondsFor(ExecutionState& state, Optional<TimeZone> timeZone, Int128 epochNanoValue, TemporalDisambiguationOption disambiguation);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-formatcalendarannotation
+    static void formatCalendarAnnotation(StringBuilder& builder, Calendar calendar, TemporalShowCalendarNameOption showCalendar);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-isoyearmonthwithinlimits
+    static bool isoYearMonthWithinLimits(ISO8601::PlainDate plainDate);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-balanceisodate
+    static ISO8601::PlainDate balanceISODate(ExecutionState& state, double year, double month, double day, bool allowOutOfRange = false);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-adjustdatedurationrecord
+    static ISO8601::Duration adjustDateDurationRecord(ExecutionState& state, ISO8601::Duration dateDuration, double days, Optional<double> weeks, Optional<double> months);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-differenceplaindatetimewithrounding
+    static ISO8601::InternalDuration differencePlainDateTimeWithRounding(ExecutionState& state, ISO8601::PlainDateTime isoDateTime1, ISO8601::PlainDateTime isoDateTime2, Calendar calendar,
+                                                                         ISO8601::DateTimeUnit largestUnit, unsigned roundingIncrement, ISO8601::DateTimeUnit smallestUnit, ISO8601::RoundingMode roundingMode);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-differenceisodatetime
+    static ISO8601::InternalDuration differenceISODateTime(ExecutionState& state, ISO8601::PlainDateTime isoDateTime1, ISO8601::PlainDateTime isoDateTime2, Calendar calendar, ISO8601::DateTimeUnit largestUnit);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-roundisodatetime
+    static ISO8601::PlainDateTime roundISODateTime(ExecutionState& state, ISO8601::PlainDateTime isoDateTime, unsigned increment, ISO8601::DateTimeUnit sunit, ISO8601::RoundingMode roundingMode);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-formatoffsettimezoneidentifier
+    static void formatOffsetTimeZoneIdentifier(ExecutionState& state, int offsetMinutes, StringBuilder& sb, bool isSeparated = true);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-getisodatetimefor
+    static ISO8601::PlainDateTime getISODateTimeFor(ExecutionState& state, Optional<TimeZone> timeZone, Int128 epochNs);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-getoffsetnanosecondsfor
+    static int64_t getOffsetNanosecondsFor(ExecutionState& state, TimeZone timeZone, Int128 epochNs);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-addinstant
+    static Int128 addInstant(ExecutionState& state, Int128 epochNanoseconds, Int128 timeDuration);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-addzoneddatetime
+    static Int128 addZonedDateTime(ExecutionState& state, Int128 epochNanoseconds, TimeZone timeZone, Calendar calendar, ISO8601::InternalDuration duration, TemporalOverflowOption overflow);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-totaltimeduration
+    static double totalTimeDuration(ExecutionState& state, Int128 timeDuration, TemporalUnit unit);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-totalrelativeduration
+    static double totalRelativeDuration(ExecutionState& state, const ISO8601::InternalDuration& duration, Int128 originEpochNs, Int128 destEpochNs, ISO8601::PlainDateTime isoDateTime, Optional<TimeZone> timeZone, Calendar calendar, ISO8601::DateTimeUnit unit);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-handledatetimevalue
+    static std::pair<double, Optional<TemporalKind>> handleDateTimeValue(ExecutionState& state, IntlDateTimeFormatObject* format, Value x, bool allowZonedDateTime = false);
+
+    // https://tc39.es/proposal-temporal/#sec-temporal-isodatetofields
+    enum class ISODateToFieldsType : uint8_t {
+        Date,
+        YearMonth,
+        MonthDay
+    };
+    static CalendarFieldsRecord isoDateToFields(ExecutionState& state, Calendar calendar, const ISO8601::PlainDate& isoDate, ISODateToFieldsType type);
 };
 
 } // namespace Escargot

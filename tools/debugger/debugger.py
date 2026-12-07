@@ -69,6 +69,23 @@ class DebuggerPrompt(Cmd):
         else:
             print("Non-negative integer number expected, 0 turns off this function")
 
+    def do_watch(self, args):
+        """ Add value to watched values display after breakpoints """
+        if not args:
+            write("Error: Argument expected\n")
+        else:
+            write(self.debugger.set_watch(args))
+    do_w = do_watch
+
+    def do_print_watches(self, _):
+        self.debugger.print_watches()
+    do_pw = do_print_watches
+
+    def do_watches(self, _):
+        self.debugger.list_watches()
+    do_list_watches = do_watches
+    do_lw = do_watches
+
     def do_break(self, args):
         """ Insert breakpoints on the given lines or functions """
         if not args:
@@ -84,6 +101,10 @@ class DebuggerPrompt(Cmd):
     def do_delete(self, args):
         """ Delete the given breakpoint, use 'delete all|active|pending' to clear all the given breakpoints """
         write(self.debugger.delete(args))
+
+    def do_delete_watch(self, args):
+        """ Delete the given watch """
+        write(self.debugger.delete_watch(args))
 
     def do_continue(self, _):
         """ Continue execution """
@@ -176,6 +197,12 @@ class DebuggerPrompt(Cmd):
         self.stop = True
     do_bt = do_backtrace
 
+    def do_take_snapshot(self, args):
+        """ Save heap snapshot to a .snapshot file in the escargot binary's folder """
+        file_name = self.debugger._send_take_snapshot()
+        print("Took heap snapshot as \'" + file_name.decode('utf-8')[1:] + "\'!")
+        self.stop = True
+
     def do_scope(self, args):
         """ Get lexical environment chain """
         self.debugger.scope_chain(args)
@@ -201,6 +228,12 @@ class DebuggerPrompt(Cmd):
         else:
             pprint(self.debugger.function_list)
 
+    def do_restart(self, args):
+        """ Restart current debugging from the start of the file """
+        self.debugger.send_restart()
+        self.debugger.step()
+        self.stop = True
+    do_re = do_restart
 
 def _scroll_direction(debugger, direction):
     """ Helper function for do_scroll """
@@ -291,7 +324,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-        sys.exit("Connection closed.")
+        print("Connection closed.")
+        sys.exit(0)
     except socket.error as error_msg:
         ERRNO = error_msg.errno
         MSG = str(error_msg)

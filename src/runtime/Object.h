@@ -23,6 +23,7 @@
 #include "runtime/PointerValue.h"
 #include "runtime/ObjectStructure.h"
 #include "runtime/ObjectPrivateMemberStructure.h"
+#include "runtime/CompressibleHeapPointer.h"
 #include "util/Vector.h"
 #include "util/TightVector.h"
 
@@ -37,6 +38,108 @@ class ArrayBufferObject;
 class ArrayBufferView;
 class DataViewObject;
 class ExecutionPauser;
+
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+// The usual ObjectPropertyValueVector also lives on the stack during object
+// creation.  Only this heap-resident view may derive a cage base from `this`.
+class CompressedObjectPropertyValueVector {
+public:
+    CompressedObjectPropertyValueVector() = default;
+    CompressedObjectPropertyValueVector(ObjectPropertyValueVector&& values)
+        : m_buffer(values.takeBuffer())
+    {
+    }
+
+    CompressedObjectPropertyValueVector(const CompressedObjectPropertyValueVector&) = delete;
+    CompressedObjectPropertyValueVector& operator=(const CompressedObjectPropertyValueVector&) = delete;
+
+    ~CompressedObjectPropertyValueVector()
+    {
+        if (m_buffer) {
+            GC_FREE(m_buffer.raw());
+        }
+    }
+
+    void operator=(ObjectPropertyValueVector&& values)
+    {
+        if (m_buffer) {
+            GC_FREE(m_buffer.raw());
+        }
+        m_buffer = values.takeBuffer();
+    }
+
+    bool isNonFastMode() const { return m_buffer.isTaggedEmpty(); }
+    void setNonFastMode() { m_buffer.setTaggedEmpty(); }
+    void setFastMode() { m_buffer.clearTag(); }
+    // The property buffer's alignment bit also stores Object's rare-data
+    // state. Pointer updates retain it, and the typed GC masks it out.
+    bool hasRareDataTag() const { return m_buffer.hasTag(); }
+    void setRareDataTag() { m_buffer.setTag(); }
+
+    ObjectPropertyValue& operator[](size_t index) { return m_buffer.value()[index]; }
+    const ObjectPropertyValue& operator[](size_t index) const { return m_buffer.value()[index]; }
+    ALWAYS_INLINE ObjectPropertyValue& atWithBase(size_t index, uintptr_t base)
+    {
+        return m_buffer.valueWithBase(base)[index];
+    }
+    ALWAYS_INLINE const ObjectPropertyValue& atWithBase(size_t index, uintptr_t base) const
+    {
+        return m_buffer.valueWithBase(base)[index];
+    }
+    uint32_t compressedPayload() const { return m_buffer.compressedPayload(); }
+    ObjectPropertyValue* data() { return m_buffer.raw(); }
+    const ObjectPropertyValue* data() const { return m_buffer.raw(); }
+
+    void reset(ObjectPropertyValue* buffer)
+    {
+        ASSERT(!m_buffer);
+        m_buffer = buffer;
+    }
+
+    ObjectPropertyValue* takeBuffer()
+    {
+        ObjectPropertyValue* buffer = m_buffer.raw();
+        m_buffer = nullptr;
+        return buffer;
+    }
+
+    void expandBuffer(size_t size)
+    {
+        withVector([size](ObjectPropertyValueVector& values) { values.expandBuffer(size); });
+    }
+    void resizeWithUninitializedValues(size_t oldSize, size_t newSize)
+    {
+        withVector([oldSize, newSize](ObjectPropertyValueVector& values) { values.resizeWithUninitializedValues(oldSize, newSize); });
+    }
+    void resizeWithRealloc(size_t newSize);
+    void pushBack(const ObjectPropertyValue& value, size_t newSize)
+    {
+        withVector([&](ObjectPropertyValueVector& values) { values.pushBack(value, newSize); });
+    }
+    void insert(size_t position, const ObjectPropertyValue& value, size_t currentSize)
+    {
+        withVector([&](ObjectPropertyValueVector& values) { values.insert(position, value, currentSize); });
+    }
+    void erase(size_t position, size_t currentSize)
+    {
+        withVector([&](ObjectPropertyValueVector& values) { values.erase(position, currentSize); });
+    }
+
+private:
+    template <typename F>
+    void withVector(F&& operation)
+    {
+        ObjectPropertyValueVector values;
+        values.reset(m_buffer.raw());
+        m_buffer = nullptr;
+        operation(values);
+        m_buffer = values.takeBuffer();
+    }
+
+    CompressibleHeapPointer<ObjectPropertyValue, true> m_buffer;
+};
+static_assert(sizeof(CompressedObjectPropertyValueVector) == 4, "object property storage should be one compressed pointer");
+#endif
 
 #define OBJECT_PROPERTY_NAME_UINT32_VIAS 2
 #define MAXIMUM_UINT_FOR_32BIT_PROPERTY_NAME (std::numeric_limits<uint32_t>::max() >> OBJECT_PROPERTY_NAME_UINT32_VIAS)
@@ -57,12 +160,16 @@ struct ObjectPrivateMemberDataChain : public gc {
 };
 
 struct ObjectExtendedExtraData : public gc {
-    void* m_extraData;
+    Optional<void*> m_extraData;
     size_t m_removedFinalizerCount;
     TightVector<std::pair<FinalizerFunction, void*>, GCUtil::gc_malloc_allocator<std::pair<FinalizerFunction, void*>>> m_finalizer;
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    Optional<GC_finalization_proc> m_nativeFinalizer;
+    Optional<void*> m_nativeFinalizerData;
+#endif
     Optional<ObjectPrivateMemberDataChain*> m_privateMemberChain;
     Optional<FunctionObject*> m_meaningfulConstructor;
-    ObjectExtendedExtraData(void* e)
+    ObjectExtendedExtraData(Optional<void*> e)
         : m_extraData(e)
         , m_removedFinalizerCount(0)
     {
@@ -72,25 +179,24 @@ struct ObjectExtendedExtraData : public gc {
 struct ObjectRareData : public PointerValue {
     bool m_isExtensible : 1;
     bool m_isEverSetAsPrototypeObject : 1;
+    bool m_isIndexedPropertyDirtyAsPrototype : 1;
     bool m_isArrayObjectLengthWritable : 1;
     bool m_isSpreadArrayObject : 1;
     bool m_isFinalizerRegistered : 1;
     bool m_isInlineCacheable : 1;
     bool m_hasExtendedExtraData : 1;
-#if defined(ESCARGOT_ENABLE_TEST)
     bool m_isHTMLDDA : 1;
-#endif
     uint8_t m_arrayObjectFastModeBufferExpandCount : 8;
     union {
-        void* m_extraData;
-        ObjectExtendedExtraData* m_extendedExtraData;
+        Optional<void*> m_extraData;
+        Optional<ObjectExtendedExtraData*> m_extendedExtraData;
     };
-    Object* m_prototype;
+    Optional<Object*> m_prototype;
     union {
-        Object* m_internalSlot;
+        Optional<Object*> m_internalSlot;
         StorePositiveNumberAsOddNumber m_arrayObjectFastModeBufferCapacity;
     };
-    explicit ObjectRareData(Object* obj);
+    explicit ObjectRareData(Optional<Object*> obj);
 
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
@@ -119,8 +225,8 @@ public:
         }
     }
 
-#if defined(OS_DARWIN)
-    // DARWIN clang defines size_t type as unsigned long instead of uint type
+#if defined(OS_DARWIN) || defined(OS_BAREMETAL)
+    // Darwin/bare-metal: size_t is a distinct type from uint32_t/uint64_t, needs explicit overload
     explicit ObjectPropertyName(ExecutionState& state, const size_t& v)
     {
         if (v <= MAXIMUM_UINT_FOR_32BIT_PROPERTY_NAME) {
@@ -189,7 +295,7 @@ public:
     inline uint32_t uintValue() const
     {
         ASSERT(isUIntType());
-        return (m_uintData >> OBJECT_PROPERTY_NAME_UINT32_VIAS);
+        return m_uintData >> OBJECT_PROPERTY_NAME_UINT32_VIAS;
     }
 
     const ObjectStructurePropertyName& objectStructurePropertyName() const
@@ -244,16 +350,16 @@ public:
     String* toExceptionString() const
     {
         if (isUIntType()) {
-            return String::fromDouble(uintValue());
+            return String::fromUint32(uintValue());
         } else {
             return objectStructurePropertyName().toExceptionString();
         }
     }
 
-    Value toPropertyKeyValue() const
+    Value toPropertyKeyValue(ExecutionState& state) const
     {
         if (isUIntType()) {
-            return Value(String::fromDouble(uintValue()));
+            return Value(String::fromUint32(uintValue(), state));
         } else {
             return objectStructurePropertyName().toValue();
         }
@@ -778,7 +884,12 @@ class Object : public PointerValue {
     friend class ObjectTemplate;
 
 public:
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    static constexpr size_t compressedValuesGCSlot() { return offsetof(Object, m_values) / 4; }
+    void* operator new(size_t size);
+#endif
     explicit Object(ExecutionState& state);
+    static Object* createWithStructure(ExecutionState& state, ObjectStructure* structure, ObjectPropertyValueVector&& values);
     explicit Object(ExecutionState& state, Object* proto);
     enum PrototypeIsNullTag { PrototypeIsNull };
     explicit Object(ExecutionState& state, PrototypeIsNullTag); // I added new function for reducing checking null for prototype
@@ -793,6 +904,19 @@ public:
     virtual bool isOrdinary() const
     {
         return true;
+    }
+
+    // https://tc39.es/ecma262/#sec-iscallable , https://tc39.es/ecma262/#sec-isconstructor
+    // only Object-derived types can ever be callable/constructable, so these live here
+    // instead of on PointerValue
+    virtual bool isCallable() const
+    {
+        return false;
+    }
+
+    virtual bool isConstructor() const
+    {
+        return false;
     }
 
     bool isConcatSpreadable(ExecutionState& state);
@@ -820,26 +944,26 @@ public:
     // internal [[prototype]]
     virtual Value getPrototype(ExecutionState&)
     {
-        Object* prototype = m_prototype;
+        Optional<Object*> prototype = m_prototype.getWithBase(reinterpret_cast<uintptr_t>(this) & ~uintptr_t(UINT32_MAX));
         if (UNLIKELY(hasRareData())) {
             prototype = rareData()->m_prototype;
         }
-        return prototype ? prototype : Value(Value::Null);
+        return prototype ? Value(prototype.value()) : Value(Value::Null);
     }
 
     // internal [[prototype]]
     virtual Object* getPrototypeObject(ExecutionState&)
     {
-        Object* prototype = m_prototype;
+        Optional<Object*> prototype = m_prototype.getWithBase(reinterpret_cast<uintptr_t>(this) & ~uintptr_t(UINT32_MAX));
         if (UNLIKELY(hasRareData())) {
             prototype = rareData()->m_prototype;
         }
-        return prototype;
+        return prototype.unwrap();
     }
 
     Optional<Object*> rawInternalPrototypeObject()
     {
-        Object* prototype = m_prototype;
+        Optional<Object*> prototype = m_prototype.getWithBase(reinterpret_cast<uintptr_t>(this) & ~uintptr_t(UINT32_MAX));
 
         if (UNLIKELY(hasRareData())) {
             prototype = rareData()->m_prototype;
@@ -847,14 +971,45 @@ public:
         return prototype;
     }
 
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    ALWAYS_INLINE Optional<Object*> getPrototypeObjectWithBase(ExecutionState& state, uintptr_t base)
+    {
+        // A receiver with the same structure can still be a Proxy or another
+        // exotic object. Only ordinary vtables allow bypassing the virtual
+        // internal method on a simple-IC hit.
+        if (LIKELY(hasVTag(g_objectTag) || hasVTag(g_prototypeObjectTag))) {
+            return rawInternalPrototypeObjectWithBase(base);
+        }
+        return getPrototypeObject(state);
+    }
+
+    ALWAYS_INLINE Optional<Object*> rawInternalPrototypeObjectWithBase(uintptr_t base) const
+    {
+        // A cached chain normally has a next prototype. Keep that decode
+        // inline instead of sending every hop to a cold non-null branch.
+        if (UNLIKELY(!m_prototype)) {
+            return nullptr;
+        }
+        ASSERT(base == (reinterpret_cast<uintptr_t>(this) & ~uintptr_t(UINT32_MAX)));
+        // OR preserves the checked non-zero offset. It lets the compiler
+        // remove another null test when advancing the cached chain.
+        Object* prototype = reinterpret_cast<Object*>(base | m_prototype.compressedPayload());
+        if (UNLIKELY(hasRareData())) {
+            return reinterpret_cast<ObjectRareData*>(prototype)->m_prototype;
+        }
+        return prototype;
+    }
+#endif
+
     Optional<Value> readConstructorSlotWithoutState()
     {
         size_t l = m_structure->propertyCount();
-        const ObjectStructureItem* items = m_structure->properties();
 
         for (size_t i = 0; i < l; i++) {
-            if (items[i].m_propertyName.isPlainString() && items[i].m_propertyName.plainString()->equals("constructor")) {
-                if (items[i].m_descriptor.isDataProperty()) {
+            if (!m_structure->isIndexProperty(i)
+                && m_structure->nonIndexPropertyName(i).isPlainString()
+                && m_structure->nonIndexPropertyName(i).plainString()->equals("constructor")) {
+                if (m_structure->propertyDescriptor(i).isDataProperty()) {
                     return Value(m_values[i]);
                 }
                 break;
@@ -864,7 +1019,9 @@ public:
         return Optional<Value>();
     }
 
-    String* constructorName(ExecutionState& state);
+    String* constructorName(ExecutionState& state, bool allowSideEffects = true);
+    // Builds a V8-style object tag for errors from stored properties.
+    String* classTag(ExecutionState& state);
 
     // internal [[prototype]]
     virtual bool setPrototype(ExecutionState& state, const Value& proto);
@@ -900,7 +1057,7 @@ public:
     virtual ObjectHasPropertyResult hasIndexedProperty(ExecutionState& state, const Value& propertyName);
 
     typedef VectorWithInlineStorage<32, Value, GCUtil::gc_malloc_allocator<Value>> OwnPropertyKeyVector;
-    typedef VectorWithInlineStorage<32, std::pair<Value, ObjectStructurePropertyDescriptor>, GCUtil::gc_malloc_allocator<std::pair<Value, ObjectStructurePropertyDescriptor>>> OwnPropertyKeyAndDescVector;
+    typedef VectorWithInlineStorage<32, std::pair<Value, ObjectStructurePropertyDescriptor>, CompressiblePointerAllocator<std::pair<Value, ObjectStructurePropertyDescriptor>>> OwnPropertyKeyAndDescVector;
     virtual OwnPropertyKeyVector ownPropertyKeys(ExecutionState& state);
     virtual bool canUseOwnPropertyKeysFastPath()
     {
@@ -987,13 +1144,21 @@ public:
     {
         if (!hasRareData()) {
             m_prototype = (Object*)(new ObjectRareData(this));
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+            m_values.setRareDataTag();
+#endif
         }
         return rareData();
     }
 
     inline bool hasRareData() const
     {
-        return (m_prototype != nullptr && m_prototype->isObjectRareData());
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        ASSERT(m_values.hasRareDataTag() == (m_prototype && m_prototype.value()->isObjectRareData()));
+        return m_values.hasRareDataTag();
+#else
+        return m_prototype != nullptr && m_prototype->isObjectRareData();
+#endif
     }
 
     inline bool hasExtendedExtraData() const
@@ -1005,10 +1170,10 @@ public:
     {
         auto rd = ensureRareData();
         if (!rd->m_hasExtendedExtraData) {
-            rd->m_extendedExtraData = new ObjectExtendedExtraData(rd->m_extraData);
+            new (&rd->m_extendedExtraData) Optional<ObjectExtendedExtraData*>(new ObjectExtendedExtraData(rd->m_extraData));
             rd->m_hasExtendedExtraData = true;
         }
-        return rd->m_extendedExtraData;
+        return rd->m_extendedExtraData.value();
     }
 
     virtual bool isEverSetAsPrototypeObject() const
@@ -1019,6 +1184,31 @@ public:
             return rareData()->m_isEverSetAsPrototypeObject;
         }
     }
+
+    // whether an indexed property is observable on this object when it sits in
+    // a prototype chain, from either storage
+    bool mayHaveIndexedPropertyAsPrototype() const
+    {
+        return m_structure->hasIndexPropertyName() || hasIndexedPropertyOutsideStructure();
+    }
+
+    // this object sits in a prototype chain and can answer an array index, so
+    // no fast-mode array may keep it in its chain. sticky: an object that once
+    // dirtied a chain is never trusted again, which keeps the bit a plain load
+    // with no invalidation to track
+    bool isIndexedPropertyDirtyAsPrototype() const
+    {
+        return UNLIKELY(hasRareData()) && rareData()->m_isIndexedPropertyDirtyAsPrototype;
+    }
+
+    // the fast-mode ArrayObject invariant: no object in the array's prototype
+    // chain can answer an array index. walks the raw [[Prototype]] links so it
+    // never runs user code -- a proxy is always dirty as a prototype, so the
+    // walk stops before it would need the proxy's getPrototypeOf trap
+    static bool prototypeChainMayHaveIndexedProperty(Optional<Object*> proto);
+
+    // this object is already a prototype and just gained an indexed property
+    void markIndexedPropertyAppearedAsPrototype(ExecutionState& state);
 
     bool isSpreadArray() const
     {
@@ -1033,9 +1223,9 @@ public:
         if (hasRareData()) {
             auto rd = ensureRareData();
             if (UNLIKELY(rd->m_hasExtendedExtraData)) {
-                return rd->m_extendedExtraData->m_extraData;
+                return rd->m_extendedExtraData->m_extraData.unwrap();
             }
-            return rd->m_extraData;
+            return rd->m_extraData.unwrap();
         }
         return nullptr;
     }
@@ -1050,17 +1240,15 @@ public:
         }
     }
 
-#if defined(ESCARGOT_ENABLE_TEST)
-    bool isHTMLDDA()
+    bool isHTMLDDA() const
     {
-        return hasRareData() ? rareData()->m_isHTMLDDA : false;
+        return hasRareData() && rareData()->m_isHTMLDDA;
     }
 
     void setIsHTMLDDA()
     {
         ensureRareData()->m_isHTMLDDA = true;
     }
-#endif
 
     Object* ensureInternalSlot(ExecutionState& state)
     {
@@ -1075,8 +1263,7 @@ public:
     Object* internalSlot()
     {
         ASSERT(!isArrayObject());
-        ASSERT(hasRareData());
-        return rareData()->m_internalSlot;
+        return hasInternalSlot() ? rareData()->m_internalSlot.value() : nullptr;
     }
 
     bool hasInternalSlot()
@@ -1099,17 +1286,27 @@ public:
         return state.context();
     }
 
+    // the default implementations below simply throw the "not callable" / "not a constructor"
+    // TypeError, so an uncallable Object needs no check at the call site
+    virtual Value call(ExecutionState& state, const Value& thisValue, const size_t argc, Value* argv);
+    virtual Value construct(ExecutionState& state, const size_t argc, Value* argv, Object* newTarget);
+    virtual void callConstructor(ExecutionState& state, Object* receiver, const size_t argc, Value* argv, Object* newTarget);
+
+#if defined(ENABLE_TCO)
+    bool canBeTailCallTargetRuntime(size_t argc);
+#endif
+
     static Value call(ExecutionState& state, const Value& callee, const Value& thisValue, const size_t argc, Value* argv);
-    static Value construct(ExecutionState& state, const Value& constructor, const size_t argc, Value* argv, Object* newTarget = nullptr);
+    static Value construct(ExecutionState& state, const Value& constructor, const size_t argc, Value* argv, Optional<Object*> newTarget = NullOption);
     // call constructor with already created object(some clients need this)
-    static void callConstructor(ExecutionState& state, const Value& constructor, Object* receiver, const size_t argc, Value* argv, Object* newTarget = nullptr);
+    static void callConstructor(ExecutionState& state, const Value& constructor, Object* receiver, const size_t argc, Value* argv, Optional<Object*> newTarget = NullOption);
 
     static bool setIntegrityLevel(ExecutionState& state, Object* O, bool isSealed);
     static bool testIntegrityLevel(ExecutionState& state, Object* O, bool isSealed);
 
     // http://www.ecma-international.org/ecma-262/6.0/#sec-getmethod
     static Value getMethod(ExecutionState& state, const Value& O, const ObjectPropertyName& propertyName);
-    Optional<Object*> getMethod(ExecutionState& state, const ObjectPropertyName& propertyName); // returns nullptr or callable
+    Optional<Object*> getMethod(ExecutionState& state, const ObjectPropertyName& propertyName, const Value& receiver); // returns nullptr or callable
 
     // https://www.ecma-international.org/ecma-262/#sec-getv
     static Value getV(ExecutionState& state, const Value& O, const ObjectPropertyName& propertyName);
@@ -1121,8 +1318,15 @@ public:
     static bool isCompatiblePropertyDescriptor(ExecutionState& state, bool extensible, const ObjectPropertyDescriptor& desc, const ObjectGetResult& current);
 
     static void throwCannotDefineError(ExecutionState& state, const ObjectStructurePropertyName& P);
-    static void throwCannotWriteError(ExecutionState& state, const ObjectStructurePropertyName& P);
+    // `object` is used only to build the V8-style "of object '#<Ctor>'"/"of #<Ctor>" tag in the
+    // thrown message; `isGetterOnlyAccessor` selects between the "read only property" wording
+    // (non-writable data property) and the "which has only a getter" wording (accessor with a
+    // getter but no setter) - both are strict-mode ASSIGNMENT failures, never
+    // Object.defineProperty/TypedArray-index failures (those keep DefineProperty_NotWritable).
+    static void throwCannotWriteError(ExecutionState& state, Object* object, const ObjectStructurePropertyName& P, bool isGetterOnlyAccessor = false);
     static void throwCannotDeleteError(ExecutionState& state, const ObjectStructurePropertyName& P);
+    // Checks stored descriptors for an accessor without invoking internal methods on proxies.
+    static bool isGetterOnlyAccessorProperty(ExecutionState& state, Object* object, const ObjectPropertyName& P);
     static ArrayObject* createArrayFromList(ExecutionState& state, const uint64_t& size, const Value* buffer);
     static ArrayObject* createArrayFromList(ExecutionState& state, const ValueVector& elements);
     static ValueVector createListFromArrayLike(ExecutionState& state, Value obj, uint8_t types = static_cast<uint8_t>(ElementTypes::ALL));
@@ -1141,18 +1345,31 @@ public:
 
     ALWAYS_INLINE Value uncheckedGetOwnDataProperty(size_t idx)
     {
-        ASSERT(m_structure->readProperty(idx).m_descriptor.isDataProperty());
+        ASSERT(m_structure->propertyDescriptor(idx).isDataProperty());
         return m_values[idx];
     }
 
     ALWAYS_INLINE void uncheckedSetOwnDataProperty(size_t idx, const Value& newValue)
     {
-        ASSERT(m_structure->readProperty(idx).m_descriptor.isDataProperty());
+        ASSERT(m_structure->propertyDescriptor(idx).isDataProperty());
         m_values[idx] = newValue;
     }
 
     virtual void addFinalizer(FinalizerFunction fn, void* data) override;
     virtual bool removeFinalizer(FinalizerFunction fn, void* data) override;
+
+    // true when this object can answer an array-index own property that its
+    // ObjectStructure does not record -- string/typed-array/arguments elements,
+    // proxy traps, API property handlers. such an object used as a prototype
+    // must still count as dirty: fast-mode arrays below it answer holes as
+    // undefined and store in place instead of walking up the chain.
+    // declared last on purpose: a virtual added in the middle of this class
+    // renumbers the vtable slot of every virtual below it -- including the hot
+    // markAsPrototypeObject -- and moves them across cache lines for no reason
+    virtual bool hasIndexedPropertyOutsideStructure() const
+    {
+        return false;
+    }
 
     struct FastLookupSymbolResult {
         FastLookupSymbolResult()
@@ -1203,6 +1420,15 @@ public:
     // special util function for adding property in builtins
     void directDefineOwnProperty(ExecutionState& state, const ObjectPropertyName& P, const ObjectPropertyDescriptor& desc);
 
+    // Registers a builtin native method with the canonical attribute set
+    // (writable + configurable, non-enumerable). Kept out-of-line so the
+    // NativeFunctionObject/ObjectPropertyDescriptor construction is emitted
+    // once instead of being inlined at every install site across the builtins
+    // (significant code-size win). The explicit function-pointer type matches
+    // NativeFunctionPointer (declared in CodeBlock.h, not visible here).
+    // returns the created function object so installers can keep a reference
+    NEVER_INLINE FunctionObject* defineBuiltinFunction(ExecutionState& state, const AtomicString& name, Value (*fn)(ExecutionState&, Value, size_t, Value*, Optional<Object*>), size_t argc);
+
     size_t ownPropertyCountOnStructure() const
     {
         return m_structure->propertyCount();
@@ -1214,6 +1440,14 @@ public:
     }
 
 protected:
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    static inline void fillCompressedGCDescriptor(GC_word* desc)
+    {
+        GC_set_bit(desc, offsetof(Object, m_structure) / 4);
+        GC_set_bit(desc, offsetof(Object, m_prototype) / 4);
+        GC_set_bit(desc, offsetof(Object, m_values) / 4);
+    }
+#endif
     static inline void fillGCDescriptor(GC_word* desc)
     {
         GC_set_bit(desc, GC_WORD_OFFSET(Object, m_structure));
@@ -1225,8 +1459,8 @@ protected:
         : m_structure(nullptr)
         , m_prototype(nullptr)
     {
-        // dummy default constructor
-        // only called by VMInstance::initialize to set tag value
+        // Leave heap references empty for VMInstance's tag initialization and
+        // DateObject's stack temporaries that use only their time value/cache.
     }
 
     explicit Object(ExecutionState& state, Object* proto, size_t defaultSpace);
@@ -1238,24 +1472,93 @@ protected:
     inline ObjectRareData* rareData() const
     {
         ASSERT(hasRareData());
-        return (ObjectRareData*)m_prototype;
+        return reinterpret_cast<ObjectRareData*>(m_prototype.valueWithBase(reinterpret_cast<uintptr_t>(this) & ~uintptr_t(UINT32_MAX)));
     }
 
     ObjectExtendedExtraData* extendedExtraData()
     {
         ASSERT(hasExtendedExtraData());
-        return rareData()->m_extendedExtraData;
+        return rareData()->m_extendedExtraData.value();
     }
 
-    ObjectStructure* m_structure;
-    Object* m_prototype;
+    CompressibleHeapPointer<ObjectStructure> m_structure;
+    CompressibleHeapPointer<Object> m_prototype;
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    CompressedObjectPropertyValueVector m_values;
+#else
     ObjectPropertyValueVector m_values;
+#endif
+
+    ALWAYS_INLINE ObjectStructureFindResult findPropertyInStructure(const ObjectPropertyName& propertyName)
+    {
+        if (LIKELY(propertyName.isUIntType())) {
+            return m_structure->findIndexProperty(propertyName.uintValue());
+        }
+        if (UNLIKELY(m_structure->hasIndexPropertyName())) {
+            uint32_t index = propertyName.objectStructurePropertyName().tryToUseAsIndexProperty();
+            if (index != Value::InvalidIndexPropertyValue) {
+                return m_structure->findIndexProperty(index);
+            }
+        }
+        return m_structure->findNonIndexProperty(propertyName.objectStructurePropertyName());
+    }
+
+    ALWAYS_INLINE ObjectStructure* addPropertyToStructure(const ObjectPropertyName& propertyName, const ObjectStructurePropertyDescriptor& descriptor)
+    {
+        uint32_t index = propertyName.tryToUseAsIndexProperty();
+        if (LIKELY(index != Value::InvalidIndexPropertyValue)) {
+            return m_structure->addIndexProperty(index, descriptor);
+        }
+        return m_structure->addNonIndexProperty(propertyName.objectStructurePropertyName(), descriptor);
+    }
+
+    ALWAYS_INLINE size_t newPropertyIndexAfterAdd(const ObjectPropertyName& propertyName, size_t previousPropertyCount)
+    {
+        if (LIKELY(!m_structure->hasPartitionedNonIndexProperties())) {
+            return previousPropertyCount;
+        }
+        uint32_t index = propertyName.tryToUseAsIndexProperty();
+        if (index != Value::InvalidIndexPropertyValue) {
+            return m_structure->findIndexProperty(index).first;
+        }
+        if (propertyName.isStringType()) {
+            return m_structure->stringPropertyCount() - 1;
+        }
+        return m_structure->namedPropertyCount() - 1;
+    }
+
+    void addValueForNewProperty(ObjectStructure* previousStructure, size_t previousPropertyCount, size_t newPropertyIndex, const Value& value)
+    {
+        ASSERT(newPropertyIndex <= previousPropertyCount);
+        if (UNLIKELY(m_structure->hasPartitionedNonIndexProperties() && !previousStructure->hasPartitionedNonIndexProperties())) {
+            ObjectPropertyValueVector reorderedValues;
+            reorderedValues.resizeWithUninitializedValues(0, previousPropertyCount + 1);
+            for (size_t i = 0; i < previousPropertyCount; i++) {
+                ObjectStructureFindResult result;
+                if (previousStructure->isIndexProperty(i)) {
+                    result = m_structure->findIndexProperty(previousStructure->indexPropertyName(i));
+                } else {
+                    result = m_structure->findProperty(previousStructure->nonIndexPropertyName(i));
+                }
+                ASSERT(result.first != SIZE_MAX);
+                reorderedValues[result.first] = m_values[i];
+            }
+            reorderedValues[newPropertyIndex] = value;
+            m_values = std::move(reorderedValues);
+            return;
+        }
+        if (newPropertyIndex < previousPropertyCount) {
+            m_values.insert(newPropertyIndex, value, previousPropertyCount);
+        } else {
+            m_values.pushBack(value, previousPropertyCount + 1);
+        }
+    }
 
     COMPILE_ASSERT(sizeof(TightVectorWithNoSize<EncodedValue, GCUtil::gc_malloc_allocator<EncodedValue>>) == sizeof(size_t) * 1, "");
 
     ObjectStructure* structure() const
     {
-        return m_structure;
+        return m_structure.value();
     }
 
     ALWAYS_INLINE Value getOwnDataPropertyUtilForObject(ExecutionState& state, size_t idx)
@@ -1265,37 +1568,37 @@ protected:
 
     ALWAYS_INLINE Value getOwnDataPropertyUtilForObject(ExecutionState& state, size_t idx, const Value& receiver)
     {
-        ASSERT(m_structure->readProperty(idx).m_descriptor.isDataProperty());
-        const ObjectStructureItem& item = m_structure->readProperty(idx);
-        if (LIKELY(item.m_descriptor.isPlainDataProperty())) {
+        const ObjectStructurePropertyDescriptor& descriptor = m_structure->propertyDescriptor(idx);
+        ASSERT(descriptor.isDataProperty());
+        if (LIKELY(descriptor.isPlainDataProperty())) {
             return m_values[idx];
         } else {
-            return item.m_descriptor.nativeGetterSetterData()->m_getter(state, this, receiver, m_values[idx]);
+            return descriptor.nativeGetterSetterData()->m_getter(state, this, receiver, m_values[idx]);
         }
     }
 
-    ALWAYS_INLINE bool setOwnDataPropertyUtilForObjectInner(ExecutionState& state, size_t idx, const ObjectStructureItem& item, const Value& newValue, const Value& receiver)
+    ALWAYS_INLINE bool setOwnDataPropertyUtilForObjectInner(ExecutionState& state, size_t idx, const ObjectStructurePropertyDescriptor& descriptor, const Value& newValue, const Value& receiver)
     {
-        if (LIKELY(item.m_descriptor.isPlainDataProperty())) {
+        if (LIKELY(descriptor.isPlainDataProperty())) {
             m_values[idx] = newValue;
             return true;
         } else {
-#if defined(ESCARGOT_64) && defined(ESCARGOT_USE_32BIT_IN_64BIT)
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
             EncodedValue t = m_values[idx];
-            bool ret = item.m_descriptor.nativeGetterSetterData()->m_setter(state, this, receiver, t, newValue);
+            bool ret = descriptor.nativeGetterSetterData()->m_setter(state, this, receiver, t, newValue);
             m_values[idx] = t;
             return ret;
 #else
-            return item.m_descriptor.nativeGetterSetterData()->m_setter(state, this, receiver, m_values[idx], newValue);
+            return descriptor.nativeGetterSetterData()->m_setter(state, this, receiver, m_values[idx], newValue);
 #endif
         }
     }
 
     ALWAYS_INLINE bool setOwnDataPropertyUtilForObject(ExecutionState& state, size_t idx, const Value& newValue, const Value& receiver)
     {
-        const ObjectStructureItem& item = m_structure->readProperty(idx);
-        if (LIKELY(item.m_descriptor.isWritable())) {
-            return setOwnDataPropertyUtilForObjectInner(state, idx, item, newValue, receiver);
+        const ObjectStructurePropertyDescriptor& descriptor = m_structure->propertyDescriptor(idx);
+        if (LIKELY(descriptor.isWritable())) {
+            return setOwnDataPropertyUtilForObjectInner(state, idx, descriptor, newValue, receiver);
         } else {
             return false;
         }
@@ -1304,12 +1607,12 @@ protected:
     Value getOwnPropertyUtilForObjectAccCase(ExecutionState& state, size_t idx, const Value& receiver);
     Value getOwnPropertyUtilForObject(ExecutionState& state, size_t idx, const Value& receiver)
     {
-        const ObjectStructureItem& item = m_structure->readProperty(idx);
-        if (LIKELY(item.m_descriptor.isDataProperty())) {
-            if (LIKELY(item.m_descriptor.isPlainDataProperty())) {
+        const ObjectStructurePropertyDescriptor& descriptor = m_structure->propertyDescriptor(idx);
+        if (LIKELY(descriptor.isDataProperty())) {
+            if (LIKELY(descriptor.isPlainDataProperty())) {
                 return m_values[idx];
             } else {
-                return item.m_descriptor.nativeGetterSetterData()->m_getter(state, this, receiver, m_values[idx]);
+                return descriptor.nativeGetterSetterData()->m_getter(state, this, receiver, m_values[idx]);
             }
         } else {
             return getOwnPropertyUtilForObjectAccCase(state, idx, receiver);
@@ -1318,10 +1621,10 @@ protected:
 
     NEVER_INLINE Value getOwnNonPlainDataPropertyUtilForObject(ExecutionState& state, size_t idx, const Value& receiver)
     {
-        const ObjectStructureItem& item = m_structure->readProperty(idx);
-        if (LIKELY(item.m_descriptor.isDataProperty())) {
-            ASSERT(!item.m_descriptor.isPlainDataProperty());
-            return item.m_descriptor.nativeGetterSetterData()->m_getter(state, this, receiver, m_values[idx]);
+        const ObjectStructurePropertyDescriptor& descriptor = m_structure->propertyDescriptor(idx);
+        if (LIKELY(descriptor.isDataProperty())) {
+            ASSERT(!descriptor.isPlainDataProperty());
+            return descriptor.nativeGetterSetterData()->m_getter(state, this, receiver, m_values[idx]);
         } else {
             return getOwnPropertyUtilForObjectAccCase(state, idx, receiver);
         }
@@ -1330,8 +1633,8 @@ protected:
     bool setOwnPropertyUtilForObjectAccCase(ExecutionState& state, size_t idx, const Value& newValue, const Value& receiver);
     ALWAYS_INLINE bool setOwnPropertyUtilForObject(ExecutionState& state, size_t idx, const Value& newValue, const Value& receiver)
     {
-        const ObjectStructureItem& item = m_structure->readProperty(idx);
-        if (LIKELY(item.m_descriptor.isDataProperty())) {
+        const ObjectStructurePropertyDescriptor& descriptor = m_structure->propertyDescriptor(idx);
+        if (LIKELY(descriptor.isDataProperty())) {
             return setOwnDataPropertyUtilForObject(state, idx, newValue, receiver);
         } else {
             return setOwnPropertyUtilForObjectAccCase(state, idx, newValue, receiver);
@@ -1341,7 +1644,9 @@ protected:
     ALWAYS_INLINE void setOwnPropertyThrowsExceptionWhenStrictMode(ExecutionState& state, size_t idx, const Value& newValue, const Value& receiver)
     {
         if (UNLIKELY(!setOwnPropertyUtilForObject(state, idx, newValue, receiver) && state.inStrictMode())) {
-            throwCannotWriteError(state, m_structure->readProperty(idx).m_propertyName);
+            const ObjectStructurePropertyDescriptor& descriptor = m_structure->propertyDescriptor(idx);
+            Object* tagObject = receiver.isObject() ? receiver.asObject() : this;
+            throwCannotWriteError(state, tagObject, m_structure->propertyName(state, idx), !descriptor.isDataProperty());
         }
     }
 
@@ -1356,6 +1661,15 @@ protected:
     // redefine function used only for builtin installation
     void redefineOwnProperty(ExecutionState& state, const ObjectPropertyName& P, const ObjectPropertyDescriptor& desc);
 };
+
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+COMPILE_ASSERT(sizeof(Object) == 24, "Object should use three 4-byte pointer slots");
+#endif
+
+inline bool Value::isHTMLDDAObject() const
+{
+    return isObject() && asObject()->isHTMLDDA();
+}
 
 class DerivedObject : public Object {
     // DerivedObject is a pure virtual class for sub classes of `Object`

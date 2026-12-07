@@ -20,62 +20,15 @@
 #ifndef BinaryExpressionNotEqualNode_h
 #define BinaryExpressionNotEqualNode_h
 
-#include "ExpressionNode.h"
+#include "EqualityExpressionNode.h"
 
 namespace Escargot {
 
-class BinaryExpressionNotEqualNode : public ExpressionNode {
+class BinaryExpressionNotEqualNode : public EqualityExpressionNode {
 public:
-    BinaryExpressionNotEqualNode(Node* left, Node* right)
-        : ExpressionNode()
-        , m_left(left)
-        , m_right(right)
-    {
-    }
+    using EqualityExpressionNode::EqualityExpressionNode;
 
     virtual ASTNodeType type() override { return ASTNodeType::BinaryExpressionNotEqual; }
-    virtual void generateExpressionByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex dstRegister) override
-    {
-        bool isSlow = !canUseDirectRegister(context, m_left, m_right);
-        bool directBefore = context->m_canSkipCopyToRegister;
-        if (isSlow) {
-            context->m_canSkipCopyToRegister = false;
-        }
-        size_t src0 = m_left->getRegister(codeBlock, context);
-        size_t src1 = m_right->getRegister(codeBlock, context);
-        m_left->generateExpressionByteCode(codeBlock, context, src0);
-        m_right->generateExpressionByteCode(codeBlock, context, src1);
-
-        context->giveUpRegister();
-        context->giveUpRegister();
-
-        if (dstRegister == REGISTER_LIMIT) {
-            codeBlock->pushCode(JumpIfEqual(ByteCodeLOC(m_loc.index), src0, src1, false, false), context, this->m_loc.index);
-        } else {
-            codeBlock->pushCode(BinaryEqual(ByteCodeLOC(m_loc.index), src0, src1, dstRegister, 1), context, this->m_loc.index);
-        }
-
-        context->m_canSkipCopyToRegister = directBefore;
-    }
-
-    virtual void iterateChildrenIdentifier(const std::function<void(AtomicString name, bool isAssignment)>& fn) override
-    {
-        m_left->iterateChildrenIdentifier(fn);
-        m_right->iterateChildrenIdentifier(fn);
-    }
-
-    virtual void iterateChildren(const std::function<void(Node* node)>& fn) override
-    {
-        fn(this);
-
-        m_left->iterateChildren(fn);
-        m_right->iterateChildren(fn);
-    }
-
-
-private:
-    Node* m_left;
-    Node* m_right;
 };
 } // namespace Escargot
 

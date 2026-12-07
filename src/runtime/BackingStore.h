@@ -78,9 +78,14 @@ protected:
             , callback(callback)
         {
         }
+
+        void* operator new(size_t size)
+        {
+            return GC_MALLOC_ATOMIC(size);
+        }
     };
 
-    TightVector<ObserverVectorItem*, GCUtil::gc_malloc_allocator<ObserverVectorItem*>> m_observerItems;
+    CompressibleHeapTightVector<ObserverVectorItem*, GCUtil::gc_malloc_allocator<ObserverVectorItem*>> m_observerItems;
 
 #ifndef NDEBUG
     bool m_isUpdating;
@@ -104,10 +109,15 @@ protected:
 using BackingStoreDeleterCallback = void (*)(void* data, size_t length, void* deleterData);
 
 class BackingStore : public gc, public BufferAddressObserverManager<BackingStore> {
+    friend int getValidValueInNonSharedBackingStore(void* ptr, GC_mark_pair* arr);
+#if defined(ENABLE_THREADING)
+    friend int getValidValueInSharedBackingStore(void* ptr, GC_mark_pair* arr);
+#endif
+
 public:
     static BackingStore* createDefaultNonSharedBackingStore(size_t byteLength);
     static BackingStore* createDefaultResizableNonSharedBackingStore(size_t byteLength, size_t maxByteLength);
-    static BackingStore* createNonSharedBackingStore(void* data, size_t byteLength, BackingStoreDeleterCallback callback, void* callbackData);
+    static BackingStore* createNonSharedBackingStore(void* data, size_t byteLength, BackingStoreDeleterCallback deleter, void* callbackData);
 
 #if defined(ENABLE_THREADING)
     static BackingStore* createDefaultSharedBackingStore(size_t byteLength);
@@ -123,6 +133,12 @@ public:
     virtual size_t maxByteLength() const = 0;
     virtual void* deleterData() const = 0;
     virtual bool isResizable() const = 0;
+
+    virtual size_t byteLengthRMW(size_t newByteLength) // special function used only for WASMMemoryObject
+    {
+        ASSERT_NOT_REACHED();
+        return 0;
+    }
 
     virtual SharedDataBlockInfo* sharedDataBlockInfo() const
     {
@@ -152,6 +168,7 @@ protected:
 
 class NonSharedBackingStore : public BackingStore {
     friend class BackingStore;
+    friend int getValidValueInNonSharedBackingStore(void* ptr, GC_mark_pair* arr);
 
 public:
     virtual bool isShared() const override
@@ -188,12 +205,14 @@ public:
     virtual void resize(size_t newByteLength) override;
     virtual void reallocate(size_t newByteLength) override;
 
+    static int clearNonSharedBackingStore(void* obj);
+
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
 
 private:
-    NonSharedBackingStore(void* data, size_t byteLength, BackingStoreDeleterCallback callback, void* callbackData, bool isAllocatedByPlatform);
-    NonSharedBackingStore(void* data, size_t byteLength, BackingStoreDeleterCallback callback, size_t maxByteLength, bool isAllocatedByPlatform);
+    NonSharedBackingStore(void* data, size_t byteLength, BackingStoreDeleterCallback deleter, void* callbackData, bool isAllocatedByPlatform);
+    NonSharedBackingStore(void* data, size_t byteLength, BackingStoreDeleterCallback deleter, size_t maxByteLength, bool isAllocatedByPlatform);
 
     void* m_data;
     size_t m_byteLength;
@@ -202,18 +221,30 @@ private:
         void* m_deleterData;
         size_t m_maxByteLength;
     };
-    bool m_isAllocatedByPlatform;
-    bool m_isResizable;
+    // bitfields so the alive mark below packs into the same byte instead of costing this
+    // (very numerous) object a whole extra one
+    bool m_isAllocatedByPlatform : 1;
+    bool m_isResizable : 1;
+    // alive mark for clearNonSharedBackingStore. Must not reuse the vptr
+    // (word 0): GC_disclaim_and_reclaim (GCutil reclaim.c) writes the
+    // free-list link into word 0 the moment this disclaim proc first returns
+    // 0, and keeps re-invoking the proc on that same still-unreclaimed slot
+    // on every later sweep; GC_clear_block() zeroes everything *except* word
+    // 0, so a later revisit would read that stale link instead of a real
+    // vtable/zero and wrongly treat the slot as still alive.
+    bool m_gcDisclaimAlive : 1;
 };
 
 #if defined(ENABLE_THREADING)
 class SharedDataBlockInfo {
 public:
-    SharedDataBlockInfo(void* data, size_t byteLength)
+    SharedDataBlockInfo(void* data, size_t byteLength, BackingStoreDeleterCallback deleter)
         : m_data(data)
         , m_byteLength(byteLength)
         , m_refCount(0)
+        , m_deleter(deleter)
     {
+        ASSERT(!!deleter);
     }
 
     virtual ~SharedDataBlockInfo() {}
@@ -247,6 +278,12 @@ public:
         return m_byteLength.load();
     }
 
+    size_t byteLengthRMW(size_t newByteLength)
+    {
+        ASSERT(hasValidReference());
+        return m_byteLength.exchange(newByteLength);
+    }
+
     void ref()
     {
         m_refCount++;
@@ -264,12 +301,13 @@ protected:
     // defined as atomic value to not to use a lock
     std::atomic<size_t> m_byteLength;
     std::atomic<size_t> m_refCount;
+    BackingStoreDeleterCallback m_deleter;
 };
 
 class GrowableSharedDataBlockInfo : public SharedDataBlockInfo {
 public:
-    GrowableSharedDataBlockInfo(void* data, size_t byteLength, size_t maxByteLength)
-        : SharedDataBlockInfo(data, byteLength)
+    GrowableSharedDataBlockInfo(void* data, size_t byteLength, size_t maxByteLength, BackingStoreDeleterCallback deleter)
+        : SharedDataBlockInfo(data, byteLength, deleter)
         , m_maxByteLength(maxByteLength)
     {
     }
@@ -297,6 +335,7 @@ private:
 
 class SharedBackingStore : public BackingStore {
     friend class BackingStore;
+    friend int getValidValueInSharedBackingStore(void* ptr, GC_mark_pair* arr);
 
 public:
     virtual bool isShared() const override
@@ -339,7 +378,14 @@ public:
         return m_sharedDataBlockInfo->isGrowable();
     }
 
+    virtual size_t byteLengthRMW(size_t newByteLength) override
+    {
+        return m_sharedDataBlockInfo->byteLengthRMW(newByteLength);
+    }
+
     virtual void resize(size_t newByteLength) override;
+
+    static int clearSharedBackingStore(void* obj);
 
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
@@ -347,6 +393,12 @@ public:
 private:
     SharedBackingStore(SharedDataBlockInfo* sharedInfo);
 
+    // Also doubles as the alive mark for clearSharedBackingStore: nulled out
+    // once the slot is disposed. Unlike the vptr (word 0), GC_clear_block()
+    // reliably zeroes this on every sweep pass, including revisits of an
+    // already-reclaimed slot -- see the comment on
+    // NonSharedBackingStore::m_gcDisclaimAlive for why word 0 can't be used
+    // for this.
     SharedDataBlockInfo* m_sharedDataBlockInfo;
 };
 #endif

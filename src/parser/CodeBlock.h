@@ -21,6 +21,7 @@
 #define __EscargotCodeBlock__
 
 #include "parser/ast/CommonASTData.h"
+#include "parser/ScriptSource.h"
 #include "runtime/AtomicString.h"
 
 namespace Escargot {
@@ -34,9 +35,34 @@ class Object;
 struct ASTScopeContext;
 struct ByteCodeGenerateContext;
 
-typedef HashMap<AtomicString, StorePositiveNumberAsOddNumber, std::hash<AtomicString>, std::equal_to<AtomicString>,
-                GCUtil::gc_malloc_allocator<std::pair<AtomicString const, StorePositiveNumberAsOddNumber>>>
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+class CompressibleVariableMapIndex {
+public:
+    CompressibleVariableMapIndex(size_t index = 0)
+    {
+        // The cage cannot hold enough identifier records to exceed this bound.
+        RELEASE_ASSERT(index <= (UINT32_MAX >> 1));
+        m_index = (static_cast<uint32_t>(index) << 1) | 1;
+    }
+
+    operator size_t() const
+    {
+        return m_index >> 1;
+    }
+
+private:
+    uint32_t m_index;
+};
+
+typedef HashMap<CompressibleAtomicString, CompressibleVariableMapIndex, std::hash<CompressibleAtomicString>, std::equal_to<CompressibleAtomicString>,
+                CompressiblePointerAllocator<std::pair<const CompressibleAtomicString, CompressibleVariableMapIndex>>>
     FunctionContextVarMap;
+static_assert(sizeof(tsl::detail_robin_hash::bucket_entry<std::pair<CompressibleAtomicString, CompressibleVariableMapIndex>, false>) == 12, "Variable-map buckets must keep four-byte keys and indexes");
+#else
+typedef HashMap<AtomicString, StorePositiveNumberAsOddNumber, std::hash<AtomicString>, std::equal_to<AtomicString>,
+                GCUtil::gc_malloc_atomic_allocator<std::pair<AtomicString const, size_t>>>
+    FunctionContextVarMap;
+#endif
 
 // length of argv is same with NativeFunctionInfo.m_argumentCount
 // only in construct call, newTarget have Object*
@@ -116,7 +142,7 @@ protected:
 };
 
 class NativeCodeBlock : public CodeBlock {
-    friend int getValidValueInNativeCodeBlock(void* ptr, GC_mark_custom_result* arr);
+    friend int getValidValueInNativeCodeBlock(void* ptr, GC_mark_pair* arr);
 
 public:
     void* operator new(size_t size);
@@ -171,14 +197,14 @@ private:
     bool m_isNativeConstructor : 1;
     bool m_isStrict : 1;
     uint16_t m_functionLength;
-    AtomicString m_functionName;
+    CompressibleAtomicString m_functionName;
     NativeFunctionPointer m_nativeFunction;
 };
 
 struct InterpretedCodeBlockRareData : public gc {
-    FunctionContextVarMap* m_identifierInfoMap;
+    Optional<FunctionContextVarMap*> m_identifierInfoMap;
     TightVector<Optional<ArrayObject*>, GCUtil::gc_malloc_allocator<Optional<ArrayObject*>>> m_taggedTemplateLiteralCache;
-    AtomicStringTightVector* m_classPrivateNames;
+    Optional<AtomicStringTightVector*> m_classPrivateNames;
 #ifdef ESCARGOT_DEBUGGER
     size_t m_debuggerLineStart;
 #endif /* ESCARGOT_DEBUGGER */
@@ -192,7 +218,7 @@ struct InterpretedCodeBlockRareData : public gc {
     {
     }
 
-    InterpretedCodeBlockRareData(FunctionContextVarMap* map, AtomicStringTightVector* classPrivateNames)
+    InterpretedCodeBlockRareData(Optional<FunctionContextVarMap*> map, Optional<AtomicStringTightVector*> classPrivateNames)
         : m_identifierInfoMap(map)
         , m_classPrivateNames(classPrivateNames)
 #ifdef ESCARGOT_DEBUGGER
@@ -206,7 +232,8 @@ typedef TightVector<InterpretedCodeBlock*, GCUtil::gc_malloc_allocator<Interpret
 
 class InterpretedCodeBlock : public CodeBlock {
     friend class ScriptParser;
-    friend int getValidValueInInterpretedCodeBlock(void* ptr, GC_mark_custom_result* arr);
+    friend int getValidValueInInterpretedCodeBlock(void* ptr, GC_mark_pair* arr);
+    friend void initializeCustomAllocators();
 #if defined(ENABLE_CODE_CACHE)
     friend class CodeCache;
     friend class CodeCacheWriter;
@@ -218,7 +245,10 @@ public:
         bool m_isResultSaved : 1;
         bool m_isStackAllocated : 1;
         bool m_isMutable : 1;
+        bool m_isUsing : 1;
         bool m_isGlobalLexicalVariable : 1;
+        // the binding lives in the indexed heap storage of a FunctionEnvironmentRecordOnHeap
+        bool m_isFunctionHeapStorage : 1;
         enum DeclarationType ENSURE_ENUM_UNSIGNED {
             VarDeclared,
             LexicallyDeclared,
@@ -235,7 +265,9 @@ public:
             : m_isResultSaved(false)
             , m_isStackAllocated(false)
             , m_isMutable(false)
+            , m_isUsing(false)
             , m_isGlobalLexicalVariable(false)
+            , m_isFunctionHeapStorage(false)
             , m_type(VarDeclared)
             , m_blockIndex(LEXICAL_BLOCK_INDEX_MAX)
             , m_upperIndex(SIZE_MAX)
@@ -244,11 +276,38 @@ public:
         }
     };
 
+    // Keep the existing SIZE_MAX sentinel at call sites while storing four bytes.
+    class CompressibleIdentifierIndex {
+    public:
+        CompressibleIdentifierIndex()
+            : m_index(UINT32_MAX)
+        {
+        }
+
+        CompressibleIdentifierIndex& operator=(size_t index)
+        {
+            RELEASE_ASSERT(index == SIZE_MAX || index < UINT32_MAX);
+            m_index = index == SIZE_MAX ? UINT32_MAX : static_cast<uint32_t>(index);
+            return *this;
+        }
+
+        operator size_t() const
+        {
+            return m_index == UINT32_MAX ? SIZE_MAX : m_index;
+        }
+
+    private:
+        uint32_t m_index;
+    };
+
+    COMPILE_ASSERT(sizeof(CompressibleIdentifierIndex) == sizeof(uint32_t), "");
+
     struct BlockIdentifierInfo {
         bool m_needToAllocateOnStack : 1;
         bool m_isMutable : 1;
-        size_t m_indexForIndexedStorage; // TODO reduce variable size into uint16_t.
-        AtomicString m_name;
+        bool m_isUsing : 1;
+        CompressibleIdentifierIndex m_indexForIndexedStorage;
+        CompressibleAtomicString m_name;
     };
 
     typedef TightVector<BlockIdentifierInfo, GCUtil::gc_malloc_atomic_allocator<BlockIdentifierInfo>> BlockIdentifierInfoVector;
@@ -407,11 +466,17 @@ public:
         bool m_isParameterName : 1;
         bool m_isExplicitlyDeclaredOrParameterName : 1;
         bool m_isVarDeclaration : 1;
-        size_t m_indexForIndexedStorage; // TODO reduce variable size into uint16_t.
-        AtomicString m_name;
+        CompressibleIdentifierIndex m_indexForIndexedStorage;
+        CompressibleAtomicString m_name;
     };
 
-    typedef TightVector<IdentifierInfo, GCUtil::gc_malloc_atomic_allocator<IdentifierInfo>> IdentifierInfoVector;
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    COMPILE_ASSERT(sizeof(BlockIdentifierInfo) == 12, "");
+    COMPILE_ASSERT(sizeof(IdentifierInfo) == 12, "");
+#endif
+
+    typedef CompressibleHeapTightVector<IdentifierInfo, GCUtil::gc_malloc_atomic_allocator<IdentifierInfo>> IdentifierInfoVector;
+    typedef CompressibleHeapTightVector<CompressibleAtomicString, GCUtil::gc_malloc_atomic_allocator<CompressibleAtomicString>> ParameterNameVector;
 
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
@@ -445,13 +510,13 @@ public:
 
     virtual InterpretedCodeBlockRareData* rareData() const
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
         return nullptr;
     }
 
     virtual TightVector<Optional<ArrayObject*>, GCUtil::gc_malloc_allocator<Optional<ArrayObject*>>>& taggedTemplateLiteralCache()
     {
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
         TightVector<Optional<ArrayObject*>, GCUtil::gc_malloc_allocator<Optional<ArrayObject*>>>* tempVector;
         return *tempVector;
     }
@@ -476,14 +541,17 @@ public:
         return m_script;
     }
 
-    const StringView& src()
-    {
-        return m_src;
-    }
+    // function source including parameters
+    SourceRange src() const;
 
     ByteCodeBlock* byteCodeBlock()
     {
-        return m_byteCodeBlock;
+        return m_byteCodeBlock.get().unwrap();
+    }
+
+    ALWAYS_INLINE Optional<ByteCodeBlock*> byteCodeBlockWithBase(uintptr_t base) const
+    {
+        return m_byteCodeBlock.getWithBase(base);
     }
 
     void setByteCodeBlock(ByteCodeBlock* block)
@@ -496,9 +564,34 @@ public:
         m_byteCodeBlock = block;
     }
 
+    uint32_t pruningCount() const
+    {
+        return m_pruningCount;
+    }
+
+    void incrementPruningCount()
+    {
+        m_pruningCount++;
+    }
+
+    uint32_t survivalCount() const
+    {
+        return m_survivalCount;
+    }
+
+    void incrementSurvivalCount()
+    {
+        m_survivalCount++;
+    }
+
+    void resetSurvivalCount()
+    {
+        m_survivalCount = 0;
+    }
+
     InterpretedCodeBlock* parent()
     {
-        return m_parent;
+        return m_parent.get().unwrap();
     }
 
     bool hasChildren() const
@@ -513,7 +606,7 @@ public:
     InterpretedCodeBlockVector& children() const
     {
         ASSERT(!!m_children);
-        return *m_children;
+        return *m_children.value();
     }
 
     void setParent(InterpretedCodeBlock* parentCodeBlock)
@@ -530,14 +623,21 @@ public:
     InterpretedCodeBlock* childBlockAt(size_t idx)
     {
         ASSERT(!!m_children && idx < m_children->size());
-        return (*m_children)[idx];
+        return (*m_children.value())[idx];
     }
 
-    const AtomicStringTightVector& parameterNames() const
+    const ParameterNameVector& parameterNames() const
     {
         // return all parameter names vector including targets of patterns and rest element
         return m_parameterNames;
     }
+
+#ifndef ESCARGOT_DEBUGGER
+    uint16_t parameterUsed() const
+    {
+        return m_parameterUsed;
+    }
+#endif
 
     const IdentifierInfoVector& identifierInfos() const
     {
@@ -546,7 +646,7 @@ public:
 
     BlockInfo** blockInfos() const
     {
-        return m_blockInfos;
+        return m_blockInfos.unwrap();
     }
 
     size_t blockInfosLength() const
@@ -554,9 +654,9 @@ public:
         return m_blockInfosLength;
     }
 
-    ExtendedNodeLOC functionStart()
+    ExtendedNodeLOC functionStart() const
     {
-        return m_functionStart;
+        return ExtendedNodeLOC(m_functionStartLine, m_functionStartColumn, m_sourceStart);
     }
 
 #if !(defined NDEBUG) || defined ESCARGOT_DEBUGGER
@@ -630,6 +730,11 @@ public:
         m_isDerivedClassConstructor = true;
     }
 
+    void setAsImplicitDerivedClassConstructor()
+    {
+        m_isImplicitDerivedClassConstructor = true;
+    }
+
     void setNeedsVirtualIDOperation()
     {
         ASSERT(isInterpretedCodeBlock());
@@ -649,6 +754,11 @@ public:
     bool hasEval() const
     {
         return m_hasEval;
+    }
+
+    bool hasEvalInParameter() const
+    {
+        return m_hasEvalInParameter;
     }
 
     bool hasWith() const
@@ -709,6 +819,11 @@ public:
     bool isDerivedClassConstructor() const
     {
         return m_isDerivedClassConstructor;
+    }
+
+    bool isImplicitDerivedClassConstructor() const
+    {
+        return m_isImplicitDerivedClassConstructor;
     }
 
     bool isObjectMethod() const
@@ -785,6 +900,11 @@ public:
         return m_allowArguments;
     }
 
+    bool hasExplicitArgumentsDeclaration() const
+    {
+        return m_hasExplicitArgumentsDeclaration;
+    }
+
     bool hasDynamicSourceCode() const
     {
         return m_hasDynamicSourceCode;
@@ -856,8 +976,8 @@ public:
     BlockInfo* blockInfo(LexicalBlockIndex blockIndex)
     {
         for (size_t i = 0; i < m_blockInfosLength; i++) {
-            if (m_blockInfos[i]->blockIndex() == blockIndex) {
-                return m_blockInfos[i];
+            if (blockInfos()[i]->blockIndex() == blockIndex) {
+                return blockInfos()[i];
             }
         }
         ASSERT_NOT_REACHED();
@@ -886,7 +1006,7 @@ public:
 
     bool hasAncestorUsesNonIndexedVariableStorage()
     {
-        auto ptr = m_parent;
+        auto ptr = m_parent.get();
 
         while (ptr) {
             if (!ptr->canUseIndexedVariableStorage()) {
@@ -915,23 +1035,25 @@ public:
         return findVarName(name) != SIZE_MAX;
     }
 
-    bool hasParameterName(const AtomicString& name)
+    // Like hasName(), but ignores the implicit bookkeeping slot that
+    // captureArguments() unconditionally registers for "arguments" the moment
+    // usesArgumentsObject() is set (that slot has m_isExplicitlyDeclaredOrParameterName
+    // == false; it isn't a real declaration, just where the materialized ArgumentsObject
+    // gets stored). A plain hasName() check for "arguments" is therefore true for every
+    // ordinary use of the arguments object -- exactly the case callers of this function
+    // need to distinguish from genuine shadowing (a parameter/var/let/const literally
+    // named `arguments`) -- so LoadArgumentsElement's bytecode-gen fast-path guards use
+    // this instead. (Defined out-of-line in CodeBlock.cpp: Context is only forward-declared
+    // here.)
+    bool hasExplicitArgumentsBinding(LexicalBlockIndex blockIndex);
+
+    bool isParameterName(const AtomicString& name)
     {
         for (size_t i = 0; i < parameterNamesCount(); i++) {
             if (m_parameterNames[i] == name) {
                 return true;
             }
         }
-        return false;
-    }
-
-    bool isParameterName(const AtomicString& name)
-    {
-        size_t r = findVarName(name);
-        if (r != SIZE_MAX) {
-            return m_identifierInfos[r].m_isParameterName;
-        }
-
         return false;
     }
 
@@ -957,26 +1079,34 @@ public:
 #endif
 
 protected:
-    Script* m_script;
-    StringView m_src; // function source including parameters
-    ByteCodeBlock* m_byteCodeBlock;
+    CompressibleHeapPointer<Script> m_script;
+    CompressibleHeapPointer<ByteCodeBlock> m_byteCodeBlock;
+    CompressibleHeapPointer<InterpretedCodeBlock> m_parent;
+    CompressibleHeapPointer<InterpretedCodeBlockVector> m_children;
 
-    InterpretedCodeBlock* m_parent;
-    InterpretedCodeBlockVector* m_children;
+    // The Script owns the source; functionStart().index is this same offset.
+    size_t m_sourceStart;
+    size_t m_sourceEnd;
 
     // all parameter names including targets of patterns and rest element
-    AtomicStringTightVector m_parameterNames;
+    ParameterNameVector m_parameterNames;
     IdentifierInfoVector m_identifierInfos;
-    BlockInfo** m_blockInfos;
+    // Generic block arrays are static and cannot be stored as cage offsets.
+    Optional<BlockInfo**> m_blockInfos;
     static constexpr size_t maxBlockInfosLength = ((1 << 24) - 1);
     uint32_t m_blockInfosLength : 24;
     uint16_t m_constructedObjectPropertyCount : 8;
 
-    AtomicString m_functionName;
+    CompressibleAtomicString m_functionName;
 
-    ExtendedNodeLOC m_functionStart; // point to the start position
+    size_t m_functionStartLine;
+    size_t m_functionStartColumn;
 #if !(defined NDEBUG) || defined ESCARGOT_DEBUGGER
     ExtendedNodeLOC m_bodyEndLOC;
+#endif
+
+#ifndef ESCARGOT_DEBUGGER
+    uint16_t m_parameterUsed : 16; // 0xFFFF means all parameters are used or parameter is more than 16
 #endif
 
     uint16_t m_functionLength : 16;
@@ -989,6 +1119,9 @@ protected:
     LexicalBlockIndex m_functionBodyBlockIndex : 16;
     LexicalBlockIndex m_lexicalBlockIndexFunctionLocatedIn : 16;
 
+    uint16_t m_pruningCount : 16;
+    uint16_t m_survivalCount : 16;
+
     bool m_isFunctionNameUsedBySelf : 1;
     bool m_isFunctionNameSaveOnHeap : 1;
     bool m_isFunctionNameExplicitlyDeclared : 1;
@@ -997,6 +1130,7 @@ protected:
     bool m_canAllocateEnvironmentOnStack : 1;
     bool m_hasDescendantUsesNonIndexedVariableStorage : 1;
     bool m_hasEval : 1;
+    bool m_hasEvalInParameter : 1;
     bool m_hasWith : 1;
     bool m_isStrict : 1;
     bool m_inWith : 1;
@@ -1012,6 +1146,9 @@ protected:
     bool m_isFunctionBodyOnlyVirtualArrowFunctionExpression : 1;
     bool m_isClassConstructor : 1;
     bool m_isDerivedClassConstructor : 1;
+    // The synthesized `constructor(...args) { super(...args); }` forwards the
+    // incoming argument List directly. It must not observe Array iteration.
+    bool m_isImplicitDerivedClassConstructor : 1;
     bool m_isObjectMethod : 1;
     bool m_isClassMethod : 1;
     bool m_isClassStaticMethod : 1;
@@ -1023,6 +1160,7 @@ protected:
     bool m_allowSuperCall : 1;
     bool m_allowSuperProperty : 1;
     bool m_allowArguments : 1;
+    bool m_hasExplicitArgumentsDeclaration : 1;
     // represent if its source code is created dynamically by createDynamicFunctionScript
     bool m_hasDynamicSourceCode : 1;
 #if defined(ENABLE_TCO)
@@ -1038,18 +1176,24 @@ protected:
 #endif
 
     // init global CodeBlock
-    InterpretedCodeBlock(Context* ctx, Script* script, StringView src, ASTScopeContext* scopeCtx, bool isEvalCode, bool isEvalCodeInFunction);
+    InterpretedCodeBlock(Context* ctx, Script* script, ASTScopeContext* scopeCtx, bool isEvalCode, bool isEvalCodeInFunction);
     // init function CodeBlock
-    InterpretedCodeBlock(Context* ctx, Script* script, StringView src, ASTScopeContext* scopeCtx, InterpretedCodeBlock* parentBlock, bool isEvalCode, bool isEvalCodeInFunction);
+    InterpretedCodeBlock(Context* ctx, Script* script, ASTScopeContext* scopeCtx, InterpretedCodeBlock* parentBlock, bool isEvalCode, bool isEvalCodeInFunction);
     // empty CodeBlock (for CodeCache loading)
     InterpretedCodeBlock(Context* ctx, Script* script);
 
-    static InterpretedCodeBlock* createInterpretedCodeBlock(Context* ctx, Script* script, StringView src, ASTScopeContext* scopeCtx, bool isEvalCode, bool isEvalCodeInFunction);
-    static InterpretedCodeBlock* createInterpretedCodeBlock(Context* ctx, Script* script, StringView src, ASTScopeContext* scopeCtx, InterpretedCodeBlock* parentBlock, bool isEvalCode, bool isEvalCodeInFunction);
+    static InterpretedCodeBlock* createInterpretedCodeBlock(Context* ctx, Script* script, ASTScopeContext* scopeCtx, bool isEvalCode, bool isEvalCodeInFunction);
+    static InterpretedCodeBlock* createInterpretedCodeBlock(Context* ctx, Script* script, ASTScopeContext* scopeCtx, InterpretedCodeBlock* parentBlock, bool isEvalCode, bool isEvalCodeInFunction);
     static InterpretedCodeBlock* createInterpretedCodeBlock(Context* ctx, Script* script, bool needRareData = false);
 
     void recordGlobalParsingInfo(ASTScopeContext* scopeCtx, bool isEvalCode, bool isEvalCodeInFunction);
     void recordFunctionParsingInfo(ASTScopeContext* scopeCtxm, bool isEvalCode, bool isEvalCodeInFunction);
+
+    bool needsParameterEnvironment(LexicalBlockIndex blockIndex) const
+    {
+        return (m_hasEvalInParameter && isArrowFunctionExpression() && blockIndex == 0)
+            || (m_hasEval && m_functionBodyBlockIndex && blockIndex == m_functionBodyBlockIndex);
+    }
 
     void computeBlockVariables(LexicalBlockIndex currentBlockIndex, size_t currentStackAllocatedVariableIndex, size_t& maxStackAllocatedVariableDepth);
     void initBlockScopeInformation(ASTScopeContext* scopeCtx);
@@ -1061,8 +1205,8 @@ protected:
         size_t blockVectorIndex = SIZE_MAX;
         size_t blockInfoSize = m_blockInfosLength;
         for (size_t i = 0; i < blockInfoSize; i++) {
-            if (m_blockInfos[i]->blockIndex() == blockIndex) {
-                b = m_blockInfos[i];
+            if (blockInfos()[i]->blockIndex() == blockIndex) {
+                b = blockInfos()[i];
                 blockVectorIndex = i;
                 break;
             }
@@ -1086,8 +1230,8 @@ protected:
             bool finded = false;
 #endif
             for (size_t i = 0; i < blockInfoSize; i++) {
-                if (m_blockInfos[i]->blockIndex() == b->parentBlockIndex()) {
-                    b = m_blockInfos[i];
+                if (blockInfos()[i]->blockIndex() == b->parentBlockIndex()) {
+                    b = blockInfos()[i];
                     blockVectorIndex = i;
 #ifndef NDEBUG
                     finded = true;
@@ -1104,7 +1248,8 @@ protected:
 
 class InterpretedCodeBlockWithRareData : public InterpretedCodeBlock {
     friend class InterpretedCodeBlock;
-    friend int getValidValueInInterpretedCodeBlockWithRareData(void* ptr, GC_mark_custom_result* arr);
+    friend int getValidValueInInterpretedCodeBlockWithRareData(void* ptr, GC_mark_pair* arr);
+    friend void initializeCustomAllocators();
 
 public:
     void* operator new(size_t size);
@@ -1118,7 +1263,7 @@ public:
     virtual InterpretedCodeBlockRareData* rareData() const override
     {
         ASSERT(!!m_rareData);
-        return m_rareData;
+        return m_rareData.value();
     }
 
     virtual TightVector<Optional<ArrayObject*>, GCUtil::gc_malloc_allocator<Optional<ArrayObject*>>>& taggedTemplateLiteralCache() override
@@ -1140,9 +1285,9 @@ public:
     }
 
 private:
-    InterpretedCodeBlockWithRareData(Context* ctx, Script* script, StringView src, ASTScopeContext* scopeCtx, bool isEvalCode, bool isEvalCodeInFunction);
+    InterpretedCodeBlockWithRareData(Context* ctx, Script* script, ASTScopeContext* scopeCtx, bool isEvalCode, bool isEvalCodeInFunction);
 
-    InterpretedCodeBlockWithRareData(Context* ctx, Script* script, StringView src, ASTScopeContext* scopeCtx, InterpretedCodeBlock* parentBlock, bool isEvalCode, bool isEvalCodeInFunction);
+    InterpretedCodeBlockWithRareData(Context* ctx, Script* script, ASTScopeContext* scopeCtx, InterpretedCodeBlock* parentBlock, bool isEvalCode, bool isEvalCodeInFunction);
 
     InterpretedCodeBlockWithRareData(Context* ctx, Script* script)
         : InterpretedCodeBlock(ctx, script)
@@ -1150,8 +1295,12 @@ private:
     {
     }
 
-    InterpretedCodeBlockRareData* m_rareData;
+    CompressibleHeapPointer<InterpretedCodeBlockRareData> m_rareData;
 };
+
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT) && defined(NDEBUG) && !defined(ESCARGOT_DEBUGGER)
+static_assert(sizeof(InterpretedCodeBlock) == 128, "Code-block metadata must retain its compact layout");
+#endif
 } // namespace Escargot
 
 #endif

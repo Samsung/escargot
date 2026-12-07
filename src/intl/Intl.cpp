@@ -49,11 +49,40 @@
 #include "runtime/Value.h"
 #include "runtime/Object.h"
 #include "runtime/ArrayObject.h"
+#include "runtime/DateObject.h"
 #include "runtime/VMInstance.h"
 #include "Intl.h"
 #include "IntlLocale.h"
 
 namespace Escargot {
+
+Intl::StringVectorToUCharList::StringVectorToUCharList(const StringVector& strings)
+    : m_ownedStrings(strings.size())
+{
+    for (size_t i = 0; i < strings.size(); i++) {
+        auto data = strings[i]->toUTF16StringData();
+        if (data.size()) {
+            m_ownedStrings[i].assign(data.data(), data.size());
+        }
+    }
+    initialize(m_ownedStrings);
+}
+
+Intl::StringVectorToUCharList::StringVectorToUCharList(const std::vector<UTF16StringDataNonGCStd>& strings)
+{
+    initialize(strings);
+}
+
+void Intl::StringVectorToUCharList::initialize(const std::vector<UTF16StringDataNonGCStd>& strings)
+{
+    m_strings.resize(strings.size());
+    m_stringLengths.resize(strings.size());
+    for (size_t i = 0; i < strings.size(); i++) {
+        m_strings[i] = strings[i].data();
+        ASSERT(m_strings[i][strings[i].size()] == 0);
+        m_stringLengths[i] = strings[i].size();
+    }
+}
 
 // Invalid tags starting with: https://github.com/tc39/ecma402/pull/289
 static bool isValidTagInBCP47ButInvalidOnUTS35(const std::string& s)
@@ -95,7 +124,7 @@ static std::string grandfatheredLangTag(const std::string& locale)
     tagMap["sgn-ch-de"] = "sgg";
     // Regular.
     tagMap["art-lojban"] = "jbo";
-    tagMap["cel-gaulish"] = "xtg-x-cel-gaulish";
+    tagMap["cel-gaulish"] = "xtg";
     tagMap["no-bok"] = "nb";
     tagMap["no-nyn"] = "nn";
     tagMap["zh-guoyu"] = "zh";
@@ -112,6 +141,49 @@ static std::string grandfatheredLangTag(const std::string& locale)
         return iter->second;
     }
     return std::string();
+}
+
+// A regular grandfathered tag ceases to be a literal grandfathered tag once
+// variants or extensions are appended. After normal variant sorting, CLDR's
+// languageAlias data still treats its former second subtag as an alias.
+static std::string canonicalizeRegularGrandfatheredVariant(const std::string& tag)
+{
+    auto parts = split(tag, '-');
+    if (parts.empty()) {
+        return tag;
+    }
+
+    struct Alias {
+        const char* language;
+        const char* variant;
+        const char* replacement;
+    };
+    static const Alias aliases[] = {
+        { "art", "lojban", "jbo" },
+        { "cel", "gaulish", "xtg" },
+        { "zh", "guoyu", "zh" },
+        { "zh", "hakka", "hak" },
+        { "zh", "xiang", "hsn" },
+    };
+    for (const auto& alias : aliases) {
+        if (parts[0] != alias.language) {
+            continue;
+        }
+        auto it = std::find(parts.begin() + 1, parts.end(), alias.variant);
+        if (it == parts.end()) {
+            continue;
+        }
+        parts[0] = alias.replacement;
+        parts.erase(it);
+        std::string result;
+        for (size_t i = 0; i < parts.size(); ++i) {
+            if (i)
+                result += '-';
+            result += parts[i];
+        }
+        return result;
+    }
+    return tag;
 }
 
 static std::string intlPreferredLanguageTagStartWithA(const std::string& tag)
@@ -1244,6 +1316,10 @@ static std::string intlPreferredRegionTag(const std::string& tag)
         return "YE";
     if (tag == "ZR")
         return "CD";
+    // CLDR territoryAlias: the numeric UN M.49 code is canonicalized
+    // to its alpha-2 region in Unicode locale identifiers.
+    if (tag == "554")
+        return "NZ";
     return "";
 }
 
@@ -1254,6 +1330,20 @@ static std::string preferredRegion(const std::string& region)
         return preferred;
     }
     return region;
+}
+
+static std::string preferredComplexRegion(const std::string& language, const std::string& script, const std::string& region)
+{
+    if (region == "SU" || region == "810") {
+        if (language == "hy" || script == "Armn")
+            return "AM";
+        return "RU";
+    }
+    if (region == "CS")
+        return "RS";
+    if (region == "NT")
+        return "SA";
+    return preferredRegion(region);
 }
 
 static std::string privateUseLangTag(const std::vector<std::string>& parts, size_t startIndex)
@@ -1383,6 +1473,52 @@ static bool canonicalizeLanguageTagHelper(std::vector<std::string>& parts, const
                 value.clear();
             }
 
+            for (auto& keyword : values) {
+                std::string& keywordKey = keyword.first;
+                std::vector<std::string>& keywordValue = keyword.second;
+                if (keywordKey == "ca" && keywordValue.size() == 3 && keywordValue[0] == "ethiopic" && keywordValue[1] == "amete" && keywordValue[2] == "alem") {
+                    keywordValue = { "ethioaa" };
+                    continue;
+                }
+                if (keywordValue.size() != 1)
+                    continue;
+                std::string& type = keywordValue[0];
+                if (keywordKey == "ca" && type == "ethiopic-amete-alem")
+                    type = "ethioaa";
+                else if (keywordKey == "ca" && type == "islamicc")
+                    type = "islamic-civil";
+                else if (keywordKey == "ks" && type == "primary")
+                    type = "level1";
+                else if (keywordKey == "ks" && type == "tertiary")
+                    type = "level3";
+                else if (keywordKey == "ms" && type == "imperial")
+                    type = "uksystem";
+                else if ((keywordKey == "rg" || keywordKey == "sd") && type == "no23")
+                    type = "no50";
+                else if ((keywordKey == "rg" || keywordKey == "sd") && type == "cn11")
+                    type = "cnbj";
+                else if ((keywordKey == "rg" || keywordKey == "sd") && type == "cz10a")
+                    type = "cz110";
+                else if ((keywordKey == "rg" || keywordKey == "sd") && (type == "fra" || type == "frg"))
+                    type = "frges";
+                else if ((keywordKey == "rg" || keywordKey == "sd") && type == "lud")
+                    type = "lucl";
+                else if (keywordKey == "tz" && type == "cnckg")
+                    type = "cnsha";
+                else if (keywordKey == "tz" && type == "eire")
+                    type = "iedub";
+                else if (keywordKey == "tz" && type == "est")
+                    type = "papty";
+                else if (keywordKey == "tz" && type == "gmt0")
+                    type = "gmt";
+                else if (keywordKey == "tz" && (type == "uct" || type == "zulu"))
+                    type = "utc";
+                else if ((keywordKey == "kb" || keywordKey == "kc" || keywordKey == "kh" || keywordKey == "kk" || keywordKey == "kn") && type == "yes")
+                    type = "true";
+                if (type == "true")
+                    keywordValue.clear();
+            }
+
             std::sort(values.begin(), values.end(),
                       [](const std::pair<std::string, std::vector<std::string>>& a, const std::pair<std::string, std::vector<std::string>>& b) -> bool {
                           return a.first < b.first;
@@ -1448,6 +1584,50 @@ static bool canonicalizeLanguageTagHelper(std::vector<std::string>& parts, const
                     single += '-';
                 }
                 single += extPart;
+            }
+
+            if (singletonValue.key == 't') {
+                std::vector<std::string> transformed = split(single, '-');
+                size_t index = 0;
+                std::string canonicalTlang;
+                if (transformed.size() && Intl::isUnicodeLanguageSubtag(transformed[0])) {
+                    size_t languageEnd = 0;
+                    while (languageEnd < transformed.size()
+                           && !(transformed[languageEnd].length() == 2
+                                && isASCIIAlpha(transformed[languageEnd][0])
+                                && isASCIIDigit(transformed[languageEnd][1])))
+                        ++languageEnd;
+                    std::string tlang;
+                    for (size_t i = 0; i < languageEnd; ++i) {
+                        if (i)
+                            tlang += '-';
+                        tlang += transformed[i];
+                    }
+                    canonicalTlang = Intl::canonicalizeLanguageTag(tlang).canonicalizedTag.value()->toNonGCUTF8StringData();
+                    std::transform(canonicalTlang.begin(), canonicalTlang.end(), canonicalTlang.begin(), tolower);
+                    index = languageEnd;
+                }
+                std::vector<std::pair<std::string, std::string>> fields;
+                while (index < transformed.size()) {
+                    std::string key = transformed[index++];
+                    std::string value;
+                    while (index < transformed.size()
+                           && !(transformed[index].length() == 2 && isASCIIAlpha(transformed[index][0]) && isASCIIDigit(transformed[index][1]))) {
+                        if (value.length())
+                            value += '-';
+                        value += transformed[index++];
+                    }
+                    if (key == "m0" && value == "names")
+                        value = "prprname";
+                    fields.push_back(std::make_pair(key, value));
+                }
+                std::sort(fields.begin(), fields.end());
+                single = canonicalTlang;
+                for (const auto& field : fields) {
+                    if (single.length())
+                        single += '-';
+                    single += field.first + "-" + field.second;
+                }
             }
 
             singletonValue.value = std::move(single);
@@ -1567,7 +1747,7 @@ Intl::CanonicalizedLangunageTag Intl::canonicalizeLanguageTag(const std::string&
             canonical.appendChar('-');
             std::transform(region.begin(), region.end(), region.begin(), toupper);
             result.region = region;
-            auto preffered = preferredRegion(region);
+            auto preffered = preferredComplexRegion(language, result.script, region);
             canonical.appendString(String::fromUTF8(preffered.data(), preffered.length()));
             isRegionAddToCanonical = true;
         }
@@ -1642,7 +1822,8 @@ Intl::CanonicalizedLangunageTag Intl::canonicalizeLanguageTag(const std::string&
     }
 
     String* e = canonical.finalize();
-    auto estd = e->toNonGCUTF8StringData();
+    auto estd = canonicalizeRegularGrandfatheredVariant(e->toNonGCUTF8StringData());
+    e = String::fromUTF8(estd.data(), estd.length());
     auto preferred = intlRedundantLanguageTag(estd);
     if (preferred != "") {
         e = String::fromUTF8(preferred.data(), preferred.length());
@@ -1657,12 +1838,372 @@ Intl::CanonicalizedLangunageTag Intl::isStructurallyValidLanguageTagAndCanonical
     if (isValidTagInBCP47ButInvalidOnUTS35(locale)) {
         return Intl::CanonicalizedLangunageTag();
     }
+
     std::string grandfather = grandfatheredLangTag(locale);
     if (grandfather.length()) {
         return canonicalizeLanguageTag(grandfather);
     }
 
+    if (!isStructurallyValidLanguageTag(locale)) {
+        return Intl::CanonicalizedLangunageTag();
+    }
     return canonicalizeLanguageTag(locale);
+}
+
+// The IsStructurallyValidLanguageTag abstract operation verifies that the locale argument (which must be a String value)
+//
+//     represents a well-formed "Unicode BCP 47 locale identifier" as specified in Unicode Technical Standard 35 section 3.2,
+//     does not include duplicate variant subtags, and
+//     does not include duplicate singleton subtags.
+//
+//  The abstract operation returns true if locale can be generated from the EBNF grammar in section 3.2 of the Unicode Technical Standard 35,
+//  starting with unicode_locale_id, and does not contain duplicate variant or singleton subtags (other than as a private use subtag).
+//  It returns false otherwise. Terminal value characters in the grammar are interpreted as the Unicode equivalents of the ASCII octet values given.
+//
+// https://unicode.org/reports/tr35/#Unicode_locale_identifier
+class LanguageTagParser {
+public:
+    LanguageTagParser(const std::string& tag)
+        : m_range(split(tag, '-'))
+        , m_cursor(m_range.begin())
+    {
+        ASSERT(m_cursor != m_range.end());
+        m_current = *m_cursor;
+    }
+
+    bool parseUnicodeLocaleId();
+    bool parseUnicodeLanguageId();
+
+    bool isEOS()
+    {
+        return m_cursor == m_range.end();
+    }
+
+    bool next()
+    {
+        if (isEOS())
+            return false;
+
+        ++m_cursor;
+        if (isEOS()) {
+            m_current = "";
+            return false;
+        }
+        m_current = *m_cursor;
+        return true;
+    }
+
+private:
+    bool parseExtensionsAndPUExtensions();
+
+    bool parseUnicodeExtensionAfterPrefix();
+    bool parseTransformedExtensionAfterPrefix();
+    bool parseOtherExtensionAfterPrefix();
+    bool parsePUExtensionAfterPrefix();
+
+    std::vector<std::string> m_range;
+    std::vector<std::string>::iterator m_cursor;
+    std::string m_current;
+};
+
+bool LanguageTagParser::parseUnicodeLocaleId()
+{
+    // unicode_locale_id    = unicode_language_id
+    //                        extensions*
+    //                        pu_extensions? ;
+    ASSERT(!isEOS());
+    if (!parseUnicodeLanguageId())
+        return false;
+    if (isEOS())
+        return true;
+    if (!parseExtensionsAndPUExtensions())
+        return false;
+    return true;
+}
+
+bool LanguageTagParser::parseUnicodeLanguageId()
+{
+    // unicode_language_id  = unicode_language_subtag (sep unicode_script_subtag)? (sep unicode_region_subtag)? (sep unicode_variant_subtag)* ;
+    ASSERT(!isEOS());
+    if (!Intl::isUnicodeLanguageSubtag(m_current))
+        return false;
+    if (!next())
+        return true;
+
+    if (Intl::isUnicodeScriptSubtag(m_current)) {
+        if (!next())
+            return true;
+    }
+
+    if (Intl::isUnicodeRegionSubtag(m_current)) {
+        if (!next())
+            return true;
+    }
+
+    std::unordered_set<std::string> subtags;
+    while (true) {
+        if (!Intl::isUnicodeVariantSubtag(m_current))
+            return true;
+        // https://tc39.es/ecma402/#sec-isstructurallyvalidlanguagetag
+        // does not include duplicate variant subtags
+        std::string lowerVariant = m_current;
+        std::transform(lowerVariant.begin(), lowerVariant.end(), lowerVariant.begin(), tolower);
+        auto iter = subtags.find(lowerVariant);
+        if (iter != subtags.end()) {
+            return false;
+        }
+        subtags.insert(lowerVariant);
+        if (!next())
+            return true;
+    }
+}
+
+static bool isUnicodeExtensionTypeComponent(const std::string& string)
+{
+    auto length = string.length();
+    return length >= 3 && length <= 8 && isAllSpecialCharacters(string, isASCIIAlphanumeric);
+}
+
+static bool isUnicodePUExtensionValue(const std::string& string)
+{
+    auto length = string.length();
+    return length >= 1 && length <= 8 && isAllSpecialCharacters(string, isASCIIAlphanumeric);
+}
+
+static bool isUnicodeOtherExtensionValue(const std::string& string)
+{
+    auto length = string.length();
+    return length >= 2 && length <= 8 && isAllSpecialCharacters(string, isASCIIAlphanumeric);
+}
+
+static bool isUnicodeTKey(const std::string& string)
+{
+    return string.length() == 2 && isASCIIAlpha(string[0]) && isASCIIDigit(string[1]);
+}
+
+static bool isUnicodeTValueComponent(const std::string& string)
+{
+    auto length = string.length();
+    return length >= 3 && length <= 8 && isAllSpecialCharacters(string, isASCIIAlphanumeric);
+}
+
+bool LanguageTagParser::parseUnicodeExtensionAfterPrefix()
+{
+    // ((sep keyword)+ | (sep attribute)+ (sep keyword)*) ;
+    //
+    // keyword = key (sep type)? ;
+    // key = alphanum alpha ;
+    // type = alphanum{3,8} (sep alphanum{3,8})* ;
+    // attribute = alphanum{3,8} ;
+    ASSERT(!isEOS());
+    bool isAttributeOrKeyword = false;
+    if (Intl::isUnicodeExtensionAttribute(m_current)) {
+        isAttributeOrKeyword = true;
+        while (true) {
+            if (!Intl::isUnicodeExtensionAttribute(m_current))
+                break;
+            if (!next())
+                return true;
+        }
+    }
+
+    if (Intl::isUnicodeExtensionKey(m_current)) {
+        isAttributeOrKeyword = true;
+        while (true) {
+            if (!Intl::isUnicodeExtensionKey(m_current))
+                break;
+            if (!next())
+                return true;
+            while (true) {
+                if (!isUnicodeExtensionTypeComponent(m_current))
+                    break;
+                if (!next())
+                    return true;
+            }
+        }
+    }
+
+    if (!isAttributeOrKeyword)
+        return false;
+    return true;
+}
+
+bool LanguageTagParser::parseTransformedExtensionAfterPrefix()
+{
+    // ((sep tlang (sep tfield)*) | (sep tfield)+) ;
+    //
+    // tlang = unicode_language_subtag (sep unicode_script_subtag)? (sep unicode_region_subtag)? (sep unicode_variant_subtag)* ;
+    // tfield = tkey tvalue;
+    // tkey = alpha digit ;
+    // tvalue = (sep alphanum{3,8})+ ;
+    ASSERT(!isEOS());
+    bool found = false;
+    if (Intl::isUnicodeLanguageSubtag(m_current)) {
+        found = true;
+        if (!parseUnicodeLanguageId())
+            return false;
+        if (isEOS())
+            return true;
+    }
+
+    if (isUnicodeTKey(m_current)) {
+        found = true;
+        while (true) {
+            if (!isUnicodeTKey(m_current))
+                break;
+            if (!next())
+                return false;
+            if (!isUnicodeTValueComponent(m_current))
+                return false;
+            if (!next())
+                return true;
+            while (true) {
+                if (!isUnicodeTValueComponent(m_current))
+                    break;
+                if (!next())
+                    return true;
+            }
+        }
+    }
+
+    return found;
+}
+
+bool LanguageTagParser::parseOtherExtensionAfterPrefix()
+{
+    // (sep alphanum{2,8})+ ;
+    ASSERT(!isEOS());
+    if (!isUnicodeOtherExtensionValue(m_current))
+        return false;
+    if (!next())
+        return true;
+
+    while (true) {
+        if (!isUnicodeOtherExtensionValue(m_current))
+            return true;
+        if (!next())
+            return true;
+    }
+}
+
+bool LanguageTagParser::parsePUExtensionAfterPrefix()
+{
+    // (sep alphanum{1,8})+ ;
+    ASSERT(!isEOS());
+    if (!isUnicodePUExtensionValue(m_current))
+        return false;
+    if (!next())
+        return true;
+
+    while (true) {
+        if (!isUnicodePUExtensionValue(m_current))
+            return true;
+        if (!next())
+            return true;
+    }
+}
+
+bool LanguageTagParser::parseExtensionsAndPUExtensions()
+{
+    // unicode_locale_id    = unicode_language_id
+    //                        extensions*
+    //                        pu_extensions? ;
+    //
+    // extensions = unicode_locale_extensions
+    //            | transformed_extensions
+    //            | other_extensions ;
+    //
+    // pu_extensions = sep [xX] (sep alphanum{1,8})+ ;
+    ASSERT(!isEOS());
+    std::unordered_set<char16_t> singletonsSet;
+    while (true) {
+        if (m_current.length() != 1)
+            return true;
+        char16_t prefixCode = m_current[0];
+        if (!isASCIIAlphanumeric(prefixCode))
+            return true;
+        char16_t singletonKey = tolower(prefixCode);
+
+        // https://tc39.es/ecma402/#sec-isstructurallyvalidlanguagetag
+        // does not include duplicate singleton subtags.
+        //
+        // https://unicode.org/reports/tr35/#Unicode_locale_identifier
+        // As is often the case, the complete syntactic constraints are not easily captured by ABNF,
+        // so there is a further condition: There cannot be more than one extension with the same singleton (-a-, …, -t-, -u-, …).
+        // Note that the private use extension (-x-) must come after all other extensions.
+        if (singletonsSet.find(singletonKey) != singletonsSet.end())
+            return false;
+        singletonsSet.insert(singletonKey);
+
+        switch (prefixCode) {
+        case 'u':
+        case 'U': {
+            // unicode_locale_extensions = sep [uU] ((sep keyword)+ | (sep attribute)+ (sep keyword)*) ;
+            if (!next())
+                return false;
+            if (!parseUnicodeExtensionAfterPrefix())
+                return false;
+            if (isEOS())
+                return true;
+            break; // Next extension.
+        }
+        case 't':
+        case 'T': {
+            // transformed_extensions = sep [tT] ((sep tlang (sep tfield)*) | (sep tfield)+) ;
+            if (!next())
+                return false;
+            if (!parseTransformedExtensionAfterPrefix())
+                return false;
+            if (isEOS())
+                return true;
+            break; // Next extension.
+        }
+        case 'x':
+        case 'X': {
+            // pu_extensions = sep [xX] (sep alphanum{1,8})+ ;
+            if (!next())
+                return false;
+            if (!parsePUExtensionAfterPrefix())
+                return false;
+            return true; // If pu_extensions appear, no extensions can follow after that. This must be the end of unicode_locale_id.
+        }
+        default: {
+            // other_extensions = sep [alphanum-[tTuUxX]] (sep alphanum{2,8})+ ;
+            if (!next())
+                return false;
+            if (!parseOtherExtensionAfterPrefix())
+                return false;
+            if (isEOS())
+                return true;
+            break; // Next extension.
+        }
+        }
+    }
+}
+
+// https://tc39.es/ecma402/#sec-isstructurallyvalidlanguagetag
+bool Intl::isStructurallyValidLanguageTag(const std::string& string)
+{
+    // BCP 47 uses only ASCII hyphen as a subtag separator. ICU accepts underscores
+    // in locale identifiers, but ECMA-402 must reject them as structurally invalid.
+    if (string.find('_') != std::string::npos)
+        return false;
+
+    LanguageTagParser parser(string);
+    if (!parser.parseUnicodeLocaleId())
+        return false;
+    if (!parser.isEOS())
+        return false;
+    return true;
+}
+
+bool Intl::isUnicodeLanguageIdentifier(const std::string& string)
+{
+    // DisplayNames language codes use unicode_language_id, rather than the
+    // wider unicode_locale_id accepted by IsStructurallyValidLanguageTag.
+    // In particular this rejects extensions, bare scripts, and "root".
+    LanguageTagParser parser(string);
+    return parser.parseUnicodeLanguageId() && parser.isEOS();
 }
 
 String* Intl::icuLocaleToBCP47Tag(String* string)
@@ -1711,6 +2252,259 @@ std::string Intl::convertICUCollationKeywordToBCP47KeywordIfNeeds(const std::str
     return icuCollation;
 }
 
+std::string Intl::localeIDBufferForLanguageTagWithNullTerminator(const std::string& tag)
+{
+    if (!tag.length()) {
+        return "";
+    }
+
+    UErrorCode status = U_ZERO_ERROR;
+    std::string buffer;
+    int32_t parsedLength = 0;
+    auto bufferLength = uloc_forLanguageTag(tag.data(), nullptr, 0, &parsedLength, &status);
+    if (bufferLength) {
+        parsedLength = 0;
+        buffer.resize(bufferLength);
+        status = U_ZERO_ERROR;
+        uloc_forLanguageTag(tag.data(), (char*)buffer.data(), bufferLength, &parsedLength, &status);
+        ASSERT(buffer.size() == strlen(buffer.data()));
+    } else if (status == U_STRING_NOT_TERMINATED_WARNING) {
+        buffer.assign(tag.begin(), tag.begin() + parsedLength);
+    }
+    if (U_FAILURE(status) || parsedLength != static_cast<int32_t>(tag.length())) {
+        return "";
+    }
+
+    return buffer;
+}
+
+static std::vector<std::string> unicodeExtensionComponents(const std::string& extension)
+{
+    // UnicodeExtensionSubtags (extension)
+    // https://tc39.github.io/ecma402/#sec-unicodeextensionsubtags
+
+    auto extensionLength = extension.length();
+    if (extensionLength < 3)
+        return {};
+
+    std::vector<std::string> subtags;
+    size_t subtagStart = 3; // Skip initial -u-.
+    size_t valueStart = 3;
+    bool isLeading = true;
+    for (size_t index = subtagStart; index < extensionLength; ++index) {
+        if (extension[index] == '-') {
+            if (index - subtagStart == 2) {
+                // Tag is a key, first append prior key's value if there is one.
+                if (subtagStart - valueStart > 1) {
+                    subtags.push_back(extension.substr(valueStart, subtagStart - valueStart - 1));
+                }
+                subtags.push_back(extension.substr(subtagStart, index - subtagStart));
+                valueStart = index + 1;
+                isLeading = false;
+            } else if (isLeading) {
+                // Leading subtags before first key.
+                subtags.push_back(extension.substr(subtagStart, index - subtagStart));
+                valueStart = index + 1;
+            }
+            subtagStart = index + 1;
+        }
+    }
+    if (extensionLength - subtagStart == 2) {
+        // Trailing an extension key, first append prior key's value if there is one.
+        if (subtagStart - valueStart > 1)
+            subtags.push_back(extension.substr(valueStart, subtagStart - valueStart - 1));
+        valueStart = subtagStart;
+    }
+    // Append final key's value.
+    subtags.push_back(extension.substr(valueStart, extensionLength - valueStart));
+    return subtags;
+}
+
+std::string Intl::canonicalizeUnicodeExtensionsAfterICULocaleCanonicalization(std::string&& buffer)
+{
+    const std::string& locale(buffer);
+    ASSERT(String::fromUTF8(locale.data(), locale.size())->is8Bit());
+    size_t extensionIndex = locale.find("-u-");
+    if (extensionIndex == std::string::npos) {
+        return std::move(buffer);
+    }
+
+    // Since ICU's canonicalization is incomplete, we need to perform some of canonicalization here.
+    size_t extensionLength = locale.length() - extensionIndex;
+    size_t end = extensionIndex + 3;
+    while (end < locale.length()) {
+        end = locale.find('-', end);
+        if (end == std::string::npos) {
+            break;
+        }
+        // Found another singleton.
+        if (end + 2 < locale.length() && locale[end + 2] == '-') {
+            extensionLength = end - extensionIndex;
+            break;
+        }
+        end++;
+    }
+
+    std::string result = buffer.substr(0, extensionIndex + 2);
+    std::string extension = locale.substr(extensionIndex, extensionLength);
+    auto subtags = unicodeExtensionComponents(extension);
+    for (unsigned index = 0; index < subtags.size();) {
+        auto& subtag = subtags[index];
+        result.push_back('-');
+        result.append(subtag);
+
+        if (subtag.length() != 2) {
+            ++index;
+            continue;
+        }
+        ASSERT(subtag.length() == 2);
+
+        // This is unicode extension key.
+        unsigned valueIndexStart = index + 1;
+        unsigned valueIndexEnd = valueIndexStart;
+        for (; valueIndexEnd < subtags.size(); ++valueIndexEnd) {
+            if (subtags[valueIndexEnd].length() == 2)
+                break;
+        }
+        // [valueIndexStart, valueIndexEnd) is value of this unicode extension. If there is no value, valueIndexStart == valueIndexEnd.
+
+        for (unsigned valueIndex = valueIndexStart; valueIndex < valueIndexEnd; ++valueIndex) {
+            const auto& value = subtags[valueIndex];
+            if (value != "true") {
+                result.push_back('-');
+                result.append(value);
+            }
+        }
+        index = valueIndexEnd;
+    }
+
+    result.append(buffer.substr(extensionIndex + extensionLength));
+    return result;
+}
+
+Optional<std::string> Intl::canonicalizeLocaleID(const char* localeID)
+{
+    auto result = INTL_ICU_STD_STRING_BUFFER_OPERATION(uloc_canonicalize, localeID);
+    if (result.first == U_STRING_NOT_TERMINATED_WARNING) {
+        return Optional<std::string>(std::string(localeID));
+    }
+    if (U_FAILURE(result.first)) {
+        return NullOption;
+    }
+    return result.second;
+}
+
+bool Intl::isUnicodeLocaleIdentifierType(const std::string& buffer)
+{
+    size_t index = 0;
+    while (true) {
+        auto begin = index;
+        while (index < buffer.size() && isASCIIAlphanumeric(buffer[index])) {
+            ++index;
+        }
+        size_t length = index - begin;
+        if (length < 3 || length > 8) {
+            return false;
+        }
+        if (index >= buffer.size()) {
+            return true;
+        }
+        if (buffer[index] != '-') {
+            return false;
+        }
+        ++index;
+    }
+}
+
+bool Intl::isUnicodeLanguageSubtag(const std::string& string)
+{
+    auto length = string.length();
+    if (length >= 2 && length <= 8 && length != 4) {
+        for (auto c : string) {
+            if (!isASCIIAlpha(c)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+bool Intl::isUnicodeScriptSubtag(const std::string& string)
+{
+    auto length = string.length();
+    if (length == 4) {
+        for (auto c : string) {
+            if (!isASCIIAlpha(c)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+bool Intl::isUnicodeRegionSubtag(const std::string& string)
+{
+    auto length = string.length();
+    if (length == 2) {
+        for (auto c : string) {
+            if (!isASCIIAlpha(c)) {
+                return false;
+            }
+        }
+        return true;
+    } else if (length == 3) {
+        for (auto c : string) {
+            if (!isASCIIDigit(c)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+bool Intl::isUnicodeVariantSubtag(const std::string& string)
+{
+    auto length = string.length();
+    if (length >= 5 && length <= 8) {
+        for (auto c : string) {
+            if (!isASCIIAlphanumeric(c)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (length == 4 && isASCIIDigit(string[0])) {
+        return isASCIIAlphanumeric(string[1]) && isASCIIAlphanumeric(string[2]) && isASCIIAlphanumeric(string[3]);
+    }
+    return false;
+}
+
+bool Intl::isUnicodeExtensionAttribute(const std::string& string)
+{
+    auto length = string.length();
+    return length >= 3 && length <= 8 && isAllSpecialCharacters(string, isASCIIAlphanumeric);
+}
+
+bool Intl::isUnicodeExtensionKey(const std::string& string)
+{
+    return string.length() == 2 && isASCIIAlphanumeric(string[0]) && isASCIIAlpha(string[1]);
+}
+
+Optional<std::string> Intl::languageTagForLocaleID(const char* localeID)
+{
+    std::vector<char> buffer;
+    buffer.resize(32);
+
+    auto result = INTL_ICU_STD_STRING_BUFFER_OPERATION_COMPLEX(uloc_toLanguageTag, false, localeID);
+    if (U_FAILURE(result.first)) {
+        return NullOption;
+    }
+    return canonicalizeUnicodeExtensionsAfterICULocaleCanonicalization(std::move(result.second));
+}
+
 static String* defaultLocale(ExecutionState& state)
 {
     String* localeString = String::fromUTF8(state.context()->vmInstance()->locale().data(), state.context()->vmInstance()->locale().length());
@@ -1739,6 +2533,69 @@ static String* removeUnicodeLocaleExtension(ExecutionState& state, String* local
         }
     }
     return builder.finalize();
+}
+
+void Intl::availableTimeZones(const std::function<void(const char* buf, size_t len)>& callback, bool includeNonCanonical)
+{
+    UErrorCode status = U_ZERO_ERROR;
+
+    LocalResourcePointer<UEnumeration> tzs(ucal_openTimeZoneIDEnumeration(includeNonCanonical ? UCAL_ZONE_TYPE_ANY : UCAL_ZONE_TYPE_CANONICAL_LOCATION, nullptr, nullptr, &status),
+                                           [](UEnumeration* fmt) { uenum_close(fmt); });
+
+    if (!U_SUCCESS(status)) {
+        return;
+    }
+
+    const char* buffer;
+    int32_t bufferLength = 0;
+    while ((buffer = uenum_next(tzs.get(), &bufferLength, &status)) && U_SUCCESS(status)) {
+        std::string id(buffer, bufferLength);
+        if (!includeNonCanonical && (id == "UTC" || (id.find("Etc/GMT") != std::string::npos))) {
+            continue;
+        }
+        callback(id.data(), id.length());
+    }
+    if (!includeNonCanonical) {
+        callback("UTC", 3);
+
+        for (int i = 1; i <= 12; i++) {
+            std::string s;
+            s += "Etc/GMT+" + std::to_string(i);
+            callback(s.data(), s.length());
+            s = "";
+            s += "Etc/GMT-" + std::to_string(i);
+            callback(s.data(), s.length());
+        }
+
+        callback("Etc/GMT-13", 10);
+        callback("Etc/GMT-14", 10);
+    }
+}
+
+UTF16StringDataNonGCStd Intl::canonicalTimeZoneID(String* timezoneId)
+{
+    if (timezoneId->equals("Etc/GMT0") || timezoneId->equals("Etc/GMT+0") || timezoneId->equals("Etc/GMT-0") || timezoneId->equals("Etc/UTC") || timezoneId->equals("Etc/Greenwich") || timezoneId->equals("Etc/UCT") || timezoneId->equals("Etc/Universal") || timezoneId->equals("Etc/Zulu") || timezoneId->equals("GMT") || timezoneId->equals("GMT+0") || timezoneId->equals("GMT-0") || timezoneId->equals("GMT0") || timezoneId->equals("Greenwich") || timezoneId->equals("UCT") || timezoneId->equals("Universal") || timezoneId->equals("Zulu") || timezoneId->equals("Etc/GMT")) {
+        return u"Etc/UTC";
+    }
+    auto u16String = timezoneId->toUTF16StringData();
+    UTF16StringDataNonGCStd buffer;
+    buffer.resize(u16String.length());
+    UBool isSystemID = false;
+    UErrorCode status = U_ZERO_ERROR;
+    auto canonicalLength = ucal_getCanonicalTimeZoneID(u16String.data(), u16String.length(), (UChar*)buffer.data(), u16String.length(), &isSystemID, &status);
+    if (status == U_BUFFER_OVERFLOW_ERROR) {
+        buffer.resize(canonicalLength);
+        isSystemID = false;
+        status = U_ZERO_ERROR;
+        ucal_getCanonicalTimeZoneID(u16String.data(), u16String.length(), (UChar*)buffer.data(), canonicalLength, &isSystemID, &status);
+        ASSERT(U_SUCCESS(status));
+    } else if (U_SUCCESS(status)) {
+        buffer.resize(canonicalLength);
+    } else {
+        auto u16 = timezoneId->toUTF16StringData();
+        buffer = UTF16StringDataNonGCStd(u16.data(), u16.size());
+    }
+    return buffer;
 }
 
 ValueVector Intl::canonicalizeLocaleList(ExecutionState& state, Value locales)
@@ -1857,7 +2714,7 @@ static String* bestAvailableLocale(ExecutionState& state, const Vector<String*, 
             pos -= 2;
 
         // d. Let candidate be the substring of candidate from position 0, inclusive, to position pos, exclusive.
-        candidate = candidate->substring(0, pos);
+        candidate = candidate->substring(0, pos, &state);
     }
 
     return String::emptyString();
@@ -1923,7 +2780,7 @@ static Intl::IntlMatcherResult lookupMatcher(ExecutionState& state, const Vector
                     }
                     end++;
                 }
-                result.extension = locale->substring(extensionIndex, extensionIndex + extensionLength);
+                result.extension = locale->substring(extensionIndex, extensionIndex + extensionLength, &state);
                 result.extensionIndex = extensionIndex;
             }
         }
@@ -2001,7 +2858,7 @@ static Optional<String*> unicodeExtensionValue(ExecutionState& state, String* ex
 
         // Return the String value equal to the substring of extension
         // consisting of the code units at indices start (inclusive) through end (exclusive).
-        return extension->substring(start, end);
+        return extension->substring(start, end, &state);
     }
 
     // Let searchValue be the concatenation of "-" and key.
@@ -2157,12 +3014,12 @@ StringMap Intl::resolveLocale(ExecutionState& state, const Vector<String*, GCUti
         } else {
             size_t len = foundLocale->length();
             // Let preExtension be the substring of foundLocale from position 0, inclusive, to position extensionIndex, exclusive.
-            String* preExtension = foundLocale->substring(0, len > r.extensionIndex ? r.extensionIndex : len);
+            String* preExtension = foundLocale->substring(0, len > r.extensionIndex ? r.extensionIndex : len, &state);
 
             // Let postExtension be the substring of foundLocale from position extensionIndex to the end of the string.
             String* postExtension = String::emptyString();
             if (r.extensionIndex < len) {
-                postExtension = foundLocale->substring(r.extensionIndex, len);
+                postExtension = foundLocale->substring(r.extensionIndex, len, &state);
             }
             // Let foundLocale be the concatenation of preExtension, supportedExtension, and postExtension.
             StringBuilder sb;
@@ -2253,7 +3110,18 @@ Value Intl::supportedLocales(ExecutionState& state, const Vector<String*, GCUtil
     return Object::createArrayFromList(state, subset);
 }
 
-Value Intl::getOption(ExecutionState& state, Object* options, Value property, Intl::OptionValueType type, Value* values, size_t valuesLength, const Value& fallback)
+Optional<Object*> Intl::getOptionsObject(ExecutionState& state, const Value& options)
+{
+    Optional<Object*> resolvedOptions;
+    if (options.isObject()) {
+        resolvedOptions = options.asObject();
+    } else if (!options.isUndefined()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Invalid options value");
+    }
+    return resolvedOptions;
+}
+
+Value Intl::getOption(ExecutionState& state, Object* options, Value property, Intl::OptionValueType type, Value* values, size_t valuesLength, Optional<Value> fallback)
 {
     // http://www.ecma-international.org/ecma-402/1.0/index.html#sec-9.2.9
     // Let value be the result of calling the [[Get]] internal method of options with argument property.
@@ -2285,8 +3153,13 @@ Value Intl::getOption(ExecutionState& state, Object* options, Value property, In
         // Return value.
         return value;
     } else {
-        // Else return fallback.
-        return fallback;
+        // If default is required, throw a RangeError exception.
+        if (!fallback) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "got invalid value");
+        }
+
+        // return fallback.
+        return fallback.value();
     }
 }
 
@@ -2391,6 +3264,21 @@ String* Intl::getLocaleForStringLocaleConvertCase(ExecutionState& state, Value l
     // Let locale be BestAvailableLocale(availableLocales, noExtensionsLocale).
     String* locale = bestAvailableLocale(state, availableLocales, noExtensionsLocale);
     return locale;
+}
+
+std::string Intl::canonicalizeCalendarTag(const std::string& s)
+{
+    std::string ret = s;
+    std::transform(ret.begin(), ret.end(), ret.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+#define DEFINE_FIELD(name, string, icuString, fullName, alias) \
+    if (alias && ret == string) {                              \
+        ret = fullName;                                        \
+    }
+    CALENDAR_ID_RECORDS(DEFINE_FIELD)
+#undef DEFINE_FIELD
+
+    return ret;
 }
 
 static bool is38Alphanum(const std::string& str)
@@ -2521,7 +3409,7 @@ void Intl::convertICUNumberFieldToEcmaNumberField(std::vector<NumberFieldItem>& 
               });
 }
 
-String* Intl::icuNumberFieldToString(ExecutionState& state, int32_t fieldName, double d)
+String* Intl::icuNumberFieldToString(ExecutionState& state, int32_t fieldName, double d, String* style)
 {
     if (fieldName == -1) {
         return state.context()->staticStrings().lazyLiteral().string();
@@ -2545,7 +3433,11 @@ String* Intl::icuNumberFieldToString(ExecutionState& state, int32_t fieldName, d
     case UNUM_SIGN_FIELD:
         return std::signbit(d) ? state.context()->staticStrings().lazyMinusSign().string() : state.context()->staticStrings().lazyPlusSign().string();
     case UNUM_PERCENT_FIELD:
-        return state.context()->staticStrings().lazyPercentSign().string();
+        if (style->equals("unit")) {
+            return state.context()->staticStrings().lazyUnit().string();
+        } else {
+            return state.context()->staticStrings().lazyPercentSign().string();
+        }
     case UNUM_CURRENCY_FIELD:
         return state.context()->staticStrings().lazyCurrency().string();
     case UNUM_EXPONENT_SYMBOL_FIELD:
@@ -2564,9 +3456,13 @@ String* Intl::icuNumberFieldToString(ExecutionState& state, int32_t fieldName, d
         return state.context()->staticStrings().lazyUnit().string();
     case UNUM_COMPACT_FIELD:
         return state.context()->staticStrings().lazyCompact().string();
+#ifndef UNUM_APPROXIMATELY_SIGN_FIELD
+#define UNUM_APPROXIMATELY_SIGN_FIELD (UNUM_COMPACT_FIELD + 1)
+#endif
+    case UNUM_APPROXIMATELY_SIGN_FIELD:
+        return state.context()->staticStrings().lazyApproximatelySign().string();
     default:
-        ASSERT_NOT_REACHED();
-        return String::emptyString();
+        return String::fromASCII("unknown");
     }
 }
 
@@ -2639,7 +3535,7 @@ Intl::SetNumberFormatDigitOptionsResult Intl::setNumberFormatDigitOptions(Execut
     }
 
     // Set intlObj.[[MinimumIntegerDigits]] to mnid.
-    result.minimumIntegerDigits = Value(Value::DoubleToIntConvertibleTestNeeds, mnid);
+    result.minimumIntegerDigits = mnid;
 
     // Let roundingIncrement be ? GetNumberOption(options, "roundingIncrement", 1, 5000, 1).
     double roundingIncrement = Intl::getNumberOption(state, options, state.context()->staticStrings().lazyRoundingIncrement().string(), 1, 5000, 1);
@@ -2670,9 +3566,9 @@ Intl::SetNumberFormatDigitOptionsResult Intl::setNumberFormatDigitOptions(Execut
     // Set intlObj.[[RoundingIncrement]] to roundingIncrement.
     result.roundingIncrement = roundingIncrement;
     // Set intlObj.[[RoundingMode]] to roundingMode.
-    result.roundingMode = roundingMode;
+    result.roundingMode = roundingMode.asString();
     // Set intlObj.[[TrailingZeroDisplay]] to trailingZeroDisplay.
-    result.trailingZeroDisplay = trailingZeroDisplay;
+    result.trailingZeroDisplay = trailingZeroDisplay.asString();
     // If mnsd is undefined and mxsd is undefined, let hasSd be false. Otherwise, let hasSd be true.
     bool hasSd;
     if (mnsd.isUndefined() && mxsd.isUndefined()) {
@@ -2804,6 +3700,971 @@ Intl::SetNumberFormatDigitOptionsResult Intl::setNumberFormatDigitOptions(Execut
     }
 
     return result;
+}
+
+void Intl::initNumberFormatSkeleton(ExecutionState& state, const Intl::SetNumberFormatDigitOptionsResult& formatResult, String* notation, String* compactDisplay, UTF16StringDataNonGCStd& skeleton)
+{
+#if defined(ENABLE_RUNTIME_ICU_BINDER)
+    UVersionInfo versionArray;
+    u_getVersion(versionArray);
+    if (versionArray[0] < 68) {
+        if (!formatResult.minimumSignificantDigits.isUndefined()) {
+            double mnsd = formatResult.minimumSignificantDigits.asNumber();
+            double mxsd = formatResult.maximumSignificantDigits.asNumber();
+
+            for (double i = 0; i < mnsd; i++) {
+                skeleton += '@';
+            }
+
+            for (double i = 0; i < mxsd - mnsd; i++) {
+                skeleton += '#';
+            }
+
+            skeleton += ' ';
+        }
+
+        if (!formatResult.minimumFractionDigits.isUndefined()) {
+            double mnfd = formatResult.minimumFractionDigits.asNumber();
+            double mxfd = formatResult.maximumFractionDigits.asNumber();
+
+            skeleton += '.';
+
+            for (double i = 0; i < mnfd; i++) {
+                skeleton += '0';
+            }
+
+            for (double i = 0; i < mxfd - mnfd; i++) {
+                skeleton += '#';
+            }
+            skeleton += ' ';
+        }
+
+        {
+            double mnid = formatResult.minimumIntegerDigits;
+            skeleton += u"integer-width/+";
+            for (double i = 0; i < mnid; i++) {
+                skeleton += '0';
+            }
+            skeleton += ' ';
+        }
+
+        if (notation->equals("standard")) {
+        } else if (notation->equals("scientific")) {
+            skeleton += u"scientific ";
+        } else if (notation->equals("engineering")) {
+            skeleton += u"engineering ";
+        } else {
+            if (compactDisplay->equals("short")) {
+                skeleton += u"compact-short ";
+            } else {
+                skeleton += u"compact-long ";
+            }
+        }
+
+        return;
+    }
+#endif
+    String* rm = formatResult.roundingMode;
+    if (rm->equals("ceil")) {
+        skeleton += u"rounding-mode-ceiling ";
+    } else if (rm->equals("floor")) {
+        skeleton += u"rounding-mode-floor ";
+    } else if (rm->equals("expand")) {
+        skeleton += u"rounding-mode-up ";
+    } else if (rm->equals("trunc")) {
+        skeleton += u"rounding-mode-down ";
+    } else if (rm->equals("halfCeil")) {
+        skeleton += u"rounding-mode-half-ceiling ";
+    } else if (rm->equals("halfFloor")) {
+        skeleton += u"rounding-mode-half-floor ";
+    } else if (rm->equals("halfExpand")) {
+        skeleton += u"rounding-mode-half-up ";
+    } else if (rm->equals("halfTrunc")) {
+        skeleton += u"rounding-mode-half-down ";
+    } else {
+        ASSERT(rm->equals("halfEven"));
+        skeleton += u"rounding-mode-half-even ";
+    }
+
+    {
+        double mnid = formatResult.minimumIntegerDigits;
+        skeleton += u"integer-width/*";
+        for (double i = 0; i < mnid; i++) {
+            skeleton += '0';
+        }
+        skeleton += ' ';
+    }
+
+    if (formatResult.roundingIncrement != 1) {
+        skeleton += u"precision-increment/";
+        auto string = dtoa(formatResult.roundingIncrement);
+        if (formatResult.maximumFractionDigits.asNumber() >= string.size()) {
+            skeleton += u"0.";
+            for (size_t i = 0; i < (formatResult.maximumFractionDigits.asNumber() - string.size()); i++) {
+                skeleton += u"0";
+            }
+            for (auto c : string) {
+                skeleton += static_cast<char16_t>(c);
+            }
+        } else {
+            auto nonFraction = string.size() - formatResult.maximumFractionDigits.asNumber();
+            for (size_t i = 0; i < nonFraction; i++) {
+                skeleton += static_cast<char16_t>(string[i]);
+            }
+            skeleton += u".";
+
+            for (size_t i = 0; i < nonFraction; i++) {
+                skeleton += static_cast<char16_t>(string[i]);
+            }
+
+            for (size_t i = 0; i < formatResult.maximumFractionDigits.asNumber(); i++) {
+                skeleton += static_cast<char16_t>(string[i + nonFraction]);
+            }
+        }
+    } else {
+        if (formatResult.roundingType == Intl::RoundingType::FractionDigits) {
+            skeleton += u".";
+            for (size_t i = 0; i < formatResult.minimumFractionDigits.asNumber(); i++) {
+                skeleton += u"0";
+            }
+            for (size_t i = 0; i < formatResult.maximumFractionDigits.asNumber() - formatResult.minimumFractionDigits.asNumber(); i++) {
+                skeleton += u"#";
+            }
+        } else if (formatResult.roundingType == Intl::RoundingType::SignificantDigits) {
+            for (size_t i = 0; i < formatResult.minimumSignificantDigits.asNumber(); i++) {
+                skeleton += u"@";
+            }
+            for (size_t i = 0; i < formatResult.maximumSignificantDigits.asNumber() - formatResult.minimumSignificantDigits.asNumber(); i++) {
+                skeleton += u"#";
+            }
+        } else {
+            ASSERT(formatResult.roundingType == Intl::RoundingType::LessPrecision || formatResult.roundingType == Intl::RoundingType::MorePrecision);
+            skeleton += u".";
+            for (size_t i = 0; i < formatResult.minimumFractionDigits.asNumber(); i++) {
+                skeleton += u"0";
+            }
+            for (size_t i = 0; i < formatResult.maximumFractionDigits.asNumber() - formatResult.minimumFractionDigits.asNumber(); i++) {
+                skeleton += u"#";
+            }
+            skeleton += u"/";
+            for (size_t i = 0; i < formatResult.minimumSignificantDigits.asNumber(); i++) {
+                skeleton += u"@";
+            }
+            for (size_t i = 0; i < formatResult.maximumSignificantDigits.asNumber() - formatResult.minimumSignificantDigits.asNumber(); i++) {
+                skeleton += u"#";
+            }
+            if (formatResult.roundingType == Intl::RoundingType::MorePrecision) {
+                skeleton += u"r";
+            } else {
+                skeleton += u"s";
+            }
+        }
+    }
+
+    if (formatResult.trailingZeroDisplay->equals("auto")) {
+        skeleton += u" ";
+    } else {
+        ASSERT(formatResult.trailingZeroDisplay->equals("stripIfInteger"));
+        skeleton += u"/w ";
+    }
+
+    if (notation->equals("standard")) {
+    } else if (notation->equals("scientific")) {
+        skeleton += u"scientific ";
+    } else if (notation->equals("engineering")) {
+        skeleton += u"engineering ";
+    } else {
+        if (compactDisplay->equals("short")) {
+            skeleton += u"compact-short ";
+        } else {
+            skeleton += u"compact-long ";
+        }
+    }
+}
+
+#define CHECK_ICU_CALENDAR()                                                                                  \
+    if (U_FAILURE(status)) {                                                                                  \
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to get value from ICU calendar"); \
+    }
+
+// https://tc39.es/proposal-intl-era-monthcode/#table-eras
+/*
+"buddhist"  "be"        -∞  +∞  epoch
+"coptic"    "am"        -∞  +∞  epoch
+"ethioaa"   "aa"        -∞  +∞  epoch
+"ethiopic"  "am"        1   +∞  epoch
+"ethiopic"  "aa"        -∞  5500    offset  -5499
+"gregory"   "ce"    "ad"    1   +∞  epoch
+"gregory"   "bce"   "bc"    1   +∞  negative
+"hebrew"    "am"        -∞  +∞  epoch
+"indian"    "shaka"     -∞  +∞  epoch
+"islamic-civil" "ah"        1   +∞  epoch
+"islamic-civil" "bh"        1   +∞  negative
+"islamic-tbla"  "ah"        1   +∞  epoch
+"islamic-tbla"  "bh"        1   +∞  negative
+"islamic-umalqura"  "ah"        1   +∞  epoch
+"islamic-umalqura"  "bh"        1   +∞  negative
+"japanese"  "reiwa"     1   +∞  offset  2019
+"japanese"  "heisei"        1   31  offset  1989
+"japanese"  "showa"     1   64  offset  1926
+"japanese"  "taisho"        1   15  offset  1912
+"japanese"  "meiji"     1   45  offset  1868
+"japanese"  "ce"    "ad"    1   1868    epoch
+"japanese"  "bce"   "bc"    1   +∞  negative
+"persian"   "ap"        -∞  +∞  epoch
+"roc"   "roc"       1   +∞  epoch
+"roc"   "broc"      1   +∞  negative
+*/
+
+void Calendar::lookupICUEra(ExecutionState& state, const std::function<bool(size_t idx, const std::string& icuEra)>& fn) const
+{
+    // non-canonical form
+    if (id() == ID::Gregorian) {
+        if (fn(0, "bce")) {
+            return;
+        }
+        if (fn(1, "ce")) {
+            return;
+        }
+        if (fn(0, "bc")) {
+            return;
+        }
+        if (fn(1, "ad")) {
+            return;
+        }
+        return;
+    } else if (id() == ID::Ethiopian) {
+        // for old-icu(~77)
+        if (fn(0, "aa")) {
+            return;
+        }
+        if (fn(1, "am")) {
+            return;
+        }
+        return;
+    } else if (id() >= ID::Islamic && id() <= ID::IslamicUmmAlQura) {
+        // for old-icu(~77)
+        if (fn(0, "ah")) {
+            return;
+        }
+        if (fn(0, "bh")) {
+            return;
+        }
+        return;
+    } else if (id() == ID::Coptic) {
+        // for old-icu(~77)
+        // 0 is not AM
+        if (fn(1, "am")) {
+            return;
+        }
+        return;
+    } else if (id() == ID::EthiopianAmeteAlem) {
+        // for old-icu(~77)
+        if (fn(0, "aa")) {
+            return;
+        }
+        return;
+    }
+
+    std::string s = "root/calendar/";
+    s += toICUString();
+    s += "/eras/abbreviated";
+    UErrorCode status = U_ZERO_ERROR;
+
+    LocalResourcePointer<UResourceBundle> bundle(ures_findResource(s.data(), nullptr, &status), [](UResourceBundle* res) {
+        ures_close(res);
+    });
+
+    // skip before meiji for japanese
+    bool skipEraName = id() == ID::Japanese;
+    int meijiKey = std::numeric_limits<int>::max();
+
+    LocalResourcePointer<UResourceBundle> res(nullptr, [](UResourceBundle* resource) {
+        ures_close(resource);
+    });
+    while (true) {
+        Optional<UResourceBundle*> nextResource = ures_getNextResource(bundle.get(), res.get(), &status);
+        if (nextResource != Optional<UResourceBundle*>(res.get())) {
+            res.reset(nextResource.unwrap());
+        }
+        if (!res || U_FAILURE(status)) {
+            break;
+        }
+
+        auto key = ures_getKey(res.get());
+
+        int32_t length = 0;
+        const UChar* data = ures_getStringByKey(bundle.get(), key, &length, &status);
+        UTF16StringFromExternalMemory u16Str(data, length);
+
+        // for old icu(~77)
+        if (id() == ID::ROC) {
+            if (u16Str.equals("Before R.O.C.")) {
+                u16Str = u"broc";
+            } else if (u16Str.equals("R.O.C.")) {
+                u16Str = u"roc";
+            }
+        }
+
+        const UNormalizer2* normalizer = unorm2_getNFDInstance(&status);
+        if (!normalizer || U_FAILURE(status)) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "normalization fails");
+        }
+        int32_t normalizedStringLength = unorm2_normalize(normalizer, u16Str.bufferAccessData().bufferAs16Bit, u16Str.length(), nullptr, 0, &status);
+
+        if (U_FAILURE(status) && status != U_BUFFER_OVERFLOW_ERROR) {
+            // when normalize fails.
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "normalization fails");
+        }
+        UTF16StringData ret;
+        ret.resizeWithUninitializedValues(normalizedStringLength);
+        status = U_ZERO_ERROR;
+        unorm2_normalize(normalizer, u16Str.bufferAccessData().bufferAs16Bit, u16Str.length(), (UChar*)ret.data(), normalizedStringLength, &status);
+
+        std::string icuString;
+        for (int32_t i = 0; i < normalizedStringLength; i++) {
+            if (ret[i] < 128) {
+                icuString.push_back(tolower(ret[i]));
+            }
+            if (ret[i] == ' ') {
+                break;
+            }
+        }
+
+        if (id() == ID::Indian) {
+            if (icuString == "saka") {
+                icuString = "shaka";
+            }
+        }
+
+        int i;
+        try {
+            i = std::stoi(key);
+        } catch (...) {
+            break;
+        }
+
+        if (skipEraName && i <= meijiKey) {
+            if (icuString == "meiji") {
+                meijiKey = i;
+            } else {
+                continue;
+            }
+        }
+
+        if (fn(i, icuString)) {
+            break;
+        }
+    }
+}
+
+bool Calendar::isEraRelated() const
+{
+    switch (m_id) {
+    case ID::Buddhist:
+    case ID::Coptic:
+    case ID::Ethiopian:
+    case ID::EthiopianAmeteAlem:
+    case ID::EthiopianAmeteAlemAlias:
+    case ID::Gregorian:
+    case ID::Hebrew:
+    case ID::Indian:
+    case ID::Islamic:
+    case ID::IslamicCivil:
+    case ID::IslamicCivilAlias:
+    case ID::IslamicTabular:
+    case ID::IslamicUmmAlQura:
+    case ID::Japanese:
+    case ID::Persian:
+    case ID::ROC:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool Calendar::shouldUseICUExtendedYear() const
+{
+    if (id() == Calendar::ID::ISO8601) {
+        return true;
+    }
+    if (sameAsGregoryExceptHandlingEraAndYear()) {
+        return false;
+    }
+    if (id() == Calendar::ID::EthiopianAmeteAlem) {
+        return false;
+    }
+    if (id() == Calendar::ID::Dangi || id() == Calendar::ID::Chinese) {
+        return true;
+    }
+    if (isEraRelated()) {
+        return true;
+    }
+    return false;
+}
+
+bool Calendar::hasLeapMonths() const
+{
+    switch (m_id) {
+    case ID::Chinese:
+    case ID::Dangi:
+    case ID::Hebrew:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool Calendar::hasEpagomenalMonths() const
+{
+    switch (m_id) {
+    case ID::Coptic:
+    case ID::Ethiopian:
+    case ID::EthiopianAmeteAlem:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool Calendar::sameAsGregoryExceptHandlingEraAndYear() const
+{
+    switch (m_id) {
+    case ID::ROC:
+    case ID::Buddhist:
+    case ID::Japanese:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// https://tc39.es/proposal-intl-era-monthcode/#table-epoch-years
+int32_t Calendar::epochISOYear() const
+{
+    switch (m_id) {
+    case ID::Buddhist:
+        return -543;
+    case ID::Coptic:
+        return 283;
+    case ID::EthiopianAmeteAlem:
+        return -5493;
+    case ID::Ethiopian:
+        return 7;
+    case ID::Hebrew:
+        return -3761;
+    case ID::Indian:
+        return 78;
+    case ID::IslamicCivil:
+    case ID::IslamicTabular:
+    case ID::IslamicUmmAlQura:
+        return 621;
+    case ID::Persian:
+        return 621;
+    case ID::ROC:
+        return 1911;
+    default:
+        return 0;
+    }
+}
+
+int Calendar::diffYearDueToICU4CAndSpecDiffer() const
+{
+#if defined(ENABLE_RUNTIME_ICU_BINDER) || (defined(U_ICU_VERSION_MAJOR_NUM) && U_ICU_VERSION_MAJOR_NUM < 74)
+    UVersionInfo versionArray;
+    u_getVersion(versionArray);
+    // https://unicode-org.atlassian.net/browse/ICU-23167
+    if (versionArray[0] < 78) {
+        switch (m_id) {
+        case ID::Chinese:
+            return 2637;
+        case ID::Dangi:
+            return 2333;
+        default:
+            return 0;
+        }
+    }
+#endif
+    return 0;
+}
+
+void Calendar::setYear(ExecutionState& state, UCalendar* icuCalendar, int32_t year)
+{
+    UErrorCode status = U_ZERO_ERROR;
+    if (sameAsGregoryExceptHandlingEraAndYear()) {
+        if (id() == ID::Buddhist) {
+            year += -543;
+        } else if (id() == ID::ROC) {
+            year += 1911;
+        }
+        ucal_set(icuCalendar, UCAL_YEAR, year);
+    } else {
+        if (shouldUseICUExtendedYear()) {
+            ucal_set(icuCalendar, UCAL_EXTENDED_YEAR, year + diffYearDueToICU4CAndSpecDiffer());
+        } else {
+            ucal_set(icuCalendar, UCAL_YEAR, year + diffYearDueToICU4CAndSpecDiffer());
+        }
+    }
+    CHECK_ICU_CALENDAR();
+}
+
+void Calendar::setYear(ExecutionState& state, UCalendar* icuCalendar, const String* era, int32_t year)
+{
+    ASSERT(isEraRelated());
+    UCalendar* targetCalendar = icuCalendar;
+    LocalResourcePointer<UCalendar> newCal(nullptr, [](UCalendar* r) {
+        ucal_close(r);
+    });
+
+    UErrorCode status = U_ZERO_ERROR;
+    if (sameAsGregoryExceptHandlingEraAndYear()) {
+        if (id() == Calendar::ID::Japanese && (era->equals("ad") || era->equals("bc") || era->equals("ce") || era->equals("bce"))) {
+            Calendar(ID::Gregorian).setYear(state, icuCalendar, era, year);
+            return;
+        } else if (id() == Calendar::ID::Buddhist && era->equals("be")) {
+            Calendar(ID::ISO8601).setYear(state, icuCalendar, year + epochISOYear());
+            return;
+        } else if (id() == Calendar::ID::ROC) {
+            if (!era->equals("roc") && !era->equals("broc")) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Invalid era value");
+            }
+            // Do not round-trip an extreme before-ROC year through ICU's
+            // era fields: that conversion is outside its reliable range.
+            // ROC is Gregorian with a fixed epoch, so set the ISO extended
+            // year directly on the target calendar instead.
+            int32_t isoYear = era->equals("roc") ? year + epochISOYear() : epochISOYear() + 1 - year;
+            ucal_set(icuCalendar, UCAL_EXTENDED_YEAR, isoYear);
+            return;
+        }
+        newCal.reset(createICUCalendar(state, "en@calendar=" + toICUString()));
+        icuCalendar = newCal.get();
+    }
+
+    Optional<int32_t> eraIdx;
+    auto fieldEraValue = era->toNonGCUTF8StringData();
+    lookupICUEra(state, [&](size_t idx, const std::string& s) -> bool {
+        if (s == fieldEraValue) {
+            eraIdx = idx;
+            return true;
+        }
+        return false;
+    });
+
+    if (!eraIdx) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Invalid era value");
+    }
+
+    if (id() >= ID::Islamic && id() <= ID::IslamicUmmAlQura) {
+        // for old-icu(~77)
+        ucal_set(icuCalendar, UCAL_ERA, 0);
+        if (era->equals("ah")) {
+            ucal_set(icuCalendar, UCAL_YEAR, year);
+        } else {
+            ucal_set(icuCalendar, UCAL_YEAR, (-year + 1));
+        }
+    } else {
+        ucal_set(icuCalendar, UCAL_ERA, eraIdx.value());
+        ucal_set(icuCalendar, UCAL_YEAR, year + diffYearDueToICU4CAndSpecDiffer());
+    }
+
+    if (sameAsGregoryExceptHandlingEraAndYear()) {
+        auto isoDate = Calendar::computeISODate(state, icuCalendar);
+        ucal_set(targetCalendar, UCAL_YEAR, isoDate.year());
+    }
+}
+
+int32_t Calendar::year(ExecutionState& state, UCalendar* icuCalendar)
+{
+    UErrorCode status = U_ZERO_ERROR;
+    int32_t y;
+    if (sameAsGregoryExceptHandlingEraAndYear()) {
+        y = Calendar::computeISODate(state, icuCalendar).year() - diffYearDueToICU4CAndSpecDiffer();
+        if (id() == ID::Buddhist) {
+            y -= -543;
+        } else if (id() == ID::ROC) {
+            y -= 1911;
+        }
+    } else if (id() == ID::EthiopianAmeteAlem) {
+        // exceptional cases
+        y = ucal_get(icuCalendar, UCAL_YEAR, &status) - diffYearDueToICU4CAndSpecDiffer();
+    } else {
+        if (shouldUseICUExtendedYear()) {
+            y = ucal_get(icuCalendar, UCAL_EXTENDED_YEAR, &status) - diffYearDueToICU4CAndSpecDiffer();
+        } else {
+            y = ucal_get(icuCalendar, UCAL_YEAR, &status) - diffYearDueToICU4CAndSpecDiffer();
+        }
+    }
+
+    CHECK_ICU_CALENDAR();
+
+    return y;
+}
+
+int32_t Calendar::eraYear(ExecutionState& state, UCalendar* icuCalendar)
+{
+    ASSERT(isEraRelated());
+    int32_t y;
+    if (sameAsGregoryExceptHandlingEraAndYear()) {
+        UErrorCode status = U_ZERO_ERROR;
+        // Buddhist has a single `be` era, whose eraYear is exactly the
+        // calendar year. ICU's UCAL_YEAR drifts at Temporal's extreme ISO
+        // boundaries, while Calendar::year derives the specified value from
+        // the resolved ISO date.
+        if (id() == Calendar::ID::Buddhist) {
+            return Calendar::year(state, icuCalendar);
+        }
+        if (id() == Calendar::ID::ROC) {
+            auto isoYear = Calendar::computeISODate(state, icuCalendar).year();
+            return isoYear <= epochISOYear() ? epochISOYear() + 1 - isoYear : isoYear - epochISOYear();
+        }
+        auto epochTime = ucal_getMillis(icuCalendar, &status);
+        CHECK_ICU_CALENDAR()
+        if (id() == Calendar::ID::Japanese) {
+            auto meijiStart = ISO8601::ExactTime::fromPlainDate(ISO8601::PlainDate(1873, 1, 1)).epochMilliseconds();
+            if (epochTime < meijiStart) {
+                auto isoYear = Calendar::computeISODate(state, icuCalendar).year();
+                if (isoYear <= 0) {
+                    return -isoYear + 1;
+                } else {
+                    return isoYear;
+                }
+            }
+        }
+
+        LocalResourcePointer<UCalendar> newCal(createICUCalendar(state, "en@calendar=" + toICUString()), [](UCalendar* r) {
+            ucal_close(r);
+        });
+        ucal_setMillis(newCal.get(), epochTime, &status);
+        y = ucal_get(newCal.get(), UCAL_YEAR, &status);
+        CHECK_ICU_CALENDAR();
+    } else if (id() >= ID::Islamic && id() <= ID::IslamicUmmAlQura) {
+        // for old-icu(~77)
+        UErrorCode status = U_ZERO_ERROR;
+        y = ucal_get(icuCalendar, UCAL_YEAR, &status);
+        CHECK_ICU_CALENDAR();
+        if (y < 1) {
+            y = -(y - 1);
+        }
+    } else if (id() == ID::Coptic) {
+        UErrorCode status = U_ZERO_ERROR;
+        y = ucal_get(icuCalendar, UCAL_YEAR, &status);
+        CHECK_ICU_CALENDAR();
+        auto isoYear = Calendar::computeISODate(state, icuCalendar).year();
+        if (isoYear <= epochISOYear()) {
+            y = -(y - 1);
+        }
+    } else {
+        UErrorCode status = U_ZERO_ERROR;
+        y = ucal_get(icuCalendar, UCAL_YEAR, &status);
+        CHECK_ICU_CALENDAR();
+    }
+    return y;
+}
+
+String* Calendar::era(ExecutionState& state, UCalendar* icuCalendar)
+{
+    ASSERT(isEraRelated());
+    UErrorCode status = U_ZERO_ERROR;
+
+    LocalResourcePointer<UCalendar> newCal(nullptr, [](UCalendar* r) {
+        ucal_close(r);
+    });
+
+    if (sameAsGregoryExceptHandlingEraAndYear()) {
+        if (id() == Calendar::ID::Japanese) {
+            auto meijiStart = ISO8601::ExactTime::fromPlainDate(ISO8601::PlainDate(1873, 1, 1)).epochMilliseconds();
+            auto epochTime = ucal_getMillis(icuCalendar, &status);
+            if (epochTime < meijiStart) {
+                auto isoYear = Calendar::computeISODate(state, icuCalendar).year();
+                if (isoYear <= 0) {
+                    return new ASCIIStringFromExternalMemory("bce");
+                } else {
+                    return new ASCIIStringFromExternalMemory("ce");
+                }
+            }
+        }
+
+        newCal.reset(createICUCalendar(state, "en@calendar=" + toICUString()));
+        auto epochTime = ucal_getMillis(icuCalendar, &status);
+        CHECK_ICU_CALENDAR()
+        ucal_setMillis(newCal.get(), epochTime, &status);
+        CHECK_ICU_CALENDAR();
+        icuCalendar = newCal.get();
+    } else if (id() >= ID::Islamic && id() <= ID::IslamicUmmAlQura) {
+        // for old-icu(~77)
+        auto y = ucal_get(icuCalendar, UCAL_YEAR, &status);
+        CHECK_ICU_CALENDAR();
+        if (y < 1) {
+            return new ASCIIStringFromExternalMemory("bh");
+        } else {
+            return new ASCIIStringFromExternalMemory("ah");
+        }
+    } else if (id() == ID::Coptic) {
+        // for old-icu(~77)
+        return new ASCIIStringFromExternalMemory("am");
+    } else if (id() == ID::EthiopianAmeteAlem) {
+        // for old-icu(~77)
+        return new ASCIIStringFromExternalMemory("aa");
+    }
+
+    auto ucalEra = ucal_get(icuCalendar, UCAL_ERA, &status);
+    CHECK_ICU_CALENDAR()
+
+    Optional<std::string> result;
+    lookupICUEra(state, [&](size_t idx, const std::string& s) -> bool {
+        if (size_t(ucalEra) == idx) {
+            result = s;
+            return true;
+        }
+        return false;
+    });
+
+    if (!result) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Invalid date value");
+    }
+
+    return String::fromASCII(result.value().data(), result.value().length());
+}
+
+void Calendar::setOrdinalMonth(ExecutionState& state, UCalendar* icuCalendar, int32_t month)
+{
+    if (id() == Calendar::ID::Chinese || id() == Calendar::ID::Dangi) {
+        // there is some bugs compute UCAL_ORDINAL_MONTH in icu4c :(
+        UErrorCode status = U_ZERO_ERROR;
+        LocalResourcePointer<UCalendar> calHolder(ucal_clone(icuCalendar, &status), [](UCalendar* r) {
+            ucal_close(r);
+        });
+        CHECK_ICU_CALENDAR();
+        int32_t monthCount = 0;
+        MonthCode lastMatchedMonth;
+        for (unsigned i = 1; i <= 13; i++) {
+            MonthCode mc;
+            mc.monthNumber = i;
+            mc.isLeapMonth = false;
+
+            setMonth(calHolder.get(), mc);
+            if (mc == monthCode(state, calHolder.get())) {
+                monthCount++;
+                lastMatchedMonth = mc;
+                if (monthCount == month) {
+                    setMonth(icuCalendar, mc);
+                    return;
+                }
+            }
+            mc.isLeapMonth = true;
+            setMonth(calHolder.get(), mc);
+            if (mc == monthCode(state, calHolder.get())) {
+                monthCount++;
+                lastMatchedMonth = mc;
+                if (monthCount == month) {
+                    setMonth(icuCalendar, mc);
+                    return;
+                }
+            }
+        }
+        setMonth(icuCalendar, lastMatchedMonth);
+        return;
+    }
+    ucal_set(icuCalendar, UCAL_ORDINAL_MONTH, month - 1);
+}
+
+void Calendar::setMonth(UCalendar* icuCalendar, MonthCode mc)
+{
+    if (id() == ID::Hebrew) {
+        if (mc.isLeapMonth) {
+            if (mc.monthNumber == 5) {
+                ucal_set(icuCalendar, UCAL_MONTH, 5);
+            } else {
+                // set error value
+                ucal_set(icuCalendar, UCAL_MONTH, 13);
+            }
+        } else if (mc.monthNumber <= 5) {
+            ucal_set(icuCalendar, UCAL_MONTH, mc.monthNumber - 1);
+        } else {
+            ucal_set(icuCalendar, UCAL_MONTH, mc.monthNumber);
+        }
+    } else {
+        ucal_set(icuCalendar, UCAL_MONTH, mc.monthNumber - 1);
+        if (hasLeapMonths()) {
+            ucal_set(icuCalendar, UCAL_IS_LEAP_MONTH, mc.isLeapMonth);
+        }
+    }
+}
+
+int32_t Calendar::ordinalMonth(ExecutionState& state, UCalendar* icuCalendar)
+{
+    if (id() == Calendar::ID::Chinese || id() == Calendar::ID::Dangi) {
+        // there is some bugs compute UCAL_ORDINAL_MONTH in icu4c :(
+        auto target = monthCode(state, icuCalendar);
+
+        UErrorCode status = U_ZERO_ERROR;
+        LocalResourcePointer<UCalendar> calHolder(ucal_clone(icuCalendar, &status), [](UCalendar* r) {
+            ucal_close(r);
+        });
+        CHECK_ICU_CALENDAR();
+        int32_t monthCount = 0;
+        for (unsigned i = 1; i <= 13; i++) {
+            MonthCode mc;
+            mc.monthNumber = i;
+            mc.isLeapMonth = false;
+
+            setMonth(calHolder.get(), mc);
+            if (mc == monthCode(state, calHolder.get())) {
+                monthCount++;
+                if (mc == target) {
+                    break;
+                }
+            }
+            mc.isLeapMonth = true;
+            setMonth(calHolder.get(), mc);
+            if (mc == monthCode(state, calHolder.get())) {
+                monthCount++;
+                if (mc == target) {
+                    break;
+                }
+            }
+        }
+
+        return monthCount;
+    }
+    UErrorCode status = U_ZERO_ERROR;
+    unsigned m = ucal_get(icuCalendar, UCAL_ORDINAL_MONTH, &status);
+    CHECK_ICU_CALENDAR();
+    return m + 1;
+}
+
+MonthCode Calendar::monthCode(ExecutionState& state, UCalendar* icuCalendar)
+{
+    MonthCode mc;
+    if (id() == ID::Hebrew) {
+        UErrorCode status = U_ZERO_ERROR;
+        unsigned m = ucal_get(icuCalendar, UCAL_MONTH, &status);
+        CHECK_ICU_CALENDAR();
+        if (m < 5) {
+            mc.monthNumber = m + 1;
+            mc.isLeapMonth = false;
+        } else if (m == 5) {
+            mc.monthNumber = 5;
+            mc.isLeapMonth = true;
+        } else {
+            mc.monthNumber = m;
+            mc.isLeapMonth = false;
+        }
+    } else {
+        UErrorCode status = U_ZERO_ERROR;
+        unsigned m = ucal_get(icuCalendar, UCAL_MONTH, &status);
+        CHECK_ICU_CALENDAR();
+        unsigned leap = ucal_get(icuCalendar, UCAL_IS_LEAP_MONTH, &status);
+        CHECK_ICU_CALENDAR();
+        mc.monthNumber = m + 1;
+        mc.isLeapMonth = leap;
+    }
+    return mc;
+}
+
+bool Calendar::inLeapMonth(ExecutionState& state, UCalendar* icuCalendar)
+{
+    UErrorCode status = U_ZERO_ERROR;
+    if (id() == ID::Hebrew) {
+        unsigned m = ucal_get(icuCalendar, UCAL_MONTH, &status);
+        CHECK_ICU_CALENDAR();
+        return m == 5;
+    } else {
+        unsigned testLeap = ucal_get(icuCalendar, UCAL_IS_LEAP_MONTH, &status);
+        CHECK_ICU_CALENDAR();
+        return testLeap;
+    }
+}
+
+Optional<Calendar> Calendar::fromString(const std::string& id, bool shouldAllowIslamicAndIslamicRGSA)
+{
+    auto u = id;
+    std::transform(u.begin(), u.end(), u.begin(), tolower);
+
+    Optional<Calendar> ret;
+
+    if (false) {}
+#define DEFINE_FIELD(name, string, icuString, fullName, alias) \
+    else if (u == string || u == icuString)                    \
+    {                                                          \
+        ret = Calendar(ID::name);                              \
+    }
+    CALENDAR_ID_RECORDS(DEFINE_FIELD)
+#undef DEFINE_FIELD
+
+    if (ret && (ret.value() == ID::Islamic || ret.value() == ID::IslamicRGSA) && !shouldAllowIslamicAndIslamicRGSA) {
+        ret = NullOption;
+    }
+
+    return ret;
+}
+
+Optional<Calendar> Calendar::fromString(String* str, bool shouldAllowIslamicAndIslamicRGSA)
+{
+    return fromString(str->toNonGCUTF8StringData(), shouldAllowIslamicAndIslamicRGSA);
+}
+
+String* Calendar::toString() const
+{
+    switch (m_id) {
+#define DEFINE_FIELD(name, string, icuString, fullName, alias) \
+    case ID::name:                                             \
+        return new ASCIIStringFromExternalMemory(fullName);
+        CALENDAR_ID_RECORDS(DEFINE_FIELD)
+#undef DEFINE_FIELD
+    default:
+        ASSERT_NOT_REACHED();
+    }
+    return new ASCIIStringFromExternalMemory("iso8601");
+}
+
+std::string Calendar::toICUString() const
+{
+    switch (m_id) {
+#define DEFINE_FIELD(name, string, icuString, fullName, alias) \
+    case ID::name:                                             \
+        return icuString;
+        CALENDAR_ID_RECORDS(DEFINE_FIELD)
+#undef DEFINE_FIELD
+    default:
+        ASSERT_NOT_REACHED();
+    }
+    return "iso8601";
+}
+
+UCalendar* Calendar::createICUCalendar(ExecutionState& state, const std::string& name)
+{
+    UErrorCode status = U_ZERO_ERROR;
+    auto icuCalendar = ucal_open(u"GMT", 3, name.data(), UCalendarType::UCAL_DEFAULT, &status);
+    if (U_FAILURE(status)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to initialize ICU calendar");
+    }
+    ucal_setMillis(icuCalendar, 0, &status);
+    // ignore unsupported error here
+    ucal_setGregorianChange(icuCalendar, -8.64E15, &status);
+
+    return icuCalendar;
+}
+
+UCalendar* Calendar::createICUCalendar(ExecutionState& state)
+{
+    std::string calName;
+    if (sameAsGregoryExceptHandlingEraAndYear()) {
+        calName = "en@calendar=gregorian";
+    } else {
+        calName = "en@calendar=" + toICUString();
+    }
+    return createICUCalendar(state, calName);
+}
+
+ISO8601::PlainDate Calendar::computeISODate(ExecutionState& state, UCalendar* ucal)
+{
+    UErrorCode status = U_ZERO_ERROR;
+    auto epochTime = ucal_getMillis(ucal, &status);
+    CHECK_ICU_CALENDAR()
+    DateObject::DateTimeInfo timeInfo;
+    DateObject::computeTimeInfoFromEpoch(epochTime, timeInfo);
+    return ISO8601::PlainDate(timeInfo.year, timeInfo.month + 1, timeInfo.mday);
 }
 
 } // namespace Escargot

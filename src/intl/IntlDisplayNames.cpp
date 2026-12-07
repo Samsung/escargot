@@ -25,10 +25,44 @@
 #include "runtime/VMInstance.h"
 #include "Intl.h"
 #include "IntlDisplayNames.h"
+#include "heap/Heap.h"
 
 #if defined(ENABLE_INTL_DISPLAYNAMES)
 
 namespace Escargot {
+
+static void intlDisplayNamesClear(void* obj, void* cd)
+{
+    IntlDisplayNamesObject* self = reinterpret_cast<IntlDisplayNamesObject*>(obj);
+    self->clearNativeResources();
+}
+
+void* IntlDisplayNamesObject::operator new(size_t size)
+{
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::IntlDisplayNamesObject))) {
+        GC_word bitmap[(sizeof(IntlDisplayNamesObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        Object::fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(IntlDisplayNamesObject, m_style) / 4);
+        GC_set_bit(bitmap, offsetof(IntlDisplayNamesObject, m_type) / 4);
+        GC_set_bit(bitmap, offsetof(IntlDisplayNamesObject, m_fallback) / 4);
+        GC_set_bit(bitmap, offsetof(IntlDisplayNamesObject, m_locale) / 4);
+        GC_set_bit(bitmap, offsetof(IntlDisplayNamesObject, m_languageDisplay) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::IntlDisplayNamesObject, size, bitmap, sizeof(IntlDisplayNamesObject) / 4);
+    }
+    return Heap::mallocCompressedFinalized(Heap::CompressedType::IntlDisplayNamesObject, size, intlDisplayNamesClear);
+#else
+    constexpr static GC_finalizer_closure data = { intlDisplayNamesClear, nullptr };
+    return GC_finalized_malloc(size, &data);
+#endif
+}
+
+void IntlDisplayNamesObject::clearNativeResources()
+{
+    if (m_icuLocaleDisplayNames) {
+        uldn_close(m_icuLocaleDisplayNames);
+    }
+}
 
 IntlDisplayNamesObject::IntlDisplayNamesObject(ExecutionState& state, Object* proto, Value locales, Value options)
     : DerivedObject(state, proto)
@@ -77,8 +111,8 @@ IntlDisplayNamesObject::IntlDisplayNamesObject(ExecutionState& state, Object* pr
     // Set displayNames.[[Style]] to style.
     m_style = style.asString();
     // Let type be ? GetOption(options, "type", "string", « "language", "region", "script", "currency",  "calendar", "dateTimeField" », undefined).
-    Value typeValues[] = { staticStrings.language.string(), staticStrings.region.string(),
-                           staticStrings.script.string(), staticStrings.lazyCurrency().string(), staticStrings.calendar.string(), staticStrings.lazyDateTimeField().string() };
+    Value typeValues[] = { staticStrings.lazyLanguage().string(), staticStrings.lazyRegion().string(),
+                           staticStrings.lazyScript().string(), staticStrings.lazyCurrency().string(), staticStrings.lazyCalendar().string(), staticStrings.lazyDateTimeField().string() };
     Value type = Intl::getOption(state, optionsObject, staticStrings.lazyType().string(), Intl::StringValue, typeValues, 6, Value());
     // If type is undefined, throw a TypeError exception.
     if (type.isUndefined()) {
@@ -126,12 +160,6 @@ IntlDisplayNamesObject::IntlDisplayNamesObject(ExecutionState& state, Object* pr
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to initialize DisplayNames");
         return;
     }
-
-    addFinalizer([](PointerValue* obj, void* data) {
-        IntlDisplayNamesObject* self = (IntlDisplayNamesObject*)obj;
-        uldn_close(self->m_icuLocaleDisplayNames);
-    },
-                 nullptr);
 }
 
 // https://tc39.es/intl-displaynames-v2/#sec-isvaliddatetimefieldcode
@@ -170,7 +198,11 @@ static String* canonicalCodeForDisplayNames(ExecutionState& state, String* type,
         // b. If IsStructurallyValidLanguageTag(code) is false, throw a RangeError exception.
         // c. Set code to CanonicalizeUnicodeLocaleId(code).
         // d. Return code.
-        auto parsedResult = Intl::isStructurallyValidLanguageTagAndCanonicalizeLanguageTag(code->toNonGCUTF8StringData().data());
+        auto languageCode = code->toNonGCUTF8StringData();
+        if (!Intl::isUnicodeLanguageIdentifier(languageCode)) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Invalid language code");
+        }
+        auto parsedResult = Intl::isStructurallyValidLanguageTagAndCanonicalizeLanguageTag(languageCode);
         if (!parsedResult.canonicalizedTag) {
             ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Invalid language code");
         }
@@ -219,18 +251,17 @@ static String* canonicalCodeForDisplayNames(ExecutionState& state, String* type,
         // a. If code does not match the Unicode Locale Identifier type nonterminal, throw a RangeError exception.
         // b. Let code be the result of mapping code to lower case as described in 6.1.
         // c. Return code.
+        std::string s = code->toNonGCUTF8StringData();
 
-        if (code->equals("islamicc")) {
-            code = String::fromASCII("islamic-civil", sizeof("islamic-civil") - 1);
-        } else if (code->equals("ethioaa")) {
-            code = String::fromASCII("ethiopic-amete-alem", sizeof("ethiopic-amete-alem") - 1);
+        auto mayID = Calendar::fromString(s);
+        if (mayID) {
+            s = mayID.value().toString()->toNonGCUTF8StringData();
         }
 
-        if (!Intl::isValidUnicodeLocaleIdentifier(code)) {
+        if (!Intl::isValidUnicodeLocaleIdentifierTypeNonterminalOrTypeSequence(code)) {
             ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Invalid calendar code");
         }
 
-        std::string s = code->toNonGCUTF8StringData();
         for (size_t i = 0; i < s.length(); i++) {
             s[i] = tolower(s[i]);
         }
@@ -291,6 +322,12 @@ Value IntlDisplayNamesObject::of(ExecutionState& state, const Value& codeInput)
     } else if (m_type->equals("calendar")) {
         auto icuKey = Intl::convertBCP47KeywordToICUCalendarKeywordIfNeeds(code->toNonGCUTF8StringData());
         result = INTL_ICU_STRING_BUFFER_OPERATION(uldn_keyValueDisplayName, m_icuLocaleDisplayNames, "calendar", icuKey.data());
+        if (U_SUCCESS(result.first)) {
+            auto mayID = Calendar::fromString(icuKey);
+            if (!mayID) {
+                result.first = U_ILLEGAL_ARGUMENT_ERROR;
+            }
+        }
     } else if (m_type->equals("currency")) {
         UCurrNameStyle style = UCURR_LONG_NAME;
         if (m_style->equals("long")) {

@@ -64,14 +64,13 @@ static Value builtinSetConstructor(ExecutionState& state, Value thisValue, size_
 
     // Repeat
     while (true) {
-        // Let next be ? IteratorStep(iteratorRecord).
-        auto next = IteratorObject::iteratorStep(state, iteratorRecord);
-        // If next is false, return set.
+        // Let next be ? IteratorStepValue(iteratorRecord).
+        auto next = IteratorObject::iteratorStepValue(state, iteratorRecord);
+        // If next is done, return set.
         if (!next.hasValue()) {
             return set;
         }
-        // Let nextValue be ? IteratorValue(next).
-        Value nextValue = IteratorObject::iteratorValue(state, next.value());
+        Value nextValue = next.value();
 
         // Let status be Call(adder, set, « nextValue »).
         try {
@@ -88,35 +87,35 @@ static Value builtinSetConstructor(ExecutionState& state, Value thisValue, size_
     return set;
 }
 
-#define RESOLVE_THIS_BINDING_TO_SET(NAME, OBJ, BUILT_IN_METHOD)                                                                                                                                                                                        \
-    if (!thisValue.isObject() || !thisValue.asObject()->isSetObject()) {                                                                                                                                                                               \
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().OBJ.string(), true, state.context()->staticStrings().BUILT_IN_METHOD.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver); \
-    }                                                                                                                                                                                                                                                  \
+#define RESOLVE_THIS_BINDING_TO_SET(NAME, OBJ, BUILT_IN_METHOD)                                                                                                                                                                 \
+    if (!thisValue.isObject() || !thisValue.asObject()->isSetObject()) {                                                                                                                                                        \
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().OBJ.string(), true, String::fromASCII(BUILT_IN_METHOD), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver); \
+    }                                                                                                                                                                                                                           \
     SetObject* NAME = thisValue.asObject()->asSetObject();
 
 static Value builtinSetAdd(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_SET(S, Set, add);
+    RESOLVE_THIS_BINDING_TO_SET(S, Set, "add");
     S->add(state, argv[0]);
     return S;
 }
 
 static Value builtinSetClear(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_SET(S, Set, clear);
+    RESOLVE_THIS_BINDING_TO_SET(S, Set, "clear");
     S->clear(state);
     return Value();
 }
 
 static Value builtinSetDelete(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_SET(S, Set, stringDelete);
+    RESOLVE_THIS_BINDING_TO_SET(S, Set, "delete");
     return Value(S->deleteOperation(state, argv[0]));
 }
 
 static Value builtinSetHas(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_SET(S, Set, has);
+    RESOLVE_THIS_BINDING_TO_SET(S, Set, "has");
     return Value(S->has(state, argv[0]));
 }
 
@@ -125,7 +124,7 @@ static Value builtinSetForEach(ExecutionState& state, Value thisValue, size_t ar
     // Let S be the this value.
     // If Type(S) is not Object, throw a TypeError exception.
     // If S does not have a [[SetData]] internal slot, throw a TypeError exception.
-    RESOLVE_THIS_BINDING_TO_SET(S, Set, forEach);
+    RESOLVE_THIS_BINDING_TO_SET(S, Set, "forEach");
 
     Value callbackfn = argv[0];
     // If IsCallable(callbackfn) is false, throw a TypeError exception.
@@ -252,7 +251,7 @@ static Value builtinSetUnion(ExecutionState& state, Value thisValue, size_t argc
 {
     // 1. Let O be the this value.
     // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
-    RESOLVE_THIS_BINDING_TO_SET(O, Set, stringUnion);
+    RESOLVE_THIS_BINDING_TO_SET(O, Set, "union");
     // 3. Let otherRec be ? GetSetRecord(other).
     SetRecord otherRec = getSetRecord(state, argv[0]);
     // 4. Let keysIter be ? GetIteratorFromMethod(otherRec.[[Set]], otherRec.[[Keys]]).
@@ -290,14 +289,14 @@ static Value builtinSetIntersection(ExecutionState& state, Value thisValue, size
 {
     // 1. Let O be the this value.
     // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
-    RESOLVE_THIS_BINDING_TO_SET(O, Set, intersection);
+    RESOLVE_THIS_BINDING_TO_SET(O, Set, "intersection");
     // 3. Let otherRec be ? GetSetRecord(other).
     SetRecord otherRec = getSetRecord(state, argv[0]);
     // 4. Let resultSetData be a new empty List.
     SetObject::SetObjectData resultSetData;
 
     // 5. If SetDataSize(O.[[SetData]]) ≤ otherRec.[[Size]], then
-    if (setDataSize(state, O->storage()) <= otherRec.size) {
+    if (O->size() <= otherRec.size) {
         // a. Let thisSize be the number of elements in O.[[SetData]].
         auto thisSize = O->storage().size();
         // b. Let index be 0.
@@ -368,11 +367,11 @@ static Value builtinSetIsDisjointFrom(ExecutionState& state, Value thisValue, si
 {
     // 1. Let O be the this value.
     // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
-    RESOLVE_THIS_BINDING_TO_SET(O, Set, isDisjointFrom);
+    RESOLVE_THIS_BINDING_TO_SET(O, Set, "isDisjointFrom");
     // 3. Let otherRec be ? GetSetRecord(other).
     SetRecord otherRec = getSetRecord(state, argv[0]);
     // 4. If SetDataSize(O.[[SetData]]) ≤ otherRec.[[Size]], then
-    if (setDataSize(state, O->storage()) <= otherRec.size) {
+    if (O->size() <= otherRec.size) {
         // a. Let thisSize be the number of elements in O.[[SetData]].
         auto thisSize = O->storage().size();
         // b. Let index be 0.
@@ -429,13 +428,13 @@ static Value builtinSetDifference(ExecutionState& state, Value thisValue, size_t
 {
     // 1. Let O be the this value.
     // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
-    RESOLVE_THIS_BINDING_TO_SET(O, Set, difference);
+    RESOLVE_THIS_BINDING_TO_SET(O, Set, "difference");
     // 3. Let otherRec be ? GetSetRecord(other).
     SetRecord otherRec = getSetRecord(state, argv[0]);
     // 4. Let resultSetData be a copy of O.[[SetData]].
     SetObject::SetObjectData resultSetData = O->storage();
     // 5. If SetDataSize(O.[[SetData]]) ≤ otherRec.[[Size]], then
-    if (setDataSize(state, O->storage()) <= otherRec.size) {
+    if (O->size() <= otherRec.size) {
         // a. Let thisSize be the number of elements in O.[[SetData]].
         auto thisSize = O->storage().size();
         // b. Let index be 0.
@@ -494,11 +493,11 @@ static Value builtinSetIsSubsetOf(ExecutionState& state, Value thisValue, size_t
 {
     // 1. Let O be the this value.
     // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
-    RESOLVE_THIS_BINDING_TO_SET(O, Set, isSubsetOf);
+    RESOLVE_THIS_BINDING_TO_SET(O, Set, "isSubsetOf");
     // 3. Let otherRec be ? GetSetRecord(other).
     SetRecord otherRec = getSetRecord(state, argv[0]);
     // 4. If SetDataSize(O.[[SetData]]) > otherRec.[[Size]], return false.
-    if (setDataSize(state, O->storage()) > otherRec.size) {
+    if (O->size() > otherRec.size) {
         return Value(false);
     }
 
@@ -536,11 +535,11 @@ static Value builtinSetIsSupersetOf(ExecutionState& state, Value thisValue, size
 {
     // 1. Let O be the this value.
     // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
-    RESOLVE_THIS_BINDING_TO_SET(O, Set, isSupersetOf);
+    RESOLVE_THIS_BINDING_TO_SET(O, Set, "isSupersetOf");
     // 3. Let otherRec be ? GetSetRecord(other).
     SetRecord otherRec = getSetRecord(state, argv[0]);
     // 4. If SetDataSize(O.[[SetData]]) < otherRec.[[Size]], return false.
-    if (setDataSize(state, O->storage()) < otherRec.size) {
+    if (O->size() < otherRec.size) {
         return Value(false);
     }
     // 5. Let keysIter be ? GetIteratorFromMethod(otherRec.[[SetObject]], otherRec.[[Keys]]).
@@ -571,7 +570,7 @@ static Value builtinSetSymmetricDifference(ExecutionState& state, Value thisValu
 {
     // 1. Let O be the this value.
     // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
-    RESOLVE_THIS_BINDING_TO_SET(O, Set, symmetricDifference);
+    RESOLVE_THIS_BINDING_TO_SET(O, Set, "symmetricDifference");
     // 3. Let otherRec be ? GetSetRecord(other).
     SetRecord otherRec = getSetRecord(state, argv[0]);
     // 4. Let keysIter be ? GetIteratorFromMethod(otherRec.[[SetObject]], otherRec.[[Keys]]).
@@ -617,26 +616,26 @@ static Value builtinSetSymmetricDifference(ExecutionState& state, Value thisValu
 
 static Value builtinSetValues(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_SET(S, Set, values);
+    RESOLVE_THIS_BINDING_TO_SET(S, Set, "values");
     return S->values(state);
 }
 
 static Value builtinSetEntries(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_SET(S, Set, entries);
+    RESOLVE_THIS_BINDING_TO_SET(S, Set, "entries");
     return S->entries(state);
 }
 
 static Value builtinSetSizeGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    RESOLVE_THIS_BINDING_TO_SET(S, Set, size);
-    return Value(S->size(state));
+    RESOLVE_THIS_BINDING_TO_SET(S, Set, "size");
+    return Value(S->size());
 }
 
 static Value builtinSetIteratorNext(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     if (!thisValue.isObject() || !thisValue.asObject()->isSetIteratorObject()) {
-        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().SetIterator.string(), true, state.context()->staticStrings().next.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazySetIterator().string(), true, state.context()->staticStrings().next.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver);
     }
     SetIteratorObject* iter = thisValue.asObject()->asIteratorObject()->asSetIteratorObject();
     return iter->next(state);
@@ -669,49 +668,39 @@ void GlobalObject::installSet(ExecutionState& state)
     m_setPrototypeObject->setGlobalIntrinsicObject(state, true);
     m_setPrototypeObject->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().constructor), ObjectPropertyDescriptor(m_set, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
-    m_setPrototypeObject->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().clear),
-                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().clear, builtinSetClear, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_setPrototypeObject->defineBuiltinFunction(state, state.context()->staticStrings().clear, builtinSetClear, 0);
 
-    m_setPrototypeObject->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().stringDelete),
-                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().stringDelete, builtinSetDelete, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_setPrototypeObject->defineBuiltinFunction(state, state.context()->staticStrings().stringDelete, builtinSetDelete, 1);
 
-    m_setPrototypeObject->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().has),
-                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().has, builtinSetHas, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_setPrototypeObject->defineBuiltinFunction(state, state.context()->staticStrings().has, builtinSetHas, 1);
 
-    m_setPrototypeObject->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().add),
-                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().add, builtinSetAdd, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_setPrototypeObject->defineBuiltinFunction(state, state.context()->staticStrings().add, builtinSetAdd, 1);
 
-    m_setPrototypeObject->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().forEach),
-                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().forEach, builtinSetForEach, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_setPrototypeObject->defineBuiltinFunction(state, state.context()->staticStrings().forEach, builtinSetForEach, 1);
 
-    m_setPrototypeObject->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().stringUnion),
-                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().stringUnion, builtinSetUnion, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_setPrototypeObject->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "union"), builtinSetUnion, 1);
 
-    m_setPrototypeObject->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().intersection),
-                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().intersection, builtinSetIntersection, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_setPrototypeObject->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "intersection"), builtinSetIntersection, 1);
 
-    m_setPrototypeObject->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().isDisjointFrom),
-                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().isDisjointFrom, builtinSetIsDisjointFrom, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_setPrototypeObject->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "isDisjointFrom"), builtinSetIsDisjointFrom, 1);
 
-    m_setPrototypeObject->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().difference),
-                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().difference, builtinSetDifference, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_setPrototypeObject->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "difference"), builtinSetDifference, 1);
 
-    m_setPrototypeObject->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().isSubsetOf),
-                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().isSubsetOf, builtinSetIsSubsetOf, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_setPrototypeObject->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "isSubsetOf"), builtinSetIsSubsetOf, 1);
 
-    m_setPrototypeObject->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().isSupersetOf),
-                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().isSupersetOf, builtinSetIsSupersetOf, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_setPrototypeObject->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "isSupersetOf"), builtinSetIsSupersetOf, 1);
 
-    m_setPrototypeObject->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().symmetricDifference),
-                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().symmetricDifference, builtinSetSymmetricDifference, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_setPrototypeObject->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "symmetricDifference"), builtinSetSymmetricDifference, 1);
 
     auto valuesFn = new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().values, builtinSetValues, 0, NativeFunctionInfo::Strict));
+    // Well-Known Intrinsic Objects : %SetProto_values%
+    // The initial value of the values data property of %Set.prototype%
+    m_setPrototypeValues = valuesFn;
     auto values = ObjectPropertyDescriptor(valuesFn, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent));
     m_setPrototypeObject->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().values), values);
     m_setPrototypeObject->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().keys), values);
 
-    m_setPrototypeObject->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().entries),
-                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().entries, builtinSetEntries, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_setPrototypeObject->defineBuiltinFunction(state, state.context()->staticStrings().entries, builtinSetEntries, 0);
 
     m_setPrototypeObject->directDefineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().iterator),
                                                   ObjectPropertyDescriptor(valuesFn, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
@@ -727,8 +716,7 @@ void GlobalObject::installSet(ExecutionState& state)
     m_setIteratorPrototype = new PrototypeObject(state, m_iteratorPrototype);
     m_setIteratorPrototype->setGlobalIntrinsicObject(state, true);
 
-    m_setIteratorPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().next),
-                                                    ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().next, builtinSetIteratorNext, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_setIteratorPrototypeNext = m_setIteratorPrototype->defineBuiltinFunction(state, state.context()->staticStrings().next, builtinSetIteratorNext, 0);
 
     m_setIteratorPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().toStringTag),
                                                     ObjectPropertyDescriptor(Value(String::fromASCII("Set Iterator")), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));

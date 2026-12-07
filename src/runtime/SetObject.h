@@ -26,12 +26,14 @@
 namespace Escargot {
 
 class SetIteratorObject;
+struct KeyedCollectionHashIndex;
 
 class SetObject : public DerivedObject {
     friend class SetIteratorObject;
 
 public:
-    typedef TightVector<EncodedValue, GCUtil::gc_malloc_allocator<EncodedValue>> SetObjectData;
+    typedef Vector<EncodedValue, GCUtil::gc_malloc_allocator<EncodedValue>, ComputeReservedCapacityFunctionWithLog2<>>
+        SetObjectData;
 
     explicit SetObject(ExecutionState& state);
     explicit SetObject(ExecutionState& state, Object* proto);
@@ -46,7 +48,7 @@ public:
     void clear(ExecutionState& state);
     bool deleteOperation(ExecutionState& state, const Value& key);
     bool has(ExecutionState& state, const Value& key);
-    size_t size(ExecutionState& state);
+    size_t size() const;
 
     IteratorObject* values(ExecutionState& state);
     IteratorObject* keys(ExecutionState& state);
@@ -57,11 +59,23 @@ public:
 
     const SetObjectData& storage()
     {
-        return m_storage;
+        return m_storage.vector();
     }
 
+    // bulk-copies the live (non-tombstone) elements of `src` into a fresh
+    // Array, bypassing the iterator protocol entirely; only valid to call
+    // when IteratorObject::tryFastSetIterationSource(src) vouches for `src`
+    static ArrayObject* createDenseArrayCopy(ExecutionState& state, SetObject* src);
+
 private:
-    SetObjectData m_storage;
+    // returns index into m_storage or SIZE_MAX; builds the hash index once the
+    // storage outgrows KeyedCollectionHashIndex::buildThreshold
+    size_t findKeyIndex(ExecutionState& state, const Value& key, size_t* outHash = nullptr);
+    void addToHashIndex(size_t storageIndex, size_t hash = 0);
+    void buildOrRebuildHashIndex();
+
+    CompressibleHeapVectorOwner<SetObjectData, EncodedValue> m_storage;
+    CompressibleHeapPointer<KeyedCollectionHashIndex> m_hashIndex;
 };
 
 class SetIteratorObject : public IteratorObject {
@@ -84,8 +98,13 @@ public:
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
 
+    const CompressibleHeapPointer<SetObject>& set() const { return m_set; }
+    size_t iteratorIndex() const { return m_iteratorIndex; }
+    Type type() const { return m_type; }
+
 private:
-    SetObject* m_set;
+    CompressibleHeapPointer<SetObject> m_set;
+
     size_t m_iteratorIndex;
     Type m_type;
 };

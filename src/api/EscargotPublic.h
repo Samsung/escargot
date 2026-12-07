@@ -21,10 +21,18 @@
 #define __ESCARGOT_PUBLIC__
 
 #if !defined(ESCARGOT_EXPORT)
+#if defined(ENABLE_NAPI)
+#if defined(_MSC_VER)
+#define ESCARGOT_EXPORT
+#else
+#define ESCARGOT_EXPORT __attribute__((visibility("hidden")))
+#endif
+#else
 #if defined(_MSC_VER)
 #define ESCARGOT_EXPORT __declspec(dllexport)
 #else
 #define ESCARGOT_EXPORT __attribute__((visibility("default")))
+#endif
 #endif
 #endif
 
@@ -84,6 +92,7 @@
     F(RangeErrorObject)            \
     F(ReferenceErrorObject)        \
     F(SyntaxErrorObject)           \
+    F(SuppressedErrorObject)       \
     F(TypeErrorObject)             \
     F(URIErrorObject)
 
@@ -109,6 +118,7 @@
     F(PointerValue)                         \
     F(RopeString)                           \
     F(Script)                               \
+    F(ScriptSource)                         \
     F(ScriptParser)                         \
     F(Template)                             \
     F(VMInstance)                           \
@@ -128,14 +138,50 @@ ESCARGOT_REF_LIST(DECLARE_REF_CLASS);
 
 class ESCARGOT_EXPORT Globals {
 public:
+    // InitializeOption is a bit-flag enum that can be combined with the | operator.
+    // Pass it to initialize / initializeThread to prefer specific runtime behaviors.
+    enum class InitializeOption : uint32_t {
+        None = 0,
+        // Prefer using incremental garbage collection if the GC supports it.
+        PreferIncrementalGC = 1 << 0,
+    };
+
+    friend inline InitializeOption operator|(InitializeOption a, InitializeOption b)
+    {
+        return static_cast<InitializeOption>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+    }
+
+    friend inline InitializeOption operator&(InitializeOption a, InitializeOption b)
+    {
+        return static_cast<InitializeOption>(static_cast<uint32_t>(a) & static_cast<uint32_t>(b));
+    }
+
+    friend inline InitializeOption operator~(InitializeOption a)
+    {
+        return static_cast<InitializeOption>(~static_cast<uint32_t>(a));
+    }
+
     // Escargot has thread-independent Globals.
     // Users should call initialize, finalize once in the main program
-    static void initialize(PlatformRef* platform);
+    static void initialize(PlatformRef* platform, InitializeOption option = InitializeOption::None);
     static void finalize();
+
+    // Permanently destroy the retained GC runtime before unloading the shared
+    // library containing Escargot. Call on the thread that called finalize(),
+    // after releasing every Escargot object and callback and after all other
+    // threads that used Escargot have finalized and exited. The caller's thread
+    // may remain alive. No concurrent Escargot calls are permitted.
+    //
+    // Unlike finalize(), this invalidates GC descriptors cached in static/TLS
+    // variables. Neither initialize() nor initializeThread() may be called
+    // again until the library has actually been unloaded and freshly loaded.
+    // This does not unload the library or release references owned by others.
+    // Mach-based incremental GC on Darwin is currently unsupported and rejected.
+    static void destroyRuntimeForSharedLibraryUnload();
 
     // Globals also used for thread initialization
     // Users need to call initializeThread, finalizeThread function for each thread
-    static void initializeThread();
+    static void initializeThread(InitializeOption option = InitializeOption::None);
     static void finalizeThread();
 
     static bool isInitialized();
@@ -186,6 +232,9 @@ public:
 
     static void gc();
 
+    static void disableGC();
+    static void enableGC();
+
     static size_t heapSize(); // Return the number of bytes in the heap.  Excludes bdwgc private data structures. Excludes the unmapped memory
     static size_t totalSize(); // Return the total number of bytes allocated in this process
 
@@ -204,6 +253,15 @@ public:
     // (Allocated memory by GC x 2) / (Frequency parameter value)
     // Increasing this value may use less space but there is more collection event
     static void setGCFrequency(size_t value = 1);
+
+    // Set the cold end (bottom/high address on descending stack) of the current thread's stack
+    // scanned by conservative GC to reduce false pointer retention. The address must
+    // remain valid while GC scans the stack; before initialization it sets the initial stack bottom.
+    static void setStackBottom(void* stackBottom);
+
+    // Get the cold end (bottom/high address on descending stack) of the current thread's stack.
+    // Requires GC initialization; querying before initialization logs an error and aborts.
+    static void* stackBottom();
 };
 
 class ESCARGOT_EXPORT PersistentRefHolderBase {
@@ -227,9 +285,11 @@ protected:
 
     void destoryHolderSpace()
     {
-        if (m_holder) {
-            Memory::gcFree(m_holder);
+        if (!m_holder) {
+            return;
         }
+        clearWeak();
+        Memory::gcFree(m_holder);
         m_holder = nullptr;
     }
 
@@ -251,7 +311,9 @@ public:
 
     PersistentRefHolder(T* ptr)
     {
-        initHolderSpace(ptr);
+        if (ptr) {
+            initHolderSpace(ptr);
+        }
     }
 
     PersistentRefHolder(PersistentRefHolder<T>&& src)
@@ -262,9 +324,11 @@ public:
 
     const PersistentRefHolder<T>& operator=(PersistentRefHolder<T>&& src)
     {
-        m_holder = src.m_holder;
-        src.m_holder = nullptr;
-
+        if (this != &src) {
+            destoryHolderSpace();
+            m_holder = src.m_holder;
+            src.m_holder = nullptr;
+        }
         return *this;
     }
 
@@ -276,6 +340,9 @@ public:
         if (!ptr) {
             destoryHolderSpace();
             return;
+        }
+        if (m_holder && isWeak()) {
+            clearWeak();
         }
         if (m_holder == nullptr) {
             initHolderSpace(ptr);
@@ -625,6 +692,8 @@ public:
         return executeImpl(parent, Closure(closure), args...);
     }
 
+    // Keep the requested realm while linking a synchronous call in the same VM.
+    static EvaluatorResult executeFunction(ContextRef* ctx, ExecutionStateRef* parent, ValueRef* (*runner)(ExecutionStateRef* state, void* passedData, void* passedData2), void* data, void* data2);
     static EvaluatorResult executeFunction(ContextRef* ctx, ValueRef* (*runner)(ExecutionStateRef* state, void* passedData), void* data);
     static EvaluatorResult executeFunction(ContextRef* ctx, ValueRef* (*runner)(ExecutionStateRef* state, void* passedData, void* passedData2), void* data, void* data2);
     static EvaluatorResult executeFunction(ExecutionStateRef* parent, ValueRef* (*runner)(ExecutionStateRef* state, void* passedData, void* passedData2), void* data, void* data2);
@@ -758,11 +827,18 @@ public:
     SymbolRef* replaceSymbol();
     SymbolRef* splitSymbol();
     SymbolRef* asyncIteratorSymbol();
+    SymbolRef* disposeSymbol();
+    SymbolRef* asyncDisposeSymbol();
 
     bool hasPendingJob();
     Evaluator::EvaluatorResult executePendingJob();
+    typedef ValueRef* (*EvaluateJobCallback)(ExecutionStateRef* state, void* data);
+    void enqueueEvaluateJob(ContextRef* relatedContext, EvaluateJobCallback callback, void* data);
 
     bool hasPendingJobFromAnotherThread();
+    // Non-blocking: true if a job from another thread has already completed and is
+    // ready to be picked up right now. See VMInstance::hasCompletedJobFromAnotherThread.
+    bool hasCompletedJobFromAnotherThread();
     bool waitEventFromAnotherThread(unsigned timeoutInMillisecond = 0); // zero means infinity
     void executePendingJobFromAnotherThread();
 
@@ -942,16 +1018,18 @@ public:
     bool canThrowException();
     void throwException(ValueRef* exceptionValue);
 
-    bool initDebugger(DebuggerOperationsRef::DebuggerClient* debuggerClient);
+    bool initDebuggerClient(DebuggerOperationsRef::DebuggerClient* debuggerClient);
     bool disableDebugger();
     // available options(separator is ';')
     // "--port=6501", default for TCP debugger
-    bool initDebuggerRemote(const char* options);
+    bool initDebugger(const char* options);
     bool isDebuggerRunning();
     bool isWaitBeforeExit();
+    bool isDebuggerRestartTrue();
     void printDebugger(StringRef* output);
     void pumpDebuggerEvents();
     void setAsAlwaysStopState();
+    void setDebuggerRestart();
     StringRef* getClientSource(StringRef** sourceName);
 
     typedef OptionalRef<ValueRef> (*VirtualIdentifierCallback)(ExecutionStateRef* state, ValueRef* name);
@@ -1059,6 +1137,7 @@ public:
     // we never throw exception in this function but returns "Error while converting to string, but do not throw an exception" string
     StringRef* toStringWithoutException(ContextRef* ctx);
     ObjectRef* toObject(ExecutionStateRef* state);
+    ValueRef* getV(ExecutionStateRef* state, ValueRef* propertyName);
 
     enum : uint64_t { InvalidIndexValue = std::numeric_limits<uint64_t>::max() };
     typedef uint64_t ValueIndex;
@@ -1164,8 +1243,15 @@ public:
 
     std::string toStdUTF8String(int options = NoOptions);
 
-    // don't store this sturct or string buffer
     // this is only for temporary access
+    // while this struct is alive, the buffer of the string it was created from
+    // stays valid: a compressible/reloadable string cannot be compressed or
+    // unloaded while someone holds its buffer. so keep it alive as long as you
+    // read `buffer`, and destroy it as soon as you are done(holding it forever
+    // keeps the string data in memory forever)
+    // note that this does not keep the string itself alive from GC's view.
+    // the StringRef it came from must be reachable(eg. held in a rooted value)
+    // for as long as this struct is used
     struct ESCARGOT_EXPORT StringBufferAccessDataRef {
         bool has8BitContent;
         size_t length;
@@ -1173,6 +1259,11 @@ public:
 
         // A type to hold a single Latin-1 character.
         typedef unsigned char LChar;
+
+        StringBufferAccessDataRef();
+        StringBufferAccessDataRef(const StringBufferAccessDataRef& src);
+        StringBufferAccessDataRef& operator=(const StringBufferAccessDataRef& src);
+        ~StringBufferAccessDataRef();
 
         char16_t uncheckedCharAtFor8Bit(size_t idx) const
         {
@@ -1192,6 +1283,14 @@ public:
                 return ((char16_t*)buffer)[idx];
             }
         }
+
+    private:
+        friend class StringRef;
+        StringBufferAccessDataRef(bool has8BitContent, size_t length, const void* buffer, void* bufferOwnerRefCount);
+
+        // points to the reference count of the string which owns `buffer`
+        // (null if the buffer cannot be released under the caller's feet)
+        void* m_bufferOwnerRefCount;
     };
 
     StringBufferAccessDataRef stringBufferAccessData();
@@ -1472,7 +1571,7 @@ public:
 
     void* extraData();
     void setExtraData(void* e);
-    // this function is used only for test purpose
+    // Give this object the ECMAScript [[IsHTMLDDA]] internal slot.
     void setIsHTMLDDA();
 
     void removeFromHiddenClassChain();
@@ -1506,6 +1605,8 @@ public:
     ObjectRef* evalErrorPrototype();
     FunctionObjectRef* aggregateError();
     ObjectRef* aggregateErrorPrototype();
+    FunctionObjectRef* suppressedError();
+    ObjectRef* suppressedErrorPrototype();
     FunctionObjectRef* string();
     ObjectRef* stringPrototype();
     FunctionObjectRef* number();
@@ -1567,12 +1668,17 @@ public:
     // if there is security error, you can throw error in this callback
     enum AccessOperationType {
         Read, // [[Get]], [[GetOwnProperty]]..
-        Write // [[Set]], [[DefineOwnProperty]]..
+        Write, // [[Set]], [[DefineOwnProperty]]..
+        ReadIndex // [[Get]], [[GetOwnProperty]], [[HasProperty]] with an integer index key
     };
     typedef void (*SecurityCheckCallback)(ExecutionStateRef* state, GlobalObjectProxyObjectRef* proxy, GlobalObjectRef* targetGlobalObject, AccessOperationType operationType, OptionalRef<AtomicStringRef> nonIndexedStringPropertyNameIfExists);
 
     static GlobalObjectProxyObjectRef* create(ExecutionStateRef* state, GlobalObjectRef* target, SecurityCheckCallback callback);
 
+    // A named read may be satisfied with a restricted child proxy. Returning
+    // it supplies the actual property value without reading the target global.
+    using SecurityCheckWithResult = OptionalRef<GlobalObjectProxyObjectRef> (*)(ExecutionStateRef*, GlobalObjectProxyObjectRef*, GlobalObjectRef*, AccessOperationType, OptionalRef<AtomicStringRef>);
+    static GlobalObjectProxyObjectRef* createWithSecurityCheckResult(ExecutionStateRef* state, GlobalObjectRef* target, SecurityCheckWithResult callback);
     GlobalObjectRef* target();
     void setTarget(GlobalObjectRef* target);
 };
@@ -1678,8 +1784,10 @@ public:
         URIError,
         EvalError,
         AggregateError,
+        SuppressedError,
     };
     static ErrorObjectRef* create(ExecutionStateRef* state, ErrorObjectRef::Code code, StringRef* errorMessage);
+    StringRef* stackString(ExecutionStateRef* state);
     void updateStackTraceData(ExecutionStateRef* state); // update stacktrace data
 };
 
@@ -1716,6 +1824,11 @@ public:
 class ESCARGOT_EXPORT AggregateErrorObjectRef : public ErrorObjectRef {
 public:
     static AggregateErrorObjectRef* create(ExecutionStateRef* state, StringRef* errorMessage);
+};
+
+class ESCARGOT_EXPORT SuppressedErrorObjectRef : public ErrorObjectRef {
+public:
+    static SuppressedErrorObjectRef* create(ExecutionStateRef* state, StringRef* errorMessage, ValueRef* error, ValueRef* suppressed);
 };
 
 class ESCARGOT_EXPORT DateObjectRef : public ObjectRef {
@@ -1809,6 +1922,68 @@ public:
     // create default NonSharedBackingStore allocated by platform allocator
     static BackingStoreRef* createDefaultNonSharedBackingStore(size_t byteLength);
     // create customized NonSharedBackingStore allocated by other allocator
+    //
+    // `callbackData` is handed back to `callback` when the backing store is collected.
+    //
+    // The engine does NOT keep `callbackData` alive. It is not traced from the backing store,
+    // because a store that is being collected must not mark anything: deleter data that leads
+    // back to the store (its ArrayBuffer, or the Context/VMInstance behind it) would make the
+    // dying store mark itself alive again on every collection, and neither it nor anything it
+    // reaches could ever be freed -- an undetectable, permanent leak.
+    //
+    // So if `callbackData` is a GC allocated pointer, keeping it alive at least as long as the
+    // backing store is the caller's responsibility. Getting that wrong gives `callback` a
+    // dangling pointer, i.e. a crash, not a leak. In order of preference:
+    //
+    //  1. Pass data that is not GC allocated at all -- a malloc'd or plain new'd struct, or an
+    //     index into a table of your own. Nothing can dangle and nothing can point back.
+    //  2. Need a JS object in the callback? Put a PersistentRefHolder<ObjectRef> (or whichever
+    //     Ref type) inside that non-GC struct and call setWeak() on it. A weak holder creates
+    //     no reference back to this store, and get() returns nullptr once the target dies, so
+    //     the callback just has to null-check instead of guessing.
+    //  3. A strong holder works too, but then it is yours to reason about: it must not
+    //     (transitively) reference this backing store or its ArrayBuffer, or nothing in that
+    //     cycle is ever collected. Do NOT destroy or reset the holder from inside `callback`
+    //     either -- holder teardown allocates and takes the allocator lock, which `callback`
+    //     already holds. Hand the pointer to a list of your own and clean it up later, from
+    //     ordinary code.
+    //  4. If the cleanup genuinely needs live GC objects, this deleter is the wrong hook:
+    //     attach a finalizer to the ArrayBuffer object instead
+    //     (Memory::gcRegisterFinalizer(ObjectRef*, ...)), which runs with its referents intact.
+    //
+    // Sketch of 2., the shape to copy when a GC pointer has to travel with the deleter data.
+    // Note that reading the holder is fine inside `callback` (get() just loads a word), while
+    // destroying it is not -- so the struct is deleted later, not from the callback:
+    //
+    //     struct MyDeleterData {                        // plain new/delete, not GC allocated
+    //         PersistentRefHolder<ObjectRef> owner;
+    //         int nativeHandle;
+    //     };
+    //     static std::vector<MyDeleterData*> s_pending; // drained by ordinary code
+    //
+    //     auto* d = new MyDeleterData{ PersistentRefHolder<ObjectRef>(owner), handle };
+    //     d->owner.setWeak();                           // weak: no strong root, no cycle
+    //
+    //     BackingStoreRef::createNonSharedBackingStore(buffer, byteLength,
+    //         [](void* data, size_t length, void* deleterData) {
+    //             auto* d = static_cast<MyDeleterData*>(deleterData);
+    //             closeNativeHandle(d->nativeHandle);   // native work only
+    //             free(data);
+    //             s_pending.push_back(d);               // ~PersistentRefHolder() calls into
+    //         },                                        // the GC, so not here
+    //         d);
+    //
+    //     // later, from ordinary code -- no allocator lock held:
+    //     for (auto* d : s_pending) {
+    //         if (ObjectRef* owner = d->owner.get()) { /* target outlived the buffer */ }
+    //         delete d;                                 // releases the holder
+    //     }
+    //     s_pending.clear();
+    //
+    // `callback` runs from inside the collector with the allocator lock held. It must not
+    // allocate GC memory, execute JavaScript, or touch GC objects: any of them, including the
+    // ArrayBuffer this store belonged to, may already have been collected in the same cycle,
+    // and embedder code has no way to test for that.
     static BackingStoreRef* createNonSharedBackingStore(void* data, size_t byteLength, BackingStoreRefDeleterCallback callback, void* callbackData);
 
     // Note) SharedBackingStore is allocated for each worker(thread) and its internal data block is actually shared among workers.
@@ -1836,6 +2011,9 @@ class ESCARGOT_EXPORT ArrayBufferObjectRef : public ArrayBufferRef {
 public:
     static ArrayBufferObjectRef* create(ExecutionStateRef* state);
     void allocateBuffer(ExecutionStateRef* state, size_t bytelength);
+    void allocateResizableBuffer(ExecutionStateRef* state, size_t byteLength, size_t maxByteLength);
+    bool isResizable();
+    size_t maxByteLength();
     void attachBuffer(BackingStoreRef* backingStore);
     void detachArrayBuffer();
     bool isDetachedBuffer();
@@ -1851,6 +2029,9 @@ class ESCARGOT_EXPORT ArrayBufferViewRef : public ObjectRef {
 public:
     ArrayBufferRef* buffer();
     void setBuffer(ArrayBufferRef* bo, size_t byteOffset, size_t byteLength, size_t arrayLength);
+    void setLengthTrackingBuffer(ArrayBufferRef* bo, size_t byteOffset, size_t byteLength, size_t arrayLength);
+    bool isLengthTracking();
+    bool isOutOfBounds();
     void setBuffer(ArrayBufferRef* bo, size_t byteOffset, size_t byteLength);
     uint8_t* rawBuffer();
     size_t byteLength();
@@ -2124,6 +2305,15 @@ public:
     void setName(AtomicStringRef* name);
     void setLength(size_t length);
 
+    // Like TemplateRef::instantiate(ctx), but when addToContextCache is false
+    // the resulting function is NOT retained in the context's instantiated-
+    // function cache. Use false for throwaway templates created dynamically and
+    // unboundedly (per-call), so they remain collectible instead of leaking for
+    // the context's lifetime. (The cache only benefits a fixed set of templates
+    // that need a stable per-context identity.)
+    using TemplateRef::instantiate; // keep the inherited instantiate(ctx) visible alongside this overload
+    ObjectRef* instantiate(ContextRef* ctx, bool addToContextCache);
+
     void updateCallbackFunction(FunctionTemplateRef::NativeFunctionPointer fn);
 
     ObjectTemplateRef* prototypeTemplate();
@@ -2137,8 +2327,46 @@ public:
 class ESCARGOT_EXPORT SerializerRef {
 public:
     // returns the serialization was successful
-    static bool serializeInto(ValueRef* value, std::ostringstream& output);
-    static ValueRef* deserializeFrom(ContextRef* context, std::istringstream& input);
+    static bool serializeInto(ValueRef* value, std::string& output);
+    static ValueRef* deserializeFrom(ContextRef* context, const char* data, size_t len, size_t& offset);
+};
+
+// The source text of a Script, together with the encoding of the input it was built from.
+class ESCARGOT_EXPORT ScriptSourceRef {
+public:
+    // encoding of the input the source was created from, not of its storage
+    enum class Encoding : uint8_t {
+        ASCII,
+        Latin1,
+        UTF8,
+        UTF16,
+    };
+
+    // a byte >= 0x80 is read as a Latin-1 character
+    static ScriptSourceRef* createFromASCII(const char* data, size_t length);
+    // invalid UTF-8 sequences are replaced by U+FFFD
+    static ScriptSourceRef* createFromUTF8(const char* data, size_t length);
+    // Fill exactly byteLength bytes, then transfer ownership to the source.
+    // Release an unused buffer with deallocateUTF8Buffer using its original size.
+    // Large buffers use OS memory rather than the libc malloc arena.
+    static void* allocateUTF8Buffer(size_t byteLength);
+    static void deallocateUTF8Buffer(void* buffer, size_t byteLength);
+    static ScriptSourceRef* createFromAlreadyAllocatedUTF8Buffer(VMInstanceRef* instance, void* buffer, size_t byteLength);
+    // Callbacks supply raw UTF-8 bytes. Every reload must return identical
+    // content of byteLength bytes; the source retains the callback data.
+    // Requires reloadable string support. No full UTF-16 source copy is kept.
+    static ScriptSourceRef* createReloadableUTF8(VMInstanceRef* instance, size_t byteLength, void* callbackData,
+                                                 void* (*loadCallback)(void*), void (*unloadCallback)(void*, void*));
+    static ScriptSourceRef* createFromUTF16(const char16_t* data, size_t length);
+    // keeps `string` as is, without copying it
+    static ScriptSourceRef* createFromString(StringRef* string);
+
+    Encoding encoding();
+    // length in UTF-16 code units
+    size_t length();
+    // number of units(bytes for ASCII/Latin-1/UTF-8, char16_t for UTF-16) of the input
+    size_t storageLength();
+    StringRef* string();
 };
 
 class ESCARGOT_EXPORT ScriptParserRef {
@@ -2174,6 +2402,7 @@ public:
 
     // parse the input source code and return the result (Script)
     InitializeScriptResult initializeScript(StringRef* sourceCode, StringRef* srcName, bool isModule = false);
+    InitializeScriptResult initializeScript(ScriptSourceRef* sourceCode, StringRef* srcName, bool isModule = false);
     // convert the input body source into a function and parse it
     // generate Script and FunctionObject
     InitializeFunctionScriptResult initializeFunctionScript(StringRef* sourceName, AtomicStringRef* functionName, size_t argumentCount, ValueRef** argumentNameArray, ValueRef* functionBody);
@@ -2187,6 +2416,7 @@ public:
     bool isExecuted();
     StringRef* src();
     StringRef* sourceCode();
+    ScriptSourceRef* source();
     ContextRef* context();
     ValueRef* execute(ExecutionStateRef* state);
 
@@ -2219,7 +2449,7 @@ public:
     {
         return calloc(sizeInByte, 1);
     }
-    virtual void onFreeArrayBufferObjectDataBuffer(void* buffer, size_t sizeInByte)
+    virtual void onFreeArrayBufferObjectDataBuffer(void* buffer, size_t sizeInByte, void* deleterData)
     {
         return free(buffer);
     }
@@ -2296,6 +2526,33 @@ public:
     {
         vfprintf(stderr, format, arg);
     }
+
+#if defined(OS_BAREMETAL)
+    // Bare-metal/RTOS embedders only. See
+    // docs/porting/RTOS_PORTING_GUIDE.md for the full contract (which
+    // address is "base" vs "top", why both are needed, and a reference
+    // implementation).
+
+    // The LOW end of the current task/thread's stack.
+    virtual void* stackBase() = 0;
+
+    // The COLD end (HIGH address) of the current task/thread's stack.
+    virtual void* stackTop() = 0;
+
+    // Monotonic millisecond tick (Date.now()/clock_gettime() fallback).
+    virtual uint32_t tickMs() = 0;
+
+    // Timezone abbreviation name -- index 0 is the standard-time name,
+    // index 1 is the DST name (mirrors ::tzname[0]/::tzname[1]). Used by
+    // VMInstance's non-ICU tzname fallback route instead of calling
+    // ::tzset()/::tzname directly.
+    //
+    // Named tzName(), NOT tzname() -- collides otherwise with newlib's
+    // (and some other libcs') `#define tzname _tzname` macro, which
+    // mangles a same-named method inconsistently depending on <time.h>
+    // include order (verified: broke the FreeRTOS reference port build).
+    virtual const char* tzName(int index) = 0;
+#endif
 
     void* threadLocalCustomData();
 };

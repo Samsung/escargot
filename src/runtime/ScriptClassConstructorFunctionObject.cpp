@@ -19,15 +19,51 @@
 
 #include "Escargot.h"
 #include "ScriptClassConstructorFunctionObject.h"
+#include "parser/ScriptSource.h"
 
 #include "FunctionObjectInlines.h"
 #include "runtime/EnvironmentRecord.h"
 #include "runtime/ScriptVirtualArrowFunctionObject.h"
+#include "heap/Heap.h"
 
 namespace Escargot {
+
+void* ScriptClassConstructorPrototypeObject::operator new(size_t size)
+{
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::ScriptClassConstructorPrototypeObject))) {
+        GC_word bitmap[(sizeof(ScriptClassConstructorPrototypeObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        Object::fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(ScriptClassConstructorPrototypeObject, m_constructor) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::ScriptClassConstructorPrototypeObject, size, bitmap, sizeof(ScriptClassConstructorPrototypeObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::ScriptClassConstructorPrototypeObject, size);
+#else
+    return GC_MALLOC(size);
+#endif
+}
+
+void* ScriptClassConstructorFunctionObject::operator new(size_t size)
+{
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::ScriptClassConstructorFunctionObject))) {
+        GC_word bitmap[(sizeof(ScriptClassConstructorFunctionObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        ScriptFunctionObject::fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(ScriptClassConstructorFunctionObject, m_homeObject) / 4);
+        GC_set_bit(bitmap, offsetof(ScriptClassConstructorFunctionObject, m_outerClassConstructor) / 4);
+        GC_set_bit(bitmap, offsetof(ScriptClassConstructorFunctionObject, m_classSourceCode) / 4);
+        GC_set_bit(bitmap, offsetof(ScriptClassConstructorFunctionObject, m_instanceFieldInitData) / 4);
+        GC_set_bit(bitmap, offsetof(ScriptClassConstructorFunctionObject, m_staticFieldInitData) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::ScriptClassConstructorFunctionObject, size, bitmap, sizeof(ScriptClassConstructorFunctionObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::ScriptClassConstructorFunctionObject, size);
+#else
+    return ScriptFunctionObject::operator new(size);
+#endif
+}
 ScriptClassConstructorFunctionObject::ScriptClassConstructorFunctionObject(ExecutionState& state, Object* proto, InterpretedCodeBlock* codeBlock,
                                                                            LexicalEnvironment* outerEnvironment, Object* homeObject, Optional<Object*> outerClassConstructor,
-                                                                           String* classSourceCode, const Optional<AtomicString>& name)
+                                                                           ClassSourceText* classSourceCode, const Optional<AtomicString>& name)
     : ScriptFunctionObject(state, proto, codeBlock, outerEnvironment, name ? 3 : 2)
     , m_homeObject(homeObject)
     , m_outerClassConstructor(outerClassConstructor)
@@ -56,6 +92,11 @@ ScriptClassConstructorFunctionObject::ScriptClassConstructorFunctionObject(Execu
     }
 
     homeObject->asScriptClassConstructorPrototypeObject()->m_constructor = this;
+}
+
+String* ScriptClassConstructorFunctionObject::classSourceCode()
+{
+    return m_classSourceCode->string();
 }
 
 Value ScriptClassConstructorFunctionObject::call(ExecutionState& state, const Value& thisValue, const size_t argc, Value* argv)
@@ -111,7 +152,7 @@ public:
         }
         // Else, ReturnIfAbrupt(result).
         // Return envRec.GetThisBinding().
-        return record->getThisBinding(calleeState);
+        return record->getThisBinding(callerState);
     }
 };
 
@@ -176,11 +217,11 @@ void ScriptClassConstructorFunctionObject::initInstanceFieldMembers(ExecutionSta
         size_t kind = std::get<2>(m_instanceFieldInitData[i]);
 
         if (kind == ScriptClassConstructorFunctionObject::PrivateFieldMethod) {
-            instance->addPrivateMethod(state, privateContextObject, AtomicString(state, name.asString()), value.asFunction());
+            instance->addPrivateMethod(state, privateContextObject, AtomicString(state, name.asString()), value.asFunctionObject());
         } else if (kind == ScriptClassConstructorFunctionObject::PrivateFieldGetter) {
-            instance->addPrivateAccessor(state, privateContextObject, AtomicString(state, name.asString()), value.asFunction(), true, false);
+            instance->addPrivateAccessor(state, privateContextObject, AtomicString(state, name.asString()), value.asFunctionObject(), true, false);
         } else if (kind == ScriptClassConstructorFunctionObject::PrivateFieldSetter) {
-            instance->addPrivateAccessor(state, privateContextObject, AtomicString(state, name.asString()), value.asFunction(), false, true);
+            instance->addPrivateAccessor(state, privateContextObject, AtomicString(state, name.asString()), value.asFunctionObject(), false, true);
         } else {
             ASSERT(kind == ScriptClassConstructorFunctionObject::NotPrivate || kind == ScriptClassConstructorFunctionObject::PrivateFieldValue);
         }

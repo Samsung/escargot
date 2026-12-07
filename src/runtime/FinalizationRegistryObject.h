@@ -30,7 +30,7 @@ class FinalizationRegistryObject : public DerivedObject {
 public:
     struct FinalizationRegistryObjectItem : public gc {
 #if !defined(NDEBUG)
-        friend int getValidValueInFinalizationRegistryObjectItem(void* ptr, GC_mark_custom_result* arr);
+        friend int getValidValueInFinalizationRegistryObjectItem(void* ptr, GC_mark_pair* arr);
 #endif
         PointerValue* weakRefTarget; // weak reference (should have a valid address)
         EncodedValue heldValue;
@@ -73,9 +73,9 @@ private:
 
     void tryToShrinkCells();
 
-    Object* m_cleanupCallback;
-    Context* m_realm;
-    FinalizationRegistryObjectCells m_cells;
+    CompressibleHeapPointer<Object> m_cleanupCallback;
+    CompressibleHeapPointer<Context> m_realm;
+    CompressibleHeapVectorOwner<FinalizationRegistryObjectCells, FinalizationRegistryObjectItem*> m_cells;
     size_t m_deletedCellCount;
 };
 } // namespace Escargot

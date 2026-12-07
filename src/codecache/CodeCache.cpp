@@ -189,7 +189,11 @@ bool CodeCache::tryInitCacheList()
         fclose(listFile);
         return false;
     }
+#ifdef ESCARGOT_BUILD
+    std::string currentVer = ESCARGOT_BUILD;
+#else
     std::string currentVer = ESCARGOT_VERSION;
+#endif
     ASSERT(currentVer.length() > 0);
     size_t currentVerHash = std::hash<std::string>{}(currentVer);
     if (UNLIKELY(currentVerHash != cacheVerHash)) {
@@ -424,45 +428,65 @@ bool CodeCache::loadGlobalCache(Context* context, const CodeCacheIndex& cacheInd
 {
     ASSERT(m_enabled && cacheIndex.isValid());
 
-    // load global CodeBlock and its related information
-    prepareCacheLoading(context, cacheIndex, entry);
-
-    InterpretedCodeBlock* topCodeBlock = loadCodeBlockTree(context, script);
-    ByteCodeBlock* topByteCodeBlock = loadByteCodeBlock(context, topCodeBlock);
-
-    if (!postCacheLoading()) {
+    if (m_status != Status::READY) {
         return false;
     }
 
-    ASSERT(!!topCodeBlock && !!topByteCodeBlock);
-    script->m_topCodeBlock = topCodeBlock;
-    topCodeBlock->m_byteCodeBlock = topByteCodeBlock;
+    try {
+        // load global CodeBlock and its related information
+        prepareCacheLoading(context, cacheIndex, entry);
 
-    ESCARGOT_LOG_INFO("[CodeCache] Load CodeCache Done (%s)\n", script->srcName()->toUTF8StringData().data());
+        InterpretedCodeBlock* topCodeBlock = loadCodeBlockTree(context, script);
+        ByteCodeBlock* topByteCodeBlock = loadByteCodeBlock(context, topCodeBlock);
 
-    return true;
+        if (!postCacheLoading()) {
+            return false;
+        }
+
+        ASSERT(!!topCodeBlock && !!topByteCodeBlock);
+        script->m_topCodeBlock = topCodeBlock;
+        topCodeBlock->m_byteCodeBlock = topByteCodeBlock;
+
+        ESCARGOT_LOG_INFO("[CodeCache] Load CodeCache Done (%s)\n", script->srcName()->toUTF8StringData().data());
+
+        return true;
+    } catch (CodeCacheReader::Error& error) {
+        return false;
+    }
 }
 
 bool CodeCache::loadFunctionCache(Context* context, const CodeCacheIndex& cacheIndex, const CodeCacheEntry& entry, InterpretedCodeBlock* codeBlock)
 {
     ASSERT(m_enabled && cacheIndex.isValid());
 
-    // load function CodeBlock and its related information
-    prepareCacheLoading(context, cacheIndex, entry);
-
-    codeBlock->m_byteCodeBlock = loadByteCodeBlock(context, codeBlock);
-
-    bool result = postCacheLoading();
-    if (result) {
-        ESCARGOT_LOG_INFO("[CodeCache] Load CodeCache Done (%s: index %zu size %zu)\n", codeBlock->script()->srcName()->toNonGCUTF8StringData().data(),
-                          codeBlock->functionStart().index, codeBlock->src().length());
+    if (m_status != Status::READY) {
+        return false;
     }
-    return result;
+
+    try {
+        // load function CodeBlock and its related information
+        prepareCacheLoading(context, cacheIndex, entry);
+
+        codeBlock->m_byteCodeBlock = loadByteCodeBlock(context, codeBlock);
+
+        bool result = postCacheLoading();
+        if (result) {
+            ESCARGOT_LOG_INFO("[CodeCache] Load CodeCache Done (%s: index %zu size %zu)\n", codeBlock->script()->srcName()->toNonGCUTF8StringData().data(),
+                              codeBlock->functionStart().index, codeBlock->src().length());
+        }
+        return result;
+    } catch (CodeCacheReader::Error& error) {
+        return false;
+    }
 }
 
 bool CodeCache::storeGlobalCache(Context* context, const CodeCacheIndex& cacheIndex, InterpretedCodeBlock* topCodeBlock, CodeBlockCacheInfo* codeBlockCacheInfo, Node* programNode, bool inWith)
 {
     ASSERT(m_enabled && cacheIndex.isValid());
+
+    if (m_status != Status::READY) {
+        return false;
+    }
 
     // store global CodeBlock and its related information
     prepareCacheWriting(cacheIndex);
@@ -493,6 +517,10 @@ bool CodeCache::storeGlobalCache(Context* context, const CodeCacheIndex& cacheIn
 bool CodeCache::storeFunctionCache(Context* context, const CodeCacheIndex& cacheIndex, InterpretedCodeBlock* codeBlock, Node* functionNode)
 {
     ASSERT(m_enabled && cacheIndex.isValid());
+
+    if (m_status != Status::READY) {
+        return false;
+    }
 
     // store function ByteCodeBlock and its related information
     prepareCacheWriting(cacheIndex);
@@ -725,13 +753,17 @@ InterpretedCodeBlock* CodeCache::loadCodeBlockTree(Context* context, Script* scr
     ASSERT(GC_is_disabled());
     // temporal vector to keep the loaded InterpretedCodeBlock (GC is already disabled)
     std::vector<InterpretedCodeBlock*> tempCodeBlockVector;
+    std::vector<size_t> parentIndices;
 
     // CodeCacheMetaInfo::codeBlockCount has the value of nodeCount for CACHE_CODEBLOCK
     size_t nodeCount = metaInfo.codeBlockCount;
     tempCodeBlockVector.reserve(nodeCount);
+    parentIndices.reserve(nodeCount);
     for (size_t i = 0; i < nodeCount; i++) {
-        InterpretedCodeBlock* codeBlock = m_cacheReader->loadInterpretedCodeBlock(context, script);
+        size_t parentIndex;
+        InterpretedCodeBlock* codeBlock = m_cacheReader->loadInterpretedCodeBlock(context, script, parentIndex);
         tempCodeBlockVector.push_back(codeBlock);
+        parentIndices.push_back(parentIndex);
 
         if (i == 0) {
             // GlobalCodeBlock is firstly stored and loaded
@@ -743,7 +775,7 @@ InterpretedCodeBlock* CodeCache::loadCodeBlockTree(Context* context, Script* scr
     // link CodeBlock tree
     for (size_t i = 0; i < tempCodeBlockVector.size(); i++) {
         InterpretedCodeBlock* codeBlock = tempCodeBlockVector[i];
-        size_t parentIndex = (size_t)codeBlock->parent();
+        size_t parentIndex = parentIndices[i];
         if (parentIndex == SIZE_MAX) {
             codeBlock->setParent(nullptr);
         } else {
@@ -798,6 +830,10 @@ ByteCodeBlock* CodeCache::loadByteCodeBlock(Context* context, InterpretedCodeBlo
 
     ByteCodeBlock* block = m_cacheReader->loadByteCodeBlock(context, codeBlock);
 
+    if (LIKELY(block != nullptr)) {
+        block->accountCompiledByteCodeSize();
+    }
+
     // clear and finish
     m_cacheReader->clearBuffer();
     m_status = Status::FINISH;
@@ -812,7 +848,7 @@ void CodeCache::loadAllByteCodeBlockOfFunctions(Context* context, std::vector<In
     ASSERT(m_currentContext.m_cacheFilePath.length() && m_currentContext.m_cacheFile);
 
     size_t srcHash = script->sourceCodeHashValue();
-    size_t srcLength = script->sourceCode()->length();
+    size_t srcLength = script->source()->length();
 
     // hold the current context
     CodeCacheContext previousContext = m_currentContext;
@@ -850,9 +886,6 @@ void CodeCache::loadAllByteCodeBlockOfFunctions(Context* context, std::vector<In
                 ESCARGOT_LOG_INFO("[CodeCache] Load CodeCache Done (%s: index %zu size %zu)\n", codeBlock->script()->srcName()->toNonGCUTF8StringData().data(),
                                   codeBlock->functionStart().index, codeBlock->src().length());
 #endif
-                auto& currentCodeSizeTotal = context->vmInstance()->compiledByteCodeSize();
-                ASSERT(currentCodeSizeTotal < std::numeric_limits<size_t>::max());
-                currentCodeSizeTotal += codeBlock->m_byteCodeBlock->memoryAllocatedSize();
             }
         }
     }
@@ -875,7 +908,12 @@ bool CodeCache::writeCacheList()
     }
 
     // first write Escargot version
+    // must select the same version string as loadCacheList()
+#ifdef ESCARGOT_BUILD
+    std::string version = ESCARGOT_BUILD;
+#else
     std::string version = ESCARGOT_VERSION;
+#endif
     ASSERT(version.length() > 0);
     size_t versionHash = std::hash<std::string>{}(version);
     if (UNLIKELY(fwrite(&versionHash, sizeof(size_t), 1, listFile) != 1)) {

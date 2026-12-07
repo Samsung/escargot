@@ -35,12 +35,17 @@ public:
     {
     }
 
-    Optional(T value)
+    Optional(const T& value)
         : m_hasValue(true)
         , m_value(value)
     {
     }
 
+    Optional(T&& value)
+        : m_hasValue(true)
+        , m_value(std::move(value))
+    {
+    }
 
     Optional(NullOptionType)
         : m_hasValue(false)
@@ -58,6 +63,14 @@ public:
     {
         ASSERT(m_hasValue);
         return m_value;
+    }
+
+    const T& valueOr(const T& defaultValue) const
+    {
+        if (hasValue()) {
+            return value();
+        }
+        return defaultValue;
     }
 
     bool hasValue() const
@@ -140,7 +153,7 @@ inline bool operator!=(const T& a, const Optional<T>& b)
 template <typename T>
 class Optional<T*> {
 public:
-    Optional()
+    constexpr Optional()
         : m_value(nullptr)
     {
     }
@@ -206,10 +219,7 @@ public:
 
     bool operator==(const Optional<T*>& other) const
     {
-        if (hasValue() != other.hasValue()) {
-            return false;
-        }
-        return hasValue() ? m_value == other.m_value : true;
+        return m_value == other.m_value;
     }
 
     bool operator!=(const Optional<T*>& other) const

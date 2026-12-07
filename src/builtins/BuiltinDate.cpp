@@ -29,6 +29,10 @@
 #include "intl/IntlDateTimeFormat.h"
 #endif
 
+#if defined(ENABLE_TEMPORAL)
+#include "runtime/TemporalInstantObject.h"
+#endif
+
 namespace Escargot {
 
 #define FOR_EACH_DATE_VALUES(F)                     \
@@ -59,9 +63,7 @@ bool isInValidRange(double year, double month, double date, double hour, double 
     }
 
     int32_t max32 = std::numeric_limits<int32_t>::max();
-    int64_t max64 = std::numeric_limits<int64_t>::max();
-    if (std::abs(year) > max32 || std::abs(month) > max32 || std::abs(date) > max32
-        || std::abs(hour) > max32 || std::abs(minute) > max32 || std::abs(second) > max64 || std::abs(millisecond) > max64) {
+    if (std::abs(year) > max32 || std::abs(month) > max32 || std::abs(date) > max32) {
         return false;
     }
     return true;
@@ -70,7 +72,7 @@ bool isInValidRange(double year, double month, double date, double hour, double 
 static Value builtinDateConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     if (!newTarget.hasValue()) {
-        DateObject d(state);
+        DateObject d(DateObject::StackAllocated);
         d.setTimeValue(DateObject::currentTime());
         return d.toFullString(state);
     } else {
@@ -98,7 +100,7 @@ static Value builtinDateConstructor(ExecutionState& state, Value thisValue, size
                 } else {
                     // Let tv be ToNumber(v).
                     double V = v.toNumber(state);
-                    thisObject->setTimeValue(DateObject::timeClip(state, V));
+                    thisObject->setTimeValue(DateObject::timeClipToTime64(state, V));
                 }
             }
         } else {
@@ -117,13 +119,20 @@ static Value builtinDateConstructor(ExecutionState& state, Value thisValue, size
             double minute = args[4];
             double second = args[5];
             double millisecond = args[6];
-            if ((int)year >= 0 && (int)year <= 99) {
+            // year hasn't been through isInValidRange() yet at this point, so it
+            // may still be NaN/Infinity/out of int32 range; truncating that to
+            // int is UB in standard C++, but the hardware truncation sentinel
+            // it produces on x86 always fails the [0, 99] check below anyway
+            // (matching the spec: only an in-range yr gets the +1900 shift),
+            // so the cast is safe by construction.
+            int yearAsInt = Value::truncateDoubleToInt32Unchecked(year);
+            if (yearAsInt >= 0 && yearAsInt <= 99) {
                 year += 1900;
             }
             if (UNLIKELY(!isInValidRange(year, month, date, hour, minute, second, millisecond))) {
                 thisObject->setTimeValueAsNaN();
             } else {
-                thisObject->setTimeValue(state, (int)year, (int)month, (int)date, (int)hour, (int)minute, second, millisecond);
+                thisObject->setTimeValue(state, (int)year, (int)month, (int)date, hour, minute, second, millisecond);
             }
         }
         return thisObject;
@@ -139,7 +148,7 @@ static Value builtinDateParse(ExecutionState& state, Value thisValue, size_t arg
 {
     Value str = argv[0].toPrimitive(state, Value::PreferString);
     if (str.isString()) {
-        DateObject d(state);
+        DateObject d(DateObject::StackAllocated);
         d.setTimeValue(state, str);
         return Value(Value::DoubleToIntConvertibleTestNeeds, d.primitiveValue());
     }
@@ -148,7 +157,7 @@ static Value builtinDateParse(ExecutionState& state, Value thisValue, size_t arg
 
 static Value builtinDateUTC(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    DateObject d(state);
+    DateObject d(DateObject::StackAllocated);
     double args[7] = { std::numeric_limits<double>::quiet_NaN(), 0, 1, 0, 0, 0, 0 }; // default value of year, month, date, hour, minute, second, millisecond
     argc = (argc > 7) ? 7 : argc; // trim arguments so that they don't corrupt stack
     for (size_t i = 0; i < argc; i++) {
@@ -163,7 +172,10 @@ static Value builtinDateUTC(ExecutionState& state, Value thisValue, size_t argc,
     double millisecond = args[6];
 
     if (!std::isnan(year)) {
-        int yi = (int)year;
+        // year is only known finite here, not in-range; see the identical
+        // reasoning above for why truncating a possibly-Infinity/huge year
+        // to int is safe despite being UB in standard C++.
+        int yi = Value::truncateDoubleToInt32Unchecked(year);
         if (yi >= 0 && yi <= 99) {
             yi += 1900;
             year = yi;
@@ -216,21 +228,33 @@ static Value builtinDateToTimeString(ExecutionState& state, Value thisValue, siz
 }
 
 #if defined(ENABLE_ICU) && defined(ENABLE_INTL)
-#define INTL_DATE_TIME_FORMAT_FORMAT(REQUIRED, DEFUALT)                                                                                         \
-    double x = thisObject->primitiveValue();                                                                                                    \
-    if (std::isnan(x)) {                                                                                                                        \
-        return new ASCIIStringFromExternalMemory("Invalid Date");                                                                               \
-    }                                                                                                                                           \
-    Value locales, options;                                                                                                                     \
-    if (argc >= 1) {                                                                                                                            \
-        locales = argv[0];                                                                                                                      \
-    }                                                                                                                                           \
-    if (argc >= 2) {                                                                                                                            \
-        options = argv[1];                                                                                                                      \
-    }                                                                                                                                           \
-    auto dateTimeOption = IntlDateTimeFormatObject::toDateTimeOptions(state, options, String::fromASCII(REQUIRED), String::fromASCII(DEFUALT)); \
-    IntlDateTimeFormatObject* dateFormat = new IntlDateTimeFormatObject(state, locales, dateTimeOption);                                        \
-    auto result = dateFormat->format(state, x);                                                                                                 \
+#define INTL_DATE_TIME_FORMAT_FORMAT(REQUIRED, DEFUALT, CACHE_KIND)                                                          \
+    double x = thisObject->primitiveValue();                                                                                 \
+    if (std::isnan(x)) {                                                                                                     \
+        return new ASCIIStringFromExternalMemory("Invalid Date");                                                            \
+    }                                                                                                                        \
+    Value locales, options;                                                                                                  \
+    if (argc >= 1) {                                                                                                         \
+        locales = argv[0];                                                                                                   \
+    }                                                                                                                        \
+    if (argc >= 2) {                                                                                                         \
+        options = argv[1];                                                                                                   \
+    }                                                                                                                        \
+    bool cacheable = locales.isUndefined() && options.isUndefined();                                                         \
+    Optional<IntlDateTimeFormatObject*> dateFormat;                                                                          \
+    if (LIKELY(cacheable)) {                                                                                                 \
+        dateFormat = state.context()->globalObject()->defaultDateTimeFormat(GlobalObject::CACHE_KIND);                       \
+    }                                                                                                                        \
+    if (!dateFormat) {                                                                                                       \
+        auto dateTimeOption = IntlDateTimeFormatObject::                                                                     \
+                                  toDateTimeOptions(state, options, String::fromASCII(REQUIRED), String::fromASCII(DEFUALT)) \
+                                      .first;                                                                                \
+        dateFormat = new IntlDateTimeFormatObject(state, locales, dateTimeOption);                                           \
+        if (cacheable) {                                                                                                     \
+            state.context()->globalObject()->setDefaultDateTimeFormat(GlobalObject::CACHE_KIND, dateFormat.value());         \
+        }                                                                                                                    \
+    }                                                                                                                        \
+    auto result = dateFormat->format(state, x);                                                                              \
     return new UTF16String(result.data(), result.length());
 #endif
 
@@ -238,7 +262,7 @@ static Value builtinDateToLocaleString(ExecutionState& state, Value thisValue, s
 {
     RESOLVE_THIS_BINDING_TO_DATE(thisObject, Date, toString);
 #if defined(ENABLE_ICU) && defined(ENABLE_INTL)
-    INTL_DATE_TIME_FORMAT_FORMAT("any", "all")
+    INTL_DATE_TIME_FORMAT_FORMAT("any", "all", DefaultDateTimeFormatAny)
 #else
     return thisObject->toLocaleFullString(state);
 #endif
@@ -248,7 +272,7 @@ static Value builtinDateToLocaleDateString(ExecutionState& state, Value thisValu
 {
     RESOLVE_THIS_BINDING_TO_DATE(thisObject, Date, toString);
 #if defined(ENABLE_ICU) && defined(ENABLE_INTL)
-    INTL_DATE_TIME_FORMAT_FORMAT("date", "date")
+    INTL_DATE_TIME_FORMAT_FORMAT("date", "date", DefaultDateTimeFormatDate)
 #else
     return thisObject->toLocaleDateString(state);
 #endif
@@ -258,7 +282,7 @@ static Value builtinDateToLocaleTimeString(ExecutionState& state, Value thisValu
 {
     RESOLVE_THIS_BINDING_TO_DATE(thisObject, Date, toString);
 #if defined(ENABLE_ICU) && defined(ENABLE_INTL)
-    INTL_DATE_TIME_FORMAT_FORMAT("time", "time")
+    INTL_DATE_TIME_FORMAT_FORMAT("time", "time", DefaultDateTimeFormatTime)
 #else
     return thisObject->toLocaleTimeString(state);
 #endif
@@ -312,13 +336,19 @@ static Value builtinDateSetHelper(ExecutionState& state, DateSetterType setterTy
     RESOLVE_THIS_BINDING_TO_DATE(thisObject, Date, name);
     DateObject* d = thisObject;
 
+    // Read the current [[DateValue]] first (before any ToNumber conversions)
+    // To keep a record of the original state
+    double originalDateValue = d->primitiveValue();
+    bool isOriginalDateValid = d->isValid();
+
     if (setterType == DateSetterType::Day && length == 3) {
         // setFullYear, setUTCFullYear case
-        if (!(d->isValid())) {
-            d->setTimeValue(DateObject::timeClip(state, 0));
+        if (!isOriginalDateValid) {
+            d->setTimeValue(DateObject::timeClipToTime64(state, 0));
             d->setTimeValue(d->getTimezoneOffset(state) * TimeConstant::MsPerMinute);
+            originalDateValue = d->primitiveValue();
+            isOriginalDateValid = true;
         }
-        ASSERT(d->isValid());
     }
 
     if (argc < 1) {
@@ -326,9 +356,10 @@ static Value builtinDateSetHelper(ExecutionState& state, DateSetterType setterTy
         return Value(Value::NanInit);
     }
 
+    // Read date components from original state (before ToNumber calls)
     double year = 0, month = 0, date = 0, hour = 0, minute = 0, second = 0, millisecond = 0;
 
-    if (d->isValid()) {
+    if (isOriginalDateValid) {
         if (!utc) {
             year = d->getFullYear(state);
             month = d->getMonth(state);
@@ -350,8 +381,7 @@ static Value builtinDateSetHelper(ExecutionState& state, DateSetterType setterTy
         }
     }
 
-    bool convertToUTC = !utc;
-
+    // Convert arguments to numbers (this may cause side effects)
     switch (setterType) {
     case DateSetterType::Day:
         if ((length >= 3) && (argc > length - 3))
@@ -372,12 +402,19 @@ static Value builtinDateSetHelper(ExecutionState& state, DateSetterType setterTy
             millisecond = argv[length - 1].toNumber(state);
         break;
     default:
-        RELEASE_ASSERT_NOT_REACHED();
+        ASSERT_UNREACHABLE();
     }
+
+    // Check if original date value was NaN
+    if (std::isnan(originalDateValue)) {
+        return Value(Value::NanInit);
+    }
+
+    bool convertToUTC = !utc;
 
     if (UNLIKELY(!isInValidRange(year, month, date, hour, minute, second, millisecond))) {
         d->setTimeValueAsNaN();
-    } else if (d->isValid()) {
+    } else {
         d->setTimeValue(state, year, month, date, hour, minute, second, millisecond, convertToUTC);
     }
 
@@ -396,7 +433,7 @@ static Value builtinDateSetTime(ExecutionState& state, Value thisValue, size_t a
 {
     RESOLVE_THIS_BINDING_TO_DATE(thisObject, Date, setTime);
     if (argc > 0) {
-        thisObject->setTimeValue(DateObject::timeClip(state, argv[0].toNumber(state)));
+        thisObject->setTimeValue(DateObject::timeClipToTime64(state, argv[0].toNumber(state)));
         return Value(Value::DoubleToIntConvertibleTestNeeds, thisObject->primitiveValue());
     } else {
         thisObject->setTimeValueAsNaN();
@@ -420,7 +457,7 @@ static Value builtinDateSetYear(ExecutionState& state, Value thisValue, size_t a
     DateObject* d = thisObject;
 
     if (!(d->isValid())) {
-        d->setTimeValue(DateObject::timeClip(state, 0));
+        d->setTimeValue(DateObject::timeClipToTime64(state, 0));
         d->setTimeValue(d->getTimezoneOffset(state) * TimeConstant::MsPerMinute);
     }
     ASSERT(d->isValid());
@@ -432,6 +469,12 @@ static Value builtinDateSetYear(ExecutionState& state, Value thisValue, size_t a
 
     double y;
     int month, date, hour, minute, second, millisecond;
+    month = d->getMonth(state);
+    date = d->getDate(state);
+    hour = d->getHours(state);
+    minute = d->getMinutes(state);
+    second = d->getSeconds(state);
+    millisecond = d->getMilliseconds(state);
 
     // Let y be ToNumber(year).
     y = argv[0].toNumber(state);
@@ -440,13 +483,6 @@ static Value builtinDateSetYear(ExecutionState& state, Value thisValue, size_t a
         d->setTimeValueAsNaN();
         return Value(Value::NanInit);
     }
-
-    month = d->getMonth(state);
-    date = d->getDate(state);
-    hour = d->getHours(state);
-    minute = d->getMinutes(state);
-    second = d->getSeconds(state);
-    millisecond = d->getMilliseconds(state);
 
     double yyyy;
     double yAsInteger = Value(Value::DoubleToIntConvertibleTestNeeds, y).toInteger(state);
@@ -458,9 +494,7 @@ static Value builtinDateSetYear(ExecutionState& state, Value thisValue, size_t a
         yyyy = y;
     }
 
-    if (d->isValid()) {
-        d->setTimeValue(state, yyyy, month, date, hour, minute, second, millisecond);
-    }
+    d->setTimeValue(state, yyyy, month, date, hour, minute, second, millisecond);
 
     return Value(Value::DoubleToIntConvertibleTestNeeds, d->primitiveValue());
 }
@@ -503,6 +537,14 @@ static Value builtinDateToPrimitive(ExecutionState& state, Value thisValue, size
         return O.ordinaryToPrimitive(state, Value::PreferNumber);
     }
 }
+
+#if defined(ENABLE_TEMPORAL)
+static Value builtinDateToTemporalInstant(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    RESOLVE_THIS_BINDING_TO_DATE(thisObject, Date, lazyToTemporalInstant());
+    return thisObject->toTemporalInstant(state);
+}
+#endif
 
 void GlobalObject::initializeDate(ExecutionState& state)
 {
@@ -570,7 +612,7 @@ void GlobalObject::installDate(ExecutionState& state)
     FunctionObject* toUTCString = new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().toUTCString, builtinDateToUTCString, 0, NativeFunctionInfo::Strict));
     m_datePrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().toUTCString),
                                              ObjectPropertyDescriptor(toUTCString, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
-    m_datePrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().toGMTString),
+    m_datePrototype->directDefineOwnProperty(state, ObjectPropertyName(AtomicString::fromLiteral(state, "toGMTString")),
                                              ObjectPropertyDescriptor(toUTCString, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
     m_datePrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().getYear),
                                              ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().getYear, builtinDateGetYear, 0, NativeFunctionInfo::Strict)),
@@ -598,6 +640,12 @@ void GlobalObject::installDate(ExecutionState& state)
                                                                       (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
     FOR_EACH_DATE_VALUES(DATE_DEFINE_SETTER);
+
+#if defined(ENABLE_TEMPORAL)
+    m_datePrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().lazyToTemporalInstant()),
+                                             ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().lazyToTemporalInstant(), builtinDateToTemporalInstant, 0, NativeFunctionInfo::Strict)),
+                                                                      (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+#endif
 
     m_date->setFunctionPrototype(state, m_datePrototype);
 

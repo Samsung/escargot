@@ -28,10 +28,42 @@
 #include "runtime/IteratorObject.h"
 #include "Intl.h"
 #include "IntlListFormat.h"
+#include "heap/Heap.h"
 
 #if defined(ENABLE_INTL_LISTFORMAT)
 
 namespace Escargot {
+
+static void intlListFormatClear(void* obj, void* cd)
+{
+    IntlListFormatObject* self = reinterpret_cast<IntlListFormatObject*>(obj);
+    self->clearNativeResources();
+}
+
+void* IntlListFormatObject::operator new(size_t size)
+{
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::IntlListFormatObject))) {
+        GC_word bitmap[(sizeof(IntlListFormatObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        Object::fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(IntlListFormatObject, m_locale) / 4);
+        GC_set_bit(bitmap, offsetof(IntlListFormatObject, m_type) / 4);
+        GC_set_bit(bitmap, offsetof(IntlListFormatObject, m_style) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::IntlListFormatObject, size, bitmap, sizeof(IntlListFormatObject) / 4);
+    }
+    return Heap::mallocCompressedFinalized(Heap::CompressedType::IntlListFormatObject, size, intlListFormatClear);
+#else
+    constexpr static GC_finalizer_closure data = { intlListFormatClear, nullptr };
+    return GC_finalized_malloc(size, &data);
+#endif
+}
+
+void IntlListFormatObject::clearNativeResources()
+{
+    if (m_icuListFormatter) {
+        ulistfmt_close(m_icuListFormatter);
+    }
+}
 
 IntlListFormatObject::IntlListFormatObject(ExecutionState& state, Object* proto, Value locales, Value options)
     : DerivedObject(state, proto)
@@ -116,12 +148,6 @@ IntlListFormatObject::IntlListFormatObject(ExecutionState& state, Object* proto,
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to initialize ListFormat");
         return;
     }
-
-    addFinalizer([](PointerValue* obj, void* data) {
-        IntlListFormatObject* self = (IntlListFormatObject*)obj;
-        ulistfmt_close(self->m_icuListFormatter);
-    },
-                 nullptr);
 }
 
 // https://tc39.es/ecma402/#sec-createstringlistfromiterable
@@ -162,49 +188,6 @@ static StringVector stringListFromIterable(ExecutionState& state, const Value& i
     return list;
 }
 
-class StringVectorToUCharList {
-public:
-    StringVectorToUCharList(const StringVector& v)
-    {
-        m_strings.resize(v.size());
-        m_stringLengths = new int32_t[v.size()];
-
-        for (size_t i = 0; i < m_strings.size(); i++) {
-            auto data = v[i]->toUTF16StringData();
-            m_strings[i] = new UChar[data.size() + 1];
-            memcpy(m_strings[i], data.data(), sizeof(UChar) * data.size());
-            m_strings[i][data.size()] = 0;
-            m_stringLengths[i] = data.size();
-        }
-    }
-
-    ~StringVectorToUCharList()
-    {
-        for (size_t i = 0; i < m_strings.size(); i++) {
-            delete[] m_strings[i];
-        }
-        delete[] m_stringLengths;
-    }
-
-    UChar** strings()
-    {
-        return m_strings.data();
-    }
-
-    int32_t* stringLengths()
-    {
-        return m_stringLengths;
-    }
-
-    int32_t stringCount()
-    {
-        return m_strings.size();
-    }
-
-private:
-    std::vector<UChar*> m_strings;
-    int32_t* m_stringLengths;
-};
 
 Value IntlListFormatObject::format(ExecutionState& state, const Value& list)
 {
@@ -214,7 +197,7 @@ Value IntlListFormatObject::format(ExecutionState& state, const Value& list)
     // Let stringList be ? StringListFromIterable(list).
     StringVector stringList = stringListFromIterable(state, list);
     // Return FormatList(lf, stringList).
-    StringVectorToUCharList ucharList(stringList);
+    Intl::StringVectorToUCharList ucharList(stringList);
     auto result = INTL_ICU_STRING_BUFFER_OPERATION(ulistfmt_format, m_icuListFormatter, ucharList.strings(), ucharList.stringLengths(), ucharList.stringCount());
     if (U_FAILURE(result.first)) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to format string list");
@@ -234,7 +217,7 @@ Value IntlListFormatObject::formatToParts(ExecutionState& state, const Value& li
     // Let stringList be ? StringListFromIterable(list).
     StringVector stringList = stringListFromIterable(state, list);
     // Return FormatListToParts(lf, stringList).
-    StringVectorToUCharList ucharList(stringList);
+    Intl::StringVectorToUCharList ucharList(stringList);
 
     UErrorCode status = U_ZERO_ERROR;
     LocalResourcePointer<UFormattedList> uresult(

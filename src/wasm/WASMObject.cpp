@@ -21,13 +21,17 @@
 
 #include "Escargot.h"
 #include "wasm.h"
+#include "heap/Heap.h"
 #include "runtime/Context.h"
+#include "runtime/ThreadLocal.h"
 #include "runtime/Object.h"
 #include "runtime/ArrayBufferObject.h"
+#include "runtime/SharedArrayBufferObject.h"
 #include "runtime/BackingStore.h"
 #include "wasm/WASMObject.h"
 #include "wasm/WASMValueConverter.h"
 #include "wasm/ExportedFunctionObject.h"
+#include "api/EscargotPublic.h"
 
 // represent ownership of each object
 // object marked with 'own' should be deleted in the current context
@@ -79,6 +83,14 @@ WASMModuleObject::WASMModuleObject(ExecutionState& state, Object* proto, wasm_mo
 
 void* WASMModuleObject::operator new(size_t size)
 {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::WASMModuleObject))) {
+        GC_word bitmap[(sizeof(WASMModuleObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        Object::fillCompressedGCDescriptor(bitmap);
+        Heap::initializeCompressedType(Heap::CompressedType::WASMModuleObject, size, bitmap, sizeof(WASMModuleObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::WASMModuleObject, size);
+#else
     static MAY_THREAD_LOCAL bool typeInited = false;
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
@@ -88,6 +100,7 @@ void* WASMModuleObject::operator new(size_t size)
         typeInited = true;
     }
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+#endif
 }
 
 WASMInstanceObject::WASMInstanceObject(ExecutionState& state, wasm_instance_t* instance, Object* exports)
@@ -111,6 +124,15 @@ WASMInstanceObject::WASMInstanceObject(ExecutionState& state, Object* proto, was
 
 void* WASMInstanceObject::operator new(size_t size)
 {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::WASMInstanceObject))) {
+        GC_word bitmap[(sizeof(WASMInstanceObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        Object::fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(WASMInstanceObject, m_exports) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::WASMInstanceObject, size, bitmap, sizeof(WASMInstanceObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::WASMInstanceObject, size);
+#else
     static MAY_THREAD_LOCAL bool typeInited = false;
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
@@ -121,14 +143,15 @@ void* WASMInstanceObject::operator new(size_t size)
         typeInited = true;
     }
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+#endif
 }
 
-WASMMemoryObject::WASMMemoryObject(ExecutionState& state, wasm_memory_t* memory, ArrayBufferObject* buffer)
+WASMMemoryObject::WASMMemoryObject(ExecutionState& state, wasm_memory_t* memory, ArrayBuffer* buffer)
     : WASMMemoryObject(state, state.context()->globalObject()->wasmMemoryPrototype(), memory, buffer)
 {
 }
 
-WASMMemoryObject::WASMMemoryObject(ExecutionState& state, Object* proto, wasm_memory_t* memory, ArrayBufferObject* buffer)
+WASMMemoryObject::WASMMemoryObject(ExecutionState& state, Object* proto, wasm_memory_t* memory, ArrayBuffer* buffer)
     : DerivedObject(state, proto)
     , m_memory(memory)
     , m_buffer(buffer)
@@ -137,14 +160,25 @@ WASMMemoryObject::WASMMemoryObject(ExecutionState& state, Object* proto, wasm_me
 
     addFinalizer([](PointerValue* obj, void* data) {
         WASMMemoryObject* self = (WASMMemoryObject*)obj;
+        if (Globals::isInitialized() && !wasm_memory_is_shared(self->memory())) {
+            self->buffer()->asArrayBufferObject()->detachArrayBuffer();
+        }
         wasm_memory_delete(self->memory());
-        self->buffer()->detachArrayBuffer();
     },
                  nullptr);
 }
 
 void* WASMMemoryObject::operator new(size_t size)
 {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::WASMMemoryObject))) {
+        GC_word bitmap[(sizeof(WASMMemoryObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        Object::fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(WASMMemoryObject, m_buffer) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::WASMMemoryObject, size, bitmap, sizeof(WASMMemoryObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::WASMMemoryObject, size);
+#else
     static MAY_THREAD_LOCAL bool typeInited = false;
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
@@ -155,6 +189,7 @@ void* WASMMemoryObject::operator new(size_t size)
         typeInited = true;
     }
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+#endif
 }
 
 WASMMemoryObject* WASMMemoryObject::createMemoryObject(ExecutionState& state, wasm_memory_t* memaddr)
@@ -166,22 +201,28 @@ WASMMemoryObject* WASMMemoryObject::createMemoryObject(ExecutionState& state, wa
     // Let map be the surrounding agent's associated Memory object cache.
     WASMMemoryObject* memory = state.context()->wasmCache()->findMemory(memref);
     if (memory) {
+        wasm_memory_delete(memaddr);
         return memory;
     }
-
-    // Let memory be a new Memory.
-    // Initialize memory from memory.
-    ArrayBufferObject* buffer = new ArrayBufferObject(state);
 
     // Note) wasm_memory_data with zero size returns null pointer
     // predefined temporal address is allocated for this case
     void* dataBlock = wasm_memory_size(memaddr) == 0 ? WASMEmptyBlockAddress : wasm_memory_data(memaddr);
 
-    // Init BackingStore with empty deleter
-    BackingStore* backingStore = BackingStore::createNonSharedBackingStore(dataBlock, wasm_memory_data_size(memaddr), [](void* data, size_t length, void* deleterData) {}, nullptr);
-    buffer->attachBuffer(backingStore);
+    ArrayBuffer* buffer = nullptr;
+    if (wasm_memory_is_shared(memaddr)) {
+        buffer = SharedArrayBufferObject::allocateExternalSharedArrayBuffer(state, dataBlock, wasm_memory_data_size(memaddr));
+    } else {
+        buffer = ArrayBufferObject::allocateExternalArrayBuffer(state, dataBlock, wasm_memory_data_size(memaddr));
+    }
 
-    // Set memory.[[Memory]] to memory.
+    // Let status be the result of calling SetIntegrityLevel(buffer, "frozen").
+    // If status is false, a TypeError is thrown.
+    if (!Object::setIntegrityLevel(state, buffer, false)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+    }
+
+    // Set memory.[[Memory]] to memaddr.
     // Set memory.[[BufferObject]] to buffer.
     memory = new WASMMemoryObject(state, memaddr, buffer);
 
@@ -192,16 +233,60 @@ WASMMemoryObject* WASMMemoryObject::createMemoryObject(ExecutionState& state, wa
     return memory;
 }
 
-ArrayBufferObject* WASMMemoryObject::buffer() const
+ArrayBuffer* WASMMemoryObject::buffer() const
 {
-    ASSERT(!!m_buffer && !m_buffer->isDetachedBuffer());
     return m_buffer;
 }
 
-void WASMMemoryObject::setBuffer(ArrayBufferObject* buffer)
+ArrayBuffer* WASMMemoryObject::createFixedLengthMemoryBuffer(ExecutionState& state, wasm_memory_t* memaddr, bool isShared)
+{
+    ASSERT(!!memaddr);
+
+    // Note) wasm_memory_data with zero size returns null pointer
+    // predefined temporal address is allocated for this case
+    void* dataBlock = wasm_memory_size(memaddr) == 0 ? WASMEmptyBlockAddress : wasm_memory_data(memaddr);
+
+    ArrayBuffer* buffer = nullptr;
+    if (isShared) {
+        ASSERT(wasm_memory_is_shared(memaddr));
+        // Let block be a Shared Data Block which is identified with the underlying memory of memaddr.
+        // Let buffer be a new SharedArrayBuffer with the internal slots [[ArrayBufferData]] and [[ArrayBufferByteLength]].
+        buffer = SharedArrayBufferObject::allocateExternalSharedArrayBuffer(state, dataBlock, wasm_memory_data_size(memaddr));
+
+        // Perform ! SetIntegrityLevel(buffer, "frozen").
+        if (UNLIKELY(!Object::setIntegrityLevel(state, buffer, false))) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
+        }
+    } else {
+        // Let block be a Data Block which is identified with the underlying memory of memaddr.
+        // Let buffer be a new ArrayBuffer with the internal slots [[ArrayBufferData]], [[ArrayBufferByteLength]], and [[ArrayBufferDetachKey]].
+        buffer = ArrayBufferObject::allocateExternalArrayBuffer(state, dataBlock, wasm_memory_data_size(memaddr));
+    }
+
+    // Return buffer.
+    return buffer;
+}
+
+void WASMMemoryObject::setBuffer(ArrayBuffer* buffer)
 {
     ASSERT(!!buffer && !buffer->isDetachedBuffer());
     m_buffer = buffer;
+}
+
+// Refresh the memory buffer
+void WASMMemoryObject::refreshBuffer(ExecutionState& state)
+{
+    // Let buffer be memory.[[BufferObject]].
+    // If IsSharedArrayBuffer(buffer) is false,
+    // Perform ! DetachArrayBuffer(buffer, "WebAssembly.Memory").
+    bool isShared = m_buffer->isSharedArrayBufferObject();
+    if (!isShared) {
+        m_buffer->asArrayBufferObject()->detachArrayBuffer();
+    }
+
+    // Let newBuffer be the result of creating a fixed length memory buffer from memaddr.
+    // Set memory.[[BufferObject]] to newBuffer.
+    setBuffer(createFixedLengthMemoryBuffer(state, m_memory, isShared));
 }
 
 WASMTableObject::WASMTableObject(ExecutionState& state, wasm_table_t* table)
@@ -224,6 +309,14 @@ WASMTableObject::WASMTableObject(ExecutionState& state, Object* proto, wasm_tabl
 
 void* WASMTableObject::operator new(size_t size)
 {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::WASMTableObject))) {
+        GC_word bitmap[(sizeof(WASMTableObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        Object::fillCompressedGCDescriptor(bitmap);
+        Heap::initializeCompressedType(Heap::CompressedType::WASMTableObject, size, bitmap, sizeof(WASMTableObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::WASMTableObject, size);
+#else
     static MAY_THREAD_LOCAL bool typeInited = false;
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
@@ -233,6 +326,7 @@ void* WASMTableObject::operator new(size_t size)
         typeInited = true;
     }
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+#endif
 }
 
 WASMTableObject* WASMTableObject::createTableObject(ExecutionState& state, wasm_table_t* tableaddr)
@@ -245,6 +339,7 @@ WASMTableObject* WASMTableObject::createTableObject(ExecutionState& state, wasm_
     // If map[tableaddr] exists,
     WASMTableObject* table = state.context()->wasmCache()->findTable(tableref);
     if (table) {
+        wasm_table_delete(tableaddr);
         return table;
     }
 
@@ -279,6 +374,14 @@ WASMGlobalObject::WASMGlobalObject(ExecutionState& state, Object* proto, wasm_gl
 
 void* WASMGlobalObject::operator new(size_t size)
 {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::WASMGlobalObject))) {
+        GC_word bitmap[(sizeof(WASMGlobalObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        Object::fillCompressedGCDescriptor(bitmap);
+        Heap::initializeCompressedType(Heap::CompressedType::WASMGlobalObject, size, bitmap, sizeof(WASMGlobalObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::WASMGlobalObject, size);
+#else
     static MAY_THREAD_LOCAL bool typeInited = false;
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
@@ -288,6 +391,7 @@ void* WASMGlobalObject::operator new(size_t size)
         typeInited = true;
     }
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+#endif
 }
 
 WASMGlobalObject* WASMGlobalObject::createGlobalObject(ExecutionState& state, wasm_global_t* globaladdr)
@@ -300,6 +404,7 @@ WASMGlobalObject* WASMGlobalObject::createGlobalObject(ExecutionState& state, wa
     // If map[globaladdr] exists,
     WASMGlobalObject* global = state.context()->wasmCache()->findGlobal(globalref);
     if (global) {
+        wasm_global_delete(globaladdr);
         return global;
     }
 
@@ -319,13 +424,94 @@ Value WASMGlobalObject::getGlobalValue(ExecutionState& state) const
     // Let globaladdr be global.[[Global]].
     wasm_global_t* globaladdr = global();
 
+    std::unique_ptr<wasm_globaltype_t, decltype(&wasm_globaltype_delete)> type(wasm_global_type(globaladdr), wasm_globaltype_delete);
+    if (!WASMValueConverter::isJSCompatibleType(wasm_valtype_kind(wasm_globaltype_content(type.get())))) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::WASM_FuncCallError);
+    }
+
     // Let value be global_read(store, globaladdr).
-    // Note) value should not have any reference in itself, so we don't have to call `wasm_val_delete`
     own wasm_val_t value;
     wasm_global_get(globaladdr, &value);
 
     // Return ToJSValue(value).
+    // Release the owning wrapper even if ToJSValue rejects its runtime type.
+    std::unique_ptr<wasm_ref_t, decltype(&wasm_ref_delete)> reference(
+        (value.kind == WASM_FUNCREF || value.kind == WASM_ANYREF) ? value.of.ref : nullptr,
+        wasm_ref_delete);
     return WASMValueConverter::toJSValue(state, value);
+}
+
+WASMTagObject::WASMTagObject(ExecutionState& state, Object* proto, wasm_tag_t* tag)
+    : DerivedObject(state, proto)
+    , m_tag(tag)
+{
+    ASSERT(m_tag);
+    addFinalizer([](PointerValue* obj, void*) {
+        wasm_tag_delete(static_cast<WASMTagObject*>(obj)->tag());
+    },
+                 nullptr);
+}
+
+void* WASMTagObject::operator new(size_t size)
+{
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::WASMTagObject))) {
+        GC_word bitmap[(sizeof(WASMTagObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        Object::fillCompressedGCDescriptor(bitmap);
+        Heap::initializeCompressedType(Heap::CompressedType::WASMTagObject, size, bitmap, sizeof(WASMTagObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::WASMTagObject, size);
+#else
+    static MAY_THREAD_LOCAL bool typeInited = false;
+    static MAY_THREAD_LOCAL GC_descr descr;
+    if (!typeInited) {
+        GC_word obj_bitmap[GC_BITMAP_SIZE(WASMTagObject)] = { 0 };
+        Object::fillGCDescriptor(obj_bitmap);
+        descr = GC_make_descriptor(obj_bitmap, GC_WORD_LEN(WASMTagObject));
+        typeInited = true;
+    }
+    return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+#endif
+}
+
+WASMTagObject* WASMTagObject::createTagObject(ExecutionState& state, wasm_tag_t* tag)
+{
+    wasm_ref_t* ref = wasm_tag_as_ref(tag);
+    WASMTagObject* cached = state.context()->wasmCache()->findTag(ref);
+    if (cached) {
+        // Exports supply an owning wrapper even when the tag is already cached.
+        wasm_tag_delete(tag);
+        return cached;
+    }
+    WASMTagObject* object = new WASMTagObject(state, state.context()->globalObject()->wasmTagPrototype(), tag);
+    state.context()->wasmCache()->appendTag(ref, object);
+    return object;
+}
+
+void WASMCacheMap::appendTag(wasm_ref_t* ref, WASMTagObject* tagObj)
+{
+    ASSERT(ref && !findTag(ref));
+    m_tagMap.pushBack(std::make_pair(ref, tagObj));
+}
+
+WASMTagObject* WASMCacheMap::findTag(wasm_ref_t* ref)
+{
+    for (auto& entry : m_tagMap) {
+        if (wasm_ref_same(entry.first, ref)) {
+            return entry.second;
+        }
+    }
+    return nullptr;
+}
+
+WASMCacheMap::WASMCacheMap()
+{
+    // The cache roots the JS values; it also owns their C API foreign references.
+    GC_REGISTER_FINALIZER_NO_ORDER(this, [](void* obj, void*) {
+        WASMCacheMap* self = static_cast<WASMCacheMap*>(obj);
+        for (auto& entry : self->m_otherMap) {
+            wasm_ref_delete(entry.first);
+        } }, nullptr, nullptr, nullptr);
 }
 
 void WASMCacheMap::appendMemory(wasm_ref_t* ref, WASMMemoryObject* memoryObj)
@@ -358,7 +544,7 @@ void WASMCacheMap::appendFunction(wasm_ref_t* ref, ExportedFunctionObject* funcO
 
 void WASMCacheMap::appendOther(wasm_ref_t* ref, const Value& value)
 {
-    ASSERT(!!ref && isOtherExternAddr(ref));
+    ASSERT(!!ref);
     ASSERT(!findOther(ref).first);
     m_otherMap.pushBack(std::make_pair(ref, value));
 }
@@ -367,34 +553,28 @@ wasm_ref_t* WASMCacheMap::insertRefByValue(const Value& value)
 {
     wasm_ref_t* result = nullptr;
 
-    if (value.isObject()) {
-        Object* val = value.asObject();
-        if (val->isWASMMemoryObject()) {
-            result = wasm_memory_as_ref(val->asWASMMemoryObject()->memory());
-            appendMemory(result, val->asWASMMemoryObject());
-            return result;
-        } else if (val->isWASMTableObject()) {
-            result = wasm_table_as_ref(val->asWASMTableObject()->table());
-            appendTable(result, val->asWASMTableObject());
-            return result;
-        } else if (val->isWASMGlobalObject()) {
-            result = wasm_global_as_ref(val->asWASMGlobalObject()->global());
-            appendGlobal(result, val->asWASMGlobalObject());
-            return result;
-        } else if (val->isExportedFunctionObject()) {
-            result = wasm_func_as_ref(val->asExportedFunctionObject()->function());
-            appendFunction(result, val->asExportedFunctionObject());
-            return result;
-        }
-    }
-
     // Let extern address externaddr be the smallest address such that map[externaddr] exists is false.
     // Set map[externaddr] to v.
-    result = getOtherExternAddr();
-    ASSERT(isOtherExternAddr(result));
+    // Even wasm wrapper objects are JS externref values here. Reusing their
+    // native refs would conflate externref with funcref or other wasm types.
+    // A wasm_ref_t is an owning wrapper, not an arbitrary tagged address.
+    result = wasm_foreign_as_ref(wasm_foreign_new(ThreadLocal::wasmStore()));
     appendOther(result, value);
 
     return result;
+}
+
+// memory.grow executed inside wasm must refresh the buffer too (WebAssembly JS API, "grow the memory buffer").
+// Walrus relocates the memory on growth, so the old buffer would point at freed memory.
+// Script can only observe the buffer once control returns to it, so callers refresh at those boundaries.
+void WASMCacheMap::refreshGrownMemoryBuffers(ExecutionState& state)
+{
+    for (size_t i = 0; i < m_memoryMap.size(); i++) {
+        WASMMemoryObject* memoryObj = m_memoryMap[i].second;
+        if (memoryObj->buffer()->byteLength() != wasm_memory_data_size(memoryObj->memory())) {
+            memoryObj->refreshBuffer(state);
+        }
+    }
 }
 
 WASMMemoryObject* WASMCacheMap::findMemory(wasm_ref_t* ref)
@@ -439,9 +619,8 @@ ExportedFunctionObject* WASMCacheMap::findFunction(wasm_ref_t* ref)
 
 std::pair<bool, Value> WASMCacheMap::findOther(wasm_ref_t* ref)
 {
-    ASSERT(isOtherExternAddr(ref));
     for (auto iter = m_otherMap.begin(); iter != m_otherMap.end(); iter++) {
-        if (iter->first == ref) {
+        if (wasm_ref_same(iter->first, ref)) {
             return std::make_pair(true, iter->second);
         }
     }
@@ -450,48 +629,6 @@ std::pair<bool, Value> WASMCacheMap::findOther(wasm_ref_t* ref)
 
 wasm_ref_t* WASMCacheMap::findRefByValue(const Value& value)
 {
-    if (value.isObject()) {
-        wasm_ref_t* ref = nullptr;
-        Object* val = value.asObject();
-        if (val->isWASMMemoryObject()) {
-            ref = wasm_memory_as_ref(val->asWASMMemoryObject()->memory());
-            for (auto iter = m_memoryMap.begin(); iter != m_memoryMap.end(); iter++) {
-                if (wasm_ref_same(iter->first, ref)) {
-                    ASSERT(iter->second == val->asWASMMemoryObject());
-                    return ref;
-                }
-            }
-            return nullptr;
-        } else if (val->isWASMTableObject()) {
-            ref = wasm_table_as_ref(val->asWASMTableObject()->table());
-            for (auto iter = m_tableMap.begin(); iter != m_tableMap.end(); iter++) {
-                if (wasm_ref_same(iter->first, ref)) {
-                    ASSERT(iter->second == val->asWASMTableObject());
-                    return ref;
-                }
-            }
-            return nullptr;
-        } else if (val->isWASMGlobalObject()) {
-            ref = wasm_global_as_ref(val->asWASMGlobalObject()->global());
-            for (auto iter = m_globalMap.begin(); iter != m_globalMap.end(); iter++) {
-                if (wasm_ref_same(iter->first, ref)) {
-                    ASSERT(iter->second == val->asWASMGlobalObject());
-                    return ref;
-                }
-            }
-            return nullptr;
-        } else if (val->isExportedFunctionObject()) {
-            ref = wasm_func_as_ref(val->asExportedFunctionObject()->function());
-            for (auto iter = m_functionMap.begin(); iter != m_functionMap.end(); iter++) {
-                if (wasm_ref_same(iter->first, ref)) {
-                    ASSERT(iter->second == val->asExportedFunctionObject());
-                    return ref;
-                }
-            }
-            return nullptr;
-        }
-    }
-
     for (auto iter = m_otherMap.begin(); iter != m_otherMap.end(); iter++) {
         if (iter->second == value) {
             return iter->first;
@@ -505,46 +642,28 @@ Value WASMCacheMap::findValueByRef(wasm_ref_t* ref)
     // should find a value in WASMCacheMap
     ASSERT(!!ref);
 
-    if (UNLIKELY(isOtherExternAddr(ref))) {
-        auto result = findOther(ref);
-        ASSERT(result.first);
-        return result.second;
-    } else {
-        Object* result = nullptr;
-        if ((result = findFunction(ref))) {
-            return result;
-        }
+    auto other = findOther(ref);
+    if (other.first) {
+        return other.second;
+    }
 
-        if ((result = findGlobal(ref))) {
-            return result;
-        }
-
-        if ((result = findMemory(ref))) {
-            return result;
-        }
-
-        if ((result = findTable(ref))) {
-            return result;
-        }
+    Object* result = nullptr;
+    if ((result = findFunction(ref))) {
+        return result;
+    }
+    if ((result = findGlobal(ref))) {
+        return result;
+    }
+    if ((result = findMemory(ref))) {
+        return result;
+    }
+    if ((result = findTable(ref))) {
+        return result;
     }
 
     // Assert: map[externaddr] exists.
     ASSERT_NOT_REACHED();
     return Value();
-}
-
-bool WASMCacheMap::isOtherExternAddr(wasm_ref_t* ref)
-{
-    return ((size_t)ref & OTHER_EXTERN_REF_TAG);
-}
-
-wasm_ref_t* WASMCacheMap::getOtherExternAddr()
-{
-    ASSERT((m_otherExternAddrIndex << OTHER_EXTERN_REF_TAG) < std::numeric_limits<size_t>::max());
-
-    wasm_ref_t* result = reinterpret_cast<wasm_ref_t*>((m_otherExternAddrIndex << OTHER_EXTERN_REF_TAG) | OTHER_EXTERN_REF_TAG);
-    m_otherExternAddrIndex++;
-    return result;
 }
 
 } // namespace Escargot

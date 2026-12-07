@@ -138,10 +138,10 @@ IntlCollator::CollatorResolvedOptions IntlCollator::resolvedOptions(ExecutionSta
     opt.locale = internalSlot->get(state, ObjectPropertyName(state.context()->staticStrings().lazySmallLetterLocale())).value(state, internalSlot).toString(state);
     opt.sensitivity = internalSlot->get(state, ObjectPropertyName(state.context()->staticStrings().lazySensitivity())).value(state, internalSlot).toString(state);
     opt.usage = internalSlot->get(state, ObjectPropertyName(state.context()->staticStrings().lazyUsage())).value(state, internalSlot).toString(state);
-    opt.collation = internalSlot->get(state, ObjectPropertyName(state.context()->staticStrings().collation)).value(state, internalSlot).toString(state);
-    opt.numeric = internalSlot->get(state, ObjectPropertyName(state.context()->staticStrings().numeric)).value(state, internalSlot).toBoolean();
+    opt.collation = internalSlot->get(state, ObjectPropertyName(state.context()->staticStrings().lazyCollation())).value(state, internalSlot).toString(state);
+    opt.numeric = internalSlot->get(state, ObjectPropertyName(state.context()->staticStrings().lazyNumeric())).value(state, internalSlot).toBoolean();
     opt.ignorePunctuation = internalSlot->get(state, ObjectPropertyName(state.context()->staticStrings().lazyIgnorePunctuation())).value(state, internalSlot).toBoolean();
-    opt.caseFirst = internalSlot->get(state, ObjectPropertyName(state.context()->staticStrings().caseFirst)).value(state, internalSlot).toString(state);
+    opt.caseFirst = internalSlot->get(state, ObjectPropertyName(state.context()->staticStrings().lazyCaseFirst())).value(state, internalSlot).toString(state);
     return opt;
 }
 
@@ -203,6 +203,14 @@ void IntlCollator::initialize(ExecutionState& state, Object* collator, Context* 
     // Set opt.[[localeMatcher]] to matcher.
     opt.insert(std::make_pair("localeMatcher", matcher.toString(state)));
 
+    Value collation = Intl::getOption(state, options.asObject(), state.context()->staticStrings().lazyCollation().string(), Intl::StringValue, nullptr, 0, Value());
+    if (!collation.isUndefined()) {
+        if (!Intl::isValidUnicodeLocaleIdentifierTypeNonterminalOrTypeSequence(collation.asString())) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "collation is not a well-formed");
+        }
+        opt.insert(std::make_pair("co", collation.asString()));
+    }
+
     // Table 1 – Collator options settable through both extension keys and options properties
     // Key Property    Type            Values
     // kn  numeric    "boolean"
@@ -225,9 +233,9 @@ void IntlCollator::initialize(ExecutionState& state, Object* collator, Context* 
         opt.insert(std::make_pair(keyColumn->toNonGCUTF8StringData(), value.toString(state)));
     };
 
-    doTable1(state.context()->staticStrings().lazyKn().string(), state.context()->staticStrings().numeric.string(), Intl::BooleanValue, nullptr, 0);
+    doTable1(state.context()->staticStrings().lazyKn().string(), state.context()->staticStrings().lazyNumeric().string(), Intl::BooleanValue, nullptr, 0);
     Value caseFirstValue[3] = { state.context()->staticStrings().lazyUpper().string(), state.context()->staticStrings().lazyLower().string(), state.context()->staticStrings().stringFalse.string() };
-    doTable1(state.context()->staticStrings().lazyKf().string(), state.context()->staticStrings().caseFirst.string(), Intl::StringValue, caseFirstValue, 3);
+    doTable1(state.context()->staticStrings().lazyKf().string(), state.context()->staticStrings().lazyCaseFirst().string(), Intl::StringValue, caseFirstValue, 3);
 
     // Let relevantExtensionKeys be the value of the [[relevantExtensionKeys]] internal property of Collator.
     // Let r be the result of calling the ResolveLocale abstract operation (defined in 9.2.5) with the [[availableLocales]]
@@ -250,7 +258,7 @@ void IntlCollator::initialize(ExecutionState& state, Object* collator, Context* 
         Value value;
         if (strcmp(key, "co") == 0) {
             // Let property be "collation".
-            property = state.context()->staticStrings().collation;
+            property = state.context()->staticStrings().lazyCollation();
             // Let value be the value of r.[[co]].
             auto iter = r.find("co");
             // If value is null, then let value be "default".
@@ -267,7 +275,7 @@ void IntlCollator::initialize(ExecutionState& state, Object* collator, Context* 
 
             // Else use the row of Table 1 that contains the value of key in the Key column:
             // Let property be the name given in the Property column of the row.
-            property = state.context()->staticStrings().numeric;
+            property = state.context()->staticStrings().lazyNumeric();
             // Let value be the value of r.[[<key>]].
             value = r.at("kn");
             // If the name given in the Type column of the row is "boolean",
@@ -282,13 +290,13 @@ void IntlCollator::initialize(ExecutionState& state, Object* collator, Context* 
 
             // Else use the row of Table 1 that contains the value of key in the Key column:
             // Let property be the name given in the Property column of the row.
-            property = state.context()->staticStrings().caseFirst;
+            property = state.context()->staticStrings().lazyCaseFirst();
             // Let value be the value of r.[[<key>]].
             value = r.at("kf");
             // If the name given in the Type column of the row is "boolean",
             // then let value be the result of comparing value with "true".
         } else {
-            RELEASE_ASSERT_NOT_REACHED();
+            ASSERT_UNREACHABLE();
         }
         // Set the [[<property>]] internal property of collator to value.
         collator->internalSlot()->set(state, ObjectPropertyName(property), value, collator->internalSlot());
@@ -317,13 +325,12 @@ void IntlCollator::initialize(ExecutionState& state, Object* collator, Context* 
     }
 
     // Let ip be the result of calling the GetOption abstract operation with arguments options, "ignorePunctuation", "boolean", undefined, and false.
-    Value ip = Intl::getOption(state, options.asObject(), state.context()->staticStrings().lazyIgnorePunctuation().string(), Intl::BooleanValue, nullptr, 0, Value(false));
+    Value ip = Intl::getOption(state, options.asObject(), state.context()->staticStrings().lazyIgnorePunctuation().string(), Intl::BooleanValue, nullptr, 0, Value());
     // Set the [[ignorePunctuation]] internal property of collator to ip.
-    collator->ensureInternalSlot(state)->defineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().lazyIgnorePunctuation()), ObjectPropertyDescriptor(ip));
+    collator->ensureInternalSlot(state)->defineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().lazyIgnorePunctuation()), ObjectPropertyDescriptor(ip.isUndefined() ? Value(false) : ip, ObjectPropertyDescriptor::WritablePresent));
     // Set the [[boundCompare]] internal property of collator to undefined.
     // Set the [[initializedCollator]] internal property of collator to true.
     collator->ensureInternalSlot(state)->defineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().lazyInitializedCollator()), ObjectPropertyDescriptor(Value(true)));
-    // Return collator.
 
     {
         Object* internalSlot = collator->internalSlot();
@@ -332,7 +339,7 @@ void IntlCollator::initialize(ExecutionState& state, Object* collator, Context* 
         String* locale = opt.locale;
         UColAttributeValue strength = UCOL_DEFAULT;
         UColAttributeValue caseLevel = UCOL_OFF;
-        UColAttributeValue alternate = UCOL_DEFAULT;
+        UColAttributeValue alternate = ip.isUndefined() ? UCOL_DEFAULT : UCOL_NON_IGNORABLE;
         UColAttributeValue numeric = UCOL_OFF;
         UColAttributeValue normalization = UCOL_ON; // normalization is always on. ecma-402 needs this
         UColAttributeValue caseFirst = UCOL_DEFAULT;
@@ -390,7 +397,7 @@ void IntlCollator::initialize(ExecutionState& state, Object* collator, Context* 
 
         UCollator* ucollator = ucol_open(locale->toUTF8StringData().data(), &status);
         if (U_FAILURE(status)) {
-            return;
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Failed to open ICU collator");
         }
 
         ucol_setAttribute(ucollator, UCOL_STRENGTH, strength, &status);
@@ -402,7 +409,7 @@ void IntlCollator::initialize(ExecutionState& state, Object* collator, Context* 
 
         if (U_FAILURE(status)) {
             ucol_close(ucollator);
-            return;
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Failed to configure ICU collator");
         }
 
         internalSlot->setExtraData(ucollator);
@@ -413,7 +420,40 @@ void IntlCollator::initialize(ExecutionState& state, Object* collator, Context* 
         },
                                    nullptr);
     }
+
+    if (ip.isUndefined()) {
+        UErrorCode status = U_ZERO_ERROR;
+        auto result = ucol_getAttribute((UCollator*)collator->internalSlot()->extraData(), UCOL_ALTERNATE_HANDLING, &status);
+        ASSERT(U_SUCCESS(status));
+        ip = Value(result == UCOL_SHIFTED);
+        collator->ensureInternalSlot(state)->defineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().lazyIgnorePunctuation()), ObjectPropertyDescriptor(ip));
+    }
+    // Return collator.
 }
+
+class CollationBuffer {
+public:
+    const char16_t* dataFor(const StringBufferAccessData& data)
+    {
+        if (!data.has8BitContent) {
+            return data.bufferAs16Bit;
+        }
+
+        char16_t* buffer = m_inline;
+        if (data.length > sizeof(m_inline) / sizeof(m_inline[0])) {
+            m_wide.resizeWithUninitializedValues(data.length);
+            buffer = m_wide.data();
+        }
+        for (size_t i = 0; i < data.length; ++i) {
+            buffer[i] = data.uncheckedCharAtFor8Bit(i);
+        }
+        return buffer;
+    }
+
+private:
+    char16_t m_inline[32];
+    UTF16StringData m_wide;
+};
 
 int IntlCollator::compare(ExecutionState& state, Object* collator, String* a, String* b)
 {
@@ -421,11 +461,15 @@ int IntlCollator::compare(ExecutionState& state, Object* collator, String* a, St
         return 0;
     }
 
-    auto utf16A = a->toUTF16StringData();
-    auto utf16B = b->toUTF16StringData();
+    auto dataA = a->bufferAccessData();
+    auto dataB = b->bufferAccessData();
+    CollationBuffer bufferA, bufferB;
 
+    const char16_t* utf16A = bufferA.dataFor(dataA);
+    const char16_t* utf16B = bufferB.dataFor(dataB);
+    // Conversion may allocate. Read the native handle from its owner afterwards.
     UCollator* ucol = (UCollator*)collator->internalSlot()->extraData();
-    UCollationResult result = ucol_strcoll(ucol, utf16A.data(), utf16A.length(), utf16B.data(), utf16B.length());
+    UCollationResult result = ucol_strcoll(ucol, utf16A, a->length(), utf16B, b->length());
 
     switch (result) {
     case UCOL_LESS:

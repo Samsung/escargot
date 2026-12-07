@@ -141,7 +141,7 @@ Template::CachedObjectStructure Template::constructObjectStructure(Context* ctx,
     return s;
 }
 
-void Template::constructObjectPropertyValues(Context* ctx, ObjectPropertyValue* baseItems, size_t baseItemCount, ObjectPropertyValueVector& objectPropertyValues)
+void Template::constructObjectPropertyValues(Context* ctx, const BasePropertyValue* baseItems, size_t baseItemCount, ObjectPropertyValueVector& objectPropertyValues)
 {
     size_t propertyCount = m_properties.size() + baseItemCount;
     objectPropertyValues.resizeWithUninitializedValues(0, propertyCount);
@@ -165,6 +165,26 @@ void Template::constructObjectPropertyValues(Context* ctx, ObjectPropertyValue* 
             Value setter = m_properties[propertyIndex].second.accessorData().m_setterTemplate ? m_properties[propertyIndex].second.accessorData().m_setterTemplate->instantiate(ctx) : Value(Value::EmptyValue);
             objectPropertyValues[i] = new JSGetterSetter(getter, setter);
         }
+    }
+
+    ObjectStructure* structure = m_cachedObjectStructure.m_objectStructure;
+    if (structure && structure->hasPartitionedNonIndexProperties()) {
+        ObjectPropertyValueVector reorderedValues;
+        reorderedValues.resizeWithUninitializedValues(0, propertyCount);
+        for (size_t i = 0; i < baseItemCount; i++) {
+            reorderedValues[i] = objectPropertyValues[i];
+        }
+        for (size_t i = baseItemCount; i < propertyCount; i++) {
+            size_t propertyIndex = i - baseItemCount;
+            Value propertyNameValue = m_properties[propertyIndex].first.toValue();
+            ObjectStructurePropertyName propertyName = propertyNameValue.isString()
+                ? ObjectStructurePropertyName(AtomicString(ctx, propertyNameValue.asString()))
+                : ObjectStructurePropertyName(propertyNameValue.asSymbol());
+            size_t valueIndex = structure->findProperty(propertyName).first;
+            ASSERT(valueIndex != SIZE_MAX);
+            reorderedValues[valueIndex] = objectPropertyValues[i];
+        }
+        objectPropertyValues = std::move(reorderedValues);
     }
 }
 

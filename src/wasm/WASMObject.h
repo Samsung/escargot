@@ -27,6 +27,7 @@ struct wasm_instance_t;
 struct wasm_memory_t;
 struct wasm_table_t;
 struct wasm_global_t;
+struct wasm_tag_t;
 struct wasm_functype_t;
 struct wasm_ref_t;
 
@@ -94,13 +95,13 @@ public:
 
 private:
     wasm_instance_t* m_instance;
-    Object* m_exports;
+    CompressibleHeapPointer<Object> m_exports;
 };
 
 class WASMMemoryObject : public DerivedObject {
 public:
-    explicit WASMMemoryObject(ExecutionState& state, wasm_memory_t* memory, ArrayBufferObject* buffer);
-    explicit WASMMemoryObject(ExecutionState& state, Object* proto, wasm_memory_t* memory, ArrayBufferObject* buffer);
+    explicit WASMMemoryObject(ExecutionState& state, wasm_memory_t* memory, ArrayBuffer* buffer);
+    explicit WASMMemoryObject(ExecutionState& state, Object* proto, wasm_memory_t* memory, ArrayBuffer* buffer);
 
     virtual bool isWASMMemoryObject() const override
     {
@@ -111,6 +112,7 @@ public:
     void* operator new[](size_t size) = delete;
 
     static WASMMemoryObject* createMemoryObject(ExecutionState& state, wasm_memory_t* memaddr);
+    static ArrayBuffer* createFixedLengthMemoryBuffer(ExecutionState& state, wasm_memory_t* memaddr, bool isShared);
 
     wasm_memory_t* memory() const
     {
@@ -118,12 +120,13 @@ public:
         return m_memory;
     }
 
-    ArrayBufferObject* buffer() const;
-    void setBuffer(ArrayBufferObject* buffer);
+    ArrayBuffer* buffer() const;
+    void setBuffer(ArrayBuffer* buffer);
+    void refreshBuffer(ExecutionState& state);
 
 private:
     wasm_memory_t* m_memory;
-    ArrayBufferObject* m_buffer;
+    CompressibleHeapPointer<ArrayBuffer> m_buffer;
 };
 
 class WASMTableObject : public DerivedObject {
@@ -178,10 +181,27 @@ private:
     wasm_global_t* m_global;
 };
 
+class WASMTagObject : public DerivedObject {
+public:
+    explicit WASMTagObject(ExecutionState& state, Object* proto, wasm_tag_t* tag);
+
+    virtual bool isWASMTagObject() const override { return true; }
+
+    void* operator new(size_t size);
+    void* operator new[](size_t size) = delete;
+
+    static WASMTagObject* createTagObject(ExecutionState& state, wasm_tag_t* tag);
+    wasm_tag_t* tag() const { return m_tag; }
+
+private:
+    wasm_tag_t* m_tag;
+};
+
 // FIXME change vector structure to hash map (it requires hash value for each wasm_ref_t pointer)
 typedef Vector<std::pair<wasm_ref_t*, WASMMemoryObject*>, GCUtil::gc_malloc_allocator<std::pair<wasm_ref_t*, WASMMemoryObject*>>> WASMMemoryMap;
 typedef Vector<std::pair<wasm_ref_t*, WASMTableObject*>, GCUtil::gc_malloc_allocator<std::pair<wasm_ref_t*, WASMTableObject*>>> WASMTableMap;
 typedef Vector<std::pair<wasm_ref_t*, WASMGlobalObject*>, GCUtil::gc_malloc_allocator<std::pair<wasm_ref_t*, WASMGlobalObject*>>> WASMGlobalMap;
+typedef Vector<std::pair<wasm_ref_t*, WASMTagObject*>, GCUtil::gc_malloc_allocator<std::pair<wasm_ref_t*, WASMTagObject*>>> WASMTagMap;
 typedef Vector<std::pair<wasm_ref_t*, Value>, GCUtil::gc_malloc_allocator<std::pair<wasm_ref_t*, Value>>> WASMOtherMap;
 
 class ExportedFunctionObject;
@@ -189,15 +209,11 @@ typedef Vector<std::pair<wasm_ref_t*, ExportedFunctionObject*>, GCUtil::gc_mallo
 
 class WASMCacheMap : public gc {
 public:
-    static const size_t OTHER_EXTERN_REF_TAG = 1;
-
-    WASMCacheMap()
-        : m_otherExternAddrIndex(0)
-    {
-    }
+    WASMCacheMap();
 
     void appendMemory(wasm_ref_t* ref, WASMMemoryObject* memoryObj);
     void appendTable(wasm_ref_t* ref, WASMTableObject* tableObj);
+    void appendTag(wasm_ref_t* ref, WASMTagObject* tagObj);
     void appendGlobal(wasm_ref_t* ref, WASMGlobalObject* globalObj);
     void appendFunction(wasm_ref_t* ref, ExportedFunctionObject* funcObj);
     void appendOther(wasm_ref_t* ref, const Value& value);
@@ -206,6 +222,7 @@ public:
 
     WASMMemoryObject* findMemory(wasm_ref_t* ref);
     WASMTableObject* findTable(wasm_ref_t* ref);
+    WASMTagObject* findTag(wasm_ref_t* ref);
     WASMGlobalObject* findGlobal(wasm_ref_t* ref);
     ExportedFunctionObject* findFunction(wasm_ref_t* ref);
     std::pair<bool, Value> findOther(wasm_ref_t* ref);
@@ -213,18 +230,31 @@ public:
     wasm_ref_t* findRefByValue(const Value& value);
     Value findValueByRef(wasm_ref_t* ref);
 
-    static bool isOtherExternAddr(wasm_ref_t* ref);
+    void refreshGrownMemoryBuffers(ExecutionState& state);
+
+    Optional<Value> pendingHostFunctionError() const
+    {
+        return m_pendingHostFunctionError;
+    }
+
+    void setPendingHostFunctionError(const Value& error)
+    {
+        m_pendingHostFunctionError = error;
+    }
+
+    void clearPendingHostFunctionError()
+    {
+        m_pendingHostFunctionError = NullOption;
+    }
 
 private:
-    wasm_ref_t* getOtherExternAddr();
-
+    Optional<Value> m_pendingHostFunctionError;
     WASMMemoryMap m_memoryMap;
     WASMTableMap m_tableMap;
     WASMGlobalMap m_globalMap;
+    WASMTagMap m_tagMap;
     WASMFunctionMap m_functionMap;
     WASMOtherMap m_otherMap;
-
-    size_t m_otherExternAddrIndex; // used as a arbitrary extern address for WASMOtherMap
 };
 } // namespace Escargot
 #endif // __EscargotWASMObject__

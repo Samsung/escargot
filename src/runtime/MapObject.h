@@ -26,12 +26,15 @@
 namespace Escargot {
 
 class MapIteratorObject;
+struct KeyedCollectionHashIndex;
 
 class MapObject : public DerivedObject {
     friend class MapIteratorObject;
 
 public:
-    typedef TightVector<std::pair<EncodedValue, EncodedValue>, GCUtil::gc_malloc_allocator<std::pair<EncodedValue, EncodedValue>>> MapObjectData;
+    typedef Vector<std::pair<EncodedValue, EncodedValue>, GCUtil::gc_malloc_allocator<std::pair<EncodedValue, EncodedValue>>,
+                   ComputeReservedCapacityFunctionWithLog2<>>
+        MapObjectData;
 
     explicit MapObject(ExecutionState& state);
     explicit MapObject(ExecutionState& state, Object* proto);
@@ -44,10 +47,11 @@ public:
     void clear(ExecutionState& state);
     bool deleteOperation(ExecutionState& state, const Value& key);
     Value get(ExecutionState& state, const Value& key);
-    Value getOrInsert(ExecutionState& state, const Value& key, const Value& value);
+    Value getOrInsert(ExecutionState& state, Value& key, const Value& value);
+    Value getOrInsertComputed(ExecutionState& state, Value& key, const Value& callback);
     bool has(ExecutionState& state, const Value& key);
     void set(ExecutionState& state, const Value& key, const Value& value);
-    size_t size(ExecutionState& state);
+    size_t size() const;
 
     IteratorObject* values(ExecutionState& state);
     IteratorObject* keys(ExecutionState& state);
@@ -58,11 +62,18 @@ public:
 
     const MapObjectData& storage()
     {
-        return m_storage;
+        return m_storage.vector();
     }
 
 private:
-    MapObjectData m_storage;
+    // returns index into m_storage or SIZE_MAX; builds the hash index once the
+    // storage outgrows KeyedCollectionHashIndex::buildThreshold
+    size_t findKeyIndex(ExecutionState& state, const Value& key, size_t* outHash = nullptr);
+    void addToHashIndex(size_t storageIndex, size_t hash = 0);
+    void buildOrRebuildHashIndex();
+
+    CompressibleHeapVectorOwner<MapObjectData, std::pair<EncodedValue, EncodedValue>> m_storage;
+    CompressibleHeapPointer<KeyedCollectionHashIndex> m_hashIndex;
 };
 
 class MapIteratorObject : public IteratorObject {
@@ -85,8 +96,13 @@ public:
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
 
+    const CompressibleHeapPointer<MapObject>& map() const { return m_map; }
+    size_t iteratorIndex() const { return m_iteratorIndex; }
+    Type type() const { return m_type; }
+
 private:
-    MapObject* m_map;
+    CompressibleHeapPointer<MapObject> m_map;
+
     size_t m_iteratorIndex;
     Type m_type;
 };

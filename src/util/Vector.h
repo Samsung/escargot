@@ -31,7 +31,7 @@ struct VectorCopier<T, true> {
     static void copy(T* dst, const T* src, const size_t size)
     {
         if (LIKELY(size)) {
-            memcpy(dst, src, sizeof(T) * size);
+            memmove(dst, src, sizeof(T) * size);
         }
     }
 };
@@ -104,7 +104,7 @@ struct ComputeReservedCapacityFunctionWithLog2AndPercent {
 
 using VectorDefaultComputeReservedCapacityFunction = ComputeReservedCapacityFunctionWithPercent<>;
 
-template <typename T, typename Allocator, typename ComputeReservedCapacityFunction = VectorDefaultComputeReservedCapacityFunction>
+template <typename T, typename Allocator, typename ComputeReservedCapacityFunction = VectorDefaultComputeReservedCapacityFunction, typename SizeType = size_t>
 class Vector : public gc {
 public:
     Vector()
@@ -122,7 +122,7 @@ public:
         resize(siz);
     }
 
-    Vector(Vector<T, Allocator, ComputeReservedCapacityFunction>&& other)
+    Vector(Vector<T, Allocator, ComputeReservedCapacityFunction, SizeType>&& other)
         : m_buffer(other.m_buffer)
         , m_size(other.m_size)
         , m_capacity(other.m_capacity)
@@ -132,7 +132,7 @@ public:
         other.m_capacity = 0;
     }
 
-    Vector(const Vector<T, Allocator, ComputeReservedCapacityFunction>& other)
+    Vector(const Vector<T, Allocator, ComputeReservedCapacityFunction, SizeType>& other)
         : m_buffer(nullptr)
         , m_size(0)
         , m_capacity(0)
@@ -154,7 +154,7 @@ public:
         }
     }
 
-    const Vector<T, Allocator, ComputeReservedCapacityFunction>& operator=(const Vector<T, Allocator, ComputeReservedCapacityFunction>& other)
+    const Vector<T, Allocator, ComputeReservedCapacityFunction, SizeType>& operator=(const Vector<T, Allocator, ComputeReservedCapacityFunction, SizeType>& other)
     {
         if (&other == this)
             return *this;
@@ -170,7 +170,7 @@ public:
         return *this;
     }
 
-    const Vector<T, Allocator, ComputeReservedCapacityFunction>& operator=(Vector<T, Allocator, ComputeReservedCapacityFunction>&& other)
+    const Vector<T, Allocator, ComputeReservedCapacityFunction, SizeType>& operator=(Vector<T, Allocator, ComputeReservedCapacityFunction, SizeType>&& other)
     {
         if (&other == this)
             return *this;
@@ -188,7 +188,7 @@ public:
         return *this;
     }
 
-    Vector(const Vector<T, Allocator, ComputeReservedCapacityFunction>& other, const T& newItem)
+    Vector(const Vector<T, Allocator, ComputeReservedCapacityFunction, SizeType>& other, const T& newItem)
     {
         m_size = other.size() + 1;
         ComputeReservedCapacityFunction f;
@@ -308,6 +308,10 @@ public:
                 if (m_size > end) {
                     VectorCopier<T>::copy(&m_buffer[end - c], &m_buffer[end], m_size - end);
                 }
+                for (size_t i = newSize; i < m_size; i++) {
+                    m_buffer[i].~T();
+                }
+                memset(static_cast<void*>(m_buffer + newSize), 0, sizeof(T) * c);
                 m_size = newSize;
             }
         } else {
@@ -426,13 +430,15 @@ public:
         if (newSize) {
             if (m_capacity < newSize) {
                 T* newBuffer = Allocator().allocate(newSize);
-                VectorCopier<T>::copy(newBuffer, m_buffer, std::min(m_size, newSize));
+                VectorCopier<T>::copy(newBuffer, m_buffer, std::min(static_cast<size_t>(m_size), newSize));
 
                 if (m_buffer)
                     Allocator().deallocate(m_buffer, m_capacity);
 
                 m_buffer = newBuffer;
                 m_capacity = newSize;
+            } else if (newSize < m_size) {
+                memset(static_cast<void*>(m_buffer + newSize), 0, sizeof(T) * (m_size - newSize));
             }
             m_size = newSize;
         } else {
@@ -447,13 +453,15 @@ public:
                 ComputeReservedCapacityFunction f;
                 size_t newCapacity = f(newSize);
                 T* newBuffer = Allocator().allocate(newCapacity);
-                VectorCopier<T>::copy(newBuffer, m_buffer, std::min(m_size, newSize));
+                VectorCopier<T>::copy(newBuffer, m_buffer, std::min(static_cast<size_t>(m_size), newSize));
 
                 if (m_buffer)
                     Allocator().deallocate(m_buffer, m_capacity);
 
                 m_buffer = newBuffer;
                 m_capacity = newCapacity;
+            } else if (newSize < m_size) {
+                memset(static_cast<void*>(m_buffer + newSize), 0, sizeof(T) * (m_size - newSize));
             }
             m_size = newSize;
         } else {
@@ -481,6 +489,12 @@ public:
             } else {
                 for (size_t i = m_size; i < newSize; i++) {
                     m_buffer[i] = val;
+                }
+                if (newSize < m_size) {
+                    for (size_t i = newSize; i < m_size; i++) {
+                        m_buffer[i].~T();
+                    }
+                    memset(static_cast<void*>(m_buffer + newSize), 0, sizeof(T) * (m_size - newSize));
                 }
                 m_size = newSize;
             }
@@ -513,11 +527,11 @@ public:
 
 protected:
     T* m_buffer;
-    size_t m_size;
-    size_t m_capacity;
+    SizeType m_size;
+    SizeType m_capacity;
 };
 
-template <typename T, typename Allocator, typename ComputeReservedCapacityFunction = VectorDefaultComputeReservedCapacityFunction>
+template <typename T, typename Allocator, typename ComputeReservedCapacityFunction = VectorDefaultComputeReservedCapacityFunction, typename SizeType = size_t>
 class VectorWithNoSize : public gc {
 public:
     VectorWithNoSize()
@@ -526,8 +540,8 @@ public:
     {
     }
 
-    const VectorWithNoSize<T, Allocator, ComputeReservedCapacityFunction>& operator=(const VectorWithNoSize<T, Allocator, ComputeReservedCapacityFunction>& other) = delete;
-    VectorWithNoSize(const VectorWithNoSize<T, Allocator, ComputeReservedCapacityFunction>& other, const T& newItem) = delete;
+    const VectorWithNoSize<T, Allocator, ComputeReservedCapacityFunction, SizeType>& operator=(const VectorWithNoSize<T, Allocator, ComputeReservedCapacityFunction, SizeType>& other) = delete;
+    VectorWithNoSize(const VectorWithNoSize<T, Allocator, ComputeReservedCapacityFunction, SizeType>& other, const T& newItem) = delete;
     ~VectorWithNoSize()
     {
         if (m_buffer)
@@ -605,6 +619,9 @@ public:
                 for (size_t i = oldSize; i < newSize; i++) {
                     m_buffer[i] = val;
                 }
+                if (newSize < oldSize) {
+                    memset(static_cast<void*>(m_buffer + newSize), 0, sizeof(T) * (oldSize - newSize));
+                }
             }
         } else {
             clear();
@@ -627,10 +644,10 @@ public:
 
 protected:
     T* m_buffer;
-    size_t m_capacity;
+    SizeType m_capacity;
 };
 
-template <typename T, typename ComputeReservedCapacityFunction = VectorDefaultComputeReservedCapacityFunction>
+template <typename T, typename ComputeReservedCapacityFunction = VectorDefaultComputeReservedCapacityFunction, typename SizeType = size_t>
 class VectorWithNoSizeUseGCRealloc : public gc {
 public:
     VectorWithNoSizeUseGCRealloc()
@@ -639,8 +656,8 @@ public:
     {
     }
 
-    const VectorWithNoSizeUseGCRealloc<T, ComputeReservedCapacityFunction>& operator=(const VectorWithNoSizeUseGCRealloc<T, ComputeReservedCapacityFunction>& other) = delete;
-    VectorWithNoSizeUseGCRealloc(const VectorWithNoSizeUseGCRealloc<T, ComputeReservedCapacityFunction>& other, const T& newItem) = delete;
+    const VectorWithNoSizeUseGCRealloc<T, ComputeReservedCapacityFunction, SizeType>& operator=(const VectorWithNoSizeUseGCRealloc<T, ComputeReservedCapacityFunction, SizeType>& other) = delete;
+    VectorWithNoSizeUseGCRealloc(const VectorWithNoSizeUseGCRealloc<T, ComputeReservedCapacityFunction, SizeType>& other, const T& newItem) = delete;
     ~VectorWithNoSizeUseGCRealloc()
     {
         if (m_buffer) {
@@ -709,6 +726,9 @@ public:
                 for (size_t i = oldSize; i < newSize; i++) {
                     m_buffer[i] = val;
                 }
+                if (newSize < oldSize) {
+                    memset(static_cast<void*>(m_buffer + newSize), 0, sizeof(T) * (oldSize - newSize));
+                }
             }
         } else {
             clear();
@@ -733,6 +753,9 @@ public:
                 for (size_t i = oldSize; i < newSize; i++) {
                     m_buffer[i] = val;
                 }
+                if (newSize < oldSize) {
+                    memset(static_cast<void*>(m_buffer + newSize), 0, sizeof(T) * (oldSize - newSize));
+                }
             }
         } else {
             clear();
@@ -741,7 +764,7 @@ public:
 
 protected:
     T* m_buffer;
-    size_t m_capacity;
+    SizeType m_capacity;
 };
 
 // Vector for special purpose
@@ -807,6 +830,7 @@ public:
                 inlineAt(i)->~T();
             }
         }
+        memset(m_inlineStorage, 0, sizeof(m_inlineStorage));
         m_size = 0;
         m_useExternalStorage = false;
     }
@@ -849,7 +873,9 @@ public:
 
                 for (size_t i = 0; i < m_size; i++) {
                     m_externalStorage.push_back(std::move(*inlineAt(i)));
+                    inlineAt(i)->~T();
                 }
+                memset(m_inlineStorage, 0, sizeof(m_inlineStorage));
             }
         } else {
             m_externalStorage.reserve(siz);
@@ -872,7 +898,9 @@ public:
 
                 for (size_t i = 0; i < m_size; i++) {
                     m_externalStorage.push_back(std::move(*inlineAt(i)));
+                    inlineAt(i)->~T();
                 }
+                memset(m_inlineStorage, 0, sizeof(m_inlineStorage));
 
                 m_externalStorage.push_back(decl);
             }
@@ -889,6 +917,7 @@ public:
             m_externalStorage.pop_back();
         } else {
             inlineAt(m_size)->~T();
+            memset(static_cast<void*>(inlineAt(m_size)), 0, sizeof(T));
         }
     }
 

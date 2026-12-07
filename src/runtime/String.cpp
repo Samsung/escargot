@@ -44,10 +44,12 @@
  */
 
 #include "Escargot.h"
-#include "String.h"
-#include "CompressibleString.h"
-#include "Value.h"
-#include "ThreadLocal.h"
+#include "runtime/String.h"
+#include "runtime/CompressibleString.h"
+#include "runtime/Value.h"
+#include "runtime/ThreadLocal.h"
+#include "runtime/Context.h"
+#include "runtime/VMInstance.h"
 
 #include "parser/Lexer.h"
 
@@ -89,6 +91,19 @@ std::vector<std::string> split(const std::string& str, const std::string& sepera
     return tokens;
 }
 
+std::string pad(char ch, unsigned min, const std::string& s)
+{
+    if (min > s.length()) {
+        std::string result = s;
+        for (unsigned i = 0; i < min - s.length(); i++) {
+            result = ch + result;
+        }
+        return result;
+    } else {
+        return s;
+    }
+}
+
 bool isASCIIAlpha(char ch)
 {
     return isalpha(ch);
@@ -102,6 +117,31 @@ bool isASCIIDigit(char ch)
 bool isASCIIAlphanumeric(char ch)
 {
     return isASCIIAlpha(ch) || isASCIIDigit(ch);
+}
+
+bool isASCIIWhitespace(char character)
+{
+    return character == ' ' || character == '\n' || character == '\t' || character == '\r' || character == '\f';
+}
+
+bool isASCIILower(char ch)
+{
+    return islower(ch);
+}
+
+bool isASCIIUpper(char ch)
+{
+    return isupper(ch);
+}
+
+char toASCIILower(char ch)
+{
+    return tolower(ch);
+}
+
+char toASCIIUpper(char ch)
+{
+    return toupper(ch);
 }
 
 bool isAllSpecialCharacters(const std::string& s, bool (*fn)(char))
@@ -146,6 +186,17 @@ bool isAllLatin1(const char16_t* buf, const size_t len)
     return true;
 }
 
+bool isAllASCIIAlphanumeric(const LChar* buf, const size_t len)
+{
+    for (unsigned i = 0; i < len; i++) {
+        const unsigned ch = buf[i];
+        if ((ch | 0x20) - 'a' > 'z' - 'a' && ch - '0' > '9' - '0') {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool isIndexString(String* str)
 {
     size_t len = str->length();
@@ -171,7 +222,7 @@ bool isIndexString(String* str)
 
 static const char32_t offsetsFromUTF8[6] = { 0x00000000UL, 0x00003080UL, 0x000E2080UL, 0x03C82080UL, static_cast<char32_t>(0xFA082080UL), static_cast<char32_t>(0x82082080UL) };
 
-char32_t readUTF8Sequence(const char*& sequence, bool& valid, int& charlen)
+char32_t readUTF8Sequence(const char*& sequence, bool& valid, int& charlen, size_t remainingLength)
 {
     unsigned length;
     const char sch = *sequence;
@@ -179,17 +230,33 @@ char32_t readUTF8Sequence(const char*& sequence, bool& valid, int& charlen)
     if ((sch & 0x80) == 0)
         length = 1;
     else {
+        // Check bounds before reading ahead to prevent heap buffer overflow
+        if (remainingLength < 2) {
+            valid = false;
+            sequence++;
+            return -1;
+        }
         unsigned char ch2 = static_cast<unsigned char>(*(sequence + 1));
         if ((sch & 0xE0) == 0xC0
             && (ch2 & 0xC0) == 0x80)
             length = 2;
         else {
+            if (remainingLength < 3) {
+                valid = false;
+                sequence++;
+                return -1;
+            }
             unsigned char ch3 = static_cast<unsigned char>(*(sequence + 2));
             if ((sch & 0xF0) == 0xE0
                 && (ch2 & 0xC0) == 0x80
                 && (ch3 & 0xC0) == 0x80)
                 length = 3;
             else {
+                if (remainingLength < 4) {
+                    valid = false;
+                    sequence++;
+                    return -1;
+                }
                 unsigned char ch4 = static_cast<unsigned char>(*(sequence + 3));
                 if ((sch & 0xF8) == 0xF0
                     && (ch2 & 0xC0) == 0x80
@@ -223,32 +290,44 @@ char32_t readUTF8Sequence(const char*& sequence, bool& valid, int& charlen)
     return ch - offsetsFromUTF8[length - 1];
 }
 
-UTF16StringDataNonGCStd utf8StringToUTF16StringNonGC(const char* buf, const size_t len)
+template <typename Append>
+static void decodeUTF8ToUTF16(const char* buf, size_t len, Append append)
 {
-    UTF16StringDataNonGCStd str;
     const char* source = buf;
     int charlen;
     bool valid;
     while (source < buf + len) {
-        char32_t ch = readUTF8Sequence(source, valid, charlen);
+        unsigned char c = static_cast<unsigned char>(*source);
+        if (c < 0x80) {
+            append(c);
+            source++;
+            continue;
+        }
+
+        char32_t ch = readUTF8Sequence(source, valid, charlen, buf + len - source);
         if (!valid) { // Invalid sequence
-            str += 0xFFFD;
+            append(0xFFFD);
         } else if ((uint32_t)(ch) <= 0xffff) { // BMP
             if (((ch) & 0xfffff800) == 0xd800) { // SURROGATE
-                str += 0xFFFD;
+                append(0xFFFD);
                 source -= (charlen - 1);
             } else {
-                str += ch; // normal case
+                append(ch); // normal case
             }
         } else if ((uint32_t)((ch)-0x10000) <= 0xfffff) { // SUPPLEMENTARY
-            str += (char16_t)(((ch) >> 10) + 0xd7c0); // LEAD
-            str += (char16_t)(((ch) & 0x3ff) | 0xdc00); // TRAIL
+            append((char16_t)(((ch) >> 10) + 0xd7c0)); // LEAD
+            append((char16_t)(((ch) & 0x3ff) | 0xdc00)); // TRAIL
         } else {
-            str += 0xFFFD;
+            append(0xFFFD);
             source -= (charlen - 1);
         }
     }
+}
 
+UTF16StringDataNonGCStd utf8StringToUTF16StringNonGC(const char* buf, const size_t len)
+{
+    UTF16StringDataNonGCStd str;
+    decodeUTF8ToUTF16(buf, len, [&str](char16_t ch) { str += ch; });
     return str;
 }
 
@@ -442,12 +521,12 @@ UTF16StringData ASCIIString::toUTF16StringData() const
 
 UTF8StringData ASCIIString::toUTF8StringData() const
 {
-    return UTF8StringData((const char*)ASCIIString::characters8(), ASCIIString::length());
+    return UTF8StringData(m_bufferData.bufferAs8Bit, ASCIIString::length());
 }
 
 UTF8StringDataNonGCStd ASCIIString::toNonGCUTF8StringData(int options) const
 {
-    return UTF8StringDataNonGCStd((const char*)ASCIIString::characters8(), ASCIIString::length());
+    return UTF8StringDataNonGCStd(m_bufferData.bufferAs8Bit, ASCIIString::length());
 }
 
 UTF16StringData Latin1String::toUTF16StringData() const
@@ -497,7 +576,7 @@ UTF8StringDataNonGCStd Latin1String::toNonGCUTF8StringData(int options) const
 
 UTF16StringData UTF16String::toUTF16StringData() const
 {
-    return UTF16StringData(UTF16String::characters16(), UTF16String::length());
+    return UTF16StringData(m_bufferData.bufferAs16Bit, UTF16String::length());
 }
 
 UTF8StringData UTF16String::toUTF8StringData() const
@@ -701,27 +780,74 @@ ASCIIStringDataNonGCStd dtoa(double number)
 
 LATIN1_LARGE_INLINE_BUFFER(LATIN1_LARGE_INLINE_BUFFER_DEFINE)
 
-String* String::fromASCII(const char* src, size_t len)
+String* String::fromLatin1(const LChar* src, size_t len, Optional<Context*> context, ShortStringCacheAdmission admission, AtomicStringLookup atomicStringLookup)
 {
-    if (len <= String::StringBufferData::bufferPointerAsArraySize) {
-        return new ASCIIStringWithInlineBuffer(src, len);
-    } else {
-        switch (len) {
-#define LATIN1_LARGE_INLINE_BUFFER_SWITCH_ASCII(N) \
-    case N:                                        \
-        return new Latin1StringWithLargeInlineBuffer<N>(reinterpret_cast<const LChar*>(src), len);
-            LATIN1_LARGE_INLINE_BUFFER(LATIN1_LARGE_INLINE_BUFFER_SWITCH_ASCII)
-        default:
-            return new ASCIIString(src, len);
-        }
-    }
-}
-
-String* String::fromLatin1(const LChar* src, size_t len)
-{
-    if (len <= String::StringBufferData::bufferPointerAsArraySize) {
+    if (len == 0) {
+        return String::emptyString();
+    } else if (len <= String::StringBufferData::bufferPointerAsArraySize
+#if !defined(ESCARGOT_SMALL_CONFIG)
+               && false
+#endif
+    ) {
         return new Latin1StringWithInlineBuffer(src, len);
     } else {
+        if (context && len <= VMInstance::smallStringCacheStringLength) {
+            auto* vm = context->vmInstance();
+            const size_t hash = VMInstance::SmallStringCache::computeHash(src, len);
+            auto insertIntoCache = [&](String* resultString) {
+                if (admission == ShortStringCacheAdmission::Probation) {
+                    vm->insertShortStringCacheAsProbation(src, len, resultString, hash);
+                } else {
+                    vm->insertShortStringCache(src, len, resultString, hash);
+                }
+            };
+
+            auto hitObj = vm->lookupShortStringCache(src, len, hash);
+            if (hitObj) {
+                return hitObj.value();
+            }
+
+            bool isNumeric = true;
+            for (size_t i = 0; i < len; ++i) {
+                if (src[i] < '0' || src[i] > '9') {
+                    isNumeric = false;
+                    break;
+                }
+            }
+
+            bool isSmallNumeric = false;
+            unsigned int val = 0;
+            if (isNumeric) {
+                if (len < 4 && !(len > 1 && src[0] == '0')) {
+                    for (size_t i = 0; i < len; ++i) {
+                        val = val * 10 + (src[i] - '0');
+                    }
+                    if (val < ESCARGOT_STRINGS_NUMBERS_MAX) {
+                        isSmallNumeric = true;
+                    }
+                }
+            }
+
+            if (isSmallNumeric) {
+                String* resultString = context->staticStrings().numbers[val].string();
+                insertIntoCache(resultString);
+                return resultString;
+            }
+
+            if (atomicStringLookup == AtomicStringLookup::Check && !isNumeric && isAllASCIIAlphanumeric(src, len)) {
+                auto a = AtomicString::has(context->atomicStringMap(), src, len);
+                if (a) {
+                    String* resultString = a.value().string();
+                    insertIntoCache(resultString);
+                    return resultString;
+                }
+            }
+
+            String* resultString = String::fromLatin1(src, len);
+            insertIntoCache(resultString);
+
+            return resultString;
+        }
         switch (len) {
 #define LATIN1_LARGE_INLINE_BUFFER_SWITCH(N) \
     case N:                                  \
@@ -733,24 +859,20 @@ String* String::fromLatin1(const LChar* src, size_t len)
     }
 }
 
-String* String::fromLatin1(const char16_t* src, size_t len)
+String* String::fromLatin1(const char16_t* src, size_t len, Optional<Context*> context, ShortStringCacheAdmission admission, AtomicStringLookup atomicStringLookup)
 {
-    if (len <= LATIN1_LARGE_INLINE_BUFFER_MAX_SIZE) {
+    if (len == 0) {
+        return String::emptyString();
+    } else if (len <= LATIN1_LARGE_INLINE_BUFFER_MAX_SIZE) {
         LChar* dest = static_cast<LChar*>(alloca(len));
         for (size_t i = 0; i < len; i++) {
             ASSERT(src[i] < 256);
             dest[i] = src[i];
         }
-        return String::fromLatin1(dest, len);
+        return String::fromLatin1(dest, len, context, admission, atomicStringLookup);
     } else {
         return new Latin1String(src, len);
     }
-}
-
-String* String::fromDouble(double v)
-{
-    auto s = dtoa(v);
-    return String::fromASCII(s.data(), s.length());
 }
 
 String* String::fromUTF8(const char* src, size_t len, bool maybeASCII)
@@ -766,29 +888,186 @@ String* String::fromUTF8(const char* src, size_t len, bool maybeASCII)
 #if defined(ENABLE_COMPRESSIBLE_STRING)
 String* String::fromUTF8ToCompressibleString(VMInstance* instance, const char* src, size_t len, bool maybeASCII)
 {
-    if (maybeASCII && isAllASCII(src, len)) {
+    if (!len || (maybeASCII && isAllASCII(src, len))) {
         return new CompressibleString(instance, src, len);
     } else {
-        auto s = utf8StringToUTF16StringNonGC(src, len);
-        return new CompressibleString(instance, s.data(), s.length());
+        size_t utf16Length = 0;
+        decodeUTF8ToUTF16(src, len, [&utf16Length](char16_t) { utf16Length++; });
+        RELEASE_ASSERT(utf16Length <= SIZE_MAX / sizeof(char16_t));
+        const size_t byteLength = utf16Length * sizeof(char16_t);
+        char16_t* buffer = static_cast<char16_t*>(CompressibleString::allocateOwnedStringDataBuffer(byteLength));
+        RELEASE_ASSERT(buffer);
+        size_t index = 0;
+        decodeUTF8ToUTF16(src, len, [&buffer, &index](char16_t ch) { buffer[index++] = ch; });
+        ASSERT(index == utf16Length);
+        return new CompressibleString(instance, buffer, utf16Length, false, CompressibleString::shouldUseOSAllocator(byteLength));
     }
 }
 #endif
 
-String* String::fromCharCode(char32_t code)
+String* String::fromCharCode(char32_t code, Optional<ExecutionState*> state)
 {
-    if (code < 128) {
-        char c = (char)code;
-        return new ASCIIStringWithInlineBuffer(&c, 1);
+    if (code < 256) {
+        if (LIKELY(state.hasValue() && code < ESCARGOT_ASCII_TABLE_MAX)) {
+            return state.value()->context()->staticStrings().asciiTable[code].string();
+        }
+        LChar c = static_cast<LChar>(code);
+#if defined(ESCARGOT_SMALL_CONFIG)
+        return new Latin1StringWithInlineBuffer(&c, 1);
+#else
+        return new Latin1StringWithLargeInlineBuffer<1>(&c, 1);
+#endif
     } else if (code < 0x10000) {
         char16_t buf = code;
+#if defined(ESCARGOT_SMALL_CONFIG)
         return new UTF16StringWithInlineBuffer(&buf, 1);
+#else
+        return new UTF16StringWithLargeInlineBuffer<1>(&buf, 1);
+#endif
     } else {
         char16_t buf[2];
         buf[0] = (char16_t)(0xD800 + ((code - 0x10000) >> 10));
         buf[1] = (char16_t)(0xDC00 + ((code - 0x10000) & 1023));
+#if defined(ESCARGOT_SMALL_CONFIG)
         return new UTF16StringWithInlineBuffer(buf, 2);
+#else
+        return new UTF16StringWithLargeInlineBuffer<2>(buf, 2);
+#endif
     }
+}
+
+String* String::fromDouble(double v)
+{
+    int32_t i = static_cast<int32_t>(v);
+    if (static_cast<double>(i) == v) {
+        return String::fromInt32(i);
+    }
+
+    auto s = dtoa(v);
+    return String::fromASCII(s.data(), s.length());
+}
+
+String* String::fromInt32(int32_t v)
+{
+    // Fast itoa
+    char buffer[12];
+    char* ptr = buffer + 11;
+    *ptr = '\0';
+    if (v == 0) {
+        ptr--;
+        *ptr = '0';
+    } else {
+        bool negative = v < 0;
+        uint32_t absVal;
+        if (negative) {
+            absVal = static_cast<uint32_t>(-(static_cast<int64_t>(v)));
+        } else {
+            absVal = static_cast<uint32_t>(v);
+        }
+        while (absVal > 0) {
+            *(--ptr) = '0' + (absVal % 10);
+            absVal /= 10;
+        }
+        if (negative) {
+            *(--ptr) = '-';
+        }
+    }
+
+    size_t len = (buffer + 11) - ptr;
+    return String::fromASCII(ptr, len);
+}
+
+String* String::fromDouble(double v, ExecutionState& state)
+{
+    int32_t i = static_cast<int32_t>(v);
+    if (static_cast<double>(i) == v) {
+        return String::fromInt32(i, state);
+    }
+
+    auto* vm = state.context()->vmInstance();
+    auto hitObj = vm->lookupDoubleStringCache(v);
+    if (hitObj) {
+        return hitObj.value();
+    }
+
+    auto s = dtoa(v);
+    String* resultString = String::fromASCII(s.data(), s.length());
+    vm->insertDoubleStringCache(v, resultString);
+    return resultString;
+}
+
+String* String::fromInt32(int32_t v, ExecutionState& state)
+{
+    auto* vm = state.context()->vmInstance();
+    if (v >= 0 && v < ESCARGOT_STRINGS_NUMBERS_MAX) {
+        return vm->staticStrings().numbers[v].string();
+    }
+
+    auto hitObj = vm->lookupInt32StringCache(v);
+    if (hitObj) {
+        return hitObj.value();
+    }
+
+    // Fast itoa
+    char buffer[12];
+    char* ptr = buffer + 11;
+    *ptr = '\0';
+    if (v == 0) {
+        ptr--;
+        *ptr = '0';
+    } else {
+        bool negative = v < 0;
+        uint32_t absVal;
+        if (negative) {
+            absVal = static_cast<uint32_t>(-(static_cast<int64_t>(v)));
+        } else {
+            absVal = static_cast<uint32_t>(v);
+        }
+        while (absVal > 0) {
+            *(--ptr) = '0' + (absVal % 10);
+            absVal /= 10;
+        }
+        if (negative) {
+            *(--ptr) = '-';
+        }
+    }
+
+    size_t len = (buffer + 11) - ptr;
+    String* resultString = String::fromASCII(ptr, len);
+    vm->insertInt32StringCache(v, resultString);
+    return resultString;
+}
+
+String* String::fromUint32(uint32_t v)
+{
+    // Fast itoa
+    char buffer[12];
+    char* ptr = buffer + 11;
+    *ptr = '\0';
+    if (v == 0) {
+        ptr--;
+        *ptr = '0';
+    } else {
+        while (v > 0) {
+            *(--ptr) = '0' + (v % 10);
+            v /= 10;
+        }
+    }
+    size_t len = (buffer + 11) - ptr;
+    return String::fromASCII(ptr, len);
+}
+
+ALWAYS_INLINE bool isUint32Only(uint32_t num)
+{
+    return (num & 0x80000000) != 0;
+}
+
+String* String::fromUint32(uint32_t v, ExecutionState& state)
+{
+    if (UNLIKELY(isUint32Only(v))) {
+        return String::fromUint32(v);
+    }
+    return String::fromInt32(static_cast<int32_t>(v), state);
 }
 
 int String::stringCompare(size_t l1, size_t l2, const String* c1, const String* c2)
@@ -1023,11 +1302,10 @@ size_t String::rfind(String* str, size_t pos)
     if (srcStrLen == 0)
         return pos <= size ? pos : -1;
     if (srcStrLen <= size) {
+        if (pos > size - srcStrLen)
+            pos = size - srcStrLen;
         do {
             bool same = true;
-            if (pos >= size) {
-                continue;
-            }
             for (size_t k = 0; k < srcStrLen; k++) {
                 if (charAt(pos + k) != str->charAt(k)) {
                     same = false;
@@ -1041,19 +1319,34 @@ size_t String::rfind(String* str, size_t pos)
     return SIZE_MAX;
 }
 
-String* String::substring(size_t from, size_t to)
+String* String::substring(size_t from, size_t to, Optional<ExecutionState*> state)
 {
     if (UNLIKELY(from >= to)) {
         return String::emptyString();
     }
-#if !defined(ESCARGOT_SMALL_CONFIG)
-    if (to - from > STRING_SUB_STRING_MIN_VIEW_LENGTH) {
-        StringView* str = new StringView(this, from, to);
+    auto len = to - from;
+    if (len > STRING_BUILDER_INLINE_STORAGE_DEFAULT) {
+        StringView* str = StringView::create(this, from, to);
         return str;
     }
-#endif
+    auto bad = bufferAccessDataForRange(from, len);
+    if (bad.has8BitContent) {
+        return String::fromLatin1(reinterpret_cast<const LChar*>(bad.bufferAs8Bit + from), len, state ? Optional<Context*>(state->context()) : NullOption);
+    }
+    LChar may8BitBuffer[STRING_BUILDER_INLINE_STORAGE_DEFAULT];
+    bool has8BitContent = true;
     StringBuilder builder;
-    builder.appendSubString(this, from, to);
+    for (size_t i = from; i < to; i++) {
+        auto c = bad.charAt(i);
+        if (c > std::numeric_limits<uint8_t>::max()) {
+            has8BitContent = false;
+        }
+        may8BitBuffer[i - from] = c;
+        builder.appendChar(c);
+    }
+    if (has8BitContent) {
+        return String::fromLatin1(may8BitBuffer, len, state ? Optional<Context*>(state->context()) : NullOption);
+    }
     return builder.finalize();
 }
 
@@ -1132,7 +1425,7 @@ bool String::isAllSpecialCharacters(bool (*fn)(char))
     return true;
 }
 
-String* String::trim(String::StringTrimWhere where)
+String* String::trim(String::StringTrimWhere where, Optional<ExecutionState*> state)
 {
     int64_t stringLength = (int64_t)length();
     int64_t s = 0;
@@ -1155,21 +1448,7 @@ String* String::trim(String::StringTrimWhere where)
     if (s == 0 && e == stringLength - 1) {
         return this;
     }
-    return substring(s, e + 1);
-}
-
-
-void* UTF16String::operator new(size_t size)
-{
-    static MAY_THREAD_LOCAL bool typeInited = false;
-    static MAY_THREAD_LOCAL GC_descr descr;
-    if (!typeInited) {
-        GC_word obj_bitmap[GC_BITMAP_SIZE(UTF16String)] = { 0 };
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(UTF16String, m_bufferData.buffer));
-        descr = GC_make_descriptor(obj_bitmap, GC_WORD_LEN(UTF16String));
-        typeInited = true;
-    }
-    return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+    return substring(s, e + 1, state);
 }
 
 String* String::getSubstitution(ExecutionState& state, String* matched, String* str, size_t position, StringVector& captures, Value namedCapture, String* replacement)
@@ -1185,7 +1464,7 @@ String* String::getSubstitution(ExecutionState& state, String* matched, String* 
     size_t m = captures.size();
     StringBuilder builder;
     bool twodigit = false;
-    Object* namedCaptureObj = nullptr;
+    Optional<Object*> namedCaptureObj;
     if (!namedCapture.isUndefined()) {
         namedCaptureObj = namedCapture.toObject(state);
     }
@@ -1240,8 +1519,8 @@ String* String::getSubstitution(ExecutionState& state, String* matched, String* 
                     namedCaptureEnd++;
                 }
                 if (ValidNamedCapturedGroup && namedCaptureObj) {
-                    String* groupName = replacement->substring((i + 2), (namedCaptureEnd));
-                    Value capture = namedCaptureObj->get(state, ObjectPropertyName(state, groupName)).value(state, Value(0));
+                    String* groupName = replacement->substring((i + 2), (namedCaptureEnd), &state);
+                    Value capture = namedCaptureObj->get(state, ObjectPropertyName(state, groupName)).value(state, namedCaptureObj.value());
                     if (!capture.isUndefined()) {
                         builder.appendString(capture.toString(state), &state);
                     }

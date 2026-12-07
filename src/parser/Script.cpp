@@ -36,6 +36,8 @@
 #include "runtime/ModuleNamespaceObject.h"
 #include "parser/ast/AST.h"
 
+#include "runtime/ExceptionValue.h"
+
 namespace Escargot {
 
 void* Script::operator new(size_t size)
@@ -45,7 +47,7 @@ void* Script::operator new(size_t size)
     if (!typeInited) {
         GC_word obj_bitmap[GC_BITMAP_SIZE(Script)] = { 0 };
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_srcName));
-        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_sourceCode));
+        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_source));
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_topCodeBlock));
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_moduleData));
         descr = GC_make_descriptor(obj_bitmap, GC_WORD_LEN(Script));
@@ -118,7 +120,7 @@ Value Script::moduleInstantiate(ExecutionState& state)
 
     auto result = moduleLinking(state);
     if (result.gotException) {
-        throw result.value;
+        throw ExceptionValue(result.value);
     }
     return result.value;
 }
@@ -129,7 +131,7 @@ Value Script::moduleEvaluate(ExecutionState& state)
 
     auto result = moduleEvaluation(state);
     if (result.gotException) {
-        throw result.value;
+        throw ExceptionValue(result.value);
     }
     return result.value;
 }
@@ -351,7 +353,7 @@ Value Script::execute(ExecutionState& state, bool isExecuteOnEvalFunction, bool 
             ESCARGOT_LOG_ERROR("You cannot re-execute this type of Script object");
             RELEASE_ASSERT_NOT_REACHED();
         }
-        m_topCodeBlock = state.context()->scriptParser().initializeScript(m_sourceCode, m_srcName, m_moduleData).script->m_topCodeBlock;
+        m_topCodeBlock = state.context()->scriptParser().initializeScript(m_source, m_srcName, m_moduleData).script->m_topCodeBlock;
     }
 
     if (isModule()) {
@@ -363,11 +365,11 @@ Value Script::execute(ExecutionState& state, bool isExecuteOnEvalFunction, bool 
         // https://www.ecma-international.org/ecma-262/#sec-toplevelmoduleevaluationjob
         auto result = moduleLinking(state);
         if (result.gotException) {
-            throw result.value;
+            throw ExceptionValue(result.value);
         }
         result = moduleEvaluation(state);
         if (result.gotException) {
-            throw result.value;
+            throw ExceptionValue(result.value);
         }
         return result.value;
     }
@@ -385,6 +387,7 @@ Value Script::execute(ExecutionState& state, bool isExecuteOnEvalFunction, bool 
         newState = new ExtendedExecutionState(context(), nullptr, nullptr, 0, nullptr, false);
     }
     ExecutionState* codeExecutionState = newState;
+    codeExecutionState->setParent(&state);
 
     EnvironmentRecord* globalRecord = new GlobalEnvironmentRecord(state, m_topCodeBlock, context()->globalObject(), context()->globalDeclarativeRecord(), context()->globalDeclarativeStorage());
     LexicalEnvironment* globalLexicalEnvironment = new LexicalEnvironment(globalRecord, nullptr);
@@ -442,7 +445,7 @@ Value Script::execute(ExecutionState& state, bool isExecuteOnEvalFunction, bool 
         for (size_t i = 0; i < globalLexicalVectorLen; i++) {
             // Let hasRestrictedGlobal be ? envRec.HasRestrictedGlobalProperty(name).
             // If hasRestrictedGlobal is true, throw a SyntaxError exception.
-            auto desc = context()->globalObject()->getOwnProperty(state, globalLexicalVector[i].m_name);
+            auto desc = context()->globalObject()->getOwnProperty(state, AtomicString(globalLexicalVector[i].m_name));
             if (desc.hasValue() && !desc.isConfigurable()) {
                 ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, globalLexicalVector[i].m_name.string(), false, String::emptyString(), "redeclaration of non-configurable global property %s");
             }
@@ -513,7 +516,7 @@ Value Script::execute(ExecutionState& state, bool isExecuteOnEvalFunction, bool 
 }
 
 // NOTE: eval by direct call
-Value Script::executeLocal(ExecutionState& state, Value thisValue, InterpretedCodeBlock* parentCodeBlock, bool isStrictModeOutside, bool isEvalCodeOnFunction)
+Value Script::executeLocal(ExecutionState& state, Value thisValue, InterpretedCodeBlock* parentCodeBlock, bool isStrictModeOutside, bool isEvalCodeOnFunction, bool isInParameterScope)
 {
     ByteCodeBlock* byteCodeBlock = m_topCodeBlock->byteCodeBlock();
 
@@ -529,6 +532,17 @@ Value Script::executeLocal(ExecutionState& state, Value thisValue, InterpretedCo
 
     const InterpretedCodeBlock::IdentifierInfoVector& vec = m_topCodeBlock->identifierInfos();
     size_t vecLen = vec.size();
+
+    if (isInParameterScope && isEvalCodeOnFunction && !m_topCodeBlock->isStrict() && m_topCodeBlock->hasExplicitArgumentsDeclaration()) {
+        bool shouldThrow = !parentCodeBlock->isArrowFunctionExpression();
+        if (!shouldThrow) {
+            AtomicString arguments = state.context()->staticStrings().arguments;
+            shouldThrow = parentCodeBlock->isParameterName(arguments);
+        }
+        if (shouldThrow) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, "Cannot declare arguments in direct eval during parameter initialization");
+        }
+    }
 
     // test there was let on block scope
     LexicalEnvironment* e = state.lexicalEnvironment();
@@ -571,6 +585,13 @@ Value Script::executeLocal(ExecutionState& state, Value thisValue, InterpretedCo
 
     if (recordToAddVariable->isGlobalEnvironmentRecord()) {
         testDeclareGlobalFunctions(state, m_topCodeBlock, context()->globalObject());
+    }
+
+    if (m_topCodeBlock->hasExplicitArgumentsDeclaration()) {
+        AtomicString arguments = state.context()->staticStrings().arguments;
+        if (recordToAddVariable->hasBinding(state, arguments).m_index == SIZE_MAX) {
+            recordToAddVariable->createBinding(state, arguments, inStrict ? false : true, true, true, m_topCodeBlock);
+        }
     }
 
     for (size_t i = 0; i < vecLen; i++) {
@@ -622,7 +643,7 @@ Value Script::executeLocal(ExecutionState& state, Value thisValue, InterpretedCo
             // If eval code uses the arguments object but not yet created in outer function, generate it
             // FIXME check if formal parameters does not contain a rest parameter, any binding patterns, or any initializers.
             bool isMapped = !funcObject->interpretedCodeBlock()->hasParameterOtherThanIdentifier() && !inStrict;
-            funcObject->generateArgumentsObject(newState, es->argc(), es->argv(), funcRecord, nullptr, isMapped);
+            funcObject->generateArgumentsObject(newState, es->argc(), es->argv(), funcRecord, NullOption, isMapped);
         }
     }
 
@@ -636,6 +657,17 @@ Value Script::executeLocal(ExecutionState& state, Value thisValue, InterpretedCo
 
 void* Script::ModuleData::ModulePromiseObject::operator new(size_t size)
 {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::ModulePromiseObject))) {
+        GC_word bitmap[(sizeof(ModulePromiseObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        PromiseObject::fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(ModulePromiseObject, m_referrer) / 4);
+        GC_set_bit(bitmap, offsetof(ModulePromiseObject, m_loadedScript) / 4);
+        GC_set_bit(bitmap, offsetof(ModulePromiseObject, m_value) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::ModulePromiseObject, size, bitmap, sizeof(ModulePromiseObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::ModulePromiseObject, size);
+#else
     static MAY_THREAD_LOCAL bool typeInited = false;
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
@@ -648,6 +680,7 @@ void* Script::ModuleData::ModulePromiseObject::operator new(size_t size)
         typeInited = true;
     }
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+#endif
 }
 
 Script::ModuleExecutionResult Script::moduleLinking(ExecutionState& state)
@@ -1088,13 +1121,9 @@ Script::ModuleExecutionResult Script::moduleExecute(ExecutionState& state, Optio
     LexicalEnvironment* globalLexicalEnv = new LexicalEnvironment(
         new GlobalEnvironmentRecord(state, m_topCodeBlock, context()->globalObject(), context()->globalDeclarativeRecord(), context()->globalDeclarativeStorage()), nullptr);
 
-    ExecutionState* newState;
+    ExtendedExecutionState* newState;
     if (LIKELY(!m_topCodeBlock->isAsync())) {
-        if (byteCodeBlock->needsExtendedExecutionState()) {
-            newState = new (alloca(sizeof(ExtendedExecutionState))) ExtendedExecutionState(context());
-        } else {
-            newState = new (alloca(sizeof(ExecutionState))) ExecutionState(context());
-        }
+        newState = new (alloca(sizeof(ExtendedExecutionState))) ExtendedExecutionState(context());
     } else {
         newState = new ExtendedExecutionState(context(), nullptr, nullptr, 0, nullptr, false);
     }
@@ -1127,6 +1156,10 @@ Script::ModuleExecutionResult Script::moduleExecute(ExecutionState& state, Optio
 
     if (LIKELY(!m_topCodeBlock->isAsync())) {
         try {
+#ifdef ESCARGOT_DEBUGGER
+            // set the next(first) breakpoint to be stopped in a newer script execution
+            context()->setAsAlwaysStopState();
+#endif
             Interpreter::interpret(newState, byteCodeBlock, reinterpret_cast<size_t>(byteCodeBlock->m_code.data()), registerFile);
         } catch (const Value& e) {
             resultValue = e;

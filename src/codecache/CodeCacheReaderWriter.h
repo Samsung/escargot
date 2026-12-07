@@ -23,6 +23,7 @@
 #if defined(ENABLE_CODE_CACHE)
 
 #include "util/Vector.h"
+#include "interpreter/ByteCode.h"
 
 namespace Escargot {
 
@@ -146,13 +147,14 @@ public:
         void putString(String* string)
         {
             ASSERT(string->length());
-            bool is8Bit = string->has8BitContent();
+            auto accessData = string->bufferAccessData();
+            bool is8Bit = accessData.has8BitContent;
             ensureSize(sizeof(bool));
             put(is8Bit);
             if (LIKELY(is8Bit)) {
-                putData(string->characters8(), string->length());
+                putData((const LChar*)accessData.bufferAs8Bit, accessData.length);
             } else {
-                putData(string->characters16(), string->length());
+                putData(accessData.bufferAs16Bit, accessData.length);
             }
         }
 
@@ -221,12 +223,20 @@ private:
     CacheStringTable* m_stringTable;
     CodeBlockCacheInfo* m_codeBlockCacheInfo;
 
-    void storeByteCodeStream(ByteCodeBlock* block);
+    void storeByteCodeStream(ByteCodeBlock* block, ByteCodeStringLiteralData& stringLiteralData, ByteCodeOtherLiteralData& bigIntData);
     void storeGlobalVariableAccessCache(Context* context);
 };
 
 class CodeCacheReader {
 public:
+    class Error {
+    public:
+        std::string message;
+        Error(const std::string& message)
+            : message(message)
+        {
+        }
+    };
     class CacheBuffer {
     public:
         CacheBuffer()
@@ -247,10 +257,17 @@ public:
         void resize(size_t size);
         void reset();
 
+        void requireData(size_t count, size_t elementSize = 1) const
+        {
+            if (m_index > m_capacity || !elementSize || count > (m_capacity - m_index) / elementSize) {
+                throw Error("out of range");
+            }
+        }
+
         template <typename IntegralType>
         IntegralType get()
         {
-            ASSERT(m_index < m_capacity);
+            requireData(1, sizeof(IntegralType));
             IntegralType value;
             memcpy(&value, m_buffer + m_index, sizeof(IntegralType));
             m_index += sizeof(IntegralType);
@@ -260,10 +277,11 @@ public:
         template <typename IntegralType>
         void getData(IntegralType* data, size_t size)
         {
+            requireData(size, sizeof(IntegralType));
+            size_t dataSize = size * sizeof(IntegralType);
             if (UNLIKELY(!size)) {
                 return;
             }
-            size_t dataSize = size * sizeof(IntegralType);
             memcpy(data, m_buffer + m_index, dataSize);
             m_index += dataSize;
         }
@@ -274,16 +292,19 @@ public:
             String* str = nullptr;
             bool is8Bit = get<bool>();
             size_t length = get<size_t>();
-            ASSERT(length);
+            if (length > STRING_MAXIMUM_LENGTH) {
+                throw Error("out of range");
+            }
+            requireData(length, is8Bit ? sizeof(LChar) : sizeof(UChar));
             if (LIKELY(is8Bit)) {
-                LChar* buffer = ALLOCA(sizeof(LChar) * (length + 1), LChar);
-                buffer[length] = '\0';
+                LChar* buffer = ALLOCA_ATOMIC(sizeof(LChar) * (length + 1), LChar);
                 getData(buffer, length);
+                buffer[length] = '\0';
                 str = new Latin1String(buffer, length);
             } else {
-                UChar* buffer = ALLOCA(sizeof(UChar) * (length + 1), UChar);
-                buffer[length] = '\0';
+                UChar* buffer = ALLOCA_ATOMIC(sizeof(UChar) * (length + 1), UChar);
                 getData(buffer, length);
+                buffer[length] = '\0';
                 str = new UTF16String(buffer, length);
             }
             return str;
@@ -297,6 +318,7 @@ public:
             bf.expn = get<slimb_t>();
 
             limb_t len = get<limb_t>();
+            requireData(len, sizeof(limb_t));
             bf_resize(&bf, len);
             getData(bf.tab, len);
             return bf;
@@ -335,7 +357,7 @@ public:
     void clearBuffer() { m_buffer.reset(); }
     bool loadData(FILE*, size_t);
 
-    InterpretedCodeBlock* loadInterpretedCodeBlock(Context* context, Script* script);
+    InterpretedCodeBlock* loadInterpretedCodeBlock(Context* context, Script* script, size_t& parentIndex);
     ByteCodeBlock* loadByteCodeBlock(Context* context, InterpretedCodeBlock* topCodeBlock);
     CacheStringTable* loadStringTable(Context* context);
 

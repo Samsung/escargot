@@ -77,11 +77,8 @@ static Value builtinNumberConstructor(ExecutionState& state, Value thisValue, si
 {
     double num = 0;
     if (argc > 0) {
-        if (UNLIKELY(argv[0].isBigInt())) {
-            num = argv[0].asBigInt()->toNumber();
-        } else {
-            num = argv[0].toNumber(state);
-        }
+        auto numeric = argv[0].toNumeric(state);
+        num = UNLIKELY(numeric.second) ? numeric.first.asBigInt()->toNumber() : numeric.first.asNumber();
     }
 
     if (!newTarget.hasValue()) {
@@ -101,14 +98,14 @@ static Value builtinNumberToFixed(ExecutionState& state, Value thisValue, size_t
 
     if (thisValue.isNumber()) {
         number = thisValue.asNumber();
-    } else if (thisValue.isPointerValue() && thisValue.asPointerValue()->isNumberObject()) {
+    } else if (thisValue.isObject() && thisValue.asObject()->isNumberObject()) {
         number = thisValue.asPointerValue()->asNumberObject()->primitiveValue();
     } else {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().Number.string(), true, state.context()->staticStrings().toFixed.string(), ErrorObject::Messages::GlobalObject_ThisNotNumber);
     }
 
     Value fractionDigits = argv[0];
-    int digit = fractionDigits.toInteger(state);
+    int digit = Value::truncateDoubleToInt32Unchecked(fractionDigits.toInteger(state));
     if (digit < 0 || digit > 100) {
         ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().Number.string(), true, state.context()->staticStrings().toFixed.string(), ErrorObject::Messages::GlobalObject_RangeError);
     }
@@ -142,14 +139,14 @@ static Value builtinNumberToExponential(ExecutionState& state, Value thisValue, 
 
     if (thisValue.isNumber()) {
         number = thisValue.asNumber();
-    } else if (thisValue.isPointerValue() && thisValue.asPointerValue()->isNumberObject()) {
+    } else if (thisValue.isObject() && thisValue.asObject()->isNumberObject()) {
         number = thisValue.asPointerValue()->asNumberObject()->primitiveValue();
     } else {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().Number.string(), true, state.context()->staticStrings().toExponential.string(), ErrorObject::Messages::GlobalObject_ThisNotNumber);
     }
 
     Value fractionDigits = argv[0];
-    int digit = fractionDigits.toInteger(state);
+    int digit = Value::truncateDoubleToInt32Unchecked(fractionDigits.toInteger(state));
 
     if (std::isnan(number)) { // 3
         return state.context()->staticStrings().NaN.string();
@@ -184,7 +181,7 @@ static Value builtinNumberToPrecision(ExecutionState& state, Value thisValue, si
 
     if (thisValue.isNumber()) {
         number = thisValue.asNumber();
-    } else if (thisValue.isPointerValue() && thisValue.asPointerValue()->isNumberObject()) {
+    } else if (thisValue.isObject() && thisValue.asObject()->isNumberObject()) {
         number = thisValue.asPointerValue()->asNumberObject()->primitiveValue();
     } else {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().Number.string(), true, state.context()->staticStrings().toPrecision.string(), ErrorObject::Messages::GlobalObject_ThisNotNumber);
@@ -195,7 +192,7 @@ static Value builtinNumberToPrecision(ExecutionState& state, Value thisValue, si
         return Value(Value::DoubleToIntConvertibleTestNeeds, number).toString(state);
     }
 
-    int p = precision.toInteger(state);
+    int p = Value::truncateDoubleToInt32Unchecked(precision.toInteger(state));
 
     if (std::isnan(number)) {
         return state.context()->staticStrings().NaN.string();
@@ -226,7 +223,7 @@ static Value builtinNumberToString(ExecutionState& state, Value thisValue, size_
 
     if (thisValue.isNumber()) {
         number = thisValue.asNumber();
-    } else if (thisValue.isPointerValue() && thisValue.asPointerValue()->isNumberObject()) {
+    } else if (thisValue.isObject() && thisValue.asObject()->isNumberObject()) {
         number = thisValue.asPointerValue()->asNumberObject()->primitiveValue();
     } else {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().Number.string(), true, state.context()->staticStrings().toString.string(), ErrorObject::Messages::GlobalObject_ThisNotNumber);
@@ -278,7 +275,17 @@ static Value builtinNumberToLocaleString(ExecutionState& state, Value thisValue,
 #if defined(ENABLE_ICU) && defined(ENABLE_INTL_NUMBERFORMAT)
     Value locales = argc > 0 ? argv[0] : Value();
     Value options = argc > 1 ? argv[1] : Value();
-    Object* numberFormat = IntlNumberFormat::create(state, state.context(), locales, options);
+    bool cacheable = locales.isUndefined() && options.isUndefined();
+    Optional<Object*> numberFormat;
+    if (LIKELY(cacheable)) {
+        numberFormat = state.context()->globalObject()->defaultNumberFormat();
+    }
+    if (!numberFormat) {
+        numberFormat = IntlNumberFormat::create(state, state.context(), locales, options);
+        if (cacheable) {
+            state.context()->globalObject()->setDefaultNumberFormat(numberFormat.value());
+        }
+    }
     double x = 0;
     if (thisValue.isNumber()) {
         x = thisValue.asNumber();
@@ -287,7 +294,7 @@ static Value builtinNumberToLocaleString(ExecutionState& state, Value thisValue,
     } else {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_ThisNotNumber);
     }
-    auto result = IntlNumberFormat::format(state, numberFormat, x);
+    auto result = IntlNumberFormat::format(state, numberFormat.value(), x);
 
     return new UTF16String(result.data(), result.length());
 #else
@@ -301,7 +308,7 @@ static Value builtinNumberToLocaleString(ExecutionState& state, Value thisValue,
         }
     }
     ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().Number.string(), true, state.context()->staticStrings().toLocaleString.string(), ErrorObject::Messages::GlobalObject_ToLocaleStringNotCallable);
-    RELEASE_ASSERT_NOT_REACHED();
+    ASSERT_UNREACHABLE();
     return Value();
 #endif
 }
@@ -314,7 +321,7 @@ static Value builtinNumberValueOf(ExecutionState& state, Value thisValue, size_t
         return Value(Value::DoubleToIntConvertibleTestNeeds, thisValue.asPointerValue()->asNumberObject()->primitiveValue());
     }
     ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_ThisNotNumber);
-    RELEASE_ASSERT_NOT_REACHED();
+    ASSERT_UNREACHABLE();
     return Value();
 }
 
@@ -407,20 +414,15 @@ void GlobalObject::installNumber(ExecutionState& state)
 
     m_numberPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->constructor), ObjectPropertyDescriptor(m_number, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
-    m_numberPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->toString),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->toString, builtinNumberToString, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_numberPrototype->defineBuiltinFunction(state, strings->toString, builtinNumberToString, 1);
 
-    m_numberPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->toLocaleString),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->toLocaleString, builtinNumberToLocaleString, 0, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_numberPrototype->defineBuiltinFunction(state, strings->toLocaleString, builtinNumberToLocaleString, 0);
 
-    m_numberPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->toFixed),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->toFixed, builtinNumberToFixed, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_numberPrototype->defineBuiltinFunction(state, strings->toFixed, builtinNumberToFixed, 1);
 
-    m_numberPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->toExponential),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->toExponential, builtinNumberToExponential, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_numberPrototype->defineBuiltinFunction(state, strings->toExponential, builtinNumberToExponential, 1);
 
-    m_numberPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->toPrecision),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->toPrecision, builtinNumberToPrecision, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_numberPrototype->defineBuiltinFunction(state, strings->toPrecision, builtinNumberToPrecision, 1);
 
     // $20.1.3.26 Number.prototype.valueOf
     m_numberPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->valueOf),
@@ -435,7 +437,7 @@ void GlobalObject::installNumber(ExecutionState& state)
                                                                                                               | ObjectPropertyDescriptor::NonConfigurablePresent);
 
     // $20.1.2.1 Number.EPSILON
-    m_number->directDefineOwnProperty(state, strings->EPSILON, ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(std::numeric_limits<double>::epsilon())), allFalsePresent));
+    m_number->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "EPSILON"), ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(std::numeric_limits<double>::epsilon())), allFalsePresent));
     // $20.1.2.2 Number.isFinite
     m_number->directDefineOwnProperty(state, strings->isFinite,
                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->isFinite, builtinNumberIsFinite, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
@@ -458,19 +460,19 @@ void GlobalObject::installNumber(ExecutionState& state)
     m_number->directDefineOwnProperty(state, strings->isSafeInteger,
                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->isSafeInteger, builtinNumberIsSafeInteger, 1, NativeFunctionInfo::Strict)), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
     // $20.1.2.6 Number.MAX_SAFE_INTEGER
-    m_number->directDefineOwnProperty(state, strings->MAX_SAFE_INTEGER, ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(9007199254740991.0)), (ObjectPropertyDescriptor::PresentAttribute)allFalsePresent));
+    m_number->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "MAX_SAFE_INTEGER"), ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(9007199254740991.0)), (ObjectPropertyDescriptor::PresentAttribute)allFalsePresent));
     // $20.1.2.7 Number.MAX_VALUE
-    m_number->directDefineOwnProperty(state, strings->MAX_VALUE, ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(1.7976931348623157E+308)), (ObjectPropertyDescriptor::PresentAttribute)allFalsePresent));
+    m_number->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "MAX_VALUE"), ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(1.7976931348623157E+308)), (ObjectPropertyDescriptor::PresentAttribute)allFalsePresent));
     // $20.1.2.8 Number.MIN_SAFE_INTEGER
-    m_number->directDefineOwnProperty(state, strings->MIN_SAFE_INTEGER, ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(-9007199254740991.0)), (ObjectPropertyDescriptor::PresentAttribute)allFalsePresent));
+    m_number->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "MIN_SAFE_INTEGER"), ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(-9007199254740991.0)), (ObjectPropertyDescriptor::PresentAttribute)allFalsePresent));
     // $20.1.2.9 Number.MIN_VALUE
-    m_number->directDefineOwnProperty(state, strings->MIN_VALUE, ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(5E-324)), allFalsePresent));
+    m_number->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "MIN_VALUE"), ObjectPropertyDescriptor(Value(UnconvertibleDoubleToInt32(5E-324)), allFalsePresent));
     // $20.1.2.10 Number.NaN
     m_number->directDefineOwnProperty(state, strings->NaN, ObjectPropertyDescriptor(Value(Value::NanInit), allFalsePresent));
     // $20.1.2.11 Number.NEGATIVE_INFINITY
-    m_number->directDefineOwnProperty(state, strings->NEGATIVE_INFINITY, ObjectPropertyDescriptor(Value(Value::NegativeInfinityInit), allFalsePresent));
+    m_number->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "NEGATIVE_INFINITY"), ObjectPropertyDescriptor(Value(Value::NegativeInfinityInit), allFalsePresent));
     // $20.1.2.14 Number.POSITIVE_INFINITY
-    m_number->directDefineOwnProperty(state, strings->POSITIVE_INFINITY, ObjectPropertyDescriptor(Value(Value::PostiveInfinityInit), allFalsePresent));
+    m_number->directDefineOwnProperty(state, AtomicString::fromLiteral(state, "POSITIVE_INFINITY"), ObjectPropertyDescriptor(Value(Value::PostiveInfinityInit), allFalsePresent));
 
     m_numberProxyObject = new NumberObject(state);
 

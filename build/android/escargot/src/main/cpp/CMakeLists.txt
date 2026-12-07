@@ -16,6 +16,7 @@ SET (ESCARGOT_ARCH ${ANDROID_SYSROOT_ABI})
 # STRING(TOLOWER ${CMAKE_BUILD_TYPE} ESCARGOT_MODE)
 SET (ESCARGOT_MODE "release")
 SET (ESCARGOT_THREADING ON)
+SET (ESCARGOT_C_API ON)
 
 if (ENABLE_SHELL)
     SET (ESCARGOT_TEST ON)
@@ -50,9 +51,7 @@ if (ENABLE_SHELL)
     ADD_LINK_OPTIONS(-static-libstdc++)
     ADD_EXECUTABLE(escargot-shell ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../src/shell/Shell.cpp)
     TARGET_INCLUDE_DIRECTORIES(escargot-shell PRIVATE ADD_SUBDIRECTORY
-        (${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../third_party/GCutil/)
-        (${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../third_party/GCutil/bdwgc/include)
-        (${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../third_party/GCutil/bdwgc/include/gc)
+        (${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../third_party/GCutil/include)
         (${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../src))
     TARGET_LINK_LIBRARIES (escargot-shell PRIVATE escargot ${LOG_LIBRARY})
 

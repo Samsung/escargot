@@ -26,6 +26,21 @@ namespace Escargot {
 
 class WASMValueConverter {
 public:
+    static bool isJSCompatibleType(wasm_valkind_t type)
+    {
+        switch (type) {
+        case WASM_I32:
+        case WASM_I64:
+        case WASM_F32:
+        case WASM_F64:
+        case WASM_ANYREF:
+        case WASM_FUNCREF:
+            return true;
+        default:
+            return false;
+        }
+    }
+
     static wasm_val_t defaultValue(ExecutionState& state, wasm_valkind_t type);
     static Value toJSValue(ExecutionState& state, const wasm_val_t& value);
     static wasm_valkind_t toValueType(ExecutionState& state, const Value& desc);

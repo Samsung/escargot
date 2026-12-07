@@ -29,6 +29,7 @@
 #include "interpreter/ByteCode.h"
 #include "parser/CodeBlock.h"
 #include "util/Util.h"
+#include "api/EscargotPublic.h"
 
 namespace Escargot {
 
@@ -55,6 +56,9 @@ FinalizationRegistryObject::FinalizationRegistryObject(ExecutionState& state, Ob
                     cell->unregisterToken->removeFinalizer(finalizerUnregisterToken, cell);
                 }
             }
+            // Set source to nullptr to indicate that FinalizationRegistryObject is being collected.
+            // This prevents the weakRefTarget's finalizer from accessing an invalid source pointer.
+            cell->source = nullptr;
         }
         s->m_cells.clear();
         s->m_deletedCellCount = 0;
@@ -64,6 +68,17 @@ FinalizationRegistryObject::FinalizationRegistryObject(ExecutionState& state, Ob
 
 void* FinalizationRegistryObject::operator new(size_t size)
 {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::FinalizationRegistryObject))) {
+        GC_word bitmap[(sizeof(FinalizationRegistryObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        Object::fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(FinalizationRegistryObject, m_cleanupCallback) / 4);
+        GC_set_bit(bitmap, offsetof(FinalizationRegistryObject, m_realm) / 4);
+        GC_set_bit(bitmap, offsetof(FinalizationRegistryObject, m_cells) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::FinalizationRegistryObject, size, bitmap, sizeof(FinalizationRegistryObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::FinalizationRegistryObject, size);
+#else
     static MAY_THREAD_LOCAL bool typeInited = false;
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
@@ -76,6 +91,7 @@ void* FinalizationRegistryObject::operator new(size_t size)
         typeInited = true;
     }
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+#endif
 }
 
 void FinalizationRegistryObject::setCell(PointerValue* weakRefTarget, const Value& heldValue, Optional<PointerValue*> unregisterToken)
@@ -164,7 +180,6 @@ void FinalizationRegistryObject::cleanupSome(ExecutionState& state, Optional<Obj
 
 void* FinalizationRegistryObject::FinalizationRegistryObjectItem::operator new(size_t size)
 {
-#ifdef NDEBUG
     static MAY_THREAD_LOCAL bool typeInited = false;
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
@@ -175,9 +190,6 @@ void* FinalizationRegistryObject::FinalizationRegistryObjectItem::operator new(s
         typeInited = true;
     }
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
-#else
-    return CustomAllocator<FinalizationRegistryObjectItem>().allocate(1);
-#endif
 }
 
 void FinalizationRegistryObject::finalizer(PointerValue* self, void* data)
@@ -185,9 +197,16 @@ void FinalizationRegistryObject::finalizer(PointerValue* self, void* data)
     UNUSED_PARAMETER(self);
     FinalizationRegistryObjectItem* item = (FinalizationRegistryObjectItem*)data;
 
-    ASSERT(!!item->source && !!item->source->m_cleanupCallback);
+    // Check if FinalizationRegistryObject is already being collected by GC.
+    // GC finalizers are not ordered, so the FinalizationRegistryObject may be collected
+    // before its registered targets. In that case, source will be nullptr.
+    if (!item->source) {
+        return;
+    }
+
+    ASSERT(!!item->source->m_cleanupCallback);
     bool wasCallbackDeleted = false;
-    auto callback = item->source->m_cleanupCallback;
+    Object* callback = item->source->m_cleanupCallback;
     if (callback->isScriptFunctionObject()) {
         auto cb = callback->asScriptFunctionObject()->interpretedCodeBlock();
         if (cb->byteCodeBlock() && cb->byteCodeBlock()->m_code.data() == nullptr) {
@@ -197,19 +216,34 @@ void FinalizationRegistryObject::finalizer(PointerValue* self, void* data)
         }
     }
 
-    if (!wasCallbackDeleted) {
-        try {
-            ExecutionState tempState(item->source->m_realm);
-            Value argv = item->heldValue;
-            Object::call(tempState, callback, Value(), 1, &argv);
-        } catch (const Value& v) {
-            // do nothing
-        }
-    }
-
-    // remove item from FinalizationRegistryObject
+    // A cleanup callback can change registrations and reuse the detached cell.
+    Context* realm = item->source->m_realm;
+    EncodedValue heldValue = item->heldValue;
     bool deleteResult = item->source->deleteCellOnly(item);
     ASSERT(deleteResult);
+
+    if (!wasCallbackDeleted && Globals::isInitialized()) {
+        if (UNLIKELY(GC_is_disabled())) {
+            // GC is disabled around the engine's own non-reentrant work -- most notably
+            // parsing and bytecode generation, which hold state that a nested parse would
+            // pull out from under them (the AST allocator is shared per thread, so the
+            // nested parse's reset() frees the pools the outer parse is still building
+            // its AST in). A finalizer can run at any allocation point, including one of
+            // those, and calling the cleanup callback here would re-enter JS right there:
+            // a lazily compiled callee alone is enough to start that nested parse.
+            // Run the callback from a job instead, which is where the spec puts it anyway
+            // (HostEnqueueFinalizationRegistryCleanupJob).
+            realm->vmInstance()->enqueueJob(new FinalizationRegistryCleanupJob(realm, callback, heldValue));
+        } else {
+            try {
+                ExecutionState tempState(realm);
+                Value argv = heldValue;
+                Object::call(tempState, callback, Value(), 1, &argv);
+            } catch (const Value& v) {
+                // do nothing
+            }
+        }
+    }
 }
 
 void FinalizationRegistryObject::finalizerUnregisterToken(PointerValue* self, void* data)

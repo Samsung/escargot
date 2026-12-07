@@ -31,24 +31,25 @@ class Template;
 
 class ObjectStructurePropertyName {
     friend Template;
+    friend class CompressibleObjectStructurePropertyName;
 
 public:
     ObjectStructurePropertyName(const AtomicString& atomicString)
     {
-        m_data = ((size_t)atomicString.string()) | OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS;
+        m_data = reinterpret_cast<size_t>(atomicString.string()) | OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS;
         ASSERT(m_data);
     }
 
     ObjectStructurePropertyName(Symbol* symbol)
     {
-        m_data = (size_t)symbol;
+        m_data = reinterpret_cast<size_t>(symbol);
     }
 
     ObjectStructurePropertyName();
     // same as `ToPropertyKey` https://262.ecma-international.org/#sec-topropertykey
     ObjectStructurePropertyName(ExecutionState& state, const Value& value);
 
-    size_t hashValue() const
+    ALWAYS_INLINE size_t hashValue() const
     {
         if (LIKELY(hasAtomicString())) {
             std::hash<Escargot::AtomicString> hasher;
@@ -56,7 +57,7 @@ public:
         } else if (hasSymbol()) {
             return m_data;
         }
-        return ((String*)m_data)->hashValue();
+        return reinterpret_cast<String*>(m_data)->hashValue();
     }
 
     ALWAYS_INLINE friend bool operator==(const ObjectStructurePropertyName& a, const ObjectStructurePropertyName& b);
@@ -70,7 +71,7 @@ public:
         if (hasAtomicString()) {
             return false;
         }
-        PointerValue* pa = (PointerValue*)m_data;
+        PointerValue* pa = reinterpret_cast<PointerValue*>(m_data);
         if (UNLIKELY(pa->isSymbol())) {
             return true;
         }
@@ -80,6 +81,11 @@ public:
     ALWAYS_INLINE bool hasAtomicString() const
     {
         return LIKELY(m_data & OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS);
+    }
+
+    ALWAYS_INLINE bool hasNonAtomicString() const
+    {
+        return !hasAtomicString() && !hasSymbol();
     }
 
     bool isPlainString() const
@@ -96,21 +102,21 @@ public:
     {
         ASSERT(isPlainString());
         if (hasAtomicString()) {
-            return ((String*)(m_data - OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS));
+            return reinterpret_cast<String*>(m_data - OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS);
         }
-        return ((String*)m_data);
+        return reinterpret_cast<String*>(m_data);
     }
 
     Symbol* symbol() const
     {
         ASSERT(isSymbol());
-        return ((Symbol*)m_data);
+        return reinterpret_cast<Symbol*>(m_data);
     }
 
     AtomicString asAtomicString() const
     {
         ASSERT(hasAtomicString());
-        return AtomicString(((String*)(m_data - OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS)));
+        return AtomicString(reinterpret_cast<String*>(m_data - OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS));
     }
 
     bool isIndexString() const
@@ -121,9 +127,11 @@ public:
     Value toValue() const
     {
         if (hasAtomicString()) {
-            return Value((String*)(m_data - OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS));
+            return Value(reinterpret_cast<String*>(m_data - OBJECT_PROPERTY_NAME_ATOMIC_STRING_VIAS));
+        } else if (hasSymbol()) {
+            return Value(reinterpret_cast<Symbol*>(m_data));
         } else {
-            return Value((PointerValue*)m_data);
+            return Value(reinterpret_cast<String*>(m_data));
         }
     }
 
@@ -166,7 +174,7 @@ public:
         if (isPlainString()) {
             return plainString();
         }
-        return ((Symbol*)m_data)->symbolDescriptiveString();
+        return reinterpret_cast<Symbol*>(m_data)->symbolDescriptiveString();
     }
 
     size_t rawValue() const
@@ -177,6 +185,11 @@ public:
 private:
     size_t m_data;
 
+    explicit ObjectStructurePropertyName(size_t rawValue)
+        : m_data(rawValue)
+    {
+    }
+
     // used only for Template case
     ObjectStructurePropertyName(const Value& value);
 
@@ -184,7 +197,7 @@ protected:
     ALWAYS_INLINE bool hasSymbol() const
     {
         ASSERT(!hasAtomicString());
-        PointerValue* pa = (PointerValue*)m_data;
+        PointerValue* pa = reinterpret_cast<PointerValue*>(m_data);
         if (UNLIKELY(pa->isSymbol())) {
             return true;
         }

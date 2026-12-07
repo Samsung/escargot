@@ -2,6 +2,7 @@
 /*
  * Copyright (C) 2015 Andy VanWagoner (thetalecrafter@gmail.com)
  * Copyright (C) 2015 Sukolsak Sakshuwong (sukolsak@gmail.com)
+ * Copyright (C) 2016-2023 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -52,6 +53,11 @@
 #include "runtime/ArrayObject.h"
 #include "Intl.h"
 #include "IntlDateTimeFormat.h"
+#include "heap/Heap.h"
+
+#if defined(ENABLE_TEMPORAL)
+#include "runtime/TemporalObject.h"
+#endif
 
 namespace Escargot {
 
@@ -62,7 +68,7 @@ static const size_t indexOfExtensionKeyNu = 1;
 static const size_t indexOfExtensionKeyHc = 2;
 static const double minECMAScriptTime = -8.64E15;
 
-std::vector<std::string> Intl::calendarsForLocale(String* locale)
+std::vector<std::string> Intl::calendarsForLocale(String* locale, bool includeAlias)
 {
     std::vector<std::string> keyLocaleData;
     UErrorCode status = U_ZERO_ERROR;
@@ -74,10 +80,22 @@ std::vector<std::string> Intl::calendarsForLocale(String* locale)
     while (const char* availableName = uenum_next(calendars, &nameLength, &status)) {
         ASSERT(U_SUCCESS(status));
         status = U_ZERO_ERROR;
-        std::string calendar = std::string(availableName, nameLength);
-        keyLocaleData.push_back(Intl::convertICUCalendarKeywordToBCP47KeywordIfNeeds(calendar));
+        std::string calendar(availableName, nameLength);
+        auto id = Calendar::fromString(calendar);
+        if (id) {
+            keyLocaleData.push_back(id.value().toString()->toNonGCUTF8StringData());
+        }
     }
     uenum_close(calendars);
+
+    if (includeAlias) {
+#define DEFINE_FIELD(name, string, icuString, fullName, alias) \
+    if (alias) {                                               \
+        keyLocaleData.push_back(string);                       \
+    }
+        CALENDAR_ID_RECORDS(DEFINE_FIELD)
+#undef DEFINE_FIELD
+    }
 
     return keyLocaleData;
 }
@@ -87,12 +105,20 @@ static std::vector<std::string> localeDataDateTimeFormat(String* locale, size_t 
     std::vector<std::string> keyLocaleData;
     switch (keyIndex) {
     case indexOfExtensionKeyCa:
-        keyLocaleData = Intl::calendarsForLocale(locale);
+        keyLocaleData = Intl::calendarsForLocale(locale, true);
         break;
     case indexOfExtensionKeyNu:
         keyLocaleData = Intl::numberingSystemsForLocale(locale);
         break;
     case indexOfExtensionKeyHc:
+        // ResolveLocale takes the first value as the default. Japanese uses
+        // h11 as its ECMA-402 default 12-hour cycle; all other currently
+        // supported locale data keeps h12 as the first 12-hour alternative.
+        if (locale->toNonGCUTF8StringData() == "ja" || locale->toNonGCUTF8StringData().compare(0, 3, "ja-") == 0) {
+            keyLocaleData.push_back("h11");
+        } else {
+            keyLocaleData.push_back("h12");
+        }
         keyLocaleData.push_back("h12");
         keyLocaleData.push_back("h23");
         keyLocaleData.push_back("h24");
@@ -117,12 +143,173 @@ static bool equalIgnoringASCIICase(String* timeZoneName, const UTF16StringDataNo
     return true;
 }
 
+template <size_t N>
+static Optional<String*> equalIgnoringASCIICase(String* timeZoneName, const char (&str)[N])
+{
+    if (timeZoneName->length() != N - 1) {
+        return NullOption;
+    }
+    for (size_t i = 0; i < N - 1; i++) {
+        if (tolower(str[i]) != tolower(timeZoneName->charAt(i))) {
+            return NullOption;
+        }
+    }
+    return String::fromASCII(str);
+}
+
+// ICU 72 uses narrowNoBreakSpace (u202F) and thinSpace (u2009) for the output of Intl.DateTimeFormat.
+// However, a lot of real world code (websites[1], Node.js modules[2] etc.) strongly assumes that this output
+// only contains normal spaces and these code stops working because of parsing failures. As a workaround
+// for this issue, this function replaces narrowNoBreakSpace and thinSpace with normal space.
+// This behavior is aligned to SpiderMonkey[3] and V8[4].
+// [1]: https://bugzilla.mozilla.org/show_bug.cgi?id=1806042
+// [2]: https://github.com/nodejs/node/issues/46123
+// [3]: https://hg.mozilla.org/mozilla-central/rev/40e2c54d5618
+// [4]: https://chromium.googlesource.com/v8/v8/+/bab790f9165f65a44845b4383c8df7c6c32cf4b3
+template <typename Container>
+static void replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(Container& vector)
+{
+    // The key of this replacement is that we are not changing size of string.
+    // This allows us not to adjust offsets reported from formatToParts / formatRangeToParts
+    for (auto& character : vector) {
+        if (character == 0x202f || character == 0x2009) {
+            character = ' ';
+        }
+    }
+}
+
+static Optional<int64_t> parseUTCOffsetInMinutes(const StringBufferAccessData& buffer)
+{
+    // UTCOffset :::
+    //     TemporalSign Hour
+    //     TemporalSign Hour HourSubcomponents[+Extended]
+    //     TemporalSign Hour HourSubcomponents[~Extended]
+    //
+    // TemporalSign :::
+    //     ASCIISign
+    //     <MINUS>
+    //
+    // ASCIISign ::: one of
+    //     + -
+    //
+    // Hour :::
+    //     0 DecimalDigit
+    //     1 DecimalDigit
+    //     20
+    //     21
+    //     22
+    //     23
+    //
+    // HourSubcomponents[Extended] :::
+    //     TimeSeparator[?Extended] MinuteSecond
+    //
+    // TimeSeparator[Extended] :::
+    //     [+Extended] :
+    //     [~Extended] [empty]
+    //
+    // MinuteSecond :::
+    //     0 DecimalDigit
+    //     1 DecimalDigit
+    //     2 DecimalDigit
+    //     3 DecimalDigit
+    //     4 DecimalDigit
+    //     5 DecimalDigit
+
+    size_t advance = 0;
+    // sign and hour.
+    if (buffer.length < 3)
+        return NullOption;
+    int64_t factor = 1;
+    if (buffer.charAt(advance) == '+') {
+        advance++;
+    } else if (buffer.charAt(advance) == '-') {
+        factor = -1;
+        advance++;
+    } else {
+        return NullOption;
+    }
+
+    auto firstHourCharacter = buffer.charAt(advance);
+    if (!(firstHourCharacter >= '0' && firstHourCharacter <= '2')) {
+        return NullOption;
+    }
+
+    advance++;
+    auto secondHourCharacter = buffer.charAt(advance);
+    if (!isASCIIDigit(secondHourCharacter)) {
+        return NullOption;
+    }
+    unsigned hour = (secondHourCharacter - '0') + 10 * (firstHourCharacter - '0');
+    if (hour >= 24) {
+        return NullOption;
+    }
+    advance++;
+
+    if (advance == buffer.length) {
+        return (hour * 60) * factor;
+    }
+
+    if (buffer.charAt(advance) == ':') {
+        advance++;
+    } else if (!(buffer.charAt(advance) >= '0' && buffer.charAt(advance) <= '5')) {
+        if (advance != buffer.length) {
+            return NullOption;
+        }
+        return (hour * 60) * factor;
+    }
+
+    if ((buffer.length - advance) < 2) {
+        return NullOption;
+    }
+    auto firstMinuteCharacter = buffer.charAt(advance);
+    if (!(firstMinuteCharacter >= '0' && firstMinuteCharacter <= '5')) {
+        return NullOption;
+    }
+
+    advance++;
+    auto secondMinuteCharacter = buffer.charAt(advance);
+    if (!isASCIIDigit(secondMinuteCharacter)) {
+        return NullOption;
+    }
+    unsigned minute = (secondMinuteCharacter - '0') + 10 * (firstMinuteCharacter - '0');
+    advance++;
+
+    if (advance != buffer.length) {
+        return NullOption;
+    }
+
+    return (hour * 60 + minute) * factor;
+}
+
 static String* canonicalizeTimeZoneName(ExecutionState& state, String* timeZoneName)
 {
     // 6.4.1 IsValidTimeZoneName (timeZone)
     // The abstract operation returns true if timeZone, converted to upper case as described in 6.1, is equal to one of the Zone or Link names of the IANA Time Zone Database, converted to upper case as described in 6.1. It returns false otherwise.
+    if (auto offset = parseUTCOffsetInMinutes(timeZoneName->bufferAccessData())) {
+        int64_t minutes = offset.value();
+        int64_t absMinutes = std::abs(minutes);
+        std::string tz = (minutes < 0 ? std::string("-") : std::string("+")) + pad('0', 2, std::to_string(absMinutes / 60)) + ':' + pad('0', 2, std::to_string(absMinutes % 60));
+        return String::fromASCII(tz.data(), tz.length());
+    }
+
+    // skip non-iana names like "ACT" in https://github.com/unicode-org/icu/blob/main/icu4c/source/tools/tzcode/icuzones
+    if (timeZoneName->length() == 3) {
+        auto c = ISO8601::parseTimeZoneName(timeZoneName);
+        if (!c) {
+            return String::emptyString();
+        }
+    }
+
+    // exceptional cases
+    Optional<String*> exceptional;
+    if ((exceptional = equalIgnoringASCIICase(timeZoneName, "UTC")) || (exceptional = equalIgnoringASCIICase(timeZoneName, "Etc/GMT")) || (exceptional = equalIgnoringASCIICase(timeZoneName, "Etc/UTC")) || (exceptional = equalIgnoringASCIICase(timeZoneName, "GMT")) || (exceptional = equalIgnoringASCIICase(timeZoneName, "Etc/UCT")) || (exceptional = equalIgnoringASCIICase(timeZoneName, "Etc/GMT0")) || (exceptional = equalIgnoringASCIICase(timeZoneName, "Australia/Canberra")) || (exceptional = equalIgnoringASCIICase(timeZoneName, "Atlantic/Jan_Mayen")) || (exceptional = equalIgnoringASCIICase(timeZoneName, "Pacific/Truk"))) {
+        return exceptional.value();
+    }
+
     UErrorCode status = U_ZERO_ERROR;
-    UEnumeration* timeZones = ucal_openTimeZones(&status);
+    LocalResourcePointer<UEnumeration> timeZones(ucal_openTimeZones(&status), [](UEnumeration* enumeration) {
+        uenum_close(enumeration);
+    });
     ASSERT(U_SUCCESS(status));
 
     String* canonical = String::emptyString();
@@ -130,7 +317,7 @@ static String* canonicalizeTimeZoneName(ExecutionState& state, String* timeZoneN
         status = U_ZERO_ERROR;
         int32_t ianaTimeZoneLength;
         // Time zone names are respresented as UChar[] in all related ICU apis.
-        const UChar* ianaTimeZone = uenum_unext(timeZones, &ianaTimeZoneLength, &status);
+        const UChar* ianaTimeZone = uenum_unext(timeZones.get(), &ianaTimeZoneLength, &status);
         ASSERT(U_SUCCESS(status));
 
         // End of enumeration.
@@ -140,33 +327,11 @@ static String* canonicalizeTimeZoneName(ExecutionState& state, String* timeZoneN
         UTF16StringDataNonGCStd ianaTimeZoneView((char16_t*)ianaTimeZone, ianaTimeZoneLength);
         if (!equalIgnoringASCIICase(timeZoneName, ianaTimeZoneView))
             continue;
-
-        // Found a match, now canonicalize.
-        // 6.4.2 CanonicalizeTimeZoneName (timeZone) (ECMA-402 2.0)
-        // 1. Let ianaTimeZone be the Zone or Link name of the IANA Time Zone Database such that timeZone, converted to upper case as described in 6.1, is equal to ianaTimeZone, converted to upper case as described in 6.1.
-        // 2. If ianaTimeZone is a Link name, then let ianaTimeZone be the corresponding Zone name as specified in the “backward” file of the IANA Time Zone Database.
-
-        UTF16StringDataNonGCStd buffer;
-        buffer.resize(ianaTimeZoneLength);
-        UBool isSystemID = false;
-        status = U_ZERO_ERROR;
-        auto canonicalLength = ucal_getCanonicalTimeZoneID(ianaTimeZone, ianaTimeZoneLength, (UChar*)buffer.data(), ianaTimeZoneLength, &isSystemID, &status);
-        if (status == U_BUFFER_OVERFLOW_ERROR) {
-            buffer.resize(canonicalLength);
-            isSystemID = false;
-            status = U_ZERO_ERROR;
-            ucal_getCanonicalTimeZoneID(ianaTimeZone, ianaTimeZoneLength, (UChar*)buffer.data(), canonicalLength, &isSystemID, &status);
-        }
-        ASSERT(U_SUCCESS(status));
-        canonical = new UTF16String(buffer.data(), canonicalLength);
+        // ECMA-402 preserves the matching IANA Zone or Link name in
+        // [[TimeZone]]. ICU's canonical-ID API would turn links such as
+        // Asia/Calcutta into Asia/Kolkata, which is observably incorrect.
+        canonical = new UTF16String(ianaTimeZoneView.data(), ianaTimeZoneLength);
     } while (canonical->length() == 0);
-    uenum_close(timeZones);
-
-    // 3. If ianaTimeZone is "Etc/UTC" or "Etc/GMT", then return "UTC".
-    if (canonical->equals("Etc/UTC") || canonical->equals("Etc/GMT")) {
-        canonical = state.context()->staticStrings().UTC.string();
-    }
-
     // 4. Return ianaTimeZone.
     return canonical;
 }
@@ -174,8 +339,7 @@ static String* canonicalizeTimeZoneName(ExecutionState& state, String* timeZoneN
 
 static void toDateTimeOptionsTest(ExecutionState& state, Value options, AtomicString name, bool& needDefaults)
 {
-    Value r = options.asObject()->get(state, name).value(state, options.asObject());
-    if (!r.isUndefined()) {
+    if (options.asObject()->hasProperty(state, name)) {
         needDefaults = false;
     }
 }
@@ -222,21 +386,36 @@ std::string IntlDateTimeFormatObject::readHourCycleFromPattern(const UTF16String
 UTF16StringDataNonGCStd updateHourCycleInPatternDueToHourCycle(const UTF16StringDataNonGCStd& pattern, String* hc)
 {
     char16_t newHcChar;
+    bool isH23OrH24 = false;
     if (hc->equals("h11")) {
         newHcChar = 'K';
     } else if (hc->equals("h12")) {
         newHcChar = 'h';
     } else if (hc->equals("h23")) {
         newHcChar = 'H';
+        isH23OrH24 = true;
     } else {
         ASSERT(hc->equals("h24"));
         newHcChar = 'k';
+        isH23OrH24 = true;
     }
     bool inQuote = false;
     UTF16StringDataNonGCStd result;
     for (size_t i = 0; i < pattern.length(); i++) {
         auto ch = pattern[i];
         switch (ch) {
+        case 'a':
+        case 'b':
+        case 'B':
+            if (isH23OrH24) {
+                // pass next white space
+                if (i + 1 < pattern.length() && pattern[i + 1] == ' ') {
+                    i++;
+                }
+                continue;
+            }
+            result += ch;
+            break;
         case '\'':
             inQuote = !inQuote;
             result += ch;
@@ -251,6 +430,17 @@ UTF16StringDataNonGCStd updateHourCycleInPatternDueToHourCycle(const UTF16String
             result += ch;
             break;
         }
+    }
+
+    if (isH23OrH24) {
+        auto pos = result.find(newHcChar, 0);
+        if (pos != SIZE_MAX && (pos + 1) != result.size() && result[pos + 1] != newHcChar) {
+            result.insert(pos + result.begin(), newHcChar);
+        }
+    }
+
+    while (result.size() && result.back() == ' ') {
+        result.erase(result.size() - 1);
     }
 
     return result;
@@ -269,7 +459,6 @@ static String* icuFieldTypeToPartName(ExecutionState& state, int32_t fieldName)
     case UDAT_YEAR_FIELD:
     case UDAT_YEAR_WOY_FIELD:
     case UDAT_EXTENDED_YEAR_FIELD:
-    case UDAT_YEAR_NAME_FIELD:
         return state.context()->staticStrings().lazyYear().string();
     case UDAT_MONTH_FIELD:
     case UDAT_STANDALONE_MONTH_FIELD:
@@ -296,32 +485,108 @@ static String* icuFieldTypeToPartName(ExecutionState& state, int32_t fieldName)
     case UDAT_FLEXIBLE_DAY_PERIOD_FIELD:
         return state.context()->staticStrings().lazyDayPeriod().string();
     case UDAT_TIMEZONE_FIELD:
+    case UDAT_TIMEZONE_RFC_FIELD:
+    case UDAT_TIMEZONE_GENERIC_FIELD:
+    case UDAT_TIMEZONE_SPECIAL_FIELD:
+    case UDAT_TIMEZONE_LOCALIZED_GMT_OFFSET_FIELD:
+    case UDAT_TIMEZONE_ISO_FIELD:
+    case UDAT_TIMEZONE_ISO_LOCAL_FIELD:
         return state.context()->staticStrings().lazyTimeZoneName().string();
     case UDAT_FRACTIONAL_SECOND_FIELD:
         return state.context()->staticStrings().lazyFractionalSecond().string();
+#ifndef UDAT_RELATED_YEAR_FIELD
+#define UDAT_RELATED_YEAR_FIELD 34
+#endif
+    case UDAT_RELATED_YEAR_FIELD:
+        return state.context()->staticStrings().lazyRelatedYear().string();
+    case UDAT_YEAR_NAME_FIELD:
+        return state.context()->staticStrings().lazyYearName().string();
+
+    // Any newer additions to the UDateFormatField enum should just be considered an "unknown" part.
     default:
-        ASSERT_NOT_REACHED();
-        return String::emptyString();
+        return new ASCIIStringFromExternalMemory("unknown");
     }
 }
 
-IntlDateTimeFormatObject::IntlDateTimeFormatObject(ExecutionState& state, Value locales, Value options)
-    : IntlDateTimeFormatObject(state, state.context()->globalObject()->intlDateTimeFormatPrototype(), locales, options)
+void intlDateTimeFormatClear(void* obj, void* cd)
+{
+    IntlDateTimeFormatObject* self = reinterpret_cast<IntlDateTimeFormatObject*>(obj);
+    self->clearNativeResources();
+}
+
+void* IntlDateTimeFormatObject::operator new(size_t size)
+{
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::IntlDateTimeFormatObject))) {
+        GC_word bitmap[(sizeof(IntlDateTimeFormatObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        Object::fillCompressedGCDescriptor(bitmap);
+#define MARK_INTL_DATE_TIME_FIELD(field) GC_set_bit(bitmap, offsetof(IntlDateTimeFormatObject, field) / 4)
+        MARK_INTL_DATE_TIME_FIELD(m_locale);
+        MARK_INTL_DATE_TIME_FIELD(m_dataLocale);
+        MARK_INTL_DATE_TIME_FIELD(m_calendar);
+        MARK_INTL_DATE_TIME_FIELD(m_numberingSystem);
+        MARK_INTL_DATE_TIME_FIELD(m_timeZone);
+        MARK_INTL_DATE_TIME_FIELD(m_timeZoneICU);
+        MARK_INTL_DATE_TIME_FIELD(m_hour12);
+        MARK_INTL_DATE_TIME_FIELD(m_era);
+        MARK_INTL_DATE_TIME_FIELD(m_year);
+        MARK_INTL_DATE_TIME_FIELD(m_month);
+        MARK_INTL_DATE_TIME_FIELD(m_weekday);
+        MARK_INTL_DATE_TIME_FIELD(m_day);
+        MARK_INTL_DATE_TIME_FIELD(m_dayPeriod);
+        MARK_INTL_DATE_TIME_FIELD(m_dayPeriodInput);
+        MARK_INTL_DATE_TIME_FIELD(m_hour);
+        MARK_INTL_DATE_TIME_FIELD(m_hourCycle);
+        MARK_INTL_DATE_TIME_FIELD(m_temporalHourCycle);
+        MARK_INTL_DATE_TIME_FIELD(m_minute);
+        MARK_INTL_DATE_TIME_FIELD(m_second);
+        MARK_INTL_DATE_TIME_FIELD(m_timeZoneName);
+        MARK_INTL_DATE_TIME_FIELD(m_fractionalSecondDigits);
+        MARK_INTL_DATE_TIME_FIELD(m_dateStyle);
+        MARK_INTL_DATE_TIME_FIELD(m_timeStyle);
+#undef MARK_INTL_DATE_TIME_FIELD
+        Heap::initializeCompressedType(Heap::CompressedType::IntlDateTimeFormatObject, size, bitmap, sizeof(IntlDateTimeFormatObject) / 4);
+    }
+    return Heap::mallocCompressedFinalized(Heap::CompressedType::IntlDateTimeFormatObject, size, intlDateTimeFormatClear);
+#else
+    constexpr static GC_finalizer_closure data = { intlDateTimeFormatClear, nullptr };
+    return GC_finalized_malloc(size, &data);
+#endif
+}
+
+void IntlDateTimeFormatObject::clearNativeResources()
+{
+    if (m_icuDateFormat) {
+        udat_close(m_icuDateFormat);
+    }
+    if (m_icuDateIntervalFormat) {
+        udtitvfmt_close(m_icuDateIntervalFormat.value());
+    }
+}
+
+IntlDateTimeFormatObject::IntlDateTimeFormatObject(ExecutionState& state, Value locales, Value options, Optional<String*> toLocaleStringTimeZone, bool isTemporalToLocaleString)
+    : IntlDateTimeFormatObject(state, state.context()->globalObject()->intlDateTimeFormatPrototype(), locales, options, toLocaleStringTimeZone, isTemporalToLocaleString)
 {
 }
 
-IntlDateTimeFormatObject::IntlDateTimeFormatObject(ExecutionState& state, Object* proto, Value locales, Value options)
+IntlDateTimeFormatObject::IntlDateTimeFormatObject(ExecutionState& state, Object* proto, Value locales, Value options, Optional<String*> toLocaleStringTimeZone, bool isTemporalToLocaleString)
     : DerivedObject(state, proto)
+    , m_wasThereNoFormatOption(false)
+    , m_isTemporalToLocaleString(isTemporalToLocaleString)
     , m_locale(String::emptyString())
+    , m_dataLocale(String::emptyString())
     , m_calendar(String::emptyString())
     , m_numberingSystem(String::emptyString())
     , m_timeZone(String::emptyString())
+    , m_timeZoneICU(String::emptyString())
     , m_icuDateFormat(nullptr)
 {
     // Let requestedLocales be ? CanonicalizeLocaleList(locales).
     ValueVector requestedLocales = Intl::canonicalizeLocaleList(state, locales);
-    // Let options be ? ToDateTimeOptions(options, "any", "date").
-    options = toDateTimeOptions(state, options, state.context()->staticStrings().lazyAny().string(), state.context()->staticStrings().lazyDate().string());
+    // CreateDateTimeFormat uses GetOptionsObject; ToDateTimeOptions is only
+    // for Date prototype methods and would observe component properties too
+    // early.
+    options = options.isUndefined() ? Value(new Object(state, Object::PrototypeIsNull)) : options.toObject(state);
     // Let opt be a new Record.
     StringMap opt;
     // Let matcher be ? GetOption(options, "localeMatcher", "string", « "lookup", "best fit" », "best fit").
@@ -330,7 +595,7 @@ IntlDateTimeFormatObject::IntlDateTimeFormatObject(ExecutionState& state, Object
     Value matcher = Intl::getOption(state, options.asObject(), state.context()->staticStrings().lazyLocaleMatcher().string(), Intl::StringValue, matcherValues, 2, matcherValues[1]);
 
     // Let calendar be ? GetOption(options, "calendar", "string", undefined, undefined).
-    Value calendar = Intl::getOption(state, options.asObject(), state.context()->staticStrings().calendar.string(), Intl::StringValue, nullptr, 0, Value());
+    Value calendar = Intl::getOption(state, options.asObject(), state.context()->staticStrings().lazyCalendar().string(), Intl::StringValue, nullptr, 0, Value());
     // If calendar is not undefined, then
     if (!calendar.isUndefined()) {
         // If calendar does not match the Unicode Locale Identifier type nonterminal, throw a RangeError exception.
@@ -341,11 +606,12 @@ IntlDateTimeFormatObject::IntlDateTimeFormatObject(ExecutionState& state, Object
 
     // Set opt.[[ca]] to calendar.
     if (!calendar.isUndefined()) {
-        opt.insert(std::make_pair("ca", calendar.toString(state)));
+        auto cal = Intl::canonicalizeCalendarTag(calendar.asString()->toNonGCUTF8StringData());
+        opt.insert(std::make_pair("ca", String::fromUTF8(cal.data(), cal.length())));
     }
 
     // Let numberingSystem be ? GetOption(options, "numberingSystem", "string", undefined, undefined).
-    Value numberingSystem = Intl::getOption(state, options.asObject(), state.context()->staticStrings().numberingSystem.string(), Intl::StringValue, nullptr, 0, Value());
+    Value numberingSystem = Intl::getOption(state, options.asObject(), state.context()->staticStrings().lazyNumberingSystem().string(), Intl::StringValue, nullptr, 0, Value());
     // If numberingSystem is not undefined, then
     if (!numberingSystem.isUndefined()) {
         // If numberingSystem does not match the Unicode Locale Identifier type nonterminal, throw a RangeError exception.
@@ -363,7 +629,7 @@ IntlDateTimeFormatObject::IntlDateTimeFormatObject(ExecutionState& state, Object
 
     // Let hourCycle be ? GetOption(options, "hourCycle", "string", « "h11", "h12", "h23", "h24" », undefined).
     Value hourCycleValue[4] = { state.context()->staticStrings().lazyH11().string(), state.context()->staticStrings().lazyH12().string(), state.context()->staticStrings().lazyH23().string(), state.context()->staticStrings().lazyH24().string() };
-    Value hourCycle = Intl::getOption(state, options.asObject(), state.context()->staticStrings().hourCycle.string(), Intl::StringValue, hourCycleValue, 4, Value());
+    Value hourCycle = Intl::getOption(state, options.asObject(), state.context()->staticStrings().lazyHourCycle().string(), Intl::StringValue, hourCycleValue, 4, Value());
     // If hour12 is not undefined, then
     if (!hour12.isUndefined()) {
         // Let hourCycle be null.
@@ -379,8 +645,26 @@ IntlDateTimeFormatObject::IntlDateTimeFormatObject(ExecutionState& state, Object
     // Let r be ResolveLocale(%DateTimeFormat%.[[AvailableLocales]], requestedLocales, opt, %DateTimeFormat%.[[RelevantExtensionKeys]], localeData).
     StringMap r = Intl::resolveLocale(state, availableLocales, requestedLocales, opt, intlDateTimeFormatRelevantExtensionKeys, intlDateTimeFormatRelevantExtensionKeysLength, localeDataDateTimeFormat);
 
-    // The resolved locale doesn't include a hc Unicode extension value if the hour12 or hourCycle option is also present.
-    if (!hour12.isUndefined() || !hourCycle.isUndefinedOrNull()) {
+    // An option only suppresses the hc Unicode extension when it overrides a
+    // different requested value. Keep an equal requested extension in the
+    // resolved locale (e.g. `en-u-hc-h23` with { hourCycle: "h23" }).
+    bool removeHourCycleExtension = !hour12.isUndefined();
+    if (!removeHourCycleExtension && !hourCycle.isUndefinedOrNull()) {
+        bool hasMatchingRequestedHourCycle = false;
+        for (auto requestedLocale : requestedLocales) {
+            auto tag = Intl::canonicalizeLanguageTag(requestedLocale.asString()->toNonGCUTF8StringData());
+            for (const auto& extension : tag.unicodeExtension) {
+                if (extension.first == "hc" && extension.second == hourCycle.asString()->toNonGCUTF8StringData()) {
+                    hasMatchingRequestedHourCycle = true;
+                    break;
+                }
+            }
+            if (hasMatchingRequestedHourCycle)
+                break;
+        }
+        removeHourCycleExtension = !hasMatchingRequestedHourCycle;
+    }
+    if (removeHourCycleExtension) {
         auto iter = r.find("locale");
         String* locale = iter->second;
         iter.value() = Intl::canonicalizeLanguageTag(locale->toNonGCUTF8StringData(), "hc").canonicalizedTag.value();
@@ -394,6 +678,10 @@ IntlDateTimeFormatObject::IntlDateTimeFormatObject(ExecutionState& state, Object
     m_calendar = calendar.asString();
     // Set dateTimeFormat.[[HourCycle]] to r.[[hc]].
     m_hourCycle = r.at("hc");
+    m_temporalHourCycle = m_hourCycle;
+    if (!hour12.isUndefined()) {
+        m_temporalHourCycle = hour12.asBoolean() ? state.context()->staticStrings().lazyH12().string() : state.context()->staticStrings().lazyH23().string();
+    }
     // Set dateTimeFormat.[[NumberingSystem]] to r.[[nu]].
     m_numberingSystem = r.at("nu");
 
@@ -405,9 +693,21 @@ IntlDateTimeFormatObject::IntlDateTimeFormatObject(ExecutionState& state, Object
     Value timeZone = options.asObject()->get(state, state.context()->staticStrings().lazyTimeZone()).value(state, options.asObject());
     // If timeZone is undefined, then
     if (timeZone.isUndefined()) {
-        // Let timeZone be DefaultTimeZone().
-        timeZone = defaultTimeZone(state);
+        // If toLocaleStringTimeZone is present, then
+        if (toLocaleStringTimeZone) {
+            // Set timeZone to toLocaleStringTimeZone.
+            timeZone = toLocaleStringTimeZone.value();
+        } else {
+            // Else,
+            // Let timeZone be DefaultTimeZone().
+            timeZone = defaultTimeZone(state);
+        }
     } else {
+        // If toLocaleStringTimeZone is present, throw a TypeError exception.
+        if (toLocaleStringTimeZone) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "got invalid timezone value");
+        }
+
         // Else,
         // Let timeZone be ? ToString(timeZone).
         // If the result of IsValidTimeZoneName(timeZone) is false, then Throw a RangeError exception.
@@ -439,19 +739,18 @@ IntlDateTimeFormatObject::IntlDateTimeFormatObject(ExecutionState& state, Object
     // [[Minute]]  "minute"    "2-digit", "numeric"
     // [[Second]]  "second"    "2-digit", "numeric"
     // [[FractionalSecondDigits]]  "fractionalSecondDigits"    1𝔽, 2𝔽, 3𝔽
-    // [[TimeZoneName]]    "timeZoneName"  "short", "long"
-
-    std::function<void(String * prop, Value * values, size_t valuesSize)> doTable4 = [&](String* prop, Value* values, size_t valuesSize) {
-        Value value = Intl::getOption(state, options.asObject(), prop, Intl::StringValue, values, valuesSize, Value());
-        // Set opt.[[<prop>]] to value.
-        if (!value.isUndefined()) {
-            opt.insert(std::make_pair(prop->toNonGCUTF8StringData(), value.toString(state)));
-        }
-    };
-
+    // [[TimeZoneName]]    "timeZoneName"  "short", "long", "shortOffset", "longOffset", "shortGeneric", "longGeneric"
     StringBuilder skeletonBuilder;
 
-    String* hour = initDateTimeFormatMainHelper(state, opt, options, hour12, doTable4, skeletonBuilder);
+    String* hour = initDateTimeFormatMainHelper(state, opt, options.asObject(), hour12, skeletonBuilder);
+    // A timeZoneName alone does not select fields for a Temporal plain value:
+    // it is removed from the plain-value pattern and the value's normal
+    // date/time defaults must then be applied.
+    m_wasThereNoFormatOption = opt.empty() || (opt.size() == 1 && opt.find("timeZoneName") != opt.end());
+    auto dp = opt.at("dayPeriod");
+    if (dp->length()) {
+        m_dayPeriodInput = dp;
+    }
 
     // Let dataLocaleData be localeData.[[<dataLocale>]].
 
@@ -469,11 +768,35 @@ IntlDateTimeFormatObject::IntlDateTimeFormatObject(ExecutionState& state, Object
     // Set dateTimeFormat.[[TimeStyle]] to timeStyle.
     m_timeStyle = timeStyle;
 
-    initDateTimeFormatOtherHelper(state, dataLocale, dateStyle, timeStyle, hourCycle, hour12, hour, opt, dataLocaleWithExtensions, skeletonBuilder);
+    // If no component or style option was supplied, CreateDateTimeFormat
+    // supplies the default date fields. Keep m_wasThereNoFormatOption true:
+    // Temporal formatting uses it to distinguish these implicit Date defaults
+    // from fields explicitly requested by the caller.
+    if (m_wasThereNoFormatOption && dateStyle.isUndefined() && timeStyle.isUndefined()) {
+        String* numeric = state.context()->staticStrings().lazyNumeric().string();
+        opt.insert(std::make_pair("year", numeric));
+        opt.insert(std::make_pair("month", numeric));
+        opt.insert(std::make_pair("day", numeric));
+        skeletonBuilder.appendString("yMd");
+    }
+
+    m_dataLocale = String::fromUTF8(dataLocaleWithExtensions.data(), dataLocaleWithExtensions.size());
+
+    auto result = initDateTimeFormatOtherHelper(state, this, m_dataLocale, m_timeZone, dateStyle, timeStyle, hourCycle, m_hourCycle, hour12, hour, opt, skeletonBuilder);
+    m_hourCycle = result.newHourCycle;
+    m_timeZoneICU = result.timeZoneICU.value();
+    m_icuDateFormat = result.icuDateFormat.value();
 }
 
-String* IntlDateTimeFormatObject::initDateTimeFormatMainHelper(ExecutionState& state, StringMap& opt, const Value& options, const Value& hour12, std::function<void(String* prop, Value* values, size_t valuesSize)>& doTable4, StringBuilder& skeletonBuilder)
+String* IntlDateTimeFormatObject::initDateTimeFormatMainHelper(ExecutionState& state, StringMap& opt, Object* options, const Value& hour12, StringBuilder& skeletonBuilder)
 {
+    std::function<void(String * prop, Value * values, size_t valuesSize)> doTable4 = [&](String* prop, Value* values, size_t valuesSize) {
+        Value value = Intl::getOption(state, options, prop, Intl::StringValue, values, valuesSize, Value());
+        // Set opt.[[<prop>]] to value.
+        if (!value.isUndefined()) {
+            opt.insert(std::make_pair(prop->toNonGCUTF8StringData(), value.toString(state)));
+        }
+    };
     // For each row of Table 4, except the header row, in table order, do
     // Let prop be the name given in the Property column of the row.
     // If prop is "fractionalSecondDigits", then
@@ -507,7 +830,7 @@ String* IntlDateTimeFormatObject::initDateTimeFormatMainHelper(ExecutionState& s
         skeletonBuilder.appendString("GGGG");
     }
 
-    Value twoDightNumericValues[2] = { state.context()->staticStrings().lazyTwoDigit().string(), state.context()->staticStrings().numeric.string() };
+    Value twoDightNumericValues[2] = { state.context()->staticStrings().lazyTwoDigit().string(), state.context()->staticStrings().lazyNumeric().string() };
     doTable4(state.context()->staticStrings().lazyYear().string(), twoDightNumericValues, 2);
 
     ret = opt.at("year");
@@ -517,7 +840,7 @@ String* IntlDateTimeFormatObject::initDateTimeFormatMainHelper(ExecutionState& s
         skeletonBuilder.appendString("y");
     }
 
-    Value allValues[5] = { state.context()->staticStrings().lazyTwoDigit().string(), state.context()->staticStrings().numeric.string(), state.context()->staticStrings().lazyNarrow().string(), state.context()->staticStrings().lazyShort().string(), state.context()->staticStrings().lazyLong().string() };
+    Value allValues[5] = { state.context()->staticStrings().lazyTwoDigit().string(), state.context()->staticStrings().lazyNumeric().string(), state.context()->staticStrings().lazyNarrow().string(), state.context()->staticStrings().lazyShort().string(), state.context()->staticStrings().lazyLong().string() };
     doTable4(state.context()->staticStrings().lazyMonth().string(), allValues, 5);
 
     ret = opt.at("month");
@@ -597,7 +920,7 @@ String* IntlDateTimeFormatObject::initDateTimeFormatMainHelper(ExecutionState& s
         skeletonBuilder.appendString("s");
     }
 
-    Value fractionalSecondDigits = Intl::getNumberOption(state, options.asObject(), state.context()->staticStrings().lazyFractionalSecondDigits().string(), 1, 3, Value());
+    Value fractionalSecondDigits = Intl::getNumberOption(state, options, state.context()->staticStrings().lazyFractionalSecondDigits().string(), 1, 3, Value());
     if (!fractionalSecondDigits.isUndefined()) {
         for (double i = 0; i < fractionalSecondDigits.asNumber(); i++) {
             skeletonBuilder.appendString("S");
@@ -605,30 +928,45 @@ String* IntlDateTimeFormatObject::initDateTimeFormatMainHelper(ExecutionState& s
         opt.insert(std::make_pair("fractionalSecondDigits", fractionalSecondDigits.toString(state)));
     }
 
-    Value shortLongValues[2] = { state.context()->staticStrings().lazyShort().string(), state.context()->staticStrings().lazyLong().string() };
-    doTable4(state.context()->staticStrings().lazyTimeZoneName().string(), shortLongValues, 2);
+    Value shortLongValues[] = { state.context()->staticStrings().lazyShort().string(),
+                                state.context()->staticStrings().lazyLong().string(),
+                                state.context()->staticStrings().lazyShortOffset().string(),
+                                state.context()->staticStrings().lazyLongOffset().string(),
+                                state.context()->staticStrings().lazyShortGeneric().string(),
+                                state.context()->staticStrings().lazyLongGeneric().string() };
+    doTable4(state.context()->staticStrings().lazyTimeZoneName().string(), shortLongValues, 6);
 
     ret = opt.at("timeZoneName");
     if (ret->equals("short")) {
         skeletonBuilder.appendString("z");
     } else if (ret->equals("long")) {
         skeletonBuilder.appendString("zzzz");
+    } else if (ret->equals("shortOffset")) {
+        skeletonBuilder.appendString("O");
+    } else if (ret->equals("longOffset")) {
+        skeletonBuilder.appendString("OOOO");
+    } else if (ret->equals("shortGeneric")) {
+        skeletonBuilder.appendString("v");
+    } else if (ret->equals("longGeneric")) {
+        skeletonBuilder.appendString("vvvv");
     }
 
     return hour;
 }
 
-void IntlDateTimeFormatObject::initDateTimeFormatOtherHelper(ExecutionState& state, const Value& dataLocale, const Value& dateStyle, const Value& timeStyle, const Value& hourCycle, const Value& hour12, String* hour, const StringMap& opt, std::string& dataLocaleWithExtensions, StringBuilder& skeletonBuilder)
+IntlDateTimeFormatObject::DateTimeFormatOtherHelperResult IntlDateTimeFormatObject::initDateTimeFormatOtherHelper(ExecutionState& state, Optional<IntlDateTimeFormatObject*> dateObject, const Value& dataLocale, String* timeZone, const Value& dateStyle, const Value& timeStyle, const Value& computedHourCycle, const Value& hourCycle, const Value& hour12, String* hour, const StringMap& opt, StringBuilder& skeletonBuilder, bool ignoreDay, bool ignoreYear, bool ignoreTimeZone)
 {
     UErrorCode status = U_ZERO_ERROR;
     UTF16StringData skeleton;
     UTF16StringDataNonGCStd patternBuffer;
 
-    LocalResourcePointer<UDateTimePatternGenerator> generator(udatpg_open(dataLocale.toString(state)->toUTF8StringData().data(), &status),
+    auto u8DataLocale = dataLocale.toString(state)->toUTF8StringData();
+
+    LocalResourcePointer<UDateTimePatternGenerator> generator(udatpg_open(u8DataLocale.data(), &status),
                                                               [](UDateTimePatternGenerator* d) { udatpg_close(d); });
     if (U_FAILURE(status)) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to initialize DateTimeFormat");
-        return;
+        return {};
     }
 
     // If dateStyle is not undefined or timeStyle is not undefined, then
@@ -665,19 +1003,20 @@ void IntlDateTimeFormatObject::initDateTimeFormatOtherHelper(ExecutionState& sta
 
         status = U_ZERO_ERROR;
         LocalResourcePointer<UDateFormat> dateFormatFromStyle(
-            udat_open(convertFormatStyle(m_timeStyle), convertFormatStyle(m_dateStyle), dataLocaleWithExtensions.data(), m_timeZone->toUTF16StringData().data(), m_timeZone->length(), nullptr, -1, &status),
+            udat_open(convertFormatStyle(timeStyle), convertFormatStyle(dateStyle), u8DataLocale.data(), timeZone->toUTF16StringData().data(), timeZone->length(), nullptr, -1, &status),
             [](UDateFormat* fmt) { udat_close(fmt); });
 
         if (U_FAILURE(status)) {
             ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to initialize DateTimeFormat");
-            return;
+            return {};
         }
 
         auto toPatternResult = INTL_ICU_STRING_BUFFER_OPERATION(udat_toPattern, dateFormatFromStyle.get(), false);
         patternBuffer = std::move(toPatternResult.second);
+        replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(patternBuffer);
         if (U_FAILURE(toPatternResult.first)) {
             ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to initialize DateTimeFormat");
-            return;
+            return {};
         }
 
         // It is possible that timeStyle includes dayPeriod, which is sensitive to hour-cycle.
@@ -690,8 +1029,8 @@ void IntlDateTimeFormatObject::initDateTimeFormatOtherHelper(ExecutionState& sta
         // We do not care about h11 vs. h12 and h23 vs. h24 difference here since this will be later adjusted by replaceHourCycleInPattern.
         //
         // test262/test/intl402/DateTimeFormat/prototype/format/timedatestyle-en.js includes the test for this behavior.
-        if (!Value(m_timeStyle).isUndefined() && (!hourCycle.isUndefinedOrNull() || !hour12.isUndefined())) {
-            bool isHour12 = hourCycle.isString() && (hourCycle.asString()->equals("h11") || hourCycle.asString()->equals("h12"));
+        if (!timeStyle.isUndefined() && (!computedHourCycle.isUndefinedOrNull() || !hour12.isUndefined())) {
+            bool isHour12 = computedHourCycle.isString() && (computedHourCycle.asString()->equals("h11") || computedHourCycle.asString()->equals("h12"));
             bool specifiedHour12 = false;
             // If hour12 is specified, we prefer it and ignore hourCycle.
             if (!hour12.isUndefined()) {
@@ -704,7 +1043,7 @@ void IntlDateTimeFormatObject::initDateTimeFormatOtherHelper(ExecutionState& sta
                 auto getSkeletonResult = INTL_ICU_STRING_BUFFER_OPERATION(udatpg_getSkeleton, nullptr, (UChar*)patternBuffer.data(), patternBuffer.size());
                 if (U_FAILURE(getSkeletonResult.first)) {
                     ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to initialize DateTimeFormat");
-                    return;
+                    return {};
                 }
 
                 UTF16StringDataNonGCStd skeleton = std::move(getSkeletonResult.second);
@@ -722,9 +1061,10 @@ void IntlDateTimeFormatObject::initDateTimeFormatOtherHelper(ExecutionState& sta
                 auto getBestPatternWithOptionsResult = INTL_ICU_STRING_BUFFER_OPERATION(udatpg_getBestPatternWithOptions, generator.get(), (UChar*)skeleton.data(), skeleton.length(), UDATPG_MATCH_HOUR_FIELD_LENGTH);
                 if (U_FAILURE(getBestPatternWithOptionsResult.first)) {
                     ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to initialize DateTimeFormat");
-                    return;
+                    return {};
                 }
                 patternBuffer = std::move(getBestPatternWithOptionsResult.second);
+                replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(patternBuffer);
             }
         }
 
@@ -739,22 +1079,29 @@ void IntlDateTimeFormatObject::initDateTimeFormatOtherHelper(ExecutionState& sta
         auto getBestPatternWithOptionsResult = INTL_ICU_STRING_BUFFER_OPERATION(udatpg_getBestPatternWithOptions, generator.get(), (UChar*)skeleton.data(), skeleton.length(), UDATPG_MATCH_HOUR_FIELD_LENGTH);
         if (U_FAILURE(getBestPatternWithOptionsResult.first)) {
             ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to initialize DateTimeFormat");
-            return;
+            return {};
         }
         patternBuffer = std::move(getBestPatternWithOptionsResult.second);
+        replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(patternBuffer);
     }
 
+    Value hourCycleBefore = hourCycle;
+    Value hourCycleAfter = hourCycleBefore;
     // If dateTimeFormat.[[Hour]] is not undefined, then
-    bool hasHourOption = hour->length();
+    // A timeStyle supplies an hour field through its selected pattern even
+    // though no explicit `hour` option was present. It therefore has the
+    // same resolved HourCycle/Hour12 semantics as an explicit hour field.
+    bool hasHourOption = hour->length() || !timeStyle.isUndefined();
     if (hasHourOption) {
         // Let hcDefault be dataLocaleData.[[hourCycle]].
         UTF16StringDataNonGCStd patternBuffer;
         auto getBestPatternResult = INTL_ICU_STRING_BUFFER_OPERATION(udatpg_getBestPattern, generator.get(), u"jjmm", 4);
         ASSERT(U_SUCCESS(getBestPatternResult.first));
         patternBuffer = std::move(getBestPatternResult.second);
+        replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(patternBuffer);
         auto hcDefault = readHourCycleFromPattern(patternBuffer);
         // Let hc be dateTimeFormat.[[HourCycle]].
-        auto hc = m_hourCycle;
+        auto hc = hourCycle;
         // If hc is null, then
         if (Value(hc).isUndefined()) {
             // Set hc to hcDefault.
@@ -764,25 +1111,17 @@ void IntlDateTimeFormatObject::initDateTimeFormatOtherHelper(ExecutionState& sta
         if (!hour12.isUndefined()) {
             // If hour12 is true, then
             if (hour12.asBoolean()) {
-                // If hcDefault is "h11" or "h23", then
-                if (hcDefault == "h11" || hcDefault == "h23") {
-                    // Set hc to "h11".
-                    hc = state.context()->staticStrings().lazyH11().string();
-                } else {
-                    // Set hc to "h12".
-                    hc = state.context()->staticStrings().lazyH12().string();
-                }
+                // ECMA-402 locale data uses h11 only for Japanese in the
+                // supported locale set; ICU's default j-hour pattern alone
+                // cannot distinguish this from locales whose requested
+                // 12-hour cycle is h12 (for example fr and it).
+                auto localeName = dataLocale.toString(state)->toNonGCUTF8StringData();
+                hc = localeName == "ja" || localeName.compare(0, 3, "ja-") == 0
+                    ? state.context()->staticStrings().lazyH11().string()
+                    : state.context()->staticStrings().lazyH12().string();
             } else {
-                // Assert: hour12 is false.
-                // If hcDefault is "h11" or "h23", then
-                if (hcDefault == "h11" || hcDefault == "h23") {
-                    // Set hc to "h23".
-                    hc = state.context()->staticStrings().lazyH23().string();
-                } else {
-                    // Else,
-                    // Set hc to "h24".
-                    hc = state.context()->staticStrings().lazyH24().string();
-                }
+                // ECMA-402 uses h23 for hour12: false in every locale.
+                hc = state.context()->staticStrings().lazyH23().string();
             }
         }
 
@@ -793,21 +1132,24 @@ void IntlDateTimeFormatObject::initDateTimeFormatOtherHelper(ExecutionState& sta
         // Else,
         //   Let pattern be bestFormat.[[pattern]].
         //   Let rangePatterns be bestFormat.[[rangePatterns]].
-        m_hourCycle = hc;
+        hourCycleAfter = hc;
     } else {
         // Set dateTimeFormat.[[HourCycle]] to undefined.
         // Let pattern be bestFormat.[[pattern]].
         // Let rangePatterns be bestFormat.[[rangePatterns]].
-        m_hourCycle = Value();
+        hourCycleAfter = Value();
     }
 
     // Set dateTimeFormat.[[Pattern]] to pattern.
     // Set dateTimeFormat.[[RangePatterns]] to rangePatterns.
     // Return dateTimeFormat.
-
+    Value hc = hourCycleAfter;
+    if (!hc.isString() && hourCycleBefore.isString()) {
+        hc = hourCycleBefore.asString();
+    }
     // After generating pattern from skeleton, we need to change h11 vs. h12 and h23 vs. h24 if hourCycle is specified.
-    if (!Value(m_hourCycle).isUndefined()) {
-        patternBuffer = updateHourCycleInPatternDueToHourCycle(patternBuffer, Value(m_hourCycle).asString());
+    if (!Value(hc).isUndefined()) {
+        patternBuffer = updateHourCycleInPatternDueToHourCycle(patternBuffer, Value(hc).asString());
     }
 
     // For each row in Table 4, except the header row, in table order, do
@@ -815,28 +1157,126 @@ void IntlDateTimeFormatObject::initDateTimeFormatOtherHelper(ExecutionState& sta
     // If bestFormat has a field [[<prop>]], then
     // Let p be bestFormat.[[<prop>]].
     // Set dateTimeFormat's internal slot whose name is the Internal Slot column of the row to p.
-    setDateFromPattern(state, patternBuffer, hasHourOption);
+    if (dateObject) {
+        dateObject->setDateFromPattern(state, patternBuffer, hasHourOption);
+    }
 
     status = U_ZERO_ERROR;
-    UTF16StringData timeZoneView = m_timeZone->toUTF16StringData();
-    m_icuDateFormat = udat_open(UDAT_PATTERN, UDAT_PATTERN, dataLocaleWithExtensions.data(), (UChar*)timeZoneView.data(), timeZoneView.length(), (UChar*)patternBuffer.data(), patternBuffer.length(), &status);
+    UTF16StringData timeZoneView = timeZone->toUTF16StringData();
+    // Plain Temporal values are formatted as their ISO fields, not as an
+    // instant interpreted in DateTimeFormat object's [[TimeZone]].
+    if (ignoreTimeZone) {
+        timeZoneView = state.context()->staticStrings().UTC.string()->toUTF16StringData();
+    }
+    if (auto offset = parseUTCOffsetInMinutes((UTF16String(timeZoneView.data(), timeZoneView.length())).bufferAccessData())) {
+        int64_t minutes = offset.value();
+        int64_t absMinutes = std::abs(minutes);
+        std::string timeZoneForICU = std::string("GMT") + (minutes < 0 ? "-" : "+")
+            + pad('0', 2, std::to_string(absMinutes / 60)) + pad('0', 2, std::to_string(absMinutes % 60));
+        timeZoneView = utf8StringToUTF16String(timeZoneForICU.data(), timeZoneForICU.length());
+    }
+
+    auto replacePattern = [](UTF16StringDataNonGCStd& patternBuffer, char16_t big, char16_t small) -> UTF16StringDataNonGCStd {
+        auto replaceString = [](UTF16StringDataNonGCStd& subject, const UTF16StringDataNonGCStd& search, const UTF16StringDataNonGCStd& replace) -> UTF16StringDataNonGCStd {
+            size_t pos = 0;
+            while ((pos = subject.find(search, pos)) != UTF16StringDataNonGCStd::npos) {
+                subject.replace(pos, search.length(), replace);
+                pos += replace.length();
+            }
+            return subject;
+        };
+
+        patternBuffer = replaceString(patternBuffer, UTF16StringDataNonGCStd(&big, 1), UTF16StringDataNonGCStd(&small, 1));
+
+        Optional<size_t> removeStart;
+        Optional<size_t> removeEnd;
+
+        int patternLength = patternBuffer.size();
+        for (int i = 0; i < patternLength; i++) {
+            auto c = patternBuffer[i];
+            if (c == small) {
+                removeStart = i;
+                removeEnd = i + 1;
+
+                for (int j = i - 1; j >= 0; j--) {
+                    auto c = patternBuffer[j];
+                    if (c == '/' || c == ',' || c == '.') {
+                        removeStart = j;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+
+                for (int j = i + 1; j < patternLength; j++) {
+                    auto c = patternBuffer[j];
+                    if (c == ' ') {
+                        removeEnd = j + 1;
+                        break;
+                    } else if (c == small) {
+                        removeEnd = j + 1;
+                    }
+                }
+                break;
+            }
+        }
+
+        if (removeStart && removeEnd) {
+            patternBuffer.replace(removeStart.value(), removeEnd.value() - removeStart.value(), u"");
+        }
+
+        patternBuffer = replaceString(patternBuffer, u"  ", u" ");
+        while (patternBuffer.size() && (patternBuffer.back() == ' ' || patternBuffer.back() == ',' || patternBuffer.back() == '/' || patternBuffer.back() == '.')) {
+            patternBuffer.pop_back();
+        }
+
+        while (patternBuffer.size() && patternBuffer.front() == ' ') {
+            patternBuffer.erase(patternBuffer.begin());
+        }
+
+        return patternBuffer;
+    };
+
+    if (ignoreDay) {
+        patternBuffer = replacePattern(patternBuffer, 'D', 'd');
+        patternBuffer = replacePattern(patternBuffer, 'E', 'e');
+        patternBuffer = replacePattern(patternBuffer, 'C', 'c');
+    }
+
+    if (ignoreYear) {
+        patternBuffer = replacePattern(patternBuffer, 'Y', 'y');
+        patternBuffer = replacePattern(patternBuffer, 'U', 'u');
+        patternBuffer = replacePattern(patternBuffer, 'G', 'g');
+        patternBuffer = replacePattern(patternBuffer, 'R', 'r');
+    }
+
+    if (ignoreTimeZone) {
+        patternBuffer = replacePattern(patternBuffer, 'Z', 'z');
+        patternBuffer = replacePattern(patternBuffer, 'O', 'o');
+        patternBuffer = replacePattern(patternBuffer, 'V', 'v');
+        patternBuffer = replacePattern(patternBuffer, 'X', 'x');
+    }
+
+    auto timeZoneICU = new UTF16String(std::move(timeZoneView));
+    auto icuDateFormat = udat_open(UDAT_PATTERN, UDAT_PATTERN, u8DataLocale.data(), timeZoneICU->bufferAccessData().bufferAs16Bit,
+                                   timeZoneICU->length(), (UChar*)patternBuffer.data(), patternBuffer.length(), &status);
     if (U_FAILURE(status)) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to initialize DateTimeFormat");
-        return;
+        return {};
     }
-
-    addFinalizer([](PointerValue* obj, void* data) {
-        IntlDateTimeFormatObject* self = (IntlDateTimeFormatObject*)obj;
-        udat_close(self->m_icuDateFormat);
-    },
-                 nullptr);
 
     status = U_ZERO_ERROR;
-    UCalendar* cal = const_cast<UCalendar*>(udat_getCalendar(m_icuDateFormat));
+    UCalendar* cal = const_cast<UCalendar*>(udat_getCalendar(icuDateFormat));
     std::string type(ucal_getType(cal, &status));
-    if (status == U_ZERO_ERROR && std::string("gregorian") == type) {
+    if (status == U_ZERO_ERROR && (type == "gregorian" || type == "iso8601")) {
         ucal_setGregorianChange(cal, minECMAScriptTime, &status);
     }
+
+    return {
+        icuDateFormat,
+        hourCycleAfter,
+        timeZoneICU
+    };
 }
 
 void IntlDateTimeFormatObject::setDateFromPattern(ExecutionState& state, UTF16StringDataNonGCStd& patternBuffer, bool hasHourOption)
@@ -879,7 +1319,7 @@ void IntlDateTimeFormatObject::setDateFromPattern(ExecutionState& state, UTF16St
             break;
         case 'y':
             if (count == 1) {
-                m_year = state.context()->staticStrings().numeric.string();
+                m_year = state.context()->staticStrings().lazyNumeric().string();
             } else if (count == 2) {
                 m_year = state.context()->staticStrings().lazyTwoDigit().string();
             }
@@ -887,7 +1327,7 @@ void IntlDateTimeFormatObject::setDateFromPattern(ExecutionState& state, UTF16St
         case 'M':
         case 'L':
             if (count == 1) {
-                m_month = state.context()->staticStrings().numeric.string();
+                m_month = state.context()->staticStrings().lazyNumeric().string();
             } else if (count == 2) {
                 m_month = state.context()->staticStrings().lazyTwoDigit().string();
             } else if (count == 3) {
@@ -911,7 +1351,7 @@ void IntlDateTimeFormatObject::setDateFromPattern(ExecutionState& state, UTF16St
             break;
         case 'd':
             if (count == 1) {
-                m_day = state.context()->staticStrings().numeric.string();
+                m_day = state.context()->staticStrings().lazyNumeric().string();
             } else if (count == 2) {
                 m_day = state.context()->staticStrings().lazyTwoDigit().string();
             }
@@ -932,32 +1372,45 @@ void IntlDateTimeFormatObject::setDateFromPattern(ExecutionState& state, UTF16St
         case 'k':
         case 'K':
             if (count == 1) {
-                m_hour = state.context()->staticStrings().numeric.string();
+                m_hour = state.context()->staticStrings().lazyNumeric().string();
             } else if (count == 2) {
                 m_hour = state.context()->staticStrings().lazyTwoDigit().string();
             }
             break;
         case 'm':
             if (count == 1) {
-                m_minute = state.context()->staticStrings().numeric.string();
+                m_minute = state.context()->staticStrings().lazyNumeric().string();
             } else if (count == 2) {
                 m_minute = state.context()->staticStrings().lazyTwoDigit().string();
             }
             break;
         case 's':
             if (count == 1) {
-                m_second = state.context()->staticStrings().numeric.string();
+                m_second = state.context()->staticStrings().lazyNumeric().string();
             } else if (count == 2) {
                 m_second = state.context()->staticStrings().lazyTwoDigit().string();
             }
             break;
         case 'z':
-        case 'v':
         case 'V':
             if (count == 1) {
                 m_timeZoneName = state.context()->staticStrings().lazyShort().string();
             } else if (count == 4) {
                 m_timeZoneName = state.context()->staticStrings().lazyLong().string();
+            }
+            break;
+        case 'O':
+            if (count == 1) {
+                m_timeZoneName = state.context()->staticStrings().lazyShortOffset().string();
+            } else if (count == 4) {
+                m_timeZoneName = state.context()->staticStrings().lazyLongOffset().string();
+            }
+            break;
+        case 'v':
+            if (count == 1) {
+                m_timeZoneName = state.context()->staticStrings().lazyShortGeneric().string();
+            } else if (count == 4) {
+                m_timeZoneName = state.context()->staticStrings().lazyLongGeneric().string();
             }
             break;
         case 'S':
@@ -967,32 +1420,305 @@ void IntlDateTimeFormatObject::setDateFromPattern(ExecutionState& state, UTF16St
     }
 }
 
+std::tuple<double, LocalResourcePointer<UDateFormat>, bool> IntlDateTimeFormatObject::icuFormatTemporalHelper(ExecutionState& state, Value value, bool allowZonedDateTime)
+{
+    LocalResourcePointer<UDateFormat> newFormatHolder(nullptr, [](UDateFormat* fmt) {
+        udat_close(fmt);
+    });
+
+    double x;
+    bool isPlainTemporal = false;
+    if (value.isUndefined()) {
+        x = DateObject::currentTime();
+    } else {
+#if defined(ENABLE_TEMPORAL)
+        auto dateTimeValue = Temporal::handleDateTimeValue(state, this, value, allowZonedDateTime);
+        x = dateTimeValue.first;
+
+        if (dateTimeValue.second) {
+            isPlainTemporal = dateTimeValue.second.value() != TemporalKind::Instant && dateTimeValue.second.value() != TemporalKind::ZonedDateTime;
+            bool ignoreDay = dateTimeValue.second.value() == TemporalKind::PlainYearMonth;
+            bool ignoreYear = dateTimeValue.second.value() == TemporalKind::PlainMonthDay;
+            bool ignoreTimeZone = dateTimeValue.second.value() != TemporalKind::ZonedDateTime && dateTimeValue.second.value() != TemporalKind::Instant;
+            // An era alone does not select date or time fields for a Temporal value.
+            // Temporal supplies the value-kind default fields in that case, retaining the era.
+            bool temporalNeedsDefaultFields = (dateTimeValue.second.value() == TemporalKind::PlainDateTime || dateTimeValue.second.value() == TemporalKind::PlainDate || dateTimeValue.second.value() == TemporalKind::PlainMonthDay || dateTimeValue.second.value() == TemporalKind::PlainYearMonth || dateTimeValue.second.value() == TemporalKind::PlainTime || dateTimeValue.second.value() == TemporalKind::Instant || dateTimeValue.second.value() == TemporalKind::ZonedDateTime)
+                && !m_era.isUndefined()
+                && m_year.isUndefined() && m_month.isUndefined() && m_day.isUndefined() && m_weekday.isUndefined()
+                && m_dayPeriod.isUndefined() && m_hour.isUndefined() && m_minute.isUndefined() && m_second.isUndefined()
+                && m_fractionalSecondDigits.isUndefined();
+            if ((m_wasThereNoFormatOption || temporalNeedsDefaultFields) && m_dateStyle.isUndefined() && m_timeStyle.isUndefined()) {
+                StringMap opt;
+                StringBuilder skeletonBuilder;
+                Object* options = new Object(state, Object::PrototypeIsNull);
+                String* numeric = state.context()->staticStrings().lazyNumeric().string();
+                String* shortString = state.context()->staticStrings().lazyShort().string();
+                String* noneString = state.context()->staticStrings().lazyNone().string();
+
+                if (dateTimeValue.second.value() == TemporalKind::Instant) {
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyYear(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMonth(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyDay(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyHour(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMinute(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazySecond(), ObjectPropertyDescriptor(numeric));
+                    if (!m_timeZoneName.isUndefined()) {
+                        options->directDefineOwnProperty(state, state.context()->staticStrings().lazyTimeZoneName(), ObjectPropertyDescriptor(m_timeZoneName));
+                    }
+                    if (!m_era.isUndefined()) {
+                        options->directDefineOwnProperty(state, state.context()->staticStrings().lazyEra(), ObjectPropertyDescriptor(m_era));
+                    }
+                } else if (dateTimeValue.second.value() == TemporalKind::ZonedDateTime) {
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyYear(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMonth(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyDay(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyHour(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMinute(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazySecond(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyTimeZoneName(), ObjectPropertyDescriptor(m_timeZoneName.isUndefined() ? shortString : Value(m_timeZoneName)));
+                    if (!m_era.isUndefined()) {
+                        options->directDefineOwnProperty(state, state.context()->staticStrings().lazyEra(), ObjectPropertyDescriptor(m_era));
+                    }
+                } else if (dateTimeValue.second.value() == TemporalKind::PlainDate) {
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyYear(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMonth(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyDay(), ObjectPropertyDescriptor(numeric));
+                    if (!m_era.isUndefined()) {
+                        options->directDefineOwnProperty(state, state.context()->staticStrings().lazyEra(), ObjectPropertyDescriptor(m_era));
+                    }
+                } else if (dateTimeValue.second.value() == TemporalKind::PlainTime) {
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyHour(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMinute(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazySecond(), ObjectPropertyDescriptor(numeric));
+                } else if (dateTimeValue.second.value() == TemporalKind::PlainDateTime) {
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyYear(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMonth(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyDay(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyHour(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMinute(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazySecond(), ObjectPropertyDescriptor(numeric));
+                    if (!m_era.isUndefined()) {
+                        options->directDefineOwnProperty(state, state.context()->staticStrings().lazyEra(), ObjectPropertyDescriptor(m_era));
+                    }
+                } else if (dateTimeValue.second.value() == TemporalKind::PlainMonthDay) {
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMonth(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyDay(), ObjectPropertyDescriptor(numeric));
+                } else if (dateTimeValue.second.value() == TemporalKind::PlainYearMonth) {
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyYear(), ObjectPropertyDescriptor(numeric));
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMonth(), ObjectPropertyDescriptor(numeric));
+                    if (!m_era.isUndefined()) {
+                        options->directDefineOwnProperty(state, state.context()->staticStrings().lazyEra(), ObjectPropertyDescriptor(m_era));
+                    }
+                } else {
+                    ASSERT_NOT_REACHED();
+                }
+
+                String* hour = initDateTimeFormatMainHelper(state, opt, options, Value(), skeletonBuilder);
+                auto result = initDateTimeFormatOtherHelper(state, NullOption, m_dataLocale, m_timeZone, Value(), Value(), m_temporalHourCycle, m_temporalHourCycle, Value(), hour, opt, skeletonBuilder, ignoreDay, ignoreYear, ignoreTimeZone);
+                newFormatHolder.reset(result.icuDateFormat.value());
+            } else if (isPlainTemporal && !m_isTemporalToLocaleString && (!m_dateStyle.isUndefined() || !m_timeStyle.isUndefined()) && (dateTimeValue.second.value() == TemporalKind::PlainDateTime || ((dateTimeValue.second.value() == TemporalKind::PlainDate || dateTimeValue.second.value() == TemporalKind::PlainYearMonth || dateTimeValue.second.value() == TemporalKind::PlainMonthDay) && !m_dateStyle.isUndefined()) || (dateTimeValue.second.value() == TemporalKind::PlainTime && !m_timeStyle.isUndefined()))) {
+                StringMap opt;
+                StringBuilder skeletonBuilder;
+                Object* options = new Object(state, Object::PrototypeIsNull);
+                Value dateStyle = dateTimeValue.second.value() == TemporalKind::PlainTime ? Value() : Value(m_dateStyle);
+                Value timeStyle = (dateTimeValue.second.value() == TemporalKind::PlainDate || dateTimeValue.second.value() == TemporalKind::PlainYearMonth || dateTimeValue.second.value() == TemporalKind::PlainMonthDay) ? Value() : Value(m_timeStyle);
+                String* hour = initDateTimeFormatMainHelper(state, opt, options, Value(), skeletonBuilder);
+                auto result = initDateTimeFormatOtherHelper(state, NullOption, m_dataLocale, m_timeZone, dateStyle, timeStyle, m_hourCycle, m_hourCycle, Value(), hour, opt, skeletonBuilder, ignoreDay, ignoreYear, ignoreTimeZone);
+                newFormatHolder.reset(result.icuDateFormat.value());
+            } else if ((dateTimeValue.second.value() == TemporalKind::PlainDate) && !m_wasThereNoFormatOption && m_year.isUndefined() && m_month.isUndefined() && m_day.isUndefined() && m_weekday.isUndefined()) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Invalid option to YearMonth");
+            } else if ((dateTimeValue.second.value() == TemporalKind::PlainYearMonth) && !m_wasThereNoFormatOption && m_year.isUndefined() && m_month.isUndefined() && m_weekday.isUndefined()) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Invalid option to YearMonth");
+            } else if ((dateTimeValue.second.value() == TemporalKind::PlainMonthDay) && !m_wasThereNoFormatOption && m_month.isUndefined() && m_day.isUndefined()) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Invalid option to MonthDay");
+            } else if ((dateTimeValue.second.value() == TemporalKind::PlainTime) && !m_wasThereNoFormatOption && m_hour.isUndefined() && m_minute.isUndefined() && m_second.isUndefined() && m_fractionalSecondDigits.isUndefined() && m_dayPeriod.isUndefined()) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Invalid option to PlainTime");
+            } else if ((dateTimeValue.second.value() == TemporalKind::PlainYearMonth || dateTimeValue.second.value() == TemporalKind::PlainMonthDay) && !m_timeStyle.isUndefined()) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "can't set option timeStyle for date formats");
+            } else if ((dateTimeValue.second.value() == TemporalKind::PlainDate) && !m_timeStyle.isUndefined()) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "can't set option timeStyle for date formats");
+            } else if ((dateTimeValue.second.value() == TemporalKind::PlainYearMonth || dateTimeValue.second.value() == TemporalKind::PlainMonthDay) && m_wasThereNoFormatOption && !m_dateStyle.isUndefined()) {
+                StringMap opt;
+                StringBuilder skeletonBuilder;
+                Object* options = new Object(state, Object::PrototypeIsNull);
+                String* hour = initDateTimeFormatMainHelper(state, opt, options, Value(), skeletonBuilder);
+                auto result = initDateTimeFormatOtherHelper(state, NullOption, m_dataLocale, m_timeZone, m_dateStyle, Value(), Value(), Value(), Value(), hour, opt, skeletonBuilder, ignoreDay, ignoreYear, ignoreTimeZone);
+                newFormatHolder.reset(result.icuDateFormat.value());
+            } else if (dateTimeValue.second.value() == TemporalKind::PlainTime && m_wasThereNoFormatOption && !m_timeStyle.isUndefined() && m_dateStyle.isUndefined()) {
+                StringMap opt;
+                StringBuilder skeletonBuilder;
+                Object* options = new Object(state, Object::PrototypeIsNull);
+                String* hour = initDateTimeFormatMainHelper(state, opt, options, Value(), skeletonBuilder);
+                auto result = initDateTimeFormatOtherHelper(state, NullOption, m_dataLocale, m_timeZone, Value(), m_timeStyle, Value(), Value(), Value(), hour, opt, skeletonBuilder, ignoreDay, ignoreYear, ignoreTimeZone);
+                newFormatHolder.reset(result.icuDateFormat.value());
+            } else if ((dateTimeValue.second.value() == TemporalKind::PlainTime) && !m_dateStyle.isUndefined()) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "can't set option dateStyle for time formats");
+            } else if (dateTimeValue.second.value() == TemporalKind::PlainDate && m_wasThereNoFormatOption && !m_dateStyle.isUndefined()) {
+                StringMap opt;
+                StringBuilder skeletonBuilder;
+                Object* options = new Object(state, Object::PrototypeIsNull);
+                String* hour = initDateTimeFormatMainHelper(state, opt, options, Value(), skeletonBuilder);
+                auto result = initDateTimeFormatOtherHelper(state, NullOption, m_dataLocale, m_timeZone, m_dateStyle, Value(), Value(), Value(), Value(), hour, opt, skeletonBuilder, ignoreDay, ignoreYear, ignoreTimeZone);
+                newFormatHolder.reset(result.icuDateFormat.value());
+            } else if (dateTimeValue.second.value() == TemporalKind::PlainDateTime && m_wasThereNoFormatOption) {
+                StringMap opt;
+                StringBuilder skeletonBuilder;
+                Object* options = new Object(state, Object::PrototypeIsNull);
+                String* hour = initDateTimeFormatMainHelper(state, opt, options, Value(), skeletonBuilder);
+                auto result = initDateTimeFormatOtherHelper(state, NullOption, m_dataLocale, m_timeZone, m_dateStyle, m_timeStyle, Value(), Value(), Value(), hour, opt, skeletonBuilder, ignoreDay, ignoreYear, ignoreTimeZone);
+                newFormatHolder.reset(result.icuDateFormat.value());
+            } else if ((dateTimeValue.second.value() == TemporalKind::PlainDate) && !m_wasThereNoFormatOption) {
+                StringMap opt;
+                StringBuilder skeletonBuilder;
+                Object* options = new Object(state, Object::PrototypeIsNull);
+
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyYear(), ObjectPropertyDescriptor(m_year));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMonth(), ObjectPropertyDescriptor(m_month));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyDay(), ObjectPropertyDescriptor(m_day));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyWeekday(), ObjectPropertyDescriptor(m_weekday));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyEra(), ObjectPropertyDescriptor(m_era));
+
+                String* hour = initDateTimeFormatMainHelper(state, opt, options, Value(), skeletonBuilder);
+                auto result = initDateTimeFormatOtherHelper(state, NullOption, m_dataLocale, m_timeZone, Value(), Value(), Value(), Value(), Value(), hour, opt, skeletonBuilder, ignoreDay, ignoreYear, ignoreTimeZone);
+                newFormatHolder.reset(result.icuDateFormat.value());
+            } else if ((dateTimeValue.second.value() == TemporalKind::PlainYearMonth) && !m_wasThereNoFormatOption) {
+                StringMap opt;
+                StringBuilder skeletonBuilder;
+                Object* options = new Object(state, Object::PrototypeIsNull);
+
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyYear(), ObjectPropertyDescriptor(m_year));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMonth(), ObjectPropertyDescriptor(m_month));
+
+                String* hour = initDateTimeFormatMainHelper(state, opt, options, Value(), skeletonBuilder);
+                auto result = initDateTimeFormatOtherHelper(state, NullOption, m_dataLocale, m_timeZone, Value(), Value(), Value(), Value(), Value(), hour, opt, skeletonBuilder, ignoreDay, ignoreYear, ignoreTimeZone);
+                newFormatHolder.reset(result.icuDateFormat.value());
+            } else if ((dateTimeValue.second.value() == TemporalKind::PlainMonthDay) && !m_wasThereNoFormatOption) {
+                StringMap opt;
+                StringBuilder skeletonBuilder;
+                Object* options = new Object(state, Object::PrototypeIsNull);
+
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMonth(), ObjectPropertyDescriptor(m_month));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyDay(), ObjectPropertyDescriptor(m_day));
+
+                String* hour = initDateTimeFormatMainHelper(state, opt, options, Value(), skeletonBuilder);
+                auto result = initDateTimeFormatOtherHelper(state, NullOption, m_dataLocale, m_timeZone, Value(), Value(), Value(), Value(), Value(), hour, opt, skeletonBuilder, ignoreDay, ignoreYear, ignoreTimeZone);
+                newFormatHolder.reset(result.icuDateFormat.value());
+            } else if ((dateTimeValue.second.value() == TemporalKind::PlainTime) && !m_wasThereNoFormatOption) {
+                StringMap opt;
+                StringBuilder skeletonBuilder;
+                Object* options = new Object(state, Object::PrototypeIsNull);
+
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyHour(), ObjectPropertyDescriptor(m_hour));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMinute(), ObjectPropertyDescriptor(m_minute));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazySecond(), ObjectPropertyDescriptor(m_second));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyFractionalSecondDigits(), ObjectPropertyDescriptor(m_fractionalSecondDigits));
+                if (!m_dayPeriodInput.isUndefined()) {
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyDayPeriod(), ObjectPropertyDescriptor(m_dayPeriodInput));
+                }
+                String* hour = initDateTimeFormatMainHelper(state, opt, options, Value(), skeletonBuilder);
+                auto result = initDateTimeFormatOtherHelper(state, NullOption, m_dataLocale, m_timeZone, Value(), Value(), Value(), m_hourCycle, Value(), hour, opt, skeletonBuilder, ignoreDay, ignoreYear, ignoreTimeZone);
+                newFormatHolder.reset(result.icuDateFormat.value());
+            } else if ((dateTimeValue.second.value() == TemporalKind::PlainDateTime) && !m_wasThereNoFormatOption) {
+                StringMap opt;
+                StringBuilder skeletonBuilder;
+                Object* options = new Object(state, Object::PrototypeIsNull);
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyYear(), ObjectPropertyDescriptor(m_year));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMonth(), ObjectPropertyDescriptor(m_month));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyDay(), ObjectPropertyDescriptor(m_day));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyWeekday(), ObjectPropertyDescriptor(m_weekday));
+                if (!m_era.isUndefined()) {
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyEra(), ObjectPropertyDescriptor(m_era));
+                }
+                if (!m_dayPeriodInput.isUndefined()) {
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyDayPeriod(), ObjectPropertyDescriptor(m_dayPeriodInput));
+                }
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyHour(), ObjectPropertyDescriptor(m_hour));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMinute(), ObjectPropertyDescriptor(m_minute));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazySecond(), ObjectPropertyDescriptor(m_second));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyFractionalSecondDigits(), ObjectPropertyDescriptor(m_fractionalSecondDigits));
+
+                String* hour = initDateTimeFormatMainHelper(state, opt, options, Value(), skeletonBuilder);
+                auto result = initDateTimeFormatOtherHelper(state, NullOption, m_dataLocale, m_timeZone, Value(), Value(), m_hourCycle, m_hourCycle, Value(), hour, opt, skeletonBuilder, ignoreDay, ignoreYear, ignoreTimeZone);
+                newFormatHolder.reset(result.icuDateFormat.value());
+            } else if ((dateTimeValue.second.value() == TemporalKind::Instant) && !m_wasThereNoFormatOption) {
+                StringMap opt;
+                StringBuilder skeletonBuilder;
+                Object* options = new Object(state, Object::PrototypeIsNull);
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyYear(), ObjectPropertyDescriptor(m_year));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMonth(), ObjectPropertyDescriptor(m_month));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyDay(), ObjectPropertyDescriptor(m_day));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyWeekday(), ObjectPropertyDescriptor(m_weekday));
+                if (!m_era.isUndefined()) {
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyEra(), ObjectPropertyDescriptor(m_era));
+                }
+                if (!m_dayPeriodInput.isUndefined()) {
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyDayPeriod(), ObjectPropertyDescriptor(m_dayPeriodInput));
+                }
+
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyHour(), ObjectPropertyDescriptor(m_hour));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyMinute(), ObjectPropertyDescriptor(m_minute));
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazySecond(), ObjectPropertyDescriptor(m_second));
+                if (!m_timeZoneName.isUndefined()) {
+                    options->directDefineOwnProperty(state, state.context()->staticStrings().lazyTimeZoneName(), ObjectPropertyDescriptor(m_timeZoneName));
+                }
+                options->directDefineOwnProperty(state, state.context()->staticStrings().lazyFractionalSecondDigits(), ObjectPropertyDescriptor(m_fractionalSecondDigits));
+
+                String* hour = initDateTimeFormatMainHelper(state, opt, options, Value(), skeletonBuilder);
+                auto result = initDateTimeFormatOtherHelper(state, NullOption, m_dataLocale, m_timeZone, m_dateStyle, m_timeStyle, m_hourCycle, m_hourCycle, Value(), hour, opt, skeletonBuilder, ignoreDay, ignoreYear, ignoreTimeZone);
+                newFormatHolder.reset(result.icuDateFormat.value());
+            }
+        }
+#else
+        x = value.toNumber(state);
+#endif
+    }
+    return std::make_tuple(x, std::move(newFormatHolder), isPlainTemporal);
+}
+
+UTF16StringDataNonGCStd IntlDateTimeFormatObject::format(ExecutionState& state, Value value, bool allowZonedDateTime)
+{
+    auto utilResult = icuFormatTemporalHelper(state, value, allowZonedDateTime);
+    double x = std::get<0>(utilResult);
+    auto icuFormat = std::get<1>(utilResult).get() ? std::get<1>(utilResult).get() : m_icuDateFormat;
+    return format(state, icuFormat, x, std::get<2>(utilResult));
+}
+
 UTF16StringDataNonGCStd IntlDateTimeFormatObject::format(ExecutionState& state, double x)
+{
+    return format(state, m_icuDateFormat, x);
+}
+
+UTF16StringDataNonGCStd IntlDateTimeFormatObject::format(ExecutionState& state, UDateFormat* dateFormat, double x, bool isPlainTemporal)
 {
     // If x is not a finite Number, then throw a RangeError exception.
     // If x is NaN, throw a RangeError exception
     // If abs(time) > 8.64 × 10^15, return NaN.
-    if (std::isinf(x) || std::isnan(x) || !IS_IN_TIME_RANGE(x)) {
+    if (std::isinf(x) || std::isnan(x) || (!isPlainTemporal && !IS_IN_TIME_RANGE(x))) {
         ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "date value is valid in DateTimeFormat format()");
     }
 
     x = Value(Value::DoubleToIntConvertibleTestNeeds, x).toInteger(state);
 
     // Delegate remaining steps to ICU.
-    auto formatResult = INTL_ICU_STRING_BUFFER_OPERATION_COMPLEX(udat_format, nullptr, m_icuDateFormat, x);
+    auto formatResult = INTL_ICU_STRING_BUFFER_OPERATION_COMPLEX(udat_format, nullptr, dateFormat, x);
     if (U_FAILURE(formatResult.first)) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to format date value");
     }
 
+    replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(formatResult.second);
+
     return formatResult.second;
 }
 
-ArrayObject* IntlDateTimeFormatObject::formatToParts(ExecutionState& state, double x)
+ArrayObject* IntlDateTimeFormatObject::formatToParts(ExecutionState& state, Value xInput)
 {
+    auto utilResult = icuFormatTemporalHelper(state, xInput, false);
+    double x = std::get<0>(utilResult);
+    auto icuFormat = std::get<1>(utilResult) ? std::get<1>(utilResult).get() : m_icuDateFormat;
     // If x is not a finite Number, then throw a RangeError exception.
     // If x is NaN, throw a RangeError exception
     // If abs(time) > 8.64 × 10^15, return NaN.
-    if (std::isinf(x) || std::isnan(x) || !IS_IN_TIME_RANGE(x)) {
+    if (std::isinf(x) || std::isnan(x) || (!std::get<2>(utilResult) && !IS_IN_TIME_RANGE(x))) {
         ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "date value is not valid in DateTimeFormat formatToParts()");
     }
 
@@ -1006,8 +1732,9 @@ ArrayObject* IntlDateTimeFormatObject::formatToParts(ExecutionState& state, doub
     fpositer = ufieldpositer_open(&status);
     ASSERT(U_SUCCESS(status));
 
-    auto formatResult = INTL_ICU_STRING_BUFFER_OPERATION_COMPLEX(udat_formatForFields, fpositer, m_icuDateFormat, x);
+    auto formatResult = INTL_ICU_STRING_BUFFER_OPERATION_COMPLEX(udat_formatForFields, fpositer, icuFormat, x);
     UTF16StringDataNonGCStd resultString = std::move(formatResult.second);
+    replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(resultString);
 
     struct FieldItem {
         int32_t start;
@@ -1096,8 +1823,10 @@ ArrayObject* IntlDateTimeFormatObject::formatToParts(ExecutionState& state, doub
     return result;
 }
 
-Value IntlDateTimeFormatObject::toDateTimeOptions(ExecutionState& state, Value options, Value required, Value defaults)
+std::pair<Value, bool> IntlDateTimeFormatObject::toDateTimeOptions(ExecutionState& state, Value options, Value required, Value defaults)
 {
+    bool wasThereNoFormatOption = false;
+
     // If options is undefined, then let options be null, else let options be ToObject(options).
     if (options.isUndefined()) {
         options = Value(Value::Null);
@@ -1135,24 +1864,28 @@ Value IntlDateTimeFormatObject::toDateTimeOptions(ExecutionState& state, Value o
         toDateTimeOptionsTest(state, options, state.context()->staticStrings().lazyFractionalSecondDigits(), needDefaults);
     }
 
+    if (needDefaults) {
+        wasThereNoFormatOption = true;
+    }
+
     // Let dateStyle be ? Get(options, "dateStyle").
-    Value dateStyle = options.asObject()->get(state, state.context()->staticStrings().lazyDateStyle()).value(state, options);
+    bool dateStyle = options.asObject()->hasProperty(state, state.context()->staticStrings().lazyDateStyle());
     // Let timeStyle be ? Get(options, "timeStyle").
-    Value timeStyle = options.asObject()->get(state, state.context()->staticStrings().lazyTimeStyle()).value(state, options);
+    bool timeStyle = options.asObject()->hasProperty(state, state.context()->staticStrings().lazyTimeStyle());
     // If dateStyle is not undefined or timeStyle is not undefined, let needDefaults be false.
-    if (!dateStyle.isUndefined() || !timeStyle.isUndefined()) {
+    if (dateStyle || timeStyle) {
         needDefaults = false;
     }
     // If required is "date" and timeStyle is not undefined, then
     if (required.equalsTo(state, state.context()->staticStrings().lazyDate().string())) {
-        if (!timeStyle.isUndefined()) {
+        if (timeStyle) {
             // Throw a TypeError exception.
             ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "The given option value is invalid");
         }
     }
     // If required is "time" and dateStyle is not undefined, then
     if (required.equalsTo(state, state.context()->staticStrings().lazyTime().string())) {
-        if (!dateStyle.isUndefined()) {
+        if (dateStyle) {
             // Throw a TypeError exception.
             ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "The given option value is invalid");
         }
@@ -1163,7 +1896,7 @@ Value IntlDateTimeFormatObject::toDateTimeOptions(ExecutionState& state, Value o
         // For each of the property names "year", "month", "day":
         // Call the [[DefineOwnProperty]] internal method of options with the property name,
         // Property Descriptor {[[Value]]: "numeric", [[Writable]]: true, [[Enumerable]]: true, [[Configurable]]: true}, and false.
-        String* v = state.context()->staticStrings().numeric.string();
+        String* v = state.context()->staticStrings().lazyNumeric().string();
         options.asObject()->defineOwnPropertyThrowsException(state, ObjectPropertyName(state.context()->staticStrings().lazyYear()), ObjectPropertyDescriptor(v, ObjectPropertyDescriptor::AllPresent));
         options.asObject()->defineOwnPropertyThrowsException(state, ObjectPropertyName(state.context()->staticStrings().lazyMonth()), ObjectPropertyDescriptor(v, ObjectPropertyDescriptor::AllPresent));
         options.asObject()->defineOwnPropertyThrowsException(state, ObjectPropertyName(state.context()->staticStrings().lazyDay()), ObjectPropertyDescriptor(v, ObjectPropertyDescriptor::AllPresent));
@@ -1172,13 +1905,537 @@ Value IntlDateTimeFormatObject::toDateTimeOptions(ExecutionState& state, Value o
     if (needDefaults && (defaults.equalsTo(state, state.context()->staticStrings().lazyTime().string()) || defaults.equalsTo(state, state.context()->staticStrings().all.string()))) {
         // For each of the property names "hour", "minute", "second":
         // Call the [[DefineOwnProperty]] internal method of options with the property name, Property Descriptor {[[Value]]: "numeric", [[Writable]]: true, [[Enumerable]]: true, [[Configurable]]: true}, and false.
-        String* v = state.context()->staticStrings().numeric.string();
+        String* v = state.context()->staticStrings().lazyNumeric().string();
         options.asObject()->defineOwnPropertyThrowsException(state, ObjectPropertyName(state.context()->staticStrings().lazyHour()), ObjectPropertyDescriptor(v, ObjectPropertyDescriptor::AllPresent));
         options.asObject()->defineOwnPropertyThrowsException(state, ObjectPropertyName(state.context()->staticStrings().lazyMinute()), ObjectPropertyDescriptor(v, ObjectPropertyDescriptor::AllPresent));
         options.asObject()->defineOwnPropertyThrowsException(state, ObjectPropertyName(state.context()->staticStrings().lazySecond()), ObjectPropertyDescriptor(v, ObjectPropertyDescriptor::AllPresent));
     }
 
-    return options;
+    return std::make_pair(options, wasThereNoFormatOption);
+}
+
+static LocalResourcePointer<UDateIntervalFormat> initICUIntervalFormat(ExecutionState& state, UDateFormat* icuDateFormat,
+                                                                       String* localeInput, String* calendar, String* numberingSystem, Value hourCycle, String* timeZoneICU)
+{
+    LocalResourcePointer<UDateIntervalFormat> ret(nullptr, [](UDateIntervalFormat* format) {
+        udtitvfmt_close(format);
+    });
+    auto toPatternResult = INTL_ICU_STRING_BUFFER_OPERATION(udat_toPattern, icuDateFormat, false);
+    if (U_FAILURE(toPatternResult.first)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to initialize DateIntervalFormat");
+        return ret;
+    }
+    auto pattern(std::move(toPatternResult.second));
+
+    auto getSkeletonResult = INTL_ICU_STRING_BUFFER_OPERATION(udatpg_getSkeleton, nullptr, pattern.data(), pattern.size());
+    if (U_FAILURE(getSkeletonResult.first)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to initialize DateIntervalFormat");
+        return ret;
+    }
+    auto skeleton(std::move(getSkeletonResult.second));
+
+    // While the pattern is including right HourCycle patterns, UDateIntervalFormat does not follow.
+    // We need to enforce HourCycle by setting "hc" extension if it is specified.
+    std::string locale = localeInput->toNonGCUTF8StringData();
+    locale += "-u-ca-";
+    locale += calendar->asString()->toNonGCUTF8StringData();
+    locale += "-nu-";
+    locale += numberingSystem->asString()->toNonGCUTF8StringData();
+    if (!hourCycle.isUndefined()) {
+        locale += "-hc-";
+        locale += hourCycle.asString()->toNonGCUTF8StringData();
+    }
+
+    UErrorCode status = U_ZERO_ERROR;
+
+    auto icuDateIntervalFormat = udtitvfmt_open(locale.data(), skeleton.data(), skeleton.size(), timeZoneICU->bufferAccessData().bufferAs16Bit, timeZoneICU->length(), &status);
+    if (U_FAILURE(status)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to initialize DateIntervalFormat");
+    }
+
+    ret.reset(icuDateIntervalFormat);
+
+    return ret;
+}
+
+void IntlDateTimeFormatObject::initICUIntervalFormatIfNecessary(ExecutionState& state)
+{
+    if (m_icuDateIntervalFormat) {
+        return;
+    }
+
+    auto fmt = initICUIntervalFormat(state, m_icuDateFormat, m_locale, m_calendar, m_numberingSystem, m_hourCycle, m_timeZoneICU);
+    m_icuDateIntervalFormat = fmt.release();
+}
+
+static LocalResourcePointer<UFormattedDateInterval> formattedValueFromDateRange(ExecutionState& state, UDateIntervalFormat* dateIntervalFormat,
+                                                                                UDateFormat* dateFormat, double startDate, double endDate, UErrorCode& status)
+{
+#if defined(ENABLE_RUNTIME_ICU_BINDER)
+    UVersionInfo versionArray;
+    u_getVersion(versionArray);
+    if (versionArray[0] < 67) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "some function of Intl.DateTimeFormat needs 67+ version of ICU");
+    }
+#endif
+
+    LocalResourcePointer<UFormattedDateInterval> result(udtitvfmt_openResult(&status),
+                                                        [](UFormattedDateInterval* d) { udtitvfmt_closeResult(d); });
+    if (U_FAILURE(status)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to format DateIntervalFormat");
+        return result;
+    }
+
+    // If a date is after Oct 15, 1582, the configuration of gregorian calendar change date in UCalendar does not affect
+    // on the formatted string. To ensure that it is after Oct 15 in all timezones, we add one day to gregorian calendar
+    // change date in UTC, so that this check can conservatively answer whether the date is definitely after gregorian
+    // calendar change date.
+    auto definitelyAfterGregorianCalendarChangeDate = [](double millisecondsFromEpoch) {
+        constexpr double gregorianCalendarReformDateInUTC = -12219292800000.0;
+        return millisecondsFromEpoch >= (gregorianCalendarReformDateInUTC + TimeConstant::MsPerDay);
+    };
+
+    // UFormattedDateInterval does not have a way to configure gregorian calendar change date while ECMAScript requires that
+    // gregorian calendar change should not have effect (we are setting ucal_setGregorianChange(cal, minECMAScriptTime, &status) explicitly).
+    // As a result, if the input date is older than gregorian calendar change date (Oct 15, 1582), the formatted string becomes
+    // julian calendar date.
+    // udtitvfmt_formatCalendarToResult API offers the way to set calendar to each date of the input, so that we can use UDateFormat's
+    // calendar which is already configured to meet ECMAScript's requirement (effectively clearing gregorian calendar change date).
+    //
+    // If we can ensure that startDate is after gregorian calendar change date, we can just use udtitvfmt_formatToResult since gregorian
+    // calendar change date does not affect on the formatted string.
+    //
+    // https://unicode-org.atlassian.net/browse/ICU-20705
+    if (definitelyAfterGregorianCalendarChangeDate(startDate)) {
+        udtitvfmt_formatToResult(dateIntervalFormat, startDate, endDate, result.get(), &status);
+    } else {
+        auto createCalendarForDate = [](const UCalendar* calendar, double date, UErrorCode& status) -> LocalResourcePointer<UCalendar> {
+            auto result = LocalResourcePointer<UCalendar>(ucal_clone(calendar, &status), [](UCalendar* cal) {
+                ucal_close(cal);
+            });
+            if (U_FAILURE(status)) {
+                result.reset();
+                return result;
+            }
+            ucal_setMillis(result.get(), date, &status);
+            if (U_FAILURE(status)) {
+                result.reset();
+                return result;
+            }
+            return result;
+        };
+
+        auto calendar = udat_getCalendar(dateFormat);
+
+        auto startCalendar = createCalendarForDate(calendar, startDate, status);
+        if (U_FAILURE(status)) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to format DateIntervalFormat");
+            return result;
+        }
+
+        auto endCalendar = createCalendarForDate(calendar, endDate, status);
+        if (U_FAILURE(status)) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to format DateIntervalFormat");
+            return result;
+        }
+
+        udtitvfmt_formatCalendarToResult(dateIntervalFormat, startCalendar.get(), endCalendar.get(), result.get(), &status);
+    }
+
+    return result;
+}
+
+static bool dateFieldsPracticallyEqual(const UFormattedValue* formattedValue, UErrorCode& status)
+{
+    LocalResourcePointer<UConstrainedFieldPosition> iterator(ucfpos_open(&status), [](UConstrainedFieldPosition* pos) {
+        ucfpos_close(pos);
+    });
+
+    if (U_FAILURE(status)) {
+        return false;
+    }
+
+    // We only care about UFIELD_CATEGORY_DATE_INTERVAL_SPAN category.
+    ucfpos_constrainCategory(iterator.get(), UFIELD_CATEGORY_DATE_INTERVAL_SPAN, &status);
+    if (U_FAILURE(status)) {
+        return false;
+    }
+
+    bool hasSpan = ufmtval_nextPosition(formattedValue, iterator.get(), &status);
+    if (U_FAILURE(status)) {
+        return false;
+    }
+
+    return !hasSpan;
+}
+
+#if defined(ENABLE_TEMPORAL)
+static std::pair<bool, bool> checkTemporalType(Value t1, Value t2)
+{
+    bool isKindDiffer = false;
+    bool isTemporalObject = false;
+    if (t1.isObject() && t1.asObject()->isTemporalInstantObject()) {
+        isTemporalObject = true;
+        if (!t2.isObject() || !t2.asObject()->isTemporalInstantObject()) {
+            isKindDiffer = true;
+        }
+    } else if (t1.isObject() && t1.asObject()->isTemporalPlainDateObject()) {
+        isTemporalObject = true;
+        if (!t2.isObject() || !t2.asObject()->isTemporalPlainDateObject()) {
+            isKindDiffer = true;
+        }
+    } else if (t1.isObject() && t1.asObject()->isTemporalPlainYearMonthObject()) {
+        isTemporalObject = true;
+        if (!t2.isObject() || !t2.asObject()->isTemporalPlainYearMonthObject()) {
+            isKindDiffer = true;
+        }
+    } else if (t1.isObject() && t1.asObject()->isTemporalPlainMonthDayObject()) {
+        isTemporalObject = true;
+        if (!t2.isObject() || !t2.asObject()->isTemporalPlainMonthDayObject()) {
+            isKindDiffer = true;
+        }
+    } else if (t1.isObject() && t1.asObject()->isTemporalPlainTimeObject()) {
+        isTemporalObject = true;
+        if (!t2.isObject() || !t2.asObject()->isTemporalPlainTimeObject()) {
+            isKindDiffer = true;
+        }
+    } else if (t1.isObject() && t1.asObject()->isTemporalPlainDateTimeObject()) {
+        isTemporalObject = true;
+        if (!t2.isObject() || !t2.asObject()->isTemporalPlainDateTimeObject()) {
+            isKindDiffer = true;
+        }
+    } else if (t1.isObject() && t1.asObject()->isTemporalZonedDateTimeObject()) {
+        isTemporalObject = true;
+        if (!t2.isObject() || !t2.asObject()->isTemporalZonedDateTimeObject()) {
+            isKindDiffer = true;
+        }
+    }
+    return std::make_pair(isKindDiffer, isTemporalObject);
+}
+#endif
+
+std::tuple<double, double, UCalendar*, UDateIntervalFormat*, LocalResourcePointer<UCalendar>, LocalResourcePointer<UDateIntervalFormat>> IntlDateTimeFormatObject::
+    prepareFormatRangeArguments(ExecutionState& state, Value startDateInput, Value endDateInput)
+{
+#if defined(ENABLE_TEMPORAL)
+    auto t1 = checkTemporalType(startDateInput, endDateInput);
+    auto t2 = checkTemporalType(endDateInput, startDateInput);
+    bool isKindDiffer = t1.first || t2.first;
+    bool isTemporalObject = t1.second;
+
+    if (isKindDiffer) {
+        if (!t1.second && !startDateInput.isUndefined()) {
+            startDateInput.toNumber(state);
+        }
+        if (!t2.second && !endDateInput.isUndefined()) {
+            endDateInput.toNumber(state);
+        }
+
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "get invalid date value");
+    }
+#endif
+
+    auto utilResult1 = icuFormatTemporalHelper(state, startDateInput, false);
+    auto utilResult2 = icuFormatTemporalHelper(state, endDateInput, false);
+
+    auto icuFormat = std::get<1>(utilResult1).get() ? std::get<1>(utilResult1).get() : m_icuDateFormat;
+#if defined(ENABLE_TEMPORAL)
+    // Preserve the original era-only range pattern for Temporal.Instant.
+    if (isTemporalObject && startDateInput.isObject()
+        && startDateInput.asObject()->isTemporalInstantObject()
+        && !m_era.isUndefined() && m_year.isUndefined() && m_month.isUndefined()
+        && m_weekday.isUndefined() && m_day.isUndefined() && m_dayPeriod.isUndefined()
+        && m_hour.isUndefined() && m_minute.isUndefined() && m_second.isUndefined()
+        && m_fractionalSecondDigits.isUndefined() && m_dateStyle.isUndefined() && m_timeStyle.isUndefined()) {
+        icuFormat = m_icuDateFormat;
+    }
+#endif
+    LocalResourcePointer<UCalendar> tempICUFormatHolder(nullptr, [](UCalendar* format) {
+        udat_close(format);
+    });
+    if (std::get<1>(utilResult1).get()) {
+        tempICUFormatHolder = std::move(std::get<1>(utilResult1));
+    }
+
+    double startDate = std::get<0>(utilResult1);
+    double endDate = std::get<0>(utilResult2);
+    if (!std::get<2>(utilResult1)) {
+        startDate = DateObject::timeClip(startDate);
+        endDate = DateObject::timeClip(endDate);
+    }
+
+    if (std::isnan(startDate) || std::isnan(endDate)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "get invalid date value");
+    }
+
+    UDateIntervalFormat* icuDateIntervalFormat;
+    LocalResourcePointer<UDateIntervalFormat> tempICUIntervalFormatHolder(nullptr, [](UDateIntervalFormat* format) {
+        udtitvfmt_close(format);
+    });
+
+#if defined(ENABLE_TEMPORAL)
+    if (!isTemporalObject) {
+        initICUIntervalFormatIfNecessary(state);
+        icuDateIntervalFormat = m_icuDateIntervalFormat.value();
+    } else {
+        String* intervalTimeZone = m_timeZoneICU;
+        if (startDateInput.isObject()) {
+            auto startObject = startDateInput.asObject();
+            if (startObject->isTemporalPlainDateObject() || startObject->isTemporalPlainDateTimeObject() || startObject->isTemporalPlainMonthDayObject() || startObject->isTemporalPlainTimeObject() || startObject->isTemporalPlainYearMonthObject()) {
+                intervalTimeZone = state.context()->staticStrings().UTC.string();
+            }
+        }
+        auto fmt = initICUIntervalFormat(state, icuFormat, m_locale, m_calendar, m_numberingSystem, m_hourCycle, intervalTimeZone);
+        tempICUIntervalFormatHolder = std::move(fmt);
+        icuDateIntervalFormat = tempICUIntervalFormatHolder.get();
+    }
+#else
+    initICUIntervalFormatIfNecessary(state);
+    icuDateIntervalFormat = m_icuDateIntervalFormat.value();
+#endif
+
+    return std::make_tuple(startDate, endDate, icuFormat, icuDateIntervalFormat,
+                           std::move(tempICUFormatHolder), std::move(tempICUIntervalFormatHolder));
+}
+
+UTF16StringDataNonGCStd IntlDateTimeFormatObject::formatRange(ExecutionState& state, Value startDateInput, Value endDateInput)
+{
+    auto args = prepareFormatRangeArguments(state, startDateInput, endDateInput);
+    double startDate = std::get<0>(args);
+    double endDate = std::get<1>(args);
+    UCalendar* icuFormat = std::get<2>(args);
+    UDateIntervalFormat* icuDateIntervalFormat = std::get<3>(args);
+
+    UErrorCode status = U_ZERO_ERROR;
+    auto result = formattedValueFromDateRange(state, icuDateIntervalFormat, icuFormat, startDate, endDate, status);
+    if (U_FAILURE(status)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to format DateIntervalFormat");
+        return UTF16StringDataNonGCStd();
+    }
+
+    // UFormattedValue is owned by UFormattedDateInterval. We do not need to close it.
+    auto formattedValue = udtitvfmt_resultAsValue(result.get(), &status);
+    if (U_FAILURE(status)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to format DateIntervalFormat");
+        return UTF16StringDataNonGCStd();
+    }
+
+    // If the formatted parts of startDate and endDate are the same, it is possible that the resulted string does not look like range.
+    // For example, if the requested format only includes "year" and startDate and endDate are the same year, the result just contains one year.
+    // In that case, startDate and endDate are *practically-equal* (spec term), and we generate parts as we call `formatToParts(startDate)` with
+    // `source: "shared"` additional fields.
+    bool equal = dateFieldsPracticallyEqual(formattedValue, status);
+    if (U_FAILURE(status)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to format DateIntervalFormat");
+        return UTF16StringDataNonGCStd();
+    }
+
+    if (equal) {
+#if defined(ENABLE_TEMPORAL)
+        if (startDateInput.isObject() && startDateInput.asObject()->isTemporalInstantObject()
+            && !m_era.isUndefined() && m_year.isUndefined() && m_month.isUndefined()
+            && m_weekday.isUndefined() && m_day.isUndefined() && m_dayPeriod.isUndefined()
+            && m_hour.isUndefined() && m_minute.isUndefined() && m_second.isUndefined()
+            && m_fractionalSecondDigits.isUndefined() && m_dateStyle.isUndefined() && m_timeStyle.isUndefined()) {
+            // Retain the formatter era-only pattern for equal Instant fields.
+            return format(state, m_icuDateFormat, startDate);
+        }
+#endif
+        return format(state, startDateInput);
+    }
+
+    int32_t formattedStringLength = 0;
+    const UChar* formattedStringPointer = ufmtval_getString(formattedValue, &formattedStringLength, &status);
+    if (U_FAILURE(status)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to format DateIntervalFormat");
+        return UTF16StringDataNonGCStd();
+    }
+
+    UTF16StringDataNonGCStd buffer(formattedStringPointer, formattedStringLength);
+    replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(buffer);
+    return buffer;
+}
+
+ArrayObject* IntlDateTimeFormatObject::formatRangeToParts(ExecutionState& state, Value startDateInput, Value endDateInput)
+{
+    auto args = prepareFormatRangeArguments(state, startDateInput, endDateInput);
+    double startDate = std::get<0>(args);
+    double endDate = std::get<1>(args);
+    UCalendar* icuFormat = std::get<2>(args);
+    UDateIntervalFormat* icuDateIntervalFormat = std::get<3>(args);
+
+    ArrayObject* parts = new ArrayObject(state);
+    UErrorCode status = U_ZERO_ERROR;
+    auto result = formattedValueFromDateRange(state, icuDateIntervalFormat, icuFormat, startDate, endDate, status);
+    if (U_FAILURE(status)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to format DateIntervalFormat");
+        return parts;
+    }
+
+    // UFormattedValue is owned by UFormattedDateInterval. We do not need to close it.
+    auto formattedValue = udtitvfmt_resultAsValue(result.get(), &status);
+    if (U_FAILURE(status)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to format DateIntervalFormat");
+        return parts;
+    }
+
+    // ICU produces ranges for the formatted string, and we construct parts array from that.
+    // For example, startDate = Jan 3, 2019, endDate = Jan 5, 2019 with en-US locale is,
+    //
+    // Formatted string: "1/3/2019 – 1/5/2019"
+    //                    | | |  |   | | |  |
+    //                    B C |  |   F G |  |
+    //                    |   +-D+   |   +-H+
+    //                    |      |   |      |
+    //                    +--A---+   +--E---+
+    //
+    // Ranges ICU generates:
+    //     A:    (0, 8)   UFIELD_CATEGORY_DATE_INTERVAL_SPAN startRange
+    //     B:    (0, 1)   UFIELD_CATEGORY_DATE month
+    //     C:    (2, 3)   UFIELD_CATEGORY_DATE day
+    //     D:    (4, 8)   UFIELD_CATEGORY_DATE year
+    //     E:    (11, 19) UFIELD_CATEGORY_DATE_INTERVAL_SPAN endRange
+    //     F:    (11, 12) UFIELD_CATEGORY_DATE month
+    //     G:    (13, 14) UFIELD_CATEGORY_DATE day
+    //     H:    (15, 19) UFIELD_CATEGORY_DATE year
+    //
+    //  We use UFIELD_CATEGORY_DATE_INTERVAL_SPAN range to determine each part is either "startRange", "endRange", or "shared".
+    //  It is guaranteed that UFIELD_CATEGORY_DATE_INTERVAL_SPAN comes first before any other parts including that range.
+    //  For example, in the above formatted string, " – " is "shared" part. For UFIELD_CATEGORY_DATE ranges, we generate corresponding
+    //  part object with types such as "month". And non populated parts (e.g. "/") become "literal" parts.
+    //  In the above case, expected parts are,
+    //
+    //     { type: "month", value: "1", source: "startRange" },
+    //     { type: "literal", value: "/", source: "startRange" },
+    //     { type: "day", value: "3", source: "startRange" },
+    //     { type: "literal", value: "/", source: "startRange" },
+    //     { type: "year", value: "2019", source: "startRange" },
+    //     { type: "literal", value: " - ", source: "shared" },
+    //     { type: "month", value: "1", source: "endRange" },
+    //     { type: "literal", value: "/", source: "endRange" },
+    //     { type: "day", value: "5", source: "endRange" },
+    //     { type: "literal", value: "/", source: "endRange" },
+    //     { type: "year", value: "2019", source: "endRange" },
+    //
+
+    int32_t formattedStringLength = 0;
+    const UChar* formattedStringPointer = ufmtval_getString(formattedValue, &formattedStringLength, &status);
+    if (U_FAILURE(status)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to format DateIntervalFormat");
+        return parts;
+    }
+
+    UTF16StringDataNonGCStd buffer(formattedStringPointer, formattedStringLength);
+    replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(buffer);
+
+    // We care multiple categories (UFIELD_CATEGORY_DATE and UFIELD_CATEGORY_DATE_INTERVAL_SPAN).
+    // So we do not constraint iterator.
+    LocalResourcePointer<UConstrainedFieldPosition> iterator(ucfpos_open(&status), [](UConstrainedFieldPosition* pos) {
+        ucfpos_close(pos);
+    });
+    if (U_FAILURE(status)) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to format DateIntervalFormat");
+        return parts;
+    }
+
+    String* sharedString = new ASCIIStringFromExternalMemory("shared");
+    String* startRangeString = new ASCIIStringFromExternalMemory("startRange");
+    String* endRangeString = new ASCIIStringFromExternalMemory("endRange");
+    String* literalString = new ASCIIStringFromExternalMemory("literal");
+
+    AtomicString typeAtom(state, "type", 4);
+    AtomicString valueAtom = state.context()->staticStrings().value;
+    AtomicString sourceAtom = state.context()->staticStrings().source;
+
+    std::pair<int32_t, int32_t> startRange{ -1, -1 };
+    std::pair<int32_t, int32_t> endRange{ -1, -1 };
+
+    auto createPart = [&](String* type, int32_t beginIndex, int32_t length) {
+        auto sourceType = [&](int32_t index) -> String* {
+            if (startRange.first <= index && index < startRange.second) {
+                return startRangeString;
+            }
+            if (endRange.first <= index && index < endRange.second) {
+                return endRangeString;
+            }
+            return sharedString;
+        };
+
+        auto value = new UTF16String(buffer.data() + beginIndex, length);
+        Object* part = new Object(state);
+        part->defineOwnPropertyThrowsException(state, ObjectPropertyName(typeAtom), ObjectPropertyDescriptor(type, ObjectPropertyDescriptor::AllPresent));
+        part->defineOwnPropertyThrowsException(state, ObjectPropertyName(valueAtom), ObjectPropertyDescriptor(value, ObjectPropertyDescriptor::AllPresent));
+        part->defineOwnPropertyThrowsException(state, ObjectPropertyName(sourceAtom), ObjectPropertyDescriptor(sourceType(beginIndex), ObjectPropertyDescriptor::AllPresent));
+        return part;
+    };
+
+    size_t resultIndex = 0;
+    int32_t resultLength = buffer.length();
+    int32_t previousEndIndex = 0;
+    while (true) {
+        bool next = ufmtval_nextPosition(formattedValue, iterator.get(), &status);
+        if (U_FAILURE(status)) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to format DateIntervalFormat");
+            return parts;
+        }
+        if (!next) {
+            break;
+        }
+
+        int32_t category = ucfpos_getCategory(iterator.get(), &status);
+        if (U_FAILURE(status)) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to format DateIntervalFormat");
+            return parts;
+        }
+
+        int32_t fieldType = ucfpos_getField(iterator.get(), &status);
+        if (U_FAILURE(status)) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to format DateIntervalFormat");
+            return parts;
+        }
+
+        int32_t beginIndex = 0;
+        int32_t endIndex = 0;
+        ucfpos_getIndexes(iterator.get(), &beginIndex, &endIndex, &status);
+        if (U_FAILURE(status)) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "failed to format DateIntervalFormat");
+            return parts;
+        }
+
+        if (previousEndIndex < beginIndex) {
+            Object* part = createPart(literalString, previousEndIndex, beginIndex - previousEndIndex);
+            parts->defineOwnPropertyThrowsException(state, ObjectPropertyName(state, resultIndex++), ObjectPropertyDescriptor(part, ObjectPropertyDescriptor::AllPresent));
+            previousEndIndex = beginIndex;
+        }
+
+        if (category == UFIELD_CATEGORY_DATE_INTERVAL_SPAN) {
+            // > The special field category UFIELD_CATEGORY_DATE_INTERVAL_SPAN is used to indicate which datetime
+            // > primitives came from which arguments: 0 means fromCalendar, and 1 means toCalendar. The span category
+            // > will always occur before the corresponding fields in UFIELD_CATEGORY_DATE in the nextPosition() iterator.
+            // from ICU comment. So, field 0 is startRange, field 1 is endRange.
+            if (!fieldType) {
+                startRange = std::make_pair(beginIndex, endIndex);
+            } else {
+                ASSERT(fieldType == 1);
+                endRange = std::make_pair(beginIndex, endIndex);
+            }
+            continue;
+        }
+
+        ASSERT(category == UFIELD_CATEGORY_DATE);
+
+        auto type = icuFieldTypeToPartName(state, fieldType);
+        Object* part = createPart(type, beginIndex, endIndex - beginIndex);
+        parts->defineOwnPropertyThrowsException(state, ObjectPropertyName(state, resultIndex++), ObjectPropertyDescriptor(part, ObjectPropertyDescriptor::AllPresent));
+        previousEndIndex = endIndex;
+    }
+
+    if (previousEndIndex < resultLength) {
+        Object* part = createPart(literalString, previousEndIndex, resultLength - previousEndIndex);
+        parts->defineOwnPropertyThrowsException(state, ObjectPropertyName(state, resultIndex++), ObjectPropertyDescriptor(part, ObjectPropertyDescriptor::AllPresent));
+    }
+
+    return parts;
 }
 
 } // namespace Escargot

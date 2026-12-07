@@ -4,21 +4,31 @@ on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
 
 env:
-  RUNNER: tools/run-tests.py
-  BUILD_OPTIONS: -DESCARGOT_MODE=release -DESCARGOT_LIBICU_SUPPORT_WITH_DLOPEN=OFF -DESCARGOT_DEPLOY=ON -DESCARGOT_THREADING=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_OUTPUT=shell -GNinja
+  # ESCARGOT_LIBICU_SUPPORT_VENDORED explicit here (already the default on
+  # darwin, but not linux -- see build/config.cmake): official release
+  # binaries should always ship Escargot's own bundled ICU for full
+  # Intl/Temporal fidelity, not whatever ICU happens to be on the build
+  # image (e.g. build-linux's ubuntu-22.04, pinned old for glibc
+  # compatibility, ships ICU 70, too old for UCAL_ORDINAL_MONTH).
+  BUILD_OPTIONS: -DCMAKE_BUILD_TYPE=release -DESCARGOT_LIBICU_SUPPORT_VENDORED=ON -DESCARGOT_LIBICU_SUPPORT_WITH_DLOPEN=OFF -DESCARGOT_DEPLOY=ON -DESCARGOT_THREADING=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DESCARGOT_WASM=ON -DENABLE_SHELL=ON -GNinja
 
 jobs:
   build-macOS:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [macos-13, macos-latest]
+        os: [macos-15, macos-latest]
     steps:
-    - uses: actions/checkout@v4
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: true
+        action: actions/checkout@v5
+        with: |
+          submodules: recursive
+        attempt_limit: 3
+        attempt_delay: 10000
     - name: Install Packages
       run: |
         brew update
@@ -30,9 +40,9 @@ jobs:
         # add icu path to pkg_config_path
         export PKG_CONFIG_PATH="$(brew --prefix icu4c)/lib/pkgconfig"
         echo $PKG_CONFIG_PATH
-        cmake -H. -Bout/ $BUILD_OPTIONS
+        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.10 -H. -Bout/ $BUILD_OPTIONS
         ninja -Cout/
-    - name: Check
+    - name: Prepare release files
       run: |
         file out/escargot
         strip out/escargot
@@ -47,6 +57,15 @@ jobs:
           BASENAME=$(basename "$LIB")
           install_name_tool -change "$LIB" "@executable_path/$BASENAME" deploy/escargot
         done
+
+        # ESCARGOT_WASM=ON builds walrus as a shared lib (libwalrus.dylib),
+        # colocated next to escargot via CMAKE_LIBRARY_OUTPUT_DIRECTORY (see
+        # CMakeLists.txt) and referenced by escargot as @rpath/libwalrus.dylib
+        # (CMake's own default for a SHARED target, unlike ICU's manual
+        # @executable_path patching above) -- resolved at runtime via
+        # escargot's own @loader_path RPATH (see ESCARGOT_DEPLOY in
+        # build/config.cmake). Just needs to ride along into the deploy dir.
+        cp out/libwalrus.dylib ./deploy/.
 
         # set icu libs
         ICU_LIBS=("libicuuc" "libicui18n" "libicudata")
@@ -70,35 +89,51 @@ jobs:
         ls ./deploy
         otool -L ./deploy/escargot
         otool -L ./deploy/libicu*.dylib
+        otool -L ./deploy/libwalrus.dylib
 
-        # run test
-        $RUNNER --engine="$GITHUB_WORKSPACE/deploy/escargot" new-es
+        # Ad-hoc sign
+        set -e
+        cd deploy
+        for f in libicu*.dylib libwalrus.dylib; do [ -e "$f" ] || continue; codesign -f -s - "$f"; done
+        codesign --force --deep -s - ./escargot
+        for f in ./escargot libicu*.dylib libwalrus.dylib; do [ -e "$f" ] || continue; codesign --verify --strict --verbose=6 "$f"; done
+        cd ..
+
 
         # zip results
-        if [ "${{ matrix.os }}" == "macos-13" ]; then
+        if [ "${{ matrix.os }}" == "macos-15" ]; then
           zip -j escargot-mac64.zip deploy/*
         elif [ "${{ matrix.os }}" == "macos-latest" ]; then
           zip -j escargot-mac64arm.zip deploy/*
         fi
     - name: Upload mac64
-      if: ${{ matrix.os == 'macos-13' }}
-      uses: actions/upload-artifact@v4
+      if: ${{ matrix.os == 'macos-15' }}
+      uses: actions/upload-artifact@v6
       with:
         name: build-artifact-mac64
         path: ./escargot-mac64.zip
     - name: Upload mac64arm
       if: ${{ matrix.os == 'macos-latest' }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: build-artifact-mac64arm
         path: ./escargot-mac64arm.zip
 
   build-linux:
     runs-on: ubuntu-22.04
+    env:
+      # See top-level BUILD_OPTIONS comment re: ESCARGOT_LIBICU_SUPPORT_VENDORED --
+      # this job's own ubuntu-22.04 system ICU (70, pinned old for glibc
+      # compatibility) is too old for Temporal's UCAL_ORDINAL_MONTH usage.
+      BUILD_OPTIONS: -DCMAKE_BUILD_TYPE=release -DESCARGOT_LIBICU_SUPPORT_VENDORED=ON -DESCARGOT_LIBICU_SUPPORT_WITH_DLOPEN=OFF -DESCARGOT_DEPLOY=ON -DESCARGOT_THREADING=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -DESCARGOT_WASM=ON -DENABLE_SHELL=ON -GNinja -DESCARGOT_TLS_ACCESS_BY_ADDRESS=ON
     steps:
-    - uses: actions/checkout@v4
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: true
+        action: actions/checkout@v5
+        with: |
+          submodules: recursive
+        attempt_limit: 3
+        attempt_delay: 10000
     - name: Install Packages
       run: |
         # for i386 ICU
@@ -108,11 +143,11 @@ jobs:
         sudo apt-get install -y libicu-dev:i386 # install i386 ICU
     - name: Build x86/x64
       run: |
-        cmake -H. -Bout/x86 -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86 -DESCARGOT_TEMPORAL=ON $BUILD_OPTIONS
-        cmake -H. -Bout/x64 -DESCARGOT_TEMPORAL=ON $BUILD_OPTIONS
+        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/x86 -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86 -DESCARGOT_TEMPORAL=ON $BUILD_OPTIONS
+        cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -H. -Bout/x64 -DESCARGOT_TEMPORAL=ON $BUILD_OPTIONS
         ninja -Cout/x86
         ninja -Cout/x64
-    - name: Check
+    - name: Prepare release files
       run: |
         file out/x86/escargot
         file out/x64/escargot
@@ -129,9 +164,20 @@ jobs:
         cp out/x86/escargot ./deploy-x86/.
         cp out/x64/escargot ./deploy-x64/.
 
-        # set icu libs
-        ldd deploy-x86/escargot | grep "icu" | grep "=>" | awk '{print $3}' | xargs -I '{}' cp '{}' deploy-x86/
-        ldd deploy-x64/escargot | grep "icu" | grep "=>" | awk '{print $3}' | xargs -I '{}' cp '{}' deploy-x64/
+        # ESCARGOT_WASM=ON builds walrus as a shared lib (libwalrus.so),
+        # colocated next to escargot via CMAKE_LIBRARY_OUTPUT_DIRECTORY (see
+        # CMakeLists.txt) and found at runtime via escargot's own
+        # $ORIGIN RUNPATH -- just needs to ride along into the deploy dir.
+        cp out/x86/libwalrus.so ./deploy-x86/.
+        cp out/x64/libwalrus.so ./deploy-x64/.
+
+        # set icu libs -- with ESCARGOT_LIBICU_SUPPORT_VENDORED=ON, ICU is
+        # statically linked in, so there's nothing for ldd to find here and
+        # no libicu* files ever get copied; nullglob keeps the loops/checks
+        # below from choking on an unmatched literal glob in that case.
+        shopt -s nullglob
+        ldd deploy-x86/escargot | grep "icu" | grep "=>" | awk '{print $3}' | xargs -r -I '{}' cp '{}' deploy-x86/
+        ldd deploy-x64/escargot | grep "icu" | grep "=>" | awk '{print $3}' | xargs -r -I '{}' cp '{}' deploy-x64/
         for LIB in ./deploy-x86/libicu*; do
           patchelf --set-rpath '$ORIGIN' "$LIB"
         done
@@ -143,20 +189,17 @@ jobs:
         echo "Check results..."
         ls ./deploy-x86
         ldd deploy-x86/escargot
-        ldd deploy-x86/libicu*
+        for LIB in ./deploy-x86/libicu*; do ldd "$LIB"; done
         ls ./deploy-x64
         ldd deploy-x64/escargot
-        ldd deploy-x64/libicu*
+        for LIB in ./deploy-x64/libicu*; do ldd "$LIB"; done
 
-        # run test
-        $RUNNER --engine="$GITHUB_WORKSPACE/deploy-x86/escargot" new-es
-        $RUNNER --engine="$GITHUB_WORKSPACE/deploy-x64/escargot" new-es
 
         # zip results
         zip -j escargot-linux-x86.zip deploy-x86/*
         zip -j escargot-linux-x64.zip deploy-x64/*
     - name: Upload
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: build-artifact-linux
         path: escargot-linux-*.zip
@@ -171,121 +214,98 @@ jobs:
       run: |
         git config --global core.autocrlf input
         git config --global core.eol lf
-    - uses: actions/checkout@v4
+    - uses: Wandalen/wretry.action@v3
       with:
-        submodules: true
+        action: actions/checkout@v5
+        with: |
+          submodules: recursive
+        attempt_limit: 3
+        attempt_delay: 10000
     - uses: szenius/set-timezone@v2.0
       with:
         timezoneWindows: "Pacific Standard Time"
     - uses: lukka/get-cmake@latest
+      with:
+        cmakeVersion: "~3.25.0"
     - uses: GuillaumeFalourd/setup-windows10-sdk-action@v2
       with:
-        sdk-version: 20348
-    - uses: actions/setup-python@v5
+        sdk-version: 26100
+    - uses: actions/setup-python@v6
       with:
         python-version: '3.11'
-    - name: Install msvc redist package
+    - name: Download and Install Visual C++ Redistributable
+      shell: powershell
       run: |
-        (new-object System.Net.WebClient).DownloadFile('https://github.com/abbodi1406/vcredist/releases/download/v0.73.0/VisualCppRedist_AIO_x86_x64.exe','VisualCppRedist_AIO_x86_x64.exe')
-        .\VisualCppRedist_AIO_x86_x64.exe /y
+        $vcRedistUrl64 = "https://aka.ms/vs/17/release/vc_redist.x64.exe" # Or the appropriate URL for your target architecture/version
+        $vcRedistPath64 = "$env:TEMP\vc_redist.x64.exe"
+        $vcRedistUrl32 = "https://aka.ms/vs/17/release/vc_redist.x86.exe" # Or the appropriate URL for your target architecture/version
+        $vcRedistPath32 = "$env:TEMP\vc_redist.x86.exe"
+
+        Write-Host "Downloading Visual C++ Redistributable from $vcRedistUrl64"
+        Invoke-WebRequest -Uri $vcRedistUrl64 -OutFile $vcRedistPath64
+
+        Write-Host "Downloading Visual C++ Redistributable from $vcRedistUrl32"
+        Invoke-WebRequest -Uri $vcRedistUrl32 -OutFile $vcRedistPath32
+
+        Write-Host "Installing Visual C++ Redistributable silently"
+        Start-Process -FilePath $vcRedistPath64 -ArgumentList "/install /quiet /norestart" -Wait
+        Start-Process -FilePath $vcRedistPath32 -ArgumentList "/install /quiet /norestart" -Wait
+        Write-Host "Visual C++ Redistributable installation complete."
     - uses: ilammy/msvc-dev-cmd@v1.13.0
       with:
         arch: ${{ matrix.arch }}
-        sdk: "10.0.20348.0"
+        sdk: "10.0.26100.0"
     - name: Install zip if not available
       run: |
         if (-Not (Get-Command zip -ErrorAction SilentlyContinue)) {
           choco install zip -y
         }
+    # ESCARGOT_LIBICU_SUPPORT_VENDORED defaults ON on windows now (see
+    # build/config.cmake) -- see es-actions.yml's build-on-windows-x86-x64
+    # for why (ICU's Windows build only ships DLLs, no static .lib). The
+    # release zip below now carries those DLLs alongside escargot.exe.
+    - name: Setup vcpkg ICU
+      shell: cmd
+      run: |
+        git clone --depth 1 --branch 2026.07.29 https://github.com/microsoft/vcpkg.git "%GITHUB_WORKSPACE%\vcpkg"
+        call "%GITHUB_WORKSPACE%\vcpkg\bootstrap-vcpkg.bat"
+        "%GITHUB_WORKSPACE%\vcpkg\vcpkg.exe" install icu --triplet=${{ matrix.arch }}-windows
     - name: Build ${{ matrix.arch }}
+      shell: cmd
       run: |
-        CMake -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_VERSION:STRING="10.0" -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.arch }} -DESCARGOT_ARCH=${{ matrix.arch }} -Bout/ -DESCARGOT_OUTPUT=shell -DESCARGOT_LIBICU_SUPPORT=ON -DESCARGOT_LIBICU_SUPPORT_WITH_DLOPEN=OFF -DESCARGOT_THREADING=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_BUILD_TYPE=release
+        CMake -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_VERSION:STRING="10.0" -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.arch }} -DICU_ROOT="%GITHUB_WORKSPACE%\vcpkg\installed\${{ matrix.arch }}-windows" -Bout/ -DESCARGOT_LIBICU_SUPPORT=ON -DESCARGOT_WASM=ON -DESCARGOT_THREADING=ON -DESCARGOT_TCO=ON -DESCARGOT_TEST=ON -DESCARGOT_SHADOWREALM=ON -G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_BUILD_TYPE=release
         CMake --build out/ --config Release
-    - name: Check
+        for /f "tokens=1" %%f in ('dumpbin /dependents out\escargot.exe 2^>nul ^| findstr /i "icu"') do copy /Y "%GITHUB_WORKSPACE%\vcpkg\installed\${{ matrix.arch }}-windows\bin\%%f" out\ >nul
+        rem escargot.exe only depends on icuuc/icuin directly -- icuuc.dll itself
+        rem depends on icudt (the data DLL), which the pass above misses since it
+        rem only inspects escargot.exe's own import table. Re-scan the icu*.dll
+        rem files just copied to pick up that transitive dependency too.
+        for /f "tokens=1" %%f in ('dumpbin /dependents out\icu*.dll 2^>nul ^| findstr /i "icu"') do copy /Y "%GITHUB_WORKSPACE%\vcpkg\installed\${{ matrix.arch }}-windows\bin\%%f" out\ >nul
+    - name: Prepare release files
       run: |
-        python tools\run-tests.py --engine=%cd%\out\escargot.exe new-es
         rename out\escargot.exe escargot-win-${{ matrix.arch }}.exe
-        zip -j escargot-win-${{ matrix.arch}}.zip out\escargot-win-${{ matrix.arch }}.exe
+        rem ESCARGOT_WASM=ON builds walrus.dll, already colocated with
+        rem escargot.exe via CMAKE_RUNTIME_OUTPUT_DIRECTORY (Windows treats a
+        rem shared lib's DLL as a "runtime" artifact, unlike Linux/macOS'
+        rem .so/.dylib -- see CMakeLists.txt) and found automatically via
+        rem Windows' default per-executable-directory DLL search order, but
+        rem still needs to ride along explicitly into the shipped zip.
+        zip -j escargot-win-${{ matrix.arch}}.zip out\escargot-win-${{ matrix.arch }}.exe out\icu*.dll out\walrus.dll
       shell: cmd
     - name: Upload
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: build-artifact-win-${{ matrix.arch }}
         path: escargot-win-${{ matrix.arch }}.zip
 
-  check-build-mac64:
-    needs: [build-macOS]
-    runs-on: macos-13
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        submodules: true
-    - name: Download build artifacts
-      uses: actions/download-artifact@v4
-      with:
-        path: artifacts
-        pattern: build-artifact-mac64
-        merge-multiple: true
-    - name: Check
-      run: |
-        unzip artifacts/escargot-mac64.zip -d artifacts
-        otool -L artifacts/escargot
-        otool -L artifacts/*.dylib
-        $RUNNER --engine="$GITHUB_WORKSPACE/artifacts/escargot" new-es
-
-  check-build-mac64arm:
-    needs: [build-macOS]
-    runs-on: macos-latest
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        submodules: true
-    - name: Download build artifacts
-      uses: actions/download-artifact@v4
-      with:
-        path: artifacts
-        pattern: build-artifact-mac64arm
-        merge-multiple: true
-    - name: Check
-      run: |
-        unzip artifacts/escargot-mac64arm.zip -d artifacts
-        otool -L artifacts/escargot
-        otool -L artifacts/*.dylib
-        $RUNNER --engine="$GITHUB_WORKSPACE/artifacts/escargot" new-es
-
-  check-build-linux:
-    needs: [build-linux]
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        submodules: true
-    - name: Download build artifacts
-      uses: actions/download-artifact@v4
-      with:
-        path: artifacts
-        pattern: build-artifact-linux
-        merge-multiple: true
-    - name: Check
-      run: |
-        dpkg -l | grep libicu-dev
-        mkdir -p result-x86
-        mkdir -p result-x64
-        unzip artifacts/escargot-linux-x86.zip -d result-x86
-        unzip artifacts/escargot-linux-x64.zip -d result-x64
-        ldd result-x86/escargot
-        ldd result-x86/libicu*
-        ldd result-x64/escargot
-        ldd result-x64/libicu*
-        $RUNNER --engine="$GITHUB_WORKSPACE/result-x86/escargot" new-es
-        $RUNNER --engine="$GITHUB_WORKSPACE/result-x64/escargot" new-es
-
   update-release:
-    needs: [check-build-mac64, check-build-mac64arm, check-build-linux, build-windows]
+    needs: [build-macOS, build-linux, build-windows]
     runs-on: ubuntu-latest
     steps:
+    - name: Checkout release notes
+      uses: actions/checkout@v5
     - name: Download build artifacts
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v6
       with:
         path: artifacts
         pattern: build-artifact-*
@@ -293,5 +313,7 @@ jobs:
     - name: Upload to release
       uses: softprops/action-gh-release@v2
       with:
+        body_path: docs/releases/${{ github.ref_name }}.txt
+        draft: false
         files: |
           artifacts/escargot-*

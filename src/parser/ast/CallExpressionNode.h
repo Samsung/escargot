@@ -22,6 +22,7 @@
 
 #include "ExpressionNode.h"
 #include "MemberExpressionNode.h"
+#include "SpreadElementNode.h"
 
 #include "SuperExpressionNode.h"
 
@@ -47,6 +48,13 @@ public:
     Node* callee() { return m_callee; }
     const NodeList& arguments() { return m_arguments; }
     virtual ASTNodeType type() override { return ASTNodeType::CallExpression; }
+
+    virtual bool mayWriteDestinationBeforeCompletion() override
+    {
+        // An optional chain loads undefined into dstRegister before evaluating its links.
+        return m_startOfOptionalChaining;
+    }
+
     std::pair<ByteCodeRegisterIndex, bool> generateArguments(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, bool clearInCallingExpressionScope = true)
     {
         context->m_inCallingExpressionScope = !clearInCallingExpressionScope;
@@ -149,14 +157,15 @@ public:
 
     virtual void generateExpressionByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex dstRegister) override
     {
-        if (m_callee->isIdentifier() && m_callee->asIdentifier()->name().string()->equals("eval")) {
+        // Optional eval is an indirect call (ECMA-262 ChainEvaluation).
+        if (!m_isOptional && m_callee->isIdentifier() && m_callee->asIdentifier()->name().string()->equals("eval")) {
             ByteCodeRegisterIndex evalIndex = context->getRegister();
             codeBlock->pushCode(LoadByName(ByteCodeLOC(m_loc.index), evalIndex, codeBlock->m_codeBlock->context()->staticStrings().eval), context, this->m_loc.index);
             auto args = generateArguments(codeBlock, context, false);
             ByteCodeRegisterIndex startIndex = args.first;
             context->giveUpRegister();
             codeBlock->pushCode(CallComplexCase(ByteCodeLOC(m_loc.index), CallComplexCase::MayBuiltinEval, context->m_isWithScope, args.second,
-                                                m_isOptional, REGULAR_REGISTER_LIMIT, evalIndex, startIndex, dstRegister, m_arguments.size()),
+                                                m_isOptional, REGULAR_REGISTER_LIMIT, evalIndex, startIndex, dstRegister, m_arguments.size(), context->m_inParameterInitialization),
                                 context, this->m_loc.index);
             return;
         }
@@ -169,7 +178,7 @@ public:
 
         bool prevInCallingExpressionScope = context->m_inCallingExpressionScope;
         bool useWithObjectAsReceiver = context->m_isWithScope && m_callee->isIdentifier();
-        if (UNLIKELY(useWithObjectAsReceiver)) {
+        if (UNLIKELY(useWithObjectAsReceiver && !m_isOptional)) {
             // Call should check whether receiver is global obj or with obj.
             ASSERT(m_callee->isIdentifier());
             AtomicString calleeName = m_callee->asIdentifier()->name();
@@ -182,12 +191,12 @@ public:
             return;
         }
 
-        bool isCalleeHasReceiver = false;
+        bool isCalleeHasReceiver = useWithObjectAsReceiver;
         bool isSuperCall = m_callee->isSuperExpression() && ((SuperExpressionNode*)m_callee)->isCall();
         bool maySpecialBuiltinApplyCall = false; // ex) function.apply(<any>, arguments)
         bool calleeIsMemberExpression = m_callee->isMemberExpression();
 
-        if (calleeIsMemberExpression && !m_isOptional && m_callee->asMemberExpression()->property()->isIdentifier() && m_callee->asMemberExpression()->property()->asIdentifier()->name().string()->equals("apply")) {
+        if (calleeIsMemberExpression && !m_isOptional && !m_startOfOptionalChaining && m_callee->asMemberExpression()->property()->isIdentifier() && m_callee->asMemberExpression()->property()->asIdentifier()->name().string()->equals("apply")) {
             if (m_arguments.size() == 2 && codeBlock->m_codeBlock->parameterCount() == 0) {
                 auto node = m_arguments.begin();
                 node = node->next();
@@ -234,26 +243,51 @@ public:
         ByteCodeRegisterIndex receiverIndex = REGISTER_LIMIT;
         ByteCodeRegisterIndex calleeIndex = REGISTER_LIMIT;
 
-        calleeIndex = m_callee->getRegister(codeBlock, context);
-        m_callee->generateExpressionByteCode(codeBlock, context, calleeIndex);
+        if (useWithObjectAsReceiver) {
+            calleeIndex = context->getRegister();
+            receiverIndex = context->getRegister();
+            codeBlock->pushCode(LoadByName(ByteCodeLOC(m_loc.index), calleeIndex, m_callee->asIdentifier()->name(), receiverIndex), context, this->m_loc.index);
+        } else {
+            calleeIndex = m_callee->getRegister(codeBlock, context);
+            m_callee->generateExpressionByteCode(codeBlock, context, calleeIndex);
 
-        if (isCalleeHasReceiver) {
-            receiverIndex = context->getLastRegisterIndex();
-            Node* object = ((MemberExpressionNode*)(m_callee))->object();
-            if (object->isSuperExpression()) {
-                ThisExpressionNode* nd = new (alloca(sizeof(ThisExpressionNode))) ThisExpressionNode();
-                nd->generateExpressionByteCode(codeBlock, context, receiverIndex);
+            if (isCalleeHasReceiver) {
+                receiverIndex = context->getLastRegisterIndex();
+                Node* object = ((MemberExpressionNode*)(m_callee))->object();
+                if (object->isSuperExpression()) {
+                    ThisExpressionNode* nd = new (alloca(sizeof(ThisExpressionNode))) ThisExpressionNode();
+                    nd->generateExpressionByteCode(codeBlock, context, receiverIndex);
+                }
             }
         }
 
-        auto args = generateArguments(codeBlock, context);
-        ByteCodeRegisterIndex argumentsStartIndex = args.first;
-        bool hasSpreadElement = args.second;
-
+        // A short-circuited optional call must not evaluate its arguments,
+        // so test the callee before generating them.
         if (m_isOptional) {
             codeBlock->pushCode<JumpIfUndefinedOrNull>(JumpIfUndefinedOrNull(ByteCodeLOC(m_loc.index), false, calleeIndex), context, this->m_loc.index);
             size_t optionalJumpPos = codeBlock->lastCodePosition<JumpIfUndefinedOrNull>();
             context->addOptionalChainingJumpPosition(optionalJumpPos);
+        }
+
+        // `f(...args)` with nothing else in the argument list has no sibling argument whose
+        // evaluation order needs preserving around the spread, so the call can be handed the
+        // raw iterable directly (see CallComplexCase::SoleSpreadElement) instead of building a
+        // CreateSpreadArrayObject just to immediately re-flatten it in spreadFunctionArguments()
+        bool isSoleSpreadElement = m_arguments.size() == 1 && m_arguments.begin()->astNode()->type() == ASTNodeType::SpreadElement;
+
+        ByteCodeRegisterIndex argumentsStartIndex;
+        bool hasSpreadElement;
+        if (isSoleSpreadElement) {
+            context->m_inCallingExpressionScope = false;
+            Node* innerArgument = m_arguments.begin()->astNode()->asSpreadElement()->argument();
+            argumentsStartIndex = innerArgument->getRegister(codeBlock, context);
+            innerArgument->generateExpressionByteCode(codeBlock, context, argumentsStartIndex);
+            context->giveUpRegister();
+            hasSpreadElement = false;
+        } else {
+            auto args = generateArguments(codeBlock, context);
+            argumentsStartIndex = args.first;
+            hasSpreadElement = args.second;
         }
 
         // drop callee, receiver registers
@@ -265,11 +299,15 @@ public:
         }
 
         if (isSuperCall) {
-            codeBlock->pushCode(CallComplexCase(ByteCodeLOC(m_loc.index), CallComplexCase::Super, false, args.second, false,
+            codeBlock->pushCode(CallComplexCase(ByteCodeLOC(m_loc.index), isSoleSpreadElement ? CallComplexCase::SuperSoleSpreadElement : CallComplexCase::Super, false, hasSpreadElement, false,
                                                 REGISTER_LIMIT, calleeIndex, argumentsStartIndex, dstRegister, m_arguments.size()),
                                 context, this->m_loc.index);
+        } else if (isSoleSpreadElement) {
+            codeBlock->pushCode(CallComplexCase(ByteCodeLOC(m_loc.index), CallComplexCase::SoleSpreadElement, false, false, false,
+                                                receiverIndex, calleeIndex, argumentsStartIndex, dstRegister, m_arguments.size()),
+                                context, this->m_loc.index);
         } else if (hasSpreadElement) {
-            codeBlock->pushCode(CallComplexCase(ByteCodeLOC(m_loc.index), CallComplexCase::WithSpreadElement, false, args.second, false,
+            codeBlock->pushCode(CallComplexCase(ByteCodeLOC(m_loc.index), CallComplexCase::WithSpreadElement, false, hasSpreadElement, false,
                                                 receiverIndex, calleeIndex, argumentsStartIndex, dstRegister, m_arguments.size()),
                                 context, this->m_loc.index);
         } else if (isCalleeHasReceiver) {
@@ -290,14 +328,15 @@ public:
 #if defined(ENABLE_TCO)
     virtual void generateTCOExpressionByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex dstRegister, bool& isTailCallForm) override
     {
-        if (m_callee->isIdentifier() && m_callee->asIdentifier()->name().string()->equals("eval")) {
+        // Optional eval is an indirect call (ECMA-262 ChainEvaluation).
+        if (!m_isOptional && m_callee->isIdentifier() && m_callee->asIdentifier()->name().string()->equals("eval")) {
             ByteCodeRegisterIndex evalIndex = context->getRegister();
             codeBlock->pushCode(LoadByName(ByteCodeLOC(m_loc.index), evalIndex, codeBlock->m_codeBlock->context()->staticStrings().eval), context, this->m_loc.index);
             auto args = generateArguments(codeBlock, context, false);
             ByteCodeRegisterIndex startIndex = args.first;
             context->giveUpRegister();
             codeBlock->pushCode(CallComplexCase(ByteCodeLOC(m_loc.index), CallComplexCase::MayBuiltinEval, context->m_isWithScope, args.second,
-                                                m_isOptional, REGULAR_REGISTER_LIMIT, evalIndex, startIndex, dstRegister, m_arguments.size()),
+                                                m_isOptional, REGULAR_REGISTER_LIMIT, evalIndex, startIndex, dstRegister, m_arguments.size(), context->m_inParameterInitialization),
                                 context, this->m_loc.index);
             return;
         }
@@ -310,7 +349,7 @@ public:
 
         bool prevInCallingExpressionScope = context->m_inCallingExpressionScope;
         bool useWithObjectAsReceiver = context->m_isWithScope && m_callee->isIdentifier();
-        if (UNLIKELY(useWithObjectAsReceiver)) {
+        if (UNLIKELY(useWithObjectAsReceiver && !m_isOptional)) {
             // Call should check whether receiver is global obj or with obj.
             ASSERT(m_callee->isIdentifier());
             AtomicString calleeName = m_callee->asIdentifier()->name();
@@ -323,12 +362,12 @@ public:
             return;
         }
 
-        bool isCalleeHasReceiver = false;
+        bool isCalleeHasReceiver = useWithObjectAsReceiver;
         bool isSuperCall = m_callee->isSuperExpression() && ((SuperExpressionNode*)m_callee)->isCall();
         bool maySpecialBuiltinApplyCall = false; // ex) function.apply(<any>, arguments)
         bool calleeIsMemberExpression = m_callee->isMemberExpression();
 
-        if (calleeIsMemberExpression && !m_isOptional && m_callee->asMemberExpression()->property()->isIdentifier() && m_callee->asMemberExpression()->property()->asIdentifier()->name().string()->equals("apply")) {
+        if (calleeIsMemberExpression && !m_isOptional && !m_startOfOptionalChaining && m_callee->asMemberExpression()->property()->isIdentifier() && m_callee->asMemberExpression()->property()->asIdentifier()->name().string()->equals("apply")) {
             if (m_arguments.size() == 2 && codeBlock->m_codeBlock->parameterCount() == 0) {
                 auto node = m_arguments.begin();
                 node = node->next();
@@ -375,26 +414,49 @@ public:
         ByteCodeRegisterIndex receiverIndex = REGISTER_LIMIT;
         ByteCodeRegisterIndex calleeIndex = REGISTER_LIMIT;
 
-        calleeIndex = m_callee->getRegister(codeBlock, context);
-        m_callee->generateExpressionByteCode(codeBlock, context, calleeIndex);
+        if (useWithObjectAsReceiver) {
+            calleeIndex = context->getRegister();
+            receiverIndex = context->getRegister();
+            codeBlock->pushCode(LoadByName(ByteCodeLOC(m_loc.index), calleeIndex, m_callee->asIdentifier()->name(), receiverIndex), context, this->m_loc.index);
+        } else {
+            calleeIndex = m_callee->getRegister(codeBlock, context);
+            m_callee->generateExpressionByteCode(codeBlock, context, calleeIndex);
 
-        if (isCalleeHasReceiver) {
-            receiverIndex = context->getLastRegisterIndex();
-            Node* object = ((MemberExpressionNode*)(m_callee))->object();
-            if (object->isSuperExpression()) {
-                ThisExpressionNode* nd = new (alloca(sizeof(ThisExpressionNode))) ThisExpressionNode();
-                nd->generateExpressionByteCode(codeBlock, context, receiverIndex);
+            if (isCalleeHasReceiver) {
+                receiverIndex = context->getLastRegisterIndex();
+                Node* object = ((MemberExpressionNode*)(m_callee))->object();
+                if (object->isSuperExpression()) {
+                    ThisExpressionNode* nd = new (alloca(sizeof(ThisExpressionNode))) ThisExpressionNode();
+                    nd->generateExpressionByteCode(codeBlock, context, receiverIndex);
+                }
             }
         }
 
-        auto args = generateArguments(codeBlock, context);
-        ByteCodeRegisterIndex argumentsStartIndex = args.first;
-        bool hasSpreadElement = args.second;
-
+        // A short-circuited optional call must not evaluate its arguments,
+        // so test the callee before generating them.
         if (m_isOptional) {
             codeBlock->pushCode<JumpIfUndefinedOrNull>(JumpIfUndefinedOrNull(ByteCodeLOC(m_loc.index), false, calleeIndex), context, this->m_loc.index);
             size_t optionalJumpPos = codeBlock->lastCodePosition<JumpIfUndefinedOrNull>();
             context->addOptionalChainingJumpPosition(optionalJumpPos);
+        }
+
+        // see the non-TCO generateExpressionByteCode above for the rationale; spread calls
+        // (mixed or sole) never attempt TCO below, so this is a pure opcode substitution
+        bool isSoleSpreadElement = m_arguments.size() == 1 && m_arguments.begin()->astNode()->type() == ASTNodeType::SpreadElement;
+
+        ByteCodeRegisterIndex argumentsStartIndex;
+        bool hasSpreadElement;
+        if (isSoleSpreadElement) {
+            context->m_inCallingExpressionScope = false;
+            Node* innerArgument = m_arguments.begin()->astNode()->asSpreadElement()->argument();
+            argumentsStartIndex = innerArgument->getRegister(codeBlock, context);
+            innerArgument->generateExpressionByteCode(codeBlock, context, argumentsStartIndex);
+            context->giveUpRegister();
+            hasSpreadElement = false;
+        } else {
+            auto args = generateArguments(codeBlock, context);
+            argumentsStartIndex = args.first;
+            hasSpreadElement = args.second;
         }
 
         // drop callee, receiver registers
@@ -406,22 +468,28 @@ public:
         }
 
         if (isSuperCall) {
-            codeBlock->pushCode(CallComplexCase(ByteCodeLOC(m_loc.index), CallComplexCase::Super, false, args.second, false,
+            codeBlock->pushCode(CallComplexCase(ByteCodeLOC(m_loc.index), isSoleSpreadElement ? CallComplexCase::SuperSoleSpreadElement : CallComplexCase::Super, false, hasSpreadElement, false,
                                                 REGISTER_LIMIT, calleeIndex, argumentsStartIndex, dstRegister, m_arguments.size()),
                                 context, this->m_loc.index);
+        } else if (isSoleSpreadElement) {
+            codeBlock->pushCode(CallComplexCase(ByteCodeLOC(m_loc.index), CallComplexCase::SoleSpreadElement, false, false, false,
+                                                receiverIndex, calleeIndex, argumentsStartIndex, dstRegister, m_arguments.size()),
+                                context, this->m_loc.index);
         } else if (hasSpreadElement) {
-            codeBlock->pushCode(CallComplexCase(ByteCodeLOC(m_loc.index), CallComplexCase::WithSpreadElement, false, args.second, false,
+            codeBlock->pushCode(CallComplexCase(ByteCodeLOC(m_loc.index), CallComplexCase::WithSpreadElement, false, hasSpreadElement, false,
                                                 receiverIndex, calleeIndex, argumentsStartIndex, dstRegister, m_arguments.size()),
                                 context, this->m_loc.index);
         } else if (isCalleeHasReceiver) {
+            // Tail position calls exist only in strict mode code (ECMA-262 IsInTailPosition).
+            // Sloppy mode functions keep their frame so that Function.prototype.caller/arguments
+            // observe the caller, as in other engines.
             if (dstRegister == context->m_returnRegister) {
                 // try tail call optimization (TCO)
                 isTailCallForm = true;
-                const AtomicString& calleeName = m_callee->asMemberExpression()->property()->isIdentifier() ? m_callee->asMemberExpression()->property()->asIdentifier()->name() : AtomicString();
                 if (UNLIKELY(context->tryCatchWithBlockStatementCount())) {
                     codeBlock->pushCode(CallWithReceiver(ByteCodeLOC(m_loc.index), receiverIndex, calleeIndex, argumentsStartIndex, dstRegister, m_arguments.size()), context, this->m_loc.index);
                 } else {
-                    if (context->m_codeBlock->isTailCallTarget(m_arguments.size())) {
+                    if (context->m_codeBlock->isStrict() && context->m_codeBlock->isTailCallTarget(m_arguments.size())) {
                         // tail call
                         codeBlock->pushCode(TailCall(ByteCodeLOC(m_loc.index), receiverIndex, calleeIndex, argumentsStartIndex, m_arguments.size()), context, this->m_loc.index);
                     } else {
@@ -436,7 +504,7 @@ public:
                 // try tail call optimization (TCO)
                 isTailCallForm = true;
                 const AtomicString& calleeName = m_callee->isIdentifier() ? m_callee->asIdentifier()->name() : AtomicString();
-                bool isTailCallTarget = context->m_codeBlock->isTailCallTarget(m_arguments.size());
+                bool isTailCallTarget = context->m_codeBlock->isStrict() && context->m_codeBlock->isTailCallTarget(m_arguments.size());
                 if (UNLIKELY(context->tryCatchWithBlockStatementCount())) {
                     if (isTailCallTarget) {
                         // try tail recursion
@@ -463,6 +531,8 @@ public:
         if (UNLIKELY(m_startOfOptionalChaining)) {
             context->linkOptionalChainingJumpPosition(codeBlock, codeBlock->currentCodeSize());
             context->popOptionalChainingJumpPositionList();
+            // The short-circuit path still needs ReturnStatementNode's End.
+            isTailCallForm = false;
         }
     }
 #endif

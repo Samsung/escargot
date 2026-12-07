@@ -21,8 +21,24 @@
 #include "Symbol.h"
 #include "Value.h"
 #include "VMInstance.h"
+#include "heap/Heap.h"
 
 namespace Escargot {
+
+void* Symbol::operator new(size_t size)
+{
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::Symbol))) {
+        GC_word bitmap[(sizeof(Symbol) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        GC_set_bit(bitmap, offsetof(Symbol, m_description) / 4);
+        GC_set_bit(bitmap, offsetof(Symbol, m_finalizerData) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::Symbol, size, bitmap, sizeof(Symbol) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::Symbol, size);
+#else
+    return GC_MALLOC(size);
+#endif
+}
 
 String* Symbol::descriptionString() const
 {
@@ -31,7 +47,7 @@ String* Symbol::descriptionString() const
 
 Value Symbol::descriptionValue() const
 {
-    return m_description ? m_description.value() : Value();
+    return m_description ? Value(m_description.value()) : Value();
 }
 
 Symbol* Symbol::fromGlobalSymbolRegistry(VMInstance* vm, String* stringKey)
@@ -87,7 +103,8 @@ SymbolFinalizerData* Symbol::ensureFinalizerData()
     if (!m_finalizerData) {
         m_finalizerData = new SymbolFinalizerData();
 
-        // register finalizers
+        // Client data is a GC root. Keep callbacks reachable through the
+        // symbol so callback data referring back to it can still be collected.
 #define FINALIZER_CALLBACK()                                         \
     Symbol* self = (Symbol*)sym;                                     \
     auto d = self->finalizerData();                                  \

@@ -21,12 +21,19 @@
 #include "BigInt.h"
 #include "ThreadLocal.h"
 #include "ErrorObject.h"
+#include "parser/Lexer.h"
 
 namespace Escargot {
 
 BigIntData::~BigIntData()
 {
     bf_delete(&m_data);
+}
+
+BigIntData::BigIntData(BigInt* src)
+{
+    bf_init(ThreadLocal::bfContext(), &m_data);
+    bf_set(&m_data, src->bf());
 }
 
 BigIntData::BigIntData(BigIntData&& src)
@@ -36,33 +43,81 @@ BigIntData::BigIntData(BigIntData&& src)
     bf_init(m_data.ctx, &src.m_data);
 }
 
+BigIntData::BigIntData(const BigIntData& src)
+{
+    bf_init(ThreadLocal::bfContext(), &m_data);
+    bf_set(&m_data, &src.m_data);
+}
+
+BigIntData& BigIntData::operator=(const BigIntData& src)
+{
+    bf_set(&m_data, &src.m_data);
+    return *this;
+}
+
 BigIntData::BigIntData(const double& d)
 {
     bf_init(ThreadLocal::bfContext(), &m_data);
     bf_set_float64(&m_data, d);
 }
 
+BigIntData::BigIntData(const int64_t& d)
+{
+    bf_init(ThreadLocal::bfContext(), &m_data);
+    bf_set_si(&m_data, d);
+}
+
+BigIntData::BigIntData(const uint64_t& d)
+{
+    bf_init(ThreadLocal::bfContext(), &m_data);
+    bf_set_ui(&m_data, d);
+}
+
+BigIntData::BigIntData(const Int128& d)
+{
+    if (d < std::numeric_limits<int64_t>::max() && d > std::numeric_limits<int64_t>::min()) {
+        bf_init(ThreadLocal::bfContext(), &m_data);
+        bf_set_si(&m_data, int64_t(d));
+    } else {
+        auto s = std::to_string(d);
+        init(s.data(), s.length(), 10);
+    }
+}
+
 BigIntData::BigIntData(String* src, int radix)
 {
-    const auto& bd = src->bufferAccessData();
-    char* buffer;
-
-    if (bd.has8BitContent) {
-        buffer = (char*)bd.bufferAs8Bit;
-    } else {
-        if (!isAllASCII(bd.bufferAs16Bit, bd.length)) {
-            bf_init(ThreadLocal::bfContext(), &m_data);
-            bf_set_nan(&m_data);
-            return;
-        }
-        buffer = ALLOCA(bd.length, char);
-
-        for (size_t i = 0; i < bd.length; i++) {
-            buffer[i] = bd.uncheckedCharAtFor16Bit(i);
-        }
+    const auto bd = src->bufferAccessData();
+    size_t start = 0;
+    size_t end = bd.length;
+    while (start < end && EscargotLexer::isWhiteSpaceOrLineTerminator(bd.charAt(start))) {
+        ++start;
+    }
+    while (start < end && EscargotLexer::isWhiteSpaceOrLineTerminator(bd.charAt(end - 1))) {
+        --end;
     }
 
-    init(buffer, bd.length, radix);
+    size_t length = end - start;
+    if (!length) {
+        init("", 0, radix);
+        return;
+    }
+    if (bd.has8BitContent) {
+        init(bd.bufferAs8Bit + start, length, radix);
+        return;
+    }
+
+    const char16_t* trimmed = bd.bufferAs16Bit + start;
+    if (!isAllASCII(trimmed, length)) {
+        bf_init(ThreadLocal::bfContext(), &m_data);
+        bf_set_nan(&m_data);
+        return;
+    }
+
+    char* buffer = ALLOCA_ATOMIC(length, char);
+    for (size_t i = 0; i < length; ++i) {
+        buffer[i] = static_cast<char>(trimmed[i]);
+    }
+    init(buffer, length, radix);
 }
 
 BigIntData::BigIntData(const char* buf, size_t length, int radix)
@@ -78,7 +133,7 @@ void BigIntData::init(const char* buf, size_t length, int radix)
         return;
     }
     // bf_atof needs zero-terminated string
-    char* newBuf = ALLOCA(length + 1, char);
+    char* newBuf = ALLOCA_ATOMIC(length + 1, char);
     for (size_t i = 0; i < length; i++) {
         if (UNLIKELY(buf[i] == '.')) {
             bf_set_nan(&m_data);
@@ -98,13 +153,87 @@ void BigIntData::init(const char* buf, size_t length, int radix)
     memcpy(newBuf, buf, length);
     newBuf[length] = 0;
     const char* testEnd = nullptr;
-    int ret = bf_atof(&m_data, newBuf, &testEnd, radix == 10 ? 0 : radix, BF_PREC_INF, BF_RNDZ | BF_ATOF_BIN_OCT);
+    int ret = bf_atof(&m_data, newBuf, &testEnd, radix == 10 ? 0 : radix, BF_PREC_INF, BF_RNDZ | BF_ATOF_BIN_OCT | BF_ATOF_NO_NAN_INF);
     if (ret) {
         bf_set_nan(&m_data);
     }
     if (testEnd != &newBuf[length]) {
         bf_set_nan(&m_data);
     }
+}
+
+BigIntData BigIntData::addition(const int64_t& d) const
+{
+    BigIntData result;
+    int ret = bf_add_si(&result.m_data, &m_data, d, BF_PREC_INF, BF_RNDZ);
+    if (UNLIKELY(ret)) {
+        RELEASE_ASSERT_NOT_REACHED();
+    }
+    return result;
+}
+
+BigIntData BigIntData::addition(const BigIntData& src) const
+{
+    BigIntData result;
+    int ret = bf_add(&result.m_data, &m_data, &src.m_data, BF_PREC_INF, BF_RNDZ);
+    if (UNLIKELY(ret)) {
+        RELEASE_ASSERT_NOT_REACHED();
+    }
+    return result;
+}
+
+BigIntData BigIntData::multiply(const int64_t& d) const
+{
+    BigIntData result;
+    int ret = bf_mul_si(&result.m_data, &m_data, d, BF_PREC_INF, BF_RNDZ);
+    if (UNLIKELY(ret)) {
+        RELEASE_ASSERT_NOT_REACHED();
+    }
+    return result;
+}
+
+BigIntData BigIntData::division(const int64_t& d, size_t prec) const
+{
+    BigIntData result;
+
+    bf_t src;
+    bf_init(ThreadLocal::bfContext(), &src);
+    bf_set_si(&src, d);
+
+    int ret = bf_div(&result.m_data, &m_data, &src, prec, BF_RNDZ);
+    if (UNLIKELY(ret) && UNLIKELY(ret != BF_ST_INEXACT)) {
+        RELEASE_ASSERT_NOT_REACHED();
+    }
+    bf_delete(&src);
+    return result;
+}
+
+BigIntData BigIntData::division(const BigIntData& d, size_t prec) const
+{
+    BigIntData result;
+    int ret = bf_div(&result.m_data, &m_data, &d.m_data, prec, BF_RNDZ);
+    if (UNLIKELY(ret) && UNLIKELY(ret != BF_ST_INEXACT)) {
+        RELEASE_ASSERT_NOT_REACHED();
+    }
+    return result;
+}
+
+BigIntData BigIntData::remainder(const int64_t& d, size_t prec) const
+{
+    BigIntData result;
+
+    bf_t src;
+    bf_init(ThreadLocal::bfContext(), &src);
+    bf_set_si(&src, d);
+
+    int ret = bf_rem(&result.m_data, &m_data, &src, prec, BF_RNDZ,
+                     BF_RNDZ)
+        & BF_ST_INVALID_OP;
+    if (UNLIKELY(ret)) {
+        RELEASE_ASSERT_NOT_REACHED();
+    }
+    bf_delete(&src);
+    return result;
 }
 
 bool BigIntData::lessThan(BigInt* b) const
@@ -117,6 +246,16 @@ bool BigIntData::lessThanEqual(BigInt* b) const
     return bf_cmp_le(&m_data, &b->m_bf);
 }
 
+bool BigIntData::lessThan(const BigIntData& b) const
+{
+    return bf_cmp_lt(&m_data, &b.m_data);
+}
+
+bool BigIntData::lessThanEqual(const BigIntData& b) const
+{
+    return bf_cmp_le(&m_data, &b.m_data);
+}
+
 bool BigIntData::greaterThan(BigInt* b) const
 {
     return bf_cmp(&m_data, &b->m_bf) > 0;
@@ -127,33 +266,75 @@ bool BigIntData::greaterThanEqual(BigInt* b) const
     return bf_cmp(&m_data, &b->m_bf) >= 0;
 }
 
-bool BigIntData::isNaN()
+bool BigIntData::greaterThan(const BigIntData& src) const
+{
+    return bf_cmp(&m_data, &src.m_data) > 0;
+}
+
+bool BigIntData::greaterThanEqual(const BigIntData& src) const
+{
+    return bf_cmp(&m_data, &src.m_data) >= 0;
+}
+
+bool BigIntData::isNaN() const
 {
     return bf_is_nan(&m_data);
 }
 
-bool BigIntData::isInfinity()
+bool BigIntData::isInfinity() const
 {
     return !bf_is_finite(&m_data);
 }
 
-void* BigInt::operator new(size_t size)
+int64_t BigIntData::toInt64() const
 {
-    return GC_MALLOC_ATOMIC(size);
+    int64_t d;
+    bf_get_int64(&d, &m_data, BF_GET_INT_MOD);
+    return d;
 }
 
-void BigInt::initFinalizer()
+double BigIntData::toDouble() const
 {
-    GC_REGISTER_FINALIZER_NO_ORDER(this, [](void* obj, void*) {
-        BigInt* self = (BigInt*)obj;
-        bf_delete(&self->m_bf); }, nullptr, nullptr, nullptr);
+    double d;
+    bf_get_float64(&m_data, &d, bf_rnd_t::BF_RNDN);
+    return d;
+}
+
+std::string BigIntData::toNonGCStdString()
+{
+    int savedSign = m_data.sign;
+    if (m_data.expn == BF_EXP_ZERO) {
+        m_data.sign = 0;
+    }
+    size_t resultLen = 0;
+    auto str = bf_ftoa(&resultLen, &m_data, 10, 0, BF_RNDZ | BF_FTOA_FORMAT_FRAC | BF_FTOA_JS_QUIRKS);
+    m_data.sign = savedSign;
+
+    if (UNLIKELY(!str)) {
+        RELEASE_ASSERT_NOT_REACHED();
+    } else {
+        std::string ret(str, resultLen);
+        bf_free(ThreadLocal::bfContext(), str);
+        return ret;
+    }
+}
+
+void BigInt::clear(void* obj, void* cd)
+{
+    BigInt* self = (BigInt*)obj;
+    bf_delete(&self->m_bf);
+}
+
+void* BigInt::operator new(size_t size)
+{
+    constexpr static GC_finalizer_closure data = { BigInt::clear, nullptr };
+    return GC_finalized_atomic_malloc(size, &data);
 }
 
 BigInt::BigInt()
     : m_typeTag(POINTER_VALUE_BIGINT_TAG_IN_DATA)
 {
     bf_init(ThreadLocal::bfContext(), &m_bf);
-    initFinalizer();
 }
 
 static void setBigInt(bf_t* bf, uint64_t num)
@@ -172,14 +353,11 @@ static void setBigInt(bf_t* bf, uint64_t num)
 BigInt::BigInt(int64_t num)
     : BigInt()
 {
-    int sign = num < 0;
-    if (sign) {
-        num = -num;
-    }
-    setBigInt(&m_bf, num);
-    if (sign) {
-        m_bf.sign = 1;
-    }
+    bool isNegative = num < 0;
+    uint64_t magnitude = static_cast<uint64_t>(num);
+    // Unsigned subtraction also gives the magnitude of INT64_MIN.
+    setBigInt(&m_bf, isNegative ? uint64_t{ 0 } - magnitude : magnitude);
+    m_bf.sign = isNegative;
 }
 
 BigInt::BigInt(uint64_t num)
@@ -199,7 +377,6 @@ BigInt::BigInt(bf_t bf)
     : m_typeTag(POINTER_VALUE_BIGINT_TAG_IN_DATA)
     , m_bf(bf)
 {
-    initFinalizer();
 }
 
 Optional<BigInt*> BigInt::parseString(const char* buf, size_t length, int radix)
@@ -213,23 +390,11 @@ Optional<BigInt*> BigInt::parseString(const char* buf, size_t length, int radix)
 
 Optional<BigInt*> BigInt::parseString(String* str, int radix)
 {
-    const auto& bd = str->bufferAccessData();
-    char* buffer;
-
-    if (bd.has8BitContent) {
-        buffer = (char*)bd.bufferAs8Bit;
-    } else {
-        if (!isAllASCII(bd.bufferAs16Bit, bd.length)) {
-            return nullptr;
-        }
-        buffer = ALLOCA(bd.length, char);
-
-        for (size_t i = 0; i < bd.length; i++) {
-            buffer[i] = bd.uncheckedCharAtFor16Bit(i);
-        }
+    BigIntData data(str, radix);
+    if (data.isNaN()) {
+        return nullptr;
     }
-
-    return parseString(buffer, bd.length, radix);
+    return new BigInt(std::move(data));
 }
 
 void BigInt::throwBFException(ExecutionState& state, int status)
@@ -246,6 +411,30 @@ void BigInt::throwBFException(ExecutionState& state, int status)
     }
     ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, message);
     return;
+}
+
+void BigInt::throwIfExceedsMaxBitLength(ExecutionState& state, bf_t* r)
+{
+    // a finite libbf value is mantissa * 2^expn with the mantissa in [0.5, 1),
+    // so `expn` is the bit length of the value. Infinity and NaN carry an expn
+    // larger than any real bit length, so they are rejected here as well.
+    if (UNLIKELY(r->expn > static_cast<slimb_t>(maxBitLength))) {
+        bf_delete(r);
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, ErrorObject::Messages::BigIntTooLarge);
+    }
+}
+
+bool BigInt::isShiftedOutOfRange(slimb_t shift) const
+{
+    // libbf caps the exponent it can hold, on 32bit far below the shift counts
+    // JavaScript allows, and rounds whatever underflows to a signed zero - which
+    // is how `-1n >> 1000000000000n` used to come back as 0n instead of -1n. The
+    // result of such a shift is known exactly without going through libbf.
+    if (shift >= 0 || isZero()) {
+        return false;
+    }
+    // |this| < 2^expn, so the quotient drops below 1 once the shift reaches expn
+    return -static_cast<int64_t>(shift) >= static_cast<int64_t>(m_bf.expn);
 }
 
 String* BigInt::toString(int radix)
@@ -360,6 +549,7 @@ BigInt* BigInt::addition(ExecutionState& state, const BigInt* b) const
         bf_delete(&r);
         throwBFException(state, ret);
     }
+    throwIfExceedsMaxBitLength(state, &r);
     return new BigInt(r);
 }
 
@@ -372,6 +562,7 @@ BigInt* BigInt::subtraction(ExecutionState& state, const BigInt* b) const
         bf_delete(&r);
         throwBFException(state, ret);
     }
+    throwIfExceedsMaxBitLength(state, &r);
     return new BigInt(r);
 }
 
@@ -384,6 +575,7 @@ BigInt* BigInt::multiply(ExecutionState& state, const BigInt* b) const
         bf_delete(&r);
         throwBFException(state, ret);
     }
+    throwIfExceedsMaxBitLength(state, &r);
     return new BigInt(r);
 }
 
@@ -418,6 +610,19 @@ BigInt* BigInt::remainder(ExecutionState& state, const BigInt* b) const
 
 BigInt* BigInt::pow(ExecutionState& state, const BigInt* b) const
 {
+    // unlike the shift operations below, bf_pow() actually computes the digits of
+    // the result, so an oversized exponent wedges the engine here instead of
+    // reaching the size check at the end. |this| is at least 2^(expn - 1), hence
+    // the result needs at least (expn - 1) * b bits: reject it up front.
+    if (UNLIKELY(m_bf.expn > 1 && !b->isNegative())) {
+        int64_t exponent;
+        // saturates at INT64_MAX for a huge b instead of wrapping around
+        bf_get_int64(&exponent, &b->m_bf, 0);
+        if (UNLIKELY(exponent > static_cast<int64_t>(maxBitLength) / (static_cast<int64_t>(m_bf.expn) - 1))) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, ErrorObject::Messages::BigIntTooLarge);
+        }
+    }
+
     bf_t r;
     bf_init(ThreadLocal::bfContext(), &r);
     int ret = bf_pow(&r, &m_bf, &b->m_bf, BF_PREC_INF, BF_RNDZ);
@@ -425,6 +630,7 @@ BigInt* BigInt::pow(ExecutionState& state, const BigInt* b) const
         bf_delete(&r);
         throwBFException(state, ret);
     }
+    throwIfExceedsMaxBitLength(state, &r);
     return new BigInt(r);
 }
 
@@ -471,7 +677,11 @@ BigInt* BigInt::leftShift(ExecutionState& state, BigInt* src) const
 
     slimb_t v2;
 #if defined(ESCARGOT_32) || defined(OS_WINDOWS)
-    bf_get_int32(&v2, src->bf(), 0);
+    {
+        int _tmp32;
+        bf_get_int32(&_tmp32, src->bf(), 0);
+        v2 = _tmp32;
+    }
     if (v2 == std::numeric_limits<int32_t>::min()) {
         v2 = std::numeric_limits<int32_t>::min() + 1;
     }
@@ -482,8 +692,16 @@ BigInt* BigInt::leftShift(ExecutionState& state, BigInt* src) const
 #endif
     // if (op == OP_sar)
     //     v2 = -v2;
+    if (UNLIKELY(isShiftedOutOfRange(v2))) {
+        bf_delete(&r);
+        // flooring a negative value that lost all of its bits gives -1n, not 0n
+        return new BigInt(static_cast<int64_t>(isNegative() ? -1 : 0));
+    }
     int ret = bf_set(&r, &m_bf);
-    ret |= bf_mul_2exp(&r, v2, BF_PREC_INF, BF_RNDZ);
+    // a shift by a large negative amount underflows the libbf exponent, which is
+    // a correct result of 0n for an integer shift and must not be reported as an
+    // error: keep only the states that really make the result unusable
+    ret |= bf_mul_2exp(&r, v2, BF_PREC_INF, BF_RNDZ) & (BF_ST_OVERFLOW | BF_ST_MEM_ERROR);
     if (v2 < 0) {
         ret |= bf_rint(&r, BF_RNDD) & (BF_ST_OVERFLOW | BF_ST_MEM_ERROR);
     }
@@ -491,6 +709,7 @@ BigInt* BigInt::leftShift(ExecutionState& state, BigInt* src) const
         bf_delete(&r);
         throwBFException(state, ret);
     }
+    throwIfExceedsMaxBitLength(state, &r);
     return new BigInt(r);
 }
 
@@ -501,7 +720,11 @@ BigInt* BigInt::rightShift(ExecutionState& state, BigInt* src) const
 
     slimb_t v2;
 #if defined(ESCARGOT_32) || defined(OS_WINDOWS)
-    bf_get_int32(&v2, src->bf(), 0);
+    {
+        int _tmp32;
+        bf_get_int32(&_tmp32, src->bf(), 0);
+        v2 = _tmp32;
+    }
     if (v2 == std::numeric_limits<int32_t>::min()) {
         v2 = std::numeric_limits<int32_t>::min() + 1;
     }
@@ -511,19 +734,23 @@ BigInt* BigInt::rightShift(ExecutionState& state, BigInt* src) const
         v2 = std::numeric_limits<int64_t>::min() + 1;
 #endif
     v2 = -v2;
+    if (UNLIKELY(isShiftedOutOfRange(v2))) {
+        bf_delete(&r);
+        return new BigInt(static_cast<int64_t>(isNegative() ? -1 : 0));
+    }
     int ret = bf_set(&r, &m_bf);
-    ret |= bf_mul_2exp(&r, v2, BF_PREC_INF, BF_RNDZ);
+    // see leftShift() above: a right shift by a large negative amount can leave
+    // the value infinite, which used to be handed back as a BigInt that no longer
+    // held an integer at all
+    ret |= bf_mul_2exp(&r, v2, BF_PREC_INF, BF_RNDZ) & (BF_ST_OVERFLOW | BF_ST_MEM_ERROR);
     if (v2 < 0) {
         ret |= bf_rint(&r, BF_RNDD) & (BF_ST_OVERFLOW | BF_ST_MEM_ERROR);
     }
-    UNUSED_VARIABLE(ret);
-    // FIXME check overflow for rightshift operation
-    /*
     if (UNLIKELY(ret)) {
         bf_delete(&r);
         throwBFException(state, ret);
     }
-    */
+    throwIfExceedsMaxBitLength(state, &r);
     return new BigInt(r);
 }
 
@@ -536,6 +763,7 @@ BigInt* BigInt::increment(ExecutionState& state) const
         bf_delete(&r);
         throwBFException(state, ret);
     }
+    throwIfExceedsMaxBitLength(state, &r);
     return new BigInt(r);
 }
 
@@ -548,6 +776,7 @@ BigInt* BigInt::decrement(ExecutionState& state) const
         bf_delete(&r);
         throwBFException(state, ret);
     }
+    throwIfExceedsMaxBitLength(state, &r);
     return new BigInt(r);
 }
 
@@ -617,6 +846,41 @@ bool BigInt::isInfinity() const
 bool BigInt::isNegative() const
 {
     return m_bf.sign;
+}
+
+Optional<Int128> BigInt::toInt128()
+{
+    auto s = std::to_string(std::numeric_limits<Int128>::min());
+    BigIntData test(s.data(), s.length());
+    if (lessThan(test)) {
+        return NullOption;
+    }
+
+    s = std::to_string(std::numeric_limits<Int128>::max());
+    BigIntData test2(s.data(), s.length());
+    if (greaterThan(test2)) {
+        return NullOption;
+    }
+
+    BigIntData big(this);
+    s = big.toNonGCStdString();
+
+    bool sign = s.length() && s[0] == '-';
+    if (sign) {
+        s.erase(s.begin());
+    }
+
+    Int128 ret = 0;
+    for (char c : s) {
+        ret *= 10;
+        ret += c - '0';
+    }
+
+    if (sign) {
+        ret *= -1;
+    }
+
+    return ret;
 }
 
 } // namespace Escargot

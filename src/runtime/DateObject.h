@@ -53,6 +53,11 @@ public:
 
 class DateObject : public DerivedObject {
 public:
+    // Date()/parse()/UTC() use only the time value and cache. This constructor
+    // leaves Object's heap references empty so the temporary can live on the
+    // stack even in compressed builds. Do not expose it as a JavaScript object.
+    enum StackAllocatedTag { StackAllocated };
+    explicit DateObject(StackAllocatedTag);
     explicit DateObject(ExecutionState& state);
     explicit DateObject(ExecutionState& state, Object* proto);
 
@@ -79,7 +84,15 @@ public:
         return true;
     }
 
-    static time64_t timeClip(ExecutionState& state, double V)
+    static double timeClip(double t)
+    {
+        if (std::abs(t) > TimeConstant::MaximumDatePrimitiveValue) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        return std::trunc(t) + 0.0;
+    }
+
+    static time64_t timeClipToTime64(ExecutionState& state, double V)
     {
         if (std::isinf(V) || std::isnan(V)) {
             return TIME64NAN;
@@ -95,7 +108,7 @@ public:
 
     void setTimeValue(time64_t t);
     void setTimeValue(ExecutionState& state, const Value& str);
-    void setTimeValue(ExecutionState& state, int year, int month, int date, int hour, int minute, int64_t second, int64_t millisecond, bool convertToUTC = true);
+    void setTimeValue(ExecutionState& state, int year, int month, int date, double hour, double minute, double second, double millisecond, bool convertToUTC = true);
 
     static time64_t timeinfoToMs(ExecutionState& state, int year, int month, int day, int hour, int minute, int64_t second, int64_t millisecond); //
     static time64_t applyLocalTimezoneOffset(ExecutionState& state, time64_t t); //
@@ -134,12 +147,16 @@ public:
     int getUTCMonth(ExecutionState& state);
     int getUTCSeconds(ExecutionState& state);
 
+#if defined(ENABLE_TEMPORAL)
+    // https://tc39.es/proposal-temporal/#sec-date.prototype.totemporalinstant
+    TemporalInstantObject* toTemporalInstant(ExecutionState& state);
+#endif
+
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
 
-protected:
-    struct timeinfo {
-        timeinfo()
+    struct DateTimeInfo {
+        DateTimeInfo()
             : year(0)
             , month(0)
             , mday(0)
@@ -166,12 +183,17 @@ protected:
         int isdst;
         // int yday;
     };
+    static void computeTimeInfoFromEpoch(time64_t t, struct DateTimeInfo& dst);
 
+protected:
     time64_t m_primitiveValue; // 1LL << 63 is reserved for represent NaN
-    struct timeinfo m_cachedLocal;
+    struct DateTimeInfo m_cachedLocal;
     bool m_isCacheDirty : 1;
 
     void resolveCache(ExecutionState& state);
+    // Computes local DateTimeInfo for an arbitrary epoch value without needing a DateObject instance.
+    // Used by resolveCache() and by the UTC getters (which cache only the resulting fields, not a whole object).
+    static void resolveLocalTimeInfo(ExecutionState& state, time64_t primitiveValue, DateTimeInfo& out);
     static time64_t parseStringToDate(ExecutionState& state, String* istr);
     static time64_t parseStringToDate_1(ExecutionState& state, String* istr, bool& haveTZ, int& offset);
 
@@ -184,8 +206,7 @@ protected:
     static int daysFromYear(int year);
     static int daysFromTime(time64_t t); // return the number of days after 1970.1.1
     static time64_t daysToMs(int year, int month, int date);
-    static time64_t timeFromYear(int year) { return TimeConstant::MsPerDay * daysFromYear(year); }
-    static void getYMDFromTime(time64_t t, struct timeinfo& cachedLocal);
+    static time64_t timeFromYear(int year);
     static bool inLeapYear(int year);
 };
 } // namespace Escargot

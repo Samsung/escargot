@@ -20,20 +20,22 @@
 #ifndef BinaryExpressionLogicalAndNode_h
 #define BinaryExpressionLogicalAndNode_h
 
-#include "ExpressionNode.h"
+#include "BinaryExpressionNode.h"
 
 namespace Escargot {
 
-class BinaryExpressionLogicalAndNode : public ExpressionNode {
+class BinaryExpressionLogicalAndNode : public BinaryExpressionNode {
 public:
-    BinaryExpressionLogicalAndNode(Node* left, Node* right)
-        : ExpressionNode()
-        , m_left(left)
-        , m_right(right)
-    {
-    }
+    using BinaryExpressionNode::BinaryExpressionNode;
 
     virtual ASTNodeType type() override { return ASTNodeType::BinaryExpressionLogicalAnd; }
+
+    virtual bool mayWriteDestinationBeforeCompletion() override
+    {
+        // The left operand is evaluated into dstRegister before the right one runs.
+        return true;
+    }
+
     virtual void generateExpressionByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex dstRegister) override
     {
         bool isSlow = !canUseDirectRegister(context, m_left, m_right);
@@ -51,11 +53,11 @@ public:
             }
         } else {
             m_left->generateExpressionByteCode(codeBlock, context, dstRegister);
-            codeBlock->pushCode<JumpIfFalse>(JumpIfFalse(ByteCodeLOC(m_loc.index), dstRegister), context, this->m_loc.index);
-            size_t pos = codeBlock->lastCodePosition<JumpIfFalse>();
+            codeBlock->pushCode<JumpIfBoolean>(JumpIfBoolean(ByteCodeLOC(m_loc.index), true, dstRegister), context, this->m_loc.index);
+            size_t pos = codeBlock->lastCodePosition<JumpIfBoolean>();
 
             m_right->generateExpressionByteCode(codeBlock, context, dstRegister);
-            codeBlock->peekCode<JumpIfFalse>(pos)->m_jumpPosition = codeBlock->currentCodeSize();
+            codeBlock->peekCode<JumpIfBoolean>(pos)->m_jumpPosition = codeBlock->currentCodeSize();
         }
 
         context->m_canSkipCopyToRegister = directBefore;
@@ -79,35 +81,16 @@ public:
             }
         } else {
             m_left->generateExpressionByteCode(codeBlock, context, dstRegister);
-            codeBlock->pushCode<JumpIfFalse>(JumpIfFalse(ByteCodeLOC(m_loc.index), dstRegister), context, this->m_loc.index);
-            size_t pos = codeBlock->lastCodePosition<JumpIfFalse>();
+            codeBlock->pushCode<JumpIfBoolean>(JumpIfBoolean(ByteCodeLOC(m_loc.index), true, dstRegister), context, this->m_loc.index);
+            size_t pos = codeBlock->lastCodePosition<JumpIfBoolean>();
 
             m_right->generateExpressionByteCode(codeBlock, context, dstRegister);
-            codeBlock->peekCode<JumpIfFalse>(pos)->m_jumpPosition = codeBlock->currentCodeSize();
+            codeBlock->peekCode<JumpIfBoolean>(pos)->m_jumpPosition = codeBlock->currentCodeSize();
         }
 
         context->m_canSkipCopyToRegister = directBefore;
     }
 #endif
-
-    virtual void iterateChildrenIdentifier(const std::function<void(AtomicString name, bool isAssignment)>& fn) override
-    {
-        m_left->iterateChildrenIdentifier(fn);
-        m_right->iterateChildrenIdentifier(fn);
-    }
-
-    virtual void iterateChildren(const std::function<void(Node* node)>& fn) override
-    {
-        fn(this);
-
-        m_left->iterateChildren(fn);
-        m_right->iterateChildren(fn);
-    }
-
-
-private:
-    Node* m_left;
-    Node* m_right;
 };
 } // namespace Escargot
 

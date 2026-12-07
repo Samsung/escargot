@@ -51,6 +51,15 @@ std::pair<std::string, int> exec(const std::string& cmd)
         throw std::runtime_error("popen() failed!");
     }
     while (fgets(buffer, sizeof(buffer), fp) != nullptr) {
+        std::string line(buffer);
+        // Filter out Android dynamic linker (linker64) configuration warnings.
+        // On bare-metal environments (like CI runners), linker64 cannot find
+        // /linkerconfig/ld.config.txt and prints non-fatal warnings to stderr.
+        // Since we capture stderr (2>&1), these warnings prepend to the captured
+        // stdout of tests, breaking text-based stdout output comparisons.
+        if (line.find("linker: Warning:") != std::string::npos || line.find("WARNING: linker:") != std::string::npos) {
+            continue;
+        }
         result += buffer;
     }
     return std::make_pair(result, WEXITSTATUS(pclose(fp)));
@@ -259,7 +268,7 @@ int main(int argc, char* argv[])
 
                 if (skip) {
                     g_skipCount++;
-                    printf("SKIP [%d] %s\n", g_index++, info.data());
+                    g_index++;
                     continue;
                 }
 
@@ -294,7 +303,7 @@ int main(int argc, char* argv[])
 
                 if (data.code == std::to_string(result.second) && outputTest) {
                     g_passCount++;
-                    printf("Success [%d] %s => %d\n", g_index++, info.data(), result.second);
+                    g_index++;
                 } else {
                     printf("Fail [%d] %s\n", g_index++, commandline.data());
                     printf("Fail output->\n%s\n", result.first.data());

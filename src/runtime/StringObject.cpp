@@ -19,6 +19,7 @@
 
 #include "Escargot.h"
 #include "StringObject.h"
+#include "heap/Heap.h"
 #include "Context.h"
 
 namespace Escargot {
@@ -38,6 +39,15 @@ StringObject::StringObject(ExecutionState& state, Object* proto, String* value)
 
 void* StringObject::operator new(size_t size)
 {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::StringObject))) {
+        GC_word bitmap[(sizeof(StringObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(StringObject, m_primitiveValue) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::StringObject, size, bitmap, sizeof(StringObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::StringObject, size);
+#else
     static MAY_THREAD_LOCAL bool typeInited = false;
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
@@ -48,6 +58,7 @@ void* StringObject::operator new(size_t size)
         typeInited = true;
     }
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+#endif
 }
 
 ObjectHasPropertyResult StringObject::hasProperty(ExecutionState& state, const ObjectPropertyName& P)
@@ -56,7 +67,7 @@ ObjectHasPropertyResult StringObject::hasProperty(ExecutionState& state, const O
     if (idx != Value::InvalidIndexPropertyValue) {
         size_t strLen = m_primitiveValue->length();
         if (LIKELY(idx < strLen)) {
-            return ObjectHasPropertyResult(ObjectGetResult(state.context()->staticStrings().charCodeToString(m_primitiveValue->charAt(idx)), false, true, false));
+            return ObjectHasPropertyResult(ObjectGetResult(String::fromCharCode(m_primitiveValue->charAt(idx), &state), false, true, false));
         }
     }
     return Object::hasProperty(state, P);
@@ -69,7 +80,7 @@ ObjectGetResult StringObject::getOwnProperty(ExecutionState& state, const Object
     if (idx != Value::InvalidIndexPropertyValue) {
         size_t strLen = m_primitiveValue->length();
         if (LIKELY(idx < strLen)) {
-            return ObjectGetResult(state.context()->staticStrings().charCodeToString(m_primitiveValue->charAt(idx)), false, true, false);
+            return ObjectGetResult(String::fromCharCode(m_primitiveValue->charAt(idx), &state), false, true, false);
         }
     }
     return Object::getOwnProperty(state, P);
@@ -77,6 +88,18 @@ ObjectGetResult StringObject::getOwnProperty(ExecutionState& state, const Object
 
 bool StringObject::defineOwnProperty(ExecutionState& state, const ObjectPropertyName& P, const ObjectPropertyDescriptor& desc)
 {
+    // Check if this is an index property within the string length
+    // String index properties are non-configurable and non-writable per ECMAScript spec
+    // We must reject any attempt to define a property on these indexed positions
+    size_t idx = P.tryToUseAsIndexProperty();
+    if (idx != Value::InvalidIndexPropertyValue) {
+        size_t strLen = m_primitiveValue->length();
+        if (idx < strLen) {
+            // Indexed properties within string length are non-configurable
+            // Per ECMAScript spec, defining a non-configurable property should fail
+            return false;
+        }
+    }
     auto r = getOwnProperty(state, P);
     if (r.hasValue() && !r.isConfigurable())
         return false;
@@ -104,11 +127,11 @@ void StringObject::enumeration(ExecutionState& state, bool (*callback)(Execution
 
 ObjectGetResult StringObject::getIndexedProperty(ExecutionState& state, const Value& property, const Value& receiver)
 {
-    size_t idx = property.tryToUseAsIndexProperty(state);
+    size_t idx = property.isObject() ? Value::InvalidIndexPropertyValue : property.tryToUseAsIndexProperty(state);
     if (idx != Value::InvalidIndexPropertyValue) {
         size_t strLen = m_primitiveValue->length();
         if (LIKELY(idx < strLen)) {
-            return ObjectGetResult(state.context()->staticStrings().charCodeToString(m_primitiveValue->charAt(idx)), false, true, false);
+            return ObjectGetResult(String::fromCharCode(m_primitiveValue->charAt(idx), &state), false, true, false);
         }
     }
     return get(state, ObjectPropertyName(state, property), receiver);
@@ -120,7 +143,7 @@ Value StringObject::getIndexedPropertyValue(ExecutionState& state, const Value& 
     if (idx != Value::InvalidIndexPropertyValue) {
         size_t strLen = m_primitiveValue->length();
         if (LIKELY(idx < strLen)) {
-            return state.context()->staticStrings().charCodeToString(m_primitiveValue->charAt(idx));
+            return String::fromCharCode(m_primitiveValue->charAt(idx), &state);
         }
     }
     return get(state, ObjectPropertyName(state, property), receiver).value(state, receiver);
@@ -132,7 +155,7 @@ ObjectHasPropertyResult StringObject::hasIndexedProperty(ExecutionState& state, 
     if (idx != Value::InvalidIndexPropertyValue) {
         size_t strLen = m_primitiveValue->length();
         if (LIKELY(idx < strLen)) {
-            return ObjectHasPropertyResult(ObjectGetResult(state.context()->staticStrings().charCodeToString(m_primitiveValue->charAt(idx)), false, true, false));
+            return ObjectHasPropertyResult(ObjectGetResult(String::fromCharCode(m_primitiveValue->charAt(idx), &state), false, true, false));
         }
     }
     return hasProperty(state, ObjectPropertyName(state, propertyName));
@@ -147,6 +170,15 @@ StringIteratorObject::StringIteratorObject(ExecutionState& state, String* s)
 
 void* StringIteratorObject::operator new(size_t size)
 {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::StringIteratorObject))) {
+        GC_word bitmap[(sizeof(StringIteratorObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(StringIteratorObject, m_string) / 4);
+        Heap::initializeCompressedType(Heap::CompressedType::StringIteratorObject, size, bitmap, sizeof(StringIteratorObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::StringIteratorObject, size);
+#else
     static MAY_THREAD_LOCAL bool typeInited = false;
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
@@ -157,6 +189,7 @@ void* StringIteratorObject::operator new(size_t size)
         typeInited = true;
     }
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+#endif
 }
 
 std::pair<Value, bool> StringIteratorObject::advance(ExecutionState& state)
@@ -185,13 +218,13 @@ std::pair<Value, bool> StringIteratorObject::advance(ExecutionState& state)
     // If first < 0xD800 or first > 0xDBFF or position+1 = len, let resultString be the string consisting of the single code unit first.
     String* resultString;
     if (first < 0xD800 || first > 0xDBFF || (position + 1 == len)) {
-        resultString = state.context()->staticStrings().charCodeToString(first);
+        resultString = String::fromCharCode(first, &state);
     } else {
         // Let second be the code unit value at index position+1 in the String S.
         auto second = s->charAt(position + 1);
         // If second < 0xDC00 or second > 0xDFFF, let resultString be the string consisting of the single code unit first.
         if (second < 0xDC00 || second > 0xDFFF) {
-            resultString = state.context()->staticStrings().charCodeToString(first);
+            resultString = String::fromCharCode(first, &state);
         } else {
             // Else, let resultString be the string consisting of the code unit first followed by the code unit second.
             char16_t s[2] = { first, second };

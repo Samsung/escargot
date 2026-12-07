@@ -22,6 +22,7 @@
 
 #include "runtime/Context.h"
 #include "runtime/BackingStore.h"
+#include "heap/Heap.h"
 
 namespace Escargot {
 
@@ -41,7 +42,7 @@ enum class TypedArrayType : unsigned {
 };
 
 class ArrayBuffer : public DerivedObject, public BufferAddressObserverManager<ArrayBuffer> {
-    friend int getValidValueInArrayBufferObject(void* ptr, GC_mark_custom_result* arr);
+    friend int getValidValueInArrayBufferObject(void* ptr, GC_mark_pair* arr);
 
 public:
     static const uint64_t maxArrayBufferSize = 210000000;
@@ -49,6 +50,7 @@ public:
     explicit ArrayBuffer(ExecutionState& state, Object* proto)
         : DerivedObject(state, proto, ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER)
         , BufferAddressObserverManager<ArrayBuffer>()
+        , m_isResizable(false)
     {
     }
 
@@ -92,15 +94,17 @@ public:
 
     ALWAYS_INLINE bool isDetachedBuffer()
     {
-        return (data() == nullptr);
+        return !m_backingStore.hasValue();
     }
 
+    // https://tc39.es/ecma262/#sec-isfixedlengtharraybuffer
+    ALWAYS_INLINE bool isFixedLengthArrayBuffer() const
+    {
+        return !isResizableArrayBuffer();
+    }
     ALWAYS_INLINE bool isResizableArrayBuffer() const
     {
-        if (LIKELY(m_backingStore)) {
-            return m_backingStore->isResizable();
-        }
-        return false;
+        return m_isResizable;
     }
 
     ALWAYS_INLINE void throwTypeErrorIfDetached(ExecutionState& state)
@@ -128,12 +132,22 @@ protected:
         if (m_backingStore) {
             m_backingStore->addObserver(this, backingStoreObserver);
             bufferUpdated(m_backingStore->data(), m_backingStore->byteLength());
+            m_isResizable = m_backingStore->isResizable();
         } else {
             bufferUpdated(nullptr, 0);
+            // no m_isResizable update here
         }
     }
 
-    Optional<BackingStore*> m_backingStore;
+    // We needs m_isResizable because
+    // IsResizableArrayBuffer ( arrayBuffer )
+    // 1. Assert: Type(arrayBuffer) is Object and arrayBuffer has an
+    //    [[ArrayBufferData]] internal slot.
+    // 2. If buffer has an [[ArrayBufferMaxByteLength]] internal slot, return true.
+    // 3. Return false.
+
+    bool m_isResizable;
+    CompressibleHeapPointer<BackingStore> m_backingStore;
 };
 
 class ArrayBufferView : public DerivedObject {
@@ -152,6 +166,22 @@ public:
     {
     }
 
+protected:
+    ArrayBufferView()
+        : DerivedObject()
+        , m_buffer(nullptr)
+        , m_cachedRawBufferAddress(nullptr)
+        , m_byteLength(0)
+        , m_byteOffset(0)
+        , m_arrayLength(0)
+        , m_originalByteLength(0)
+        , m_originalByteOffset(0)
+        , m_auto(false)
+        , m_wasResetByInvalidByteLength(false)
+    {
+    }
+
+public:
     ALWAYS_INLINE ArrayBuffer* buffer() { return m_buffer; }
     ALWAYS_INLINE size_t byteLength() { return m_byteLength; }
     ALWAYS_INLINE size_t byteOffset() { return m_byteOffset; }
@@ -164,6 +194,8 @@ public:
     {
         return m_wasResetByInvalidByteLength;
     }
+    ALWAYS_INLINE size_t originalByteLength() { return m_originalByteLength; }
+    ALWAYS_INLINE size_t originalByteOffset() { return m_originalByteOffset; }
 
     ALWAYS_INLINE void setBuffer(ArrayBuffer* bo, size_t byteOffset, size_t byteLength, size_t arrayLength, bool isAuto = false)
     {
@@ -194,8 +226,23 @@ public:
         return 1;
     }
 
+    bool isAuto() const
+    {
+        return m_auto;
+    }
+
     void* operator new(size_t size)
     {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        ASSERT(size == sizeof(ArrayBufferView));
+        if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::ArrayBufferView))) {
+            GC_word bitmap[(sizeof(ArrayBufferView) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+            fillCompressedGCDescriptor(bitmap);
+            GC_set_bit(bitmap, offsetof(ArrayBufferView, m_buffer) / 4);
+            Heap::initializeCompressedType(Heap::CompressedType::ArrayBufferView, size, bitmap, sizeof(ArrayBufferView) / 4);
+        }
+        return Heap::mallocCompressed(Heap::CompressedType::ArrayBufferView, size);
+#else
         static MAY_THREAD_LOCAL bool typeInited = false;
         static MAY_THREAD_LOCAL GC_descr descr;
         if (!typeInited) {
@@ -206,6 +253,7 @@ public:
             typeInited = true;
         }
         return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
+#endif
     }
     void* operator new[](size_t size) = delete;
 
@@ -232,7 +280,7 @@ private:
             // auto mode within boundary
             self->m_byteOffset = self->m_originalByteOffset;
             if (newByteLength > self->m_byteOffset) {
-                self->m_byteLength = newByteLength - self->m_byteOffset;
+                self->m_byteLength = ((newByteLength - self->m_byteOffset) / self->elementSize()) * self->elementSize();
             } else {
                 self->m_byteLength = 0;
             }
@@ -252,7 +300,8 @@ private:
         self->updateBufferCallback(newAddress);
     }
 
-    ArrayBuffer* m_buffer;
+    CompressibleHeapPointer<ArrayBuffer> m_buffer;
+
     uint8_t* m_cachedRawBufferAddress;
     size_t m_byteLength;
     size_t m_byteOffset;

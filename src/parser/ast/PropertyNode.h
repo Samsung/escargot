@@ -33,11 +33,12 @@ public:
         Set
     };
 
-    PropertyNode(Node* key, Node* value, Kind kind, bool computed, bool shorthand)
+    PropertyNode(Node* key, Node* value, Kind kind, bool computed, bool shorthand, bool isProtoSetter = false)
         : Node()
         , m_kind(kind)
         , m_computed(computed)
         , m_shorthand(shorthand)
+        , m_isProtoSetter(isProtoSetter)
         , m_key(key)
         , m_value(value)
     {
@@ -69,6 +70,11 @@ public:
         return m_computed;
     }
 
+    bool isProtoSetter()
+    {
+        return m_isProtoSetter;
+    }
+
     bool isValidPropertyNode()
     {
         return m_key->isIdentifier() || m_key->isLiteral();
@@ -76,9 +82,15 @@ public:
 
     virtual void generateStoreByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex srcRegister, bool needToReferenceSelf) override
     {
-        ASSERT(m_kind == Init);
+        generateStoreByteCodeInObjectPattern(codeBlock, context, srcRegister, REGISTER_LIMIT);
+    }
 
-        size_t enumDataIndex = context->m_inObjectDestruction ? context->getLastRegisterIndex() : REGISTER_LIMIT;
+    // enumDataIndex is the EnumerateObject register of the enclosing object pattern
+    // with a rest element (REGISTER_LIMIT if none). It is passed explicitly so that
+    // nested patterns never see the enclosing pattern's enumeration register
+    void generateStoreByteCodeInObjectPattern(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex srcRegister, ByteCodeRegisterIndex enumDataIndex)
+    {
+        ASSERT(m_kind == Init);
 
         if (m_key->isIdentifier() && !m_computed) {
             AtomicString propertyAtomicName = m_key->asIdentifier()->name();
@@ -101,14 +113,18 @@ public:
             size_t valueIndex = context->getRegister();
             size_t propertyIndex = m_key->getRegister(codeBlock, context);
             m_key->generateExpressionByteCode(codeBlock, context, propertyIndex);
-            codeBlock->pushCode(GetObject(ByteCodeLOC(m_loc.index), srcRegister, propertyIndex, valueIndex), context, this->m_loc.index);
+            size_t toPropertyKeyIndex = context->getRegister();
+            codeBlock->pushCode(ToPropertyKey(ByteCodeLOC(m_loc.index), propertyIndex, toPropertyKeyIndex), context, this->m_loc.index);
             m_value->generateResolveAddressByteCode(codeBlock, context);
+            codeBlock->pushCode(GetObject(ByteCodeLOC(m_loc.index), srcRegister, toPropertyKeyIndex, valueIndex), context, this->m_loc.index);
             m_value->generateStoreByteCode(codeBlock, context, valueIndex, false);
 
+
             if (enumDataIndex != REGISTER_LIMIT) {
-                codeBlock->pushCode(MarkEnumerateKey(ByteCodeLOC(m_loc.index), enumDataIndex, propertyIndex), context, this->m_loc.index);
+                codeBlock->pushCode(MarkEnumerateKey(ByteCodeLOC(m_loc.index), enumDataIndex, toPropertyKeyIndex), context, this->m_loc.index);
             }
             context->giveUpRegister(); // for drop propertyIndex
+            context->giveUpRegister(); // for drop toPropertyIndex
             context->giveUpRegister(); // for drop valueIndex
         }
     }
@@ -125,6 +141,7 @@ private:
     Kind m_kind; // kind: "init" | "get" | "set";
     bool m_computed : 1;
     bool m_shorthand : 1;
+    bool m_isProtoSetter : 1;
     Node* m_key; // key: Literal | Identifier;
     Node* m_value; // value: Expression;
 };

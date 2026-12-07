@@ -82,12 +82,24 @@ public:
         }
     }
 
+    void initUsingVariable(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex srcRegister,
+                           bool isLexicallyDeclaredBindingInitialization, bool isUsingBindingInitialization)
+    {
+        if (isLexicallyDeclaredBindingInitialization && isUsingBindingInitialization) {
+            codeBlock->pushCode(InitializeDisposable(ByteCodeLOC(m_loc.index), context->m_isAwaitUsingBindingInitialization,
+                                                     srcRegister, context->m_disposableRecordRegisterStack->back()),
+                                context, this->m_loc.index);
+        }
+    }
+
     virtual void generateStoreByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex srcRegister, bool needToReferenceSelf) override
     {
         bool isLexicallyDeclaredBindingInitialization = context->m_isLexicallyDeclaredBindingInitialization;
+        bool isUsingBindingInitialization = context->m_isUsingBindingInitialization;
         bool isFunctionDeclarationBindingInitialization = context->m_isFunctionDeclarationBindingInitialization;
         bool isVarDeclaredBindingInitialization = context->m_isVarDeclaredBindingInitialization;
         context->m_isLexicallyDeclaredBindingInitialization = false;
+        context->m_isUsingBindingInitialization = false;
         context->m_isFunctionDeclarationBindingInitialization = false;
         context->m_isVarDeclaredBindingInitialization = false;
 
@@ -95,7 +107,7 @@ public:
             context->addLexicallyDeclaredNames(m_name);
         }
 
-        if (context->m_inParameterInitialization && codeBlock->m_codeBlock->hasParameterName(m_name)) {
+        if (context->m_inParameterInitialization && codeBlock->m_codeBlock->isParameterName(m_name)) {
             context->addInitializedParameterNames(m_name);
         }
 
@@ -154,6 +166,7 @@ public:
                         if (isLexicallyDeclaredBindingInitialization || isVarDeclaredBindingInitialization) {
                             if (LIKELY(info.m_upperIndex == 0)) {
                                 codeBlock->pushCode(InitializeByHeapIndex(ByteCodeLOC(m_loc.index), srcRegister, info.m_index), context, this->m_loc.index);
+                                initUsingVariable(codeBlock, context, srcRegister, isLexicallyDeclaredBindingInitialization, isUsingBindingInitialization);
                                 return;
                             }
 
@@ -182,6 +195,8 @@ public:
                 }
             }
         }
+
+        initUsingVariable(codeBlock, context, srcRegister, isLexicallyDeclaredBindingInitialization, isUsingBindingInitialization);
     }
 
     virtual void generateExpressionByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex dstRegister) override
@@ -190,7 +205,7 @@ public:
             codeBlock->pushCode(EnsureArgumentsObject(ByteCodeLOC(m_loc.index)), context, this->m_loc.index);
         }
 
-        if (context->m_inParameterInitialization && codeBlock->m_codeBlock->hasParameterName(m_name)) {
+        if (context->m_inParameterInitialization && codeBlock->m_codeBlock->isParameterName(m_name)) {
             addParameterReferenceErrorIfNeeds(codeBlock, context);
         }
 
@@ -223,8 +238,13 @@ public:
                         // m_isResultSaved should be false for global undefined
                         ASSERT(context->m_codeBlock->context()->staticStrings().undefined != m_name);
                         codeBlock->pushCode(GetGlobalVariable(ByteCodeLOC(m_loc.index), dstRegister, codeBlock->m_codeBlock->context()->ensureGlobalVariableAccessCacheSlot(m_name)), context, this->m_loc.index);
-                    } else {
+                    } else if (LIKELY(info.m_isFunctionHeapStorage) && LIKELY(info.m_upperIndex <= 2)) {
                         codeBlock->pushCode(LoadByHeapIndex(ByteCodeLOC(m_loc.index), dstRegister, info.m_upperIndex, info.m_index), context, this->m_loc.index);
+                    } else {
+                        // also covers the rare info.m_isFunctionHeapStorage && upperIndex > 2 case:
+                        // route through the virtual-call path instead of growing LoadByHeapIndex's
+                        // handler with a hop-loop for a depth profiling shows is <2.5% of hits
+                        codeBlock->pushCode(LoadByHeapIndexComplexCase(ByteCodeLOC(m_loc.index), dstRegister, info.m_upperIndex, info.m_index), context, this->m_loc.index);
                     }
                 }
             }

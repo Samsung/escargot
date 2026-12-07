@@ -30,6 +30,32 @@
 
 namespace Escargot {
 
+void ExecutionPauser::release()
+{
+    // Completion can bypass the normal scope pops, for example when a resumed
+    // finally throws. No interpreter retains active completions after release.
+    Optional<ExecutionState*> state = m_executionState;
+    while (state) {
+        if (state->hasRareData()) {
+            state->rareData()->m_ownedControlFlowRecordStack.clearToDepth(0);
+        }
+        auto source = state->pauseSource();
+        if (source && source.value() == this) {
+            break;
+        }
+        state = state->parent();
+    }
+    m_executionState = nullptr;
+    m_registerFile = nullptr;
+    m_byteCodeBlock = nullptr;
+    m_pausedCode.clear();
+    m_pauseValue = nullptr;
+    m_resumeValue = EncodedValue();
+    m_promiseCapability.m_promise = nullptr;
+    m_promiseCapability.m_resolveFunction = nullptr;
+    m_promiseCapability.m_rejectFunction = nullptr;
+}
+
 COMPILE_ASSERT((int)ExecutionPauser::PauseReason::Yield == (int)ExecutionPause::Yield, "");
 COMPILE_ASSERT((int)ExecutionPauser::PauseReason::Await == (int)ExecutionPause::Await, "");
 COMPILE_ASSERT((int)ExecutionPauser::PauseReason::GeneratorsInitialize == (int)ExecutionPause::GeneratorsInitialize, "");
@@ -52,6 +78,10 @@ void* ExecutionPauser::operator new(size_t size)
         GC_set_bit(desc, GC_WORD_OFFSET(ExecutionPauser, m_promiseCapability.m_promise));
         GC_set_bit(desc, GC_WORD_OFFSET(ExecutionPauser, m_promiseCapability.m_resolveFunction));
         GC_set_bit(desc, GC_WORD_OFFSET(ExecutionPauser, m_promiseCapability.m_rejectFunction));
+#ifdef ESCARGOT_DEBUGGER
+        GC_set_bit(desc, GC_WORD_OFFSET(ExecutionPauser, m_promiseCapability.m_savedStackTrace));
+        GC_set_bit(desc, GC_WORD_OFFSET(ExecutionPauser, m_savedStackTrace));
+#endif /* ESCARGOT_DEBUGGER */
         descr = GC_make_descriptor(desc, GC_WORD_LEN(ExecutionPauser));
         typeInited = true;
     }
@@ -66,8 +96,6 @@ ExecutionPauser::ExecutionPauser(ExecutionState& state, Object* sourceObject, Ex
     , m_byteCodePosition(SIZE_MAX)
     , m_resumeByteCodePosition(SIZE_MAX)
     , m_pauseValue(nullptr)
-    , m_resumeValueIndex(REGISTER_LIMIT)
-    , m_resumeStateIndex(REGISTER_LIMIT)
 #ifdef ESCARGOT_DEBUGGER
     , m_savedStackTrace(nullptr)
 #endif /* ESCARGOT_DEBUGGER */
@@ -112,17 +140,17 @@ Value ExecutionPauser::start(ExecutionState& state, ExecutionPauser* self, Objec
 
     ExecutionPauserExecutionStateParentBinder parentBinder(state, originalState);
 
-    if (self->m_resumeValueIndex != REGISTER_LIMIT) {
-        self->m_registerFile[self->m_resumeValueIndex] = resumeValue;
+    if (self->m_resumeValueStore) {
+        *self->m_resumeValueStore.value() = resumeValue;
     }
 
-    if (self->m_resumeStateIndex != REGISTER_LIMIT) {
+    if (self->m_resumeStateStore) {
         if (isAbruptThrow) {
-            self->m_registerFile[self->m_resumeStateIndex] = Value(ResumeState::Throw);
+            *self->m_resumeStateStore.value() = Value(ResumeState::Throw);
         } else if (isAbruptReturn) {
-            self->m_registerFile[self->m_resumeStateIndex] = Value(ResumeState::Return);
+            *self->m_resumeStateStore.value() = Value(ResumeState::Return);
         } else {
-            self->m_registerFile[self->m_resumeStateIndex] = Value(ResumeState::Normal);
+            *self->m_resumeStateStore.value() = Value(ResumeState::Normal);
         }
     }
 
@@ -139,6 +167,13 @@ Value ExecutionPauser::start(ExecutionState& state, ExecutionPauser* self, Objec
     // https://www.ecma-international.org/ecma-262/10.0/index.html#sec-asyncgeneratorstart
 
     const size_t programStart = reinterpret_cast<size_t>(self->m_byteCodeBlock->m_code.data());
+    Object* asyncGeneratorRequest = nullptr;
+    if (from == StartFrom::AsyncGenerator) {
+        auto& queue = source->asAsyncGeneratorObject()->m_asyncGeneratorQueue;
+        if (queue.size()) {
+            asyncGeneratorRequest = queue[0].m_capability.m_promise;
+        }
+    }
     Value result;
     try {
         ExecutionState* es;
@@ -153,7 +188,7 @@ Value ExecutionPauser::start(ExecutionState& state, ExecutionPauser* self, Objec
 
             LexicalEnvironment* env;
             if (originalState->resolveCallee() && originalState->resolveCallee()->isScriptFunctionObject()) {
-                env = new LexicalEnvironment(new FunctionEnvironmentRecordOnHeap<false, false>(originalState->resolveCallee()->asScriptFunctionObject()), nullptr
+                env = new LexicalEnvironment(FunctionEnvironmentRecordOnHeap<false, false>::create(originalState->resolveCallee()->asScriptFunctionObject()), nullptr
 #ifndef NDEBUG
                                              ,
                                              true
@@ -161,14 +196,16 @@ Value ExecutionPauser::start(ExecutionState& state, ExecutionPauser* self, Objec
                 );
             } else {
                 // top-level-await
-                env = new LexicalEnvironment(new FunctionEnvironmentRecordOnHeap<false, false>(self->m_sourceObject->asScriptAsyncFunctionObject()), nullptr
+                env = new LexicalEnvironment(FunctionEnvironmentRecordOnHeap<false, false>::create(self->m_sourceObject->asScriptAsyncFunctionObject()), nullptr
 #ifndef NDEBUG
                                              ,
                                              true
 #endif
                 );
             }
-            es = new ExtendedExecutionState(&state, env, false);
+            // Resume with the paused call's arguments, not the promise reaction
+            // or generator-next callback's arguments.
+            es = new ExtendedExecutionState(originalState->context(), &state, env, originalState->argc(), originalState->argv(), false);
         }
 
 #ifdef ESCARGOT_DEBUGGER
@@ -201,6 +238,7 @@ Value ExecutionPauser::start(ExecutionState& state, ExecutionPauser* self, Objec
             self->m_pauseValue = nullptr;
             result = exitValue->m_value;
             auto pauseReason = exitValue->m_pauseReason;
+            GC_FREE(exitValue);
 
             if (pauseReason == ExecutionPauser::PauseReason::GeneratorsInitialize) {
                 return result;
@@ -215,6 +253,12 @@ Value ExecutionPauser::start(ExecutionState& state, ExecutionPauser* self, Objec
                 // https://www.ecma-international.org/ecma-262/10.0/index.html#sec-async-functions-abstract-operations-async-function-start
                 // Return Completion { [[Type]]: return, [[Value]]: promiseCapability.[[Promise]], [[Target]]: empty }.
                 result = self->m_promiseCapability.m_promise;
+            } else if (from == StartFrom::AsyncGenerator && pauseReason == PauseReason::Yield) {
+                // Resolving can synchronously resume the next queued request.
+                // Save the pause data and unwind the interpreter before doing so.
+                auto generator = source->asAsyncGeneratorObject();
+                generator->m_asyncGeneratorState = AsyncGeneratorObject::SuspendedYield;
+                result = AsyncGeneratorObject::asyncGeneratorResolve(state, generator, result, false);
             }
         } else {
             // normal execution end
@@ -238,13 +282,21 @@ Value ExecutionPauser::start(ExecutionState& state, ExecutionPauser* self, Objec
         if (from == StartFrom::Generator) {
             ASSERT(from == StartFrom::Generator);
             source->asGeneratorObject()->m_generatorState = GeneratorObject::GeneratorState::CompletedThrow;
-            throw thrownValue;
+            throw;
         } else if (from == StartFrom::AsyncGenerator) {
-            if (source->asAsyncGeneratorObject()->m_asyncGeneratorState == AsyncGeneratorObject::SuspendedStart) {
-                throw thrownValue;
+            auto generator = source->asAsyncGeneratorObject();
+            auto previousState = generator->m_asyncGeneratorState;
+            generator->m_asyncGeneratorState = AsyncGeneratorObject::Completed;
+            if (previousState == AsyncGeneratorObject::SuspendedStart) {
+                throw;
             } else {
-                source->asAsyncGeneratorObject()->m_asyncGeneratorState = AsyncGeneratorObject::Completed;
-                result = AsyncGeneratorObject::asyncGeneratorReject(state, source->asAsyncGeneratorObject(), thrownValue);
+                auto& queue = generator->m_asyncGeneratorQueue;
+                // Resolution can throw after dequeuing this request or resuming
+                // another one. Only reject the request that this start resumed.
+                if (!queue.size() || queue[0].m_capability.m_promise != asyncGeneratorRequest) {
+                    throw;
+                }
+                result = AsyncGeneratorObject::asyncGeneratorReject(state, generator, thrownValue);
             }
         } else {
             // https://www.ecma-international.org/ecma-262/10.0/index.html#sec-async-functions-abstract-operations-async-function-start
@@ -257,13 +309,14 @@ Value ExecutionPauser::start(ExecutionState& state, ExecutionPauser* self, Objec
     }
 
     if (self->m_executionState) {
-        self->m_executionState->m_programCounter = nullptr;
+        self->m_executionState->m_programCounter = 0;
     }
 
     return result;
 }
 
-void ExecutionPauser::pause(ExecutionState& state, Value returnValue, size_t tailDataPosition, size_t tailDataLength, size_t nextProgramCounter, ByteCodeRegisterIndex dstRegisterIndex, ByteCodeRegisterIndex dstStateRegisterIndex, PauseReason reason)
+void ExecutionPauser::pause(ExecutionState& state, Value returnValue, size_t tailDataPosition, size_t tailDataLength, size_t nextProgramCounter,
+                            Optional<Value*> resumeValueStore, Optional<Value*> resumeStateStore, PauseReason reason)
 {
     ExecutionState* originalState = &state;
     ExecutionPauser* self;
@@ -279,26 +332,22 @@ void ExecutionPauser::pause(ExecutionState& state, Value returnValue, size_t tai
     Object* pauser = self->m_sourceObject;
     self->m_executionState = &state;
     self->m_byteCodePosition = nextProgramCounter;
-    self->m_resumeValueIndex = dstRegisterIndex;
-    self->m_resumeStateIndex = dstStateRegisterIndex;
+    self->m_resumeValueStore = resumeValueStore;
+    self->m_resumeStateStore = resumeStateStore;
 
     bool isGenerator = pauser->isGeneratorObject();
-    bool isAsyncGenerator = pauser->isAsyncGeneratorObject();
 
     if (reason == PauseReason::Yield) {
         if (isGenerator) {
             pauser->asGeneratorObject()->m_generatorState = GeneratorObject::GeneratorState::SuspendedYield;
-        } else if (isAsyncGenerator) {
-            pauser->asAsyncGeneratorObject()->m_asyncGeneratorState = AsyncGeneratorObject::AsyncGeneratorState::SuspendedYield;
-            returnValue = AsyncGeneratorObject::asyncGeneratorResolve(state, pauser->asAsyncGeneratorObject(), returnValue, false);
         }
     } else {
         ASSERT(reason == PauseReason::Await || reason == PauseReason::GeneratorsInitialize);
     }
 
-    // we need to reset parent here beacuse asyncGeneratorResolve access parent
+    // Detach the suspended state from the active caller.
     originalState->m_parent = nullptr;
-    originalState->m_programCounter = nullptr;
+    originalState->m_programCounter = 0;
 
     self->m_pausedCode.clear();
 

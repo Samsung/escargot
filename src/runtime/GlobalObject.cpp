@@ -24,33 +24,83 @@
  */
 
 #include "Escargot.h"
-#include "GlobalObject.h"
-#include "Context.h"
-#include "ArrayObject.h"
-#include "ErrorObject.h"
-#include "StringObject.h"
-#include "NumberObject.h"
-#include "BooleanObject.h"
-#include "SymbolObject.h"
-#include "BigIntObject.h"
-#include "DateObject.h"
-#include "NativeFunctionObject.h"
+#include "runtime/GlobalObject.h"
+#include "heap/Heap.h"
+#include "runtime/Context.h"
+#include "runtime/ArrayObject.h"
+#include "runtime/ErrorObject.h"
+#include "runtime/StringObject.h"
+#include "runtime/NumberObject.h"
+#include "runtime/BooleanObject.h"
+#include "runtime/SymbolObject.h"
+#include "runtime/BigIntObject.h"
+#include "runtime/DateObject.h"
+#include "runtime/NativeFunctionObject.h"
+#include "runtime/GlobalObject.h"
+#include "runtime/DisposableObject.h"
+#include "runtime/EnvironmentRecord.h"
+#include "runtime/Environment.h"
 #include "parser/Lexer.h"
 #include "parser/Script.h"
 #include "parser/ScriptParser.h"
 #include "heap/LeakCheckerBridge.h"
-#include "EnvironmentRecord.h"
-#include "Environment.h"
+#if defined(ENABLE_ICU) && defined(ENABLE_INTL)
+#include "intl/IntlCollator.h"
+#endif
+#include "util/PowerOfTwoInteger.h"
+#include "double-conversion.h"
 
 namespace Escargot {
 
+void* GlobalObject::operator new(size_t size)
+{
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    if (UNLIKELY(!Heap::isCompressedTypeInitialized(Heap::CompressedType::GlobalObject))) {
+        GC_word bitmap[(sizeof(GlobalObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
+        Object::fillCompressedGCDescriptor(bitmap);
+        GC_set_bit(bitmap, offsetof(GlobalObject, m_context) / 4);
+        GC_set_bit(bitmap, offsetof(GlobalObject, m_regexpPrototypePristineStructure) / 4);
+#if defined(ENABLE_ICU) && defined(ENABLE_INTL)
+        GC_set_bit(bitmap, offsetof(GlobalObject, m_intlLegacyConstructedSymbol) / 4);
+        GC_set_bit(bitmap, offsetof(GlobalObject, m_defaultCollator) / 4);
+        for (size_t i = 0; i < 3; ++i) {
+            GC_set_bit(bitmap, offsetof(GlobalObject, m_defaultDateTimeFormat) / 4 + i);
+        }
+#endif
+#if defined(ENABLE_ICU) && defined(ENABLE_INTL_NUMBERFORMAT)
+        GC_set_bit(bitmap, offsetof(GlobalObject, m_defaultNumberFormat) / 4);
+#endif
+#define MARK_BUILTIN_VALUE(builtin, TYPE, objName) \
+    GC_set_bit(bitmap, offsetof(GlobalObject, m_##builtin) / 4);
+        GLOBALOBJECT_BUILTIN_ALL_LIST(MARK_BUILTIN_VALUE)
+#undef MARK_BUILTIN_VALUE
+        Heap::initializeCompressedType(Heap::CompressedType::GlobalObject, size, bitmap, sizeof(GlobalObject) / 4);
+    }
+    return Heap::mallocCompressed(Heap::CompressedType::GlobalObject, size);
+#else
+    return GC_MALLOC(size);
+#endif
+}
+
+FunctionObject* Object::defineBuiltinFunction(ExecutionState& state, const AtomicString& name, NativeFunctionPointer fn, size_t argc)
+{
+    NativeFunctionObject* fnObject = new NativeFunctionObject(state, NativeFunctionInfo(name, fn, argc, NativeFunctionInfo::Strict));
+    directDefineOwnProperty(state, ObjectPropertyName(name),
+                            ObjectPropertyDescriptor(fnObject,
+                                                     (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    return fnObject;
+}
+
 GlobalObject::GlobalObject(ExecutionState& state)
-#if defined(ENABLE_EXTENDED_API)
+#if defined(ENABLE_MUTABLE_GLOBAL_PROTOTYPE)
     : PrototypeObject(state, Object::createBuiltinObjectPrototype(state))
 #else
     : ImmutablePrototypeObject(state, Object::createBuiltinObjectPrototype(state))
 #endif
     , m_context(state.context())
+#if defined(ENABLE_ICU) && defined(ENABLE_INTL)
+    , m_intlLegacyConstructedSymbol(nullptr)
+#endif
 #define INIT_BUILTIN_VALUE(builtin, TYPE, objName) \
     , m_##builtin(nullptr)
 
@@ -58,10 +108,31 @@ GlobalObject::GlobalObject(ExecutionState& state)
 #undef INIT_BUILTIN_VALUE
 {
     // m_objectPrototype should be initialized ahead of any other builtins
-    m_objectPrototype = m_prototype;
+    Object* prototype = m_prototype;
+    m_objectPrototype = prototype;
 
     Object::setGlobalIntrinsicObject(state);
 }
+
+#if defined(ENABLE_ICU) && defined(ENABLE_INTL)
+Object* GlobalObject::defaultCollator(ExecutionState& state)
+{
+    if (auto cached = m_defaultCollator.get()) {
+        return cached.value();
+    }
+    Object* collator = IntlCollator::create(state, state.context(), Value(), Value());
+    m_defaultCollator = collator;
+    return collator;
+}
+
+Symbol* GlobalObject::intlLegacyConstructedSymbol()
+{
+    if (!m_intlLegacyConstructedSymbol) {
+        m_intlLegacyConstructedSymbol = new Symbol(String::fromASCII("IntlLegacyConstructedSymbol"));
+    }
+    return m_intlLegacyConstructedSymbol;
+}
+#endif
 
 void GlobalObject::initializeBuiltins(ExecutionState& state)
 {
@@ -121,10 +192,155 @@ static Value builtinEval(ExecutionState& state, Value thisValue, size_t argc, Va
     return realm->globalObject()->eval(state, argv[0]);
 }
 
+static Value builtinDisposableStackConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    // If NewTarget is undefined, throw a TypeError exception.
+    if (!newTarget.hasValue()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_ConstructorRequiresNew);
+        return Value();
+    }
+
+    // Let disposableStack be ? OrdinaryCreateFromConstructor(NewTarget, "%DisposableStack.prototype%", « [[DisposableState]], [[DisposeCapability]] »).
+    Object* proto = Object::getPrototypeFromConstructor(state, newTarget.value(), [](ExecutionState& state, Context* constructorRealm) -> Object* {
+        return constructorRealm->globalObject()->disposableStackPrototype();
+    });
+    // Set disposableStack.[[DisposableState]] to pending.
+    // Set disposableStack.[[DisposeCapability]] to NewDisposeCapability().
+    // Return disposableStack.
+    return new DisposableStackObject(state, proto);
+}
+
+#define RESOLVE_THIS_BINDING_TO_DISPOSABLE_STACK(NAME, OBJ, BUILT_IN_METHOD)                                                                                                                                                                           \
+    if (!thisValue.isObject() || !thisValue.asObject()->isDisposableStackObject()) {                                                                                                                                                                   \
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().OBJ.string(), true, state.context()->staticStrings().BUILT_IN_METHOD.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver); \
+    }                                                                                                                                                                                                                                                  \
+    DisposableStackObject* NAME = thisValue.asObject()->asDisposableStackObject();
+
+static Value builtinDisposableStackUse(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    RESOLVE_THIS_BINDING_TO_DISPOSABLE_STACK(s, DisposableStack, use);
+    return s->use(state, argv[0]);
+}
+
+static Value builtinDisposableStackDispose(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    RESOLVE_THIS_BINDING_TO_DISPOSABLE_STACK(s, DisposableStack, dispose);
+    s->dispose(state);
+    return Value();
+}
+
+static Value builtinDisposableStackAdopt(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    RESOLVE_THIS_BINDING_TO_DISPOSABLE_STACK(s, DisposableStack, adopt);
+    return s->adopt(state, argv[0], argv[1]);
+}
+
+static Value builtinDisposableStackDefer(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    RESOLVE_THIS_BINDING_TO_DISPOSABLE_STACK(s, DisposableStack, defer);
+    s->defer(state, argv[0]);
+    return Value();
+}
+
+static Value builtinDisposableStackMove(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    RESOLVE_THIS_BINDING_TO_DISPOSABLE_STACK(s, DisposableStack, move);
+    return s->move(state);
+}
+
+static Value builtinDisposableStackGetDisposed(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    RESOLVE_THIS_BINDING_TO_DISPOSABLE_STACK(s, DisposableStack, disposed);
+    return Value(s->disposed());
+}
+
+static Value builtinAsyncDisposableStackConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    // If NewTarget is undefined, throw a TypeError exception.
+    if (!newTarget.hasValue()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_ConstructorRequiresNew);
+        return Value();
+    }
+
+    // Let asyncDisposableStack be ? OrdinaryCreateFromConstructor(NewTarget, "%AsyncDisposableStack.prototype%", « [[AsyncDisposableState]], [[DisposeCapability]] »).
+    Object* proto = Object::getPrototypeFromConstructor(state, newTarget.value(), [](ExecutionState& state, Context* constructorRealm) -> Object* {
+        return constructorRealm->globalObject()->asyncDisposableStackPrototype();
+    });
+    // Set asyncDisposableStack.[[AsyncDisposableState]] to pending.
+    // Set asyncDisposableStack.[[DisposeCapability]] to NewDisposeCapability().
+    // Return asyncDisposableStack.
+    return new AsyncDisposableStackObject(state, proto);
+}
+
+#define RESOLVE_THIS_BINDING_TO_DISPOSABLE_ASYNC_STACK(NAME, OBJ, BUILT_IN_METHOD)                                                                                                                                                                     \
+    if (!thisValue.isObject() || !thisValue.asObject()->isAsyncDisposableStackObject()) {                                                                                                                                                              \
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().OBJ.string(), true, state.context()->staticStrings().BUILT_IN_METHOD.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver); \
+    }                                                                                                                                                                                                                                                  \
+    AsyncDisposableStackObject* NAME = thisValue.asObject()->asAsyncDisposableStackObject();
+
+static Value builtinAsyncDisposableStackUse(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    RESOLVE_THIS_BINDING_TO_DISPOSABLE_ASYNC_STACK(s, AsyncDisposableStack, use);
+    return s->use(state, argv[0]);
+}
+
+static Value builtinAsyncDisposableStackAsyncDispose(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    // If asyncDisposableStack does not have an [[AsyncDisposableState]] internal slot, then
+    if (!thisValue.isObject() || !thisValue.asObject()->isAsyncDisposableStackObject()) {
+        // Perform ! Call(promiseCapability.[[Reject]], undefined, « a newly created TypeError object »).
+        auto promiseCapability = PromiseObject::newPromiseCapability(state, state.context()->globalObject()->promise());
+        Value argv(ErrorObject::createBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().AsyncDisposableStack.string(), true,
+                                                   state.context()->staticStrings().asyncDispose.string(), ErrorObject::Messages::GlobalObject_CalledOnIncompatibleReceiver, true));
+        Object::call(state, promiseCapability.m_rejectFunction, Value(), 1, &argv);
+        // Return promiseCapability.[[Promise]].
+        return promiseCapability.m_promise;
+    }
+    AsyncDisposableStackObject* s = thisValue.asObject()->asAsyncDisposableStackObject();
+    return s->asyncDispose(state);
+}
+
+static Value builtinAsyncDisposableStackAdopt(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    RESOLVE_THIS_BINDING_TO_DISPOSABLE_ASYNC_STACK(s, AsyncDisposableStack, adopt);
+    return s->adopt(state, argv[0], argv[1]);
+}
+
+static Value builtinAsyncDisposableStackDefer(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    RESOLVE_THIS_BINDING_TO_DISPOSABLE_ASYNC_STACK(s, AsyncDisposableStack, defer);
+    s->defer(state, argv[0]);
+    return Value();
+}
+
+static Value builtinAsyncDisposableStackMove(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    RESOLVE_THIS_BINDING_TO_DISPOSABLE_ASYNC_STACK(s, AsyncDisposableStack, move);
+    return s->move(state);
+}
+
+static Value builtinAsyncDisposableStackGetDisposed(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    RESOLVE_THIS_BINDING_TO_DISPOSABLE_ASYNC_STACK(s, AsyncDisposableStack, disposed);
+    return Value(s->disposed());
+}
+
+// Virtual identifiers (e.g. a browser's indexed and named window properties)
+// belong to this global object's realm, so the callback runs in its context
+// even when code of another realm accesses this object through a proxy.
+static Value callVirtualIdentifierCallback(ExecutionState& state, Context* context, const Value& name)
+{
+    if (state.context() == context) {
+        return context->virtualIdentifierCallback()(state, name);
+    }
+    ExecutionState newState(context);
+    return context->virtualIdentifierCallback()(newState, name);
+}
+
 ObjectHasPropertyResult GlobalObject::hasProperty(ExecutionState& state, const ObjectPropertyName& P)
 {
     ObjectHasPropertyResult hasResult = Object::hasProperty(state, P);
-    if (!hasResult.hasProperty() && UNLIKELY((bool)state.context()->virtualIdentifierCallback())) {
+    if (!hasResult.hasProperty() && UNLIKELY((bool)m_context->virtualIdentifierCallback())) {
         Object* target = getPrototypeObject(state);
         while (target) {
             ObjectHasPropertyResult targetHasProperty = target->hasProperty(state, P);
@@ -133,7 +349,7 @@ ObjectHasPropertyResult GlobalObject::hasProperty(ExecutionState& state, const O
             }
             target = target->getPrototypeObject(state);
         }
-        Value virtialIdResult = state.context()->virtualIdentifierCallback()(state, P.toPlainValue());
+        Value virtialIdResult = callVirtualIdentifierCallback(state, m_context, P.toPlainValue());
         if (!virtialIdResult.isEmpty()) {
             return ObjectHasPropertyResult(ObjectGetResult(virtialIdResult, true, true, true));
         }
@@ -144,8 +360,15 @@ ObjectHasPropertyResult GlobalObject::hasProperty(ExecutionState& state, const O
 
 ObjectGetResult GlobalObject::getOwnProperty(ExecutionState& state, const ObjectPropertyName& P)
 {
+#if defined(ENABLE_TEMPORAL) && defined(ENABLE_RUNTIME_ICU_BINDER)
+    if (UNLIKELY(m_temporalAvailability == TemporalAvailability::Pending)
+        && !P.isUIntType()
+        && P.objectStructurePropertyName() == state.context()->staticStrings().lazyCapitalTemporal()) {
+        ensureTemporalAvailability(state);
+    }
+#endif
     ObjectGetResult r = Object::getOwnProperty(state, P);
-    if (!r.hasValue() && UNLIKELY((bool)state.context()->virtualIdentifierCallback())) {
+    if (!r.hasValue() && UNLIKELY((bool)m_context->virtualIdentifierCallback())) {
         Object* target = getPrototypeObject(state);
         while (target) {
             auto result = target->getOwnProperty(state, P);
@@ -154,12 +377,46 @@ ObjectGetResult GlobalObject::getOwnProperty(ExecutionState& state, const Object
             }
             target = target->getPrototypeObject(state);
         }
-        Value virtialIdResult = state.context()->virtualIdentifierCallback()(state, P.toPlainValue());
+        Value virtialIdResult = callVirtualIdentifierCallback(state, m_context, P.toPlainValue());
         if (!virtialIdResult.isEmpty())
             return ObjectGetResult(virtialIdResult, true, true, true);
     }
     return r;
 }
+
+#if defined(ENABLE_TEMPORAL) && defined(ENABLE_RUNTIME_ICU_BINDER)
+bool GlobalObject::defineOwnProperty(ExecutionState& state, const ObjectPropertyName& P, const ObjectPropertyDescriptor& desc)
+{
+    if (UNLIKELY(m_temporalAvailability == TemporalAvailability::Pending)
+        && !P.isUIntType()
+        && P.objectStructurePropertyName() == state.context()->staticStrings().lazyCapitalTemporal()) {
+        ensureTemporalAvailability(state);
+    }
+    return DerivedObject::defineOwnProperty(state, P, desc);
+}
+
+bool GlobalObject::deleteOwnProperty(ExecutionState& state, const ObjectPropertyName& P)
+{
+    if (UNLIKELY(m_temporalAvailability == TemporalAvailability::Pending)
+        && !P.isUIntType()
+        && P.objectStructurePropertyName() == state.context()->staticStrings().lazyCapitalTemporal()) {
+        // Deleting the configurable placeholder needs no ICU version check.
+        m_temporalAvailability = TemporalAvailability::Unsupported;
+        if (!Object::deleteOwnProperty(state, P)) {
+            m_temporalAvailability = TemporalAvailability::Pending;
+            return false;
+        }
+        return true;
+    }
+    return Object::deleteOwnProperty(state, P);
+}
+
+void GlobalObject::enumeration(ExecutionState& state, bool (*callback)(ExecutionState& state, Object* self, const ObjectPropertyName&, const ObjectStructurePropertyDescriptor& desc, void* data), void* data, bool shouldSkipSymbolKey)
+{
+    ensureTemporalAvailability(state);
+    Object::enumeration(state, callback, data, shouldSkipSymbolKey);
+}
+#endif
 
 Value GlobalObject::eval(ExecutionState& state, const Value& arg)
 {
@@ -174,7 +431,7 @@ Value GlobalObject::eval(ExecutionState& state, const Value& arg)
         }
         ScriptParser parser(state.context());
         bool strictFromOutside = false;
-        Script* script = parser.initializeScript(nullptr, 0, arg.asString(), state.context()->staticStrings().lazyEvalCode().string(), nullptr, false, true, false, false, strictFromOutside, false, false, false, true).scriptThrowsExceptionIfParseError(state);
+        Script* script = parser.initializeScript(nullptr, 0, ScriptSource::createFromString(arg.asString()), state.context()->staticStrings().lazyEvalCode().string(), nullptr, false, true, false, false, strictFromOutside, false, false, false, true).scriptThrowsExceptionIfParseError(state);
         // In case of indirect call, use global execution context
         ExtendedExecutionState stateForNewGlobal(m_context);
         return script->execute(stateForNewGlobal, true, script->topCodeBlock()->isStrict());
@@ -183,7 +440,7 @@ Value GlobalObject::eval(ExecutionState& state, const Value& arg)
 }
 
 Value GlobalObject::evalLocal(ExecutionState& state, const Value& arg, Value thisValue,
-                              InterpretedCodeBlock* parentCodeBlock, bool inWithOperation)
+                              InterpretedCodeBlock* parentCodeBlock, bool inWithOperation, bool isInParameterScope)
 {
     if (arg.isString()) {
         if (UNLIKELY((bool)state.context()->securityPolicyCheckCallback())) {
@@ -215,45 +472,13 @@ Value GlobalObject::evalLocal(ExecutionState& state, const Value& arg, Value thi
             allowNewTarget = true;
         }
 
-        Script* script = parser.initializeScript(nullptr, 0, arg.asString(), state.context()->staticStrings().lazyEvalCode().string(), parentCodeBlock,
+        Script* script = parser.initializeScript(nullptr, 0, ScriptSource::createFromString(arg.asString()), state.context()->staticStrings().lazyEvalCode().string(), parentCodeBlock,
                                                  false, true, isRunningEvalOnFunction, inWithOperation, strictFromOutside, parentCodeBlock->allowSuperCall(),
                                                  parentCodeBlock->allowSuperProperty(), allowNewTarget, true)
                              .scriptThrowsExceptionIfParseError(state);
-        return script->executeLocal(state, thisValue, parentCodeBlock, script->topCodeBlock()->isStrict(), isRunningEvalOnFunction);
+        return script->executeLocal(state, thisValue, parentCodeBlock, script->topCodeBlock()->isStrict(), isRunningEvalOnFunction, isInParameterScope);
     }
     return arg;
-}
-
-static int parseDigit(char16_t c, int radix)
-{
-    int digit = -1;
-
-    if (c >= '0' && c <= '9')
-        digit = c - '0';
-    else if (c >= 'A' && c <= 'Z')
-        digit = c - 'A' + 10;
-    else if (c >= 'a' && c <= 'z')
-        digit = c - 'a' + 10;
-
-    if (digit >= radix)
-        return -1;
-
-    return digit;
-}
-
-static const int SizeOfInfinity = 8;
-
-static bool isInfinity(String* str, unsigned p, unsigned length)
-{
-    return (length - p) >= SizeOfInfinity
-        && str->charAt(p) == 'I'
-        && str->charAt(p + 1) == 'n'
-        && str->charAt(p + 2) == 'f'
-        && str->charAt(p + 3) == 'i'
-        && str->charAt(p + 4) == 'n'
-        && str->charAt(p + 5) == 'i'
-        && str->charAt(p + 6) == 't'
-        && str->charAt(p + 7) == 'y';
 }
 
 // there is optimizer bug on arm64-gcc :(
@@ -326,6 +551,7 @@ ATTRIBUTE_NO_OPTIMIZE_IF_ARM64_GCC static Value builtinParseInt(ExecutionState& 
     //     that is represented by Z in radix-R notation.)
     // 14. Let number be the Number value for mathInt.
     bool sawDigit = false;
+    unsigned digitStart = p;
     double number = 0.0;
     while (p < strLen) {
         int digit = parseDigit(s->charAt(p), radix);
@@ -341,6 +567,52 @@ ATTRIBUTE_NO_OPTIMIZE_IF_ARM64_GCC static Value builtinParseInt(ExecutionState& 
     if (!sawDigit)
         return Value(Value::NanInit);
 
+    if (radix == 10 && p - digitStart > 15) {
+        while (digitStart < p && s->charAt(digitStart) == '0') {
+            digitStart++;
+        }
+    }
+    if (radix == 10 && p - digitStart > 15) {
+        // The per-digit double operations can round more than once. Convert
+        // the complete decimal integer and round only at the end instead.
+        auto digits = s->substring(digitStart, p)->toNonGCUTF8StringData();
+        double_conversion::StringToDoubleConverter converter(double_conversion::StringToDoubleConverter::NO_FLAGS,
+                                                             0.0, std::numeric_limits<double>::quiet_NaN(), nullptr, nullptr);
+        int processedCharacters = 0;
+        number = converter.StringToDouble(digits.data(), static_cast<int>(digits.size()), &processedCharacters);
+    }
+
+    if (radix != 10 && p - digitStart > 10) {
+        unsigned bitsPerDigit = 0;
+        switch (radix) {
+        case 2:
+            bitsPerDigit = 1;
+            break;
+        case 4:
+            bitsPerDigit = 2;
+            break;
+        case 8:
+            bitsPerDigit = 3;
+            break;
+        case 16:
+            bitsPerDigit = 4;
+            break;
+        case 32:
+            bitsPerDigit = 5;
+            break;
+        default:
+            break;
+        }
+        if (bitsPerDigit && p - digitStart > 53 / bitsPerDigit) {
+            // Power-of-two radices require correctly rounded mathematical integers.
+            PowerOfTwoInteger integer;
+            for (unsigned i = digitStart; i < p; ++i) {
+                integer.append(parseDigit(s->charAt(i), radix), bitsPerDigit);
+            }
+            number = integer.toDouble();
+        }
+    }
+
     // 15. Return sign × number.
     return Value(Value::DoubleToIntConvertibleTestNeeds, sign * number);
 }
@@ -353,7 +625,7 @@ static Value builtinParseFloat(ExecutionState& state, Value thisValue, size_t ar
     size_t strLen = s->length();
 
     if (strLen == 1) {
-        if (isdigit(s->charAt(0)))
+        if (s->charAt(0) >= '0' && s->charAt(0) <= '9')
             return Value(s->charAt(0) - '0');
         return Value(Value::NanInit);
     }
@@ -373,36 +645,16 @@ static Value builtinParseFloat(ExecutionState& state, Value thisValue, size_t ar
     if (p == len)
         return Value(Value::NanInit);
 
-    char16_t ch = s->charAt(p);
-    // HexIntegerLiteral
-    if (len - p > 1 && ch == '0' && toupper(s->charAt(p + 1)) == 'X')
-        return Value(0);
-
     // 3. If neither trimmedString nor any prefix of trimmedString satisfies the syntax of
     //    a StrDecimalLiteral (see 9.3.1), return NaN.
     // 4. Let numberString be the longest prefix of trimmedString, which might be trimmedString itself,
     //    that satisfies the syntax of a StrDecimalLiteral.
-    // Check the syntax of StrDecimalLiteral
-    switch (ch) {
-    case 'I':
-        if (isInfinity(s, p, len))
-            return Value(Value::PostiveInfinityInit);
-        break;
-    case '+':
-        if (isInfinity(s, p + 1, len))
-            return Value(Value::PostiveInfinityInit);
-        break;
-    case '-':
-        if (isInfinity(s, p + 1, len))
-            return Value(Value::NegativeInfinityInit);
-        break;
-    }
-    auto u8Str = s->substring(p, len)->toUTF8StringData();
-    double number = atof(u8Str.data());
-    if (number == 0.0 && !std::signbit(number) && !isdigit(ch) && !(len - p >= 1 && (ch == '.' || ch == '+') && isdigit(s->charAt(p + 1))))
-        return Value(Value::NanInit);
-    if (number == std::numeric_limits<double>::infinity())
-        return Value(Value::NanInit);
+    auto u8Str = s->substring(p, len)->toNonGCUTF8StringData();
+    double_conversion::StringToDoubleConverter converter(double_conversion::StringToDoubleConverter::ALLOW_TRAILING_JUNK,
+                                                         std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN(),
+                                                         "Infinity", nullptr);
+    int processedCharacters = 0;
+    double number = converter.StringToDouble(u8Str.data(), static_cast<int>(u8Str.size()), &processedCharacters);
 
     // 5. Return the Number value for the MV of numberString.
     return Value(Value::DoubleToIntConvertibleTestNeeds, number);
@@ -551,7 +803,9 @@ static Value decode(ExecutionState& state, String* uriString, bool noComponent, 
                         ErrorObject::throwBuiltinError(state, ErrorCode::URIError, globalObjectString, false, funcName, ErrorObject::Messages::GlobalObject_MalformedURI);
                     }
                 }
-                if (v >= 0x10000) {
+                if (v > 0x10FFFF) {
+                    ErrorObject::throwBuiltinError(state, ErrorCode::URIError, globalObjectString, false, funcName, ErrorObject::Messages::GlobalObject_MalformedURI);
+                } else if (v >= 0x10000) {
                     const char16_t l = (((v - 0x10000) & 0x3ff) + 0xdc00);
                     const char16_t h = ((((v - 0x10000) >> 10) & 0x3ff) + 0xd800);
                     unescaped.appendChar(h, &state);
@@ -632,7 +886,7 @@ static Value encode(ExecutionState& state, String* uriString, bool noComponent, 
         } else if (0xDC00 <= t && t <= 0xDFFF) {
             ErrorObject::throwBuiltinError(state, ErrorCode::URIError, globalObjectString, false, funcName, ErrorObject::Messages::GlobalObject_MalformedURI);
         } else {
-            RELEASE_ASSERT_NOT_REACHED();
+            ASSERT_UNREACHABLE();
         }
     }
 
@@ -932,6 +1186,104 @@ void GlobalObject::installOthers(ExecutionState& state)
     // This property has the attributes { [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: true }.
     defineOwnProperty(state, ObjectPropertyName(strings->globalThis),
                       ObjectPropertyDescriptor(this, (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    m_disposableStack = new NativeFunctionObject(state, NativeFunctionInfo(strings->DisposableStack, builtinDisposableStackConstructor, 0), NativeFunctionObject::__ForBuiltinConstructor__);
+    m_disposableStack->setGlobalIntrinsicObject(state, true);
+    m_disposableStackPrototype = new PrototypeObject(state);
+    m_disposableStackPrototype->setGlobalIntrinsicObject(state, true);
+    m_disposableStackPrototype->defineOwnProperty(state, ObjectPropertyName(strings->constructor),
+                                                  ObjectPropertyDescriptor(m_disposableStack,
+                                                                           (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_disposableStack->setFunctionPrototype(state, m_disposableStackPrototype);
+
+    defineOwnProperty(state, ObjectPropertyName(strings->DisposableStack),
+                      ObjectPropertyDescriptor(m_disposableStack,
+                                               (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    m_disposableStackPrototype->defineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().toStringTag),
+                                                  ObjectPropertyDescriptor(strings->DisposableStack.string(),
+                                                                           (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    auto disposeFunction = new NativeFunctionObject(state, NativeFunctionInfo(strings->dispose, builtinDisposableStackDispose, 0, NativeFunctionInfo::Strict));
+    m_disposableStackPrototype->defineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().dispose),
+                                                  ObjectPropertyDescriptor(disposeFunction,
+                                                                           (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    m_disposableStackPrototype->defineOwnProperty(state, ObjectPropertyName(strings->dispose),
+                                                  ObjectPropertyDescriptor(disposeFunction,
+                                                                           (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    m_disposableStackPrototype->defineOwnProperty(state, ObjectPropertyName(strings->use),
+                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->use, builtinDisposableStackUse, 1, NativeFunctionInfo::Strict)),
+                                                                           (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    m_disposableStackPrototype->defineOwnProperty(state, ObjectPropertyName(strings->adopt),
+                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->adopt, builtinDisposableStackAdopt, 2, NativeFunctionInfo::Strict)),
+                                                                           (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    m_disposableStackPrototype->defineOwnProperty(state, ObjectPropertyName(strings->defer),
+                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->defer, builtinDisposableStackDefer, 1, NativeFunctionInfo::Strict)),
+                                                                           (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    m_disposableStackPrototype->defineOwnProperty(state, ObjectPropertyName(strings->move),
+                                                  ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->move, builtinDisposableStackMove, 0, NativeFunctionInfo::Strict)),
+                                                                           (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    {
+        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(strings->getdisposed, builtinDisposableStackGetDisposed, 0, NativeFunctionInfo::Strict));
+        JSGetterSetter gs(getter, Value());
+        ObjectPropertyDescriptor desc(gs, ObjectPropertyDescriptor::ConfigurablePresent);
+        m_disposableStackPrototype->directDefineOwnProperty(state, ObjectPropertyName(state, strings->disposed), desc);
+    }
+
+    m_asyncDisposableStack = new NativeFunctionObject(state, NativeFunctionInfo(strings->AsyncDisposableStack, builtinAsyncDisposableStackConstructor, 0), NativeFunctionObject::__ForBuiltinConstructor__);
+    m_asyncDisposableStack->setGlobalIntrinsicObject(state, true);
+    m_asyncDisposableStackPrototype = new PrototypeObject(state);
+    m_asyncDisposableStackPrototype->setGlobalIntrinsicObject(state, true);
+    m_asyncDisposableStackPrototype->defineOwnProperty(state, ObjectPropertyName(strings->constructor),
+                                                       ObjectPropertyDescriptor(m_asyncDisposableStack,
+                                                                                (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    m_asyncDisposableStack->setFunctionPrototype(state, m_asyncDisposableStackPrototype);
+
+    defineOwnProperty(state, ObjectPropertyName(strings->AsyncDisposableStack),
+                      ObjectPropertyDescriptor(m_asyncDisposableStack,
+                                               (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    m_asyncDisposableStackPrototype->defineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().toStringTag),
+                                                       ObjectPropertyDescriptor(strings->AsyncDisposableStack.string(),
+                                                                                (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    auto disposeAsyncFunction = new NativeFunctionObject(state, NativeFunctionInfo(strings->disposeAsync, builtinAsyncDisposableStackAsyncDispose, 0, NativeFunctionInfo::Strict));
+    m_asyncDisposableStackPrototype->defineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().asyncDispose),
+                                                       ObjectPropertyDescriptor(disposeAsyncFunction,
+                                                                                (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    m_asyncDisposableStackPrototype->defineOwnProperty(state, ObjectPropertyName(strings->disposeAsync),
+                                                       ObjectPropertyDescriptor(disposeAsyncFunction,
+                                                                                (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    m_asyncDisposableStackPrototype->defineOwnProperty(state, ObjectPropertyName(strings->use),
+                                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->use, builtinAsyncDisposableStackUse, 1, NativeFunctionInfo::Strict)),
+                                                                                (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    m_asyncDisposableStackPrototype->defineOwnProperty(state, ObjectPropertyName(strings->adopt),
+                                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->adopt, builtinAsyncDisposableStackAdopt, 2, NativeFunctionInfo::Strict)),
+                                                                                (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    m_asyncDisposableStackPrototype->defineOwnProperty(state, ObjectPropertyName(strings->defer),
+                                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->defer, builtinAsyncDisposableStackDefer, 1, NativeFunctionInfo::Strict)),
+                                                                                (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    m_asyncDisposableStackPrototype->defineOwnProperty(state, ObjectPropertyName(strings->move),
+                                                       ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings->move, builtinAsyncDisposableStackMove, 0, NativeFunctionInfo::Strict)),
+                                                                                (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+
+    {
+        Value getter = new NativeFunctionObject(state, NativeFunctionInfo(strings->getdisposed, builtinAsyncDisposableStackGetDisposed, 0, NativeFunctionInfo::Strict));
+        JSGetterSetter gs(getter, Value());
+        ObjectPropertyDescriptor desc(gs, ObjectPropertyDescriptor::ConfigurablePresent);
+        m_asyncDisposableStackPrototype->directDefineOwnProperty(state, ObjectPropertyName(state, strings->disposed), desc);
+    }
 }
 
 } // namespace Escargot

@@ -20,6 +20,7 @@
 #ifndef WhileStatementNode_h
 #define WhileStatementNode_h
 
+#include "EqualityExpressionNode.h"
 #include "ExpressionNode.h"
 #include "StatementNode.h"
 
@@ -48,6 +49,8 @@ public:
         }
 
         ByteCodeGenerateContext newContext(*context);
+        // Do not let nested loops inherit this loop's labels. - Issue #1571/#1577
+        newContext.m_currentLoopLabels.clear();
 
         newContext.getRegister(); // ExeuctionResult of m_body should not be overwritten by m_test
 
@@ -60,13 +63,12 @@ public:
                 m_test->generateExpressionByteCode(codeBlock, &newContext, REGISTER_LIMIT);
                 testPos = codeBlock->lastCodePosition<JumpIfNotFulfilled>();
             } else if (m_test->isEqualityOperation()) {
-                m_test->generateExpressionByteCode(codeBlock, &newContext, REGISTER_LIMIT);
-                testPos = codeBlock->lastCodePosition<JumpIfEqual>();
+                testPos = static_cast<EqualityExpressionNode*>(m_test)->generateJumpIfFalse(codeBlock, &newContext);
             } else {
                 ByteCodeRegisterIndex testR = m_test->getRegister(codeBlock, &newContext);
                 m_test->generateExpressionByteCode(codeBlock, &newContext, testR);
-                codeBlock->pushCode(JumpIfFalse(ByteCodeLOC(m_loc.index), testR), &newContext, this->m_loc.index);
-                testPos = codeBlock->lastCodePosition<JumpIfFalse>();
+                codeBlock->pushCode(JumpIfBoolean(ByteCodeLOC(m_loc.index), true, testR), &newContext, this->m_loc.index);
+                testPos = codeBlock->lastCodePosition<JumpIfBoolean>();
                 newContext.giveUpRegister();
             }
         }
@@ -80,6 +82,7 @@ public:
 
         codeBlock->pushCode(Jump(ByteCodeLOC(m_loc.index), whileStart), &newContext, this->m_loc.index);
         newContext.consumeContinuePositions(codeBlock, whileStart, newContext.tryCatchWithBlockStatementCount());
+
         size_t whileEnd = codeBlock->currentCodeSize();
         newContext.consumeBreakPositions(codeBlock, whileEnd, newContext.tryCatchWithBlockStatementCount());
         if (testPos != SIZE_MAX)
