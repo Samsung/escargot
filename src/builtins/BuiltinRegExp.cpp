@@ -690,7 +690,12 @@ static Value builtinRegExpMatchAll(ExecutionState& state, Value thisValue, size_
     Object* matcher = Object::construct(state, c, 2, arguments).toObject(state);
 
     size_t lastIndex = thisObj->get(state, ObjectPropertyName(state, state.context()->staticStrings().lastIndex)).value(state, thisObj).toLength(state);
-    matcher->asRegExpObject()->setLastIndex(state, Value(lastIndex));
+    if (LIKELY(matcher->isRegExpObject() && !matcher->asRegExpObject()->hasNonWritableLastIndex())) {
+        matcher->asRegExpObject()->setLastIndex(state, Value(lastIndex));
+    } else {
+        // the species constructor can return any object, and a read-only lastIndex is a TypeError
+        matcher->setThrowsException(state, ObjectPropertyName(state.context()->staticStrings().lastIndex), Value(lastIndex), matcher);
+    }
 
     if (flags->find("g") != SIZE_MAX) {
         global = true;
@@ -698,7 +703,7 @@ static Value builtinRegExpMatchAll(ExecutionState& state, Value thisValue, size_
     if (flags->find("u") != SIZE_MAX || flags->find("v") != SIZE_MAX) {
         unicode = true;
     }
-    return new RegExpStringIteratorObject(state, global, unicode, matcher->asRegExpObject(), s);
+    return new RegExpStringIteratorObject(state, global, unicode, matcher, s);
 }
 
 
@@ -1086,7 +1091,7 @@ std::pair<Value, bool> RegExpStringIteratorObject::advance(ExecutionState& state
     if (m_isDone) {
         return std::make_pair(Value(), true);
     }
-    RegExpObject* r = m_regexp;
+    Object* r = m_regexp;
     String* s = m_string;
     bool global = m_isGlobal;
     bool unicode = m_isUnicode;

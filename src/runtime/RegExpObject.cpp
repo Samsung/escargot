@@ -1111,7 +1111,7 @@ String* RegExpObject::regexpToString(ExecutionState& state, Object* obj)
     return result;
 }
 
-RegExpStringIteratorObject::RegExpStringIteratorObject(ExecutionState& state, bool global, bool unicode, RegExpObject* regexp, String* string)
+RegExpStringIteratorObject::RegExpStringIteratorObject(ExecutionState& state, bool global, bool unicode, Object* regexp, String* string)
     : IteratorObject(state, state.context()->globalObject()->regexpStringIteratorPrototype())
     , m_isGlobal(global)
     , m_isUnicode(unicode)
