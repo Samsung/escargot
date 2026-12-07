@@ -3045,32 +3045,24 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             ASSERT(callee.isObject() && callee.asObject()->isScriptFunctionObject());
             ASSERT(callee.asObject()->asScriptFunctionObject()->codeBlock() == byteCodeBlock->codeBlock());
             ASSERT(state->inTCO() && (state->m_argc <= TCO_ARGUMENT_COUNT_LIMIT));
-#ifndef NDEBUG
-            // check this value
-            if (code->m_receiverIndex == REGISTER_LIMIT) {
-                if (state->inStrictMode()) {
-                    ASSERT(registerFile[byteCodeBlock->m_requiredOperandRegisterNumber].isUndefined());
-                } else {
-                    ASSERT(registerFile[byteCodeBlock->m_requiredOperandRegisterNumber] == Value(state->context()->globalObjectProxy()));
-                }
-            }
-#endif
+            // the environment structures are reused, so no closure should refer to them
+            ASSERT(byteCodeBlock->codeBlock()->canAllocateEnvironmentOnStack());
 
             // its safe to overwrite arguments because old arguments are no longer necessary
             for (size_t i = 0; i < state->m_argc; i++) {
                 state->m_argv[i] = registerFile[code->m_argumentsStartIndex + i];
             }
 
-            if (code->m_receiverIndex != REGISTER_LIMIT) {
-                const Value& receiver = registerFile[code->m_receiverIndex];
-                if (state->inStrictMode()) {
-                    registerFile[byteCodeBlock->m_requiredOperandRegisterNumber] = receiver;
+            // set this value
+            // a call without a receiver should not see this value of the caller
+            const Value& receiver = (code->m_receiverIndex == REGISTER_LIMIT) ? Value() : registerFile[code->m_receiverIndex];
+            if (state->inStrictMode()) {
+                registerFile[byteCodeBlock->m_requiredOperandRegisterNumber] = receiver;
+            } else {
+                if (receiver.isUndefinedOrNull()) {
+                    registerFile[byteCodeBlock->m_requiredOperandRegisterNumber] = state->context()->globalObjectProxy();
                 } else {
-                    if (receiver.isUndefinedOrNull()) {
-                        registerFile[byteCodeBlock->m_requiredOperandRegisterNumber] = state->context()->globalObjectProxy();
-                    } else {
-                        registerFile[byteCodeBlock->m_requiredOperandRegisterNumber] = receiver.toObject(*state);
-                    }
+                    registerFile[byteCodeBlock->m_requiredOperandRegisterNumber] = receiver.toObject(*state);
                 }
             }
 
@@ -5474,14 +5466,16 @@ NEVER_INLINE InterpreterSlowPath::Continuation InterpreterSlowPath::tryOperation
             ASSERT(!inPauserScope && !inPauserResumeProcess);
             ASSERT(code->m_hasCatch || code->m_hasFinalizer);
             ASSERT(record->m_value == state->resolveCallee());
-#ifndef NDEBUG
-            // check this value
+            // the environment structures are reused, so no closure should refer to them
+            ASSERT(byteCodeBlock->codeBlock()->canAllocateEnvironmentOnStack());
+
+            // set this value
+            // the call has no receiver, so it should not see this value of the caller
             if (state->inStrictMode()) {
-                ASSERT(registerFile[byteCodeBlock->m_requiredOperandRegisterNumber].isUndefined());
+                registerFile[byteCodeBlock->m_requiredOperandRegisterNumber] = Value();
             } else {
-                ASSERT(registerFile[byteCodeBlock->m_requiredOperandRegisterNumber] == Value(state->context()->globalObjectProxy()));
+                registerFile[byteCodeBlock->m_requiredOperandRegisterNumber] = state->context()->globalObjectProxy();
             }
-#endif
 
             Value callee = record->m_value;
             size_t argCount = record->m_count;
@@ -7623,7 +7617,11 @@ NEVER_INLINE InterpreterSlowPath::TailCallPreparation InterpreterSlowPath::prepa
         const Value& receiver = (code->m_receiverIndex == REGISTER_LIMIT) ? Value() : registerFile[code->m_receiverIndex];
         Context* context = calleeBlock->context();
         bool isStrict = calleeBlock->isStrict();
-        bool isTailRecursion = (calleeByteBlock == callerByteBlock) && (!callerByteBlock->codeBlock()->isTailRecursionDisabled());
+        // tail recursion reuses the environment structures of the caller
+        // so the callee should be the caller itself (not another closure of the same code)
+        // and the structures should be on the stack, where no closure refers to them
+        bool isTailRecursion = (calleeByteBlock == callerByteBlock) && (callee == state->lexicalEnvironment()->record()->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord()->functionObject())
+            && calleeBlock->canAllocateEnvironmentOnStack() && (!callerByteBlock->codeBlock()->isTailRecursionDisabled());
 
 #if defined(ENABLE_TCO_DEBUG)
         // allocate a new ExecutionState for debugging purpose

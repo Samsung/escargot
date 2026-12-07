@@ -486,8 +486,9 @@ public:
                 const AtomicString& calleeName = m_callee->isIdentifier() ? m_callee->asIdentifier()->name() : AtomicString();
                 bool isTailCallTarget = context->m_codeBlock->isStrict() && context->m_codeBlock->isTailCallTarget(m_arguments.size());
                 if (UNLIKELY(context->tryCatchWithBlockStatementCount())) {
-                    if (isTailCallTarget) {
+                    if (isTailCallTarget && context->m_codeBlock->canAllocateEnvironmentOnStack()) {
                         // try tail recursion
+                        // it reuses the environment structures, so no closure should refer to them
                         codeBlock->pushCode(TailRecursionInTry(ByteCodeLOC(m_loc.index), calleeIndex, argumentsStartIndex, dstRegister, m_arguments.size()), context, this->m_loc.index);
                     } else {
                         codeBlock->pushCode(Call(ByteCodeLOC(m_loc.index), calleeIndex, argumentsStartIndex, dstRegister, m_arguments.size()), context, this->m_loc.index);
