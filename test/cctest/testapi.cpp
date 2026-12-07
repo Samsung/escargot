@@ -6784,3 +6784,53 @@ TEST(Evaluator, JSONParsePreservesSurrogateCodeUnits)
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1826.js"), false), "true");
 }
+
+TEST(Evaluator, TemplateSubstitutionsConvertInEvaluationOrder)
+{
+    const char source[] = R"JS(
+        (() => {
+            const log = [];
+            function sub(name) {
+                log.push("eval " + name);
+                return { toString() { log.push("convert " + name); return name; } };
+            }
+            if (`${sub("a")}-${sub("b")}` !== "a-b"
+                || log.join(",") !== "eval a,convert a,eval b,convert b") return false;
+
+            log.length = 0;
+            if (`${sub("a")}${sub("b")}${sub("c")}${sub("d")}${sub("e")}` !== "abcde"
+                || log.join(",") !== "eval a,convert a,eval b,convert b,eval c,convert c,eval d,convert d,eval e,convert e") return false;
+
+            const stop = new Error("stop");
+            log.length = 0;
+            function fail() { throw stop; }
+            try {
+                void `${sub("a")}${fail()}`;
+                return false;
+            } catch (error) {
+                if (error !== stop || log.join(",") !== "eval a,convert a") return false;
+            }
+
+            log.length = 0;
+            try {
+                void `${{ toString: fail }}${sub("later")}`;
+                return false;
+            } catch (error) {
+                if (error !== stop || log.length !== 0) return false;
+            }
+
+            try {
+                void `${Symbol()}${sub("later")}`;
+                return false;
+            } catch (error) {
+                if (!(error instanceof TypeError) || log.length !== 0) return false;
+            }
+
+            const unconverted = { toString: fail };
+            function tag(strings, value) { return value; }
+            return tag`${unconverted}` === unconverted && `${1.25}/${123456}` === "1.25/123456";
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1848.js"), false), "true");
+}

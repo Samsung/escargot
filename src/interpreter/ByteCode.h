@@ -2192,10 +2192,18 @@ class TemplateOperation : public ByteCode {
 public:
     enum Stage ENSURE_ENUM_UNSIGNED {
         LegacyConcat,
-        Finalize
+        Finalize,
+        PrepareSubstitution
     };
 
     static constexpr size_t kMaxTemplateRegisterCount = 8;
+
+    TemplateOperation(const ByteCodeLOC& loc, const size_t substitutionIndex)
+        : ByteCode(Opcode::TemplateOperationOpcode, loc)
+        , m_stage(PrepareSubstitution)
+        , m_substitutionIndex(substitutionIndex)
+    {
+    }
 
     TemplateOperation(const ByteCodeLOC& loc, const size_t src0Index, const size_t src1Index, const size_t dstIndex)
         : ByteCode(Opcode::TemplateOperationOpcode, loc)
@@ -2218,6 +2226,7 @@ public:
 
     Stage m_stage;
     union {
+        ByteCodeRegisterIndex m_substitutionIndex;
         struct {
             ByteCodeRegisterIndex m_src0Index;
             ByteCodeRegisterIndex m_src1Index;
@@ -2235,6 +2244,8 @@ public:
     {
         if (m_stage == LegacyConcat) {
             printf("template operation(+) r%u <- r%u + r%u", m_dstIndex, m_src0Index, m_src1Index);
+        } else if (m_stage == PrepareSubstitution) {
+            printf("template operation(prepare substitution) r%u", m_substitutionIndex);
         } else {
             printf("template operation(finalize) r%u <- r%u count:%zu", m_dstRegisterIndex, m_srcStartRegisterIndex, m_count);
         }
