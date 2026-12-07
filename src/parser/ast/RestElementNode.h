@@ -58,11 +58,13 @@ public:
 
     virtual void generateResultNotRequiredExpressionByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context) override
     {
+        context->m_inParameterInitialization = true;
         size_t restElementRegister = m_argument->getRegister(codeBlock, context);
         codeBlock->pushCode(CreateRestElement(ByteCodeLOC(m_loc.index), restElementRegister), context, this->m_loc.index);
         m_argument->generateResolveAddressByteCode(codeBlock, context);
         m_argument->generateStoreByteCode(codeBlock, context, restElementRegister, false);
         context->giveUpRegister();
+        context->m_inParameterInitialization = false;
     }
 
     virtual void iterateChildren(const std::function<void(Node* node)>& fn) override
