@@ -1055,21 +1055,12 @@ static bool evalScript(ContextRef* context, ScriptSourceRef* source, StringRef* 
     return result;
 }
 
-// making this function with lambda causes "cannot compile this forwarded non-trivially copyable parameter yet" on Windows/ClangCL
-static void globalObjectProxyCallback(ExecutionStateRef* state, GlobalObjectProxyObjectRef* proxy, GlobalObjectRef* targetGlobalObject, GlobalObjectProxyObjectRef::AccessOperationType operationType, OptionalRef<AtomicStringRef> nonIndexedStringPropertyNameIfExists)
-{
-    // TODO check security
-}
-
 PersistentRefHolder<ContextRef> createEscargotContext(VMInstanceRef* instance, bool isMainThread)
 {
     PersistentRefHolder<ContextRef> context = ContextRef::create(instance);
 
     Evaluator::execute(context, [](ExecutionStateRef* state, bool isMainThread) -> ValueRef* {
         ContextRef* context = state->context();
-
-        GlobalObjectProxyObjectRef* proxy = GlobalObjectProxyObjectRef::create(state, state->context()->globalObject(), globalObjectProxyCallback);
-        context->setGlobalObjectProxy(proxy);
 
         {
             FunctionObjectRef::NativeFunctionInfo nativeFunctionInfo(AtomicStringRef::create(context, "print"), builtinPrint, 1, true, false);
