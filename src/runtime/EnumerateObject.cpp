@@ -287,8 +287,6 @@ void EnumerateObjectWithIteration::executeEnumeration(ExecutionState& state, Enc
     bool shouldSearchProto = false;
     m_hiddenClassChain.push_back(m_object->structure());
 
-    std::unordered_set<String*, std::hash<String*>, std::equal_to<String*>, GCUtil::gc_malloc_allocator<String*>> keyStringSet;
-
     Object* proto = m_object->getPrototypeObject(state);
     while (proto) {
         if (!shouldSearchProto) {
@@ -317,32 +315,31 @@ void EnumerateObjectWithIteration::executeEnumeration(ExecutionState& state, Enc
 
     if (shouldSearchProto) {
         // TODO sorting properties
+        struct KeyHash {
+            size_t operator()(String* key) const
+            {
+                return key->hashValue();
+            }
+        };
+        struct KeyEqual {
+            bool operator()(String* a, String* b) const
+            {
+                return a == b || a->equals(b);
+            }
+        };
         struct EData {
-            std::unordered_set<String*, std::hash<String*>, std::equal_to<String*>, GCUtil::gc_malloc_allocator<String*>>* keyStringSet;
+            std::unordered_set<String*, KeyHash, KeyEqual, GCUtil::gc_malloc_allocator<String*>> visitedKeys;
             VectorWithInlineStorage<32, EncodedValue, GCUtil::gc_malloc_allocator<EncodedValue>> keys;
-            Object* obj;
         } eData;
-
-        eData.keyStringSet = &keyStringSet;
-        eData.obj = m_object;
 
         Object* target = m_object;
         while (target) {
-            target->enumeration(state, [](ExecutionState& state, Object* self, const ObjectPropertyName& name, const ObjectStructurePropertyDescriptor& desc, void* data) -> bool {
+            target->enumeration(state, [](ExecutionState& state, Object*, const ObjectPropertyName& name, const ObjectStructurePropertyDescriptor& desc, void* data) -> bool {
                 EData* eData = (EData*)data;
-                if (desc.isEnumerable()) {
-                    String* key = name.toPlainValue().toString(state);
-                    auto iter = eData->keyStringSet->find(key);
-                    if (iter == eData->keyStringSet->end()) {
-                        eData->keyStringSet->insert(key);
-                        eData->keys.pushBack(Value(key));
-                    }
-                } else if (self == eData->obj) {
-                    // 12.6.4 The values of [[Enumerable]] attributes are not considered
-                    // when determining if a property of a prototype object is shadowed by a previous object on the prototype chain.
-                    String* key = name.toPlainValue().toString(state);
-                    ASSERT(eData->keyStringSet->find(key) == eData->keyStringSet->end());
-                    eData->keyStringSet->insert(key);
+                Value key = name.toPropertyKeyValue(state);
+                // Non-enumerable keys also shadow keys farther down the prototype chain.
+                if (eData->visitedKeys.insert(key.asString()).second && desc.isEnumerable()) {
+                    eData->keys.pushBack(key);
                 }
                 return true; }, &eData);
             target = target->getPrototypeObject(state);
