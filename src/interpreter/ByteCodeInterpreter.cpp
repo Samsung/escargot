@@ -2567,7 +2567,16 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             :
         {
             TemplateOperation* code = (TemplateOperation*)programCounter;
-            InterpreterSlowPath::templateOperation(*state, state->lexicalEnvironment(), code, registerFile);
+            if (code->m_stage == TemplateOperation::PrepareSubstitution) {
+                // Primitive values other than symbols can be formatted by the builder.
+                Value& substitution = registerFile[code->m_substitutionIndex];
+                if (UNLIKELY(substitution.isObject() || substitution.isSymbol())) {
+                    PUBLISH_PROGRAM_COUNTER();
+                    substitution = substitution.toString(*state);
+                }
+            } else {
+                InterpreterSlowPath::templateOperation(*state, state->lexicalEnvironment(), code, registerFile);
+            }
             ADVANCE_AND_DISPATCH(TemplateOperation);
         }
 

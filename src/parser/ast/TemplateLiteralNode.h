@@ -98,7 +98,10 @@ public:
 
             size_t idx = 0;
             for (SentinelNode* expression = m_expressions.begin(); expression != m_expressions.end(); expression = expression->next()) {
-                expression->astNode()->generateExpressionByteCode(codeBlock, context, rStart + (idx * 2) + 1);
+                size_t substitutionIndex = rStart + (idx * 2) + 1;
+                Node* node = expression->astNode();
+                node->generateExpressionByteCode(codeBlock, context, substitutionIndex);
+                codeBlock->pushCode(TemplateOperation(ByteCodeLOC(node->m_loc.index), substitutionIndex), context, node->m_loc.index);
                 idx++;
             }
 
@@ -128,7 +131,10 @@ public:
                     }
                     codeBlock->pushCode(LoadLiteral(ByteCodeLOC(m_loc.index), rStart + slotIndex, value), context, this->m_loc.index);
                 } else {
-                    exprIter->astNode()->generateExpressionByteCode(codeBlock, context, rStart + slotIndex);
+                    size_t substitutionIndex = rStart + slotIndex;
+                    Node* node = exprIter->astNode();
+                    node->generateExpressionByteCode(codeBlock, context, substitutionIndex);
+                    codeBlock->pushCode(TemplateOperation(ByteCodeLOC(node->m_loc.index), substitutionIndex), context, node->m_loc.index);
                     exprIter = exprIter->next();
                 }
 
