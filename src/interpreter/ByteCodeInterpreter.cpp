@@ -5577,7 +5577,7 @@ NEVER_INLINE void InterpreterSlowPath::complexGetObjectOperation(ExecutionState&
         }
 
         Value object = registerFile[code->m_objectRegisterIndex];
-        registerFile[code->m_storeRegisterIndex] = object.toObject(state)->get(state, ObjectPropertyName(state, registerFile[code->m_propertyNameIndex])).value(state, thisValue);
+        registerFile[code->m_storeRegisterIndex] = object.toObject(state)->get(state, ObjectPropertyName(state, registerFile[code->m_propertyNameIndex]), thisValue).value(state, thisValue);
     } else {
         ASSERT(code->m_type == ComplexGetObjectOperation::Private || code->m_type == ComplexGetObjectOperation::PrivateWithoutOuterClass);
         const Value& object = registerFile[code->m_objectRegisterIndex];
