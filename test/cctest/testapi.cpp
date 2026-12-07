@@ -6875,3 +6875,32 @@ TEST(Evaluator, ArrayEnumerationKeepsNonIndexStringsInOrder)
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1854.js"), false), "true");
 }
+
+TEST(Evaluator, StringWrapperToNumberUsesPrimitiveConversion)
+{
+    const char source[] = R"JS(
+        (() => {
+            const wrapper = new String("5");
+            let calls = 0;
+            wrapper.valueOf = function () { ++calls; return this === wrapper ? 6 : 0; };
+            if (+wrapper !== 6 || Math.abs(wrapper) !== 6 || calls !== 2) return false;
+            if (+new String(" 8 ") !== 8 || +" 8 " !== 8) return false;
+
+            String.prototype[Symbol.toPrimitive] = function (hint) {
+                ++calls;
+                if (hint !== "number" || this !== wrapper) throw new Error("wrong conversion");
+                return "-9";
+            };
+            if (+wrapper !== -9 || Math.abs(wrapper) !== 9 || calls !== 4) return false;
+
+            const stop = new Error("stop");
+            wrapper[Symbol.toPrimitive] = () => { throw stop; };
+            try { Math.abs(wrapper); } catch (error) {
+                return error === stop;
+            }
+            return false;
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1856.js"), false), "true");
+}

@@ -613,18 +613,9 @@ double Value::toNumberSlowCase(ExecutionState& state) const
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Could not convert BigInt to number");
     }
 
-    bool isString = o->isString();
-    if (isString || o->isStringObject()) {
+    if (o->isString()) {
         double val;
-        String* data;
-        if (LIKELY(isString)) {
-            data = o->asString();
-        } else {
-            ASSERT(o->isStringObject());
-            data = o->asStringObject()->primitiveValue();
-        }
-
-        const auto& bufferAccessData = data->bufferAccessData();
+        const auto& bufferAccessData = o->asString()->bufferAccessData();
 
         const size_t len = bufferAccessData.length;
 
