@@ -2139,6 +2139,12 @@ public:
                     }
                 }
 
+                // a shorthand property uses the variable of its name, also as the target of a default value.
+                // we should insert the name here because the keyNode is blocked by TrackUsingNameBlocker above.
+                if (keyNode->isIdentifier()) {
+                    this->insertUsingName(keyNode->asIdentifier()->name());
+                }
+
                 if (this->match(Substitution)) {
                     this->context->firstCoverInitializedNameError = this->lookahead;
                     this->nextToken();
@@ -2152,10 +2158,6 @@ public:
                 } else {
                     shorthand = true;
                     valueNode = keyNode;
-                    // we should insert the name of valueNode here because the keyNode is blocked by TrackUsingNameBlocker above.
-                    if (keyNode->isIdentifier()) {
-                        this->insertUsingName(keyNode->asIdentifier()->name());
-                    }
                 }
             }
         }
