@@ -6834,3 +6834,44 @@ TEST(Evaluator, TemplateSubstitutionsConvertInEvaluationOrder)
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1848.js"), false), "true");
 }
+
+TEST(Evaluator, ArrayEnumerationKeepsNonIndexStringsInOrder)
+{
+    const char source[] = R"JS(
+        (() => {
+            function keysOf(object) {
+                const keys = [];
+                for (const key in object) keys.push(key);
+                return keys.join(",");
+            }
+
+            const array = [];
+            array[31] = 2;
+            array[0] = 1;
+            array.y = 4;
+            array[4294967295] = 5;
+            array.c = 6;
+            if (keysOf(array) !== "0,31,y,4294967295,c") return false;
+
+            array[4294967294] = 3;
+            array["4294967296"] = 7;
+            array["01"] = 8;
+            const expected = "0,31,4294967294,y,4294967295,c,4294967296,01";
+            if (keysOf(array) !== expected || Object.keys(array).join(",") !== expected) return false;
+
+            const reads = [];
+            const source = [];
+            for (const key of ["first", "4294967295", "last", "0"]) {
+                Object.defineProperty(source, key, {
+                    enumerable: true,
+                    get() { reads.push(key); return key; }
+                });
+            }
+            const { ...rest } = source;
+            if (reads.join(",") !== "0,first,4294967295,last") return false;
+            return rest[4294967295] === "4294967295";
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1854.js"), false), "true");
+}
