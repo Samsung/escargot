@@ -249,6 +249,11 @@ static Value builtinTypedArrayLengthGetter(ExecutionState& state, Value thisValu
     return Value(buffer->arrayLength());
 }
 
+static bool isBigIntTypedArrayType(TypedArrayType type)
+{
+    return type == TypedArrayType::BigInt64 || type == TypedArrayType::BigUint64;
+}
+
 static void initializeTypedArrayFromTypedArray(ExecutionState& state, TypedArrayObject* obj, TypedArrayObject* srcArray)
 {
     ArrayBuffer* srcData = srcArray->buffer();
@@ -263,8 +268,10 @@ static void initializeTypedArrayFromTypedArray(ExecutionState& state, TypedArray
 
     Value bufferConstructor = state.context()->globalObject()->arrayBuffer();
 
+    auto type = obj->typedArrayType();
+    auto srcType = srcArray->typedArrayType();
     ArrayBufferObject* data = nullptr;
-    if (obj->typedArrayType() == srcArray->typedArrayType()) {
+    if (type == srcType) {
         // Let data be ? CloneArrayBuffer(srcData, srcByteOffset, byteLength, bufferConstructor).
         data = ArrayBufferObject::cloneArrayBuffer(state, srcData, srcByteOffset, byteLength, bufferConstructor.asObject());
     } else {
@@ -272,6 +279,10 @@ static void initializeTypedArrayFromTypedArray(ExecutionState& state, TypedArray
         data = ArrayBufferObject::allocateArrayBuffer(state, bufferConstructor.asObject(), byteLength);
         // If IsDetachedBuffer(srcData) is true, throw a TypeError exception.
         srcData->throwTypeErrorIfDetached(state);
+
+        if (isBigIntTypedArrayType(type) != isBigIntTypedArrayType(srcType)) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::CanNotMixBigIntWithOtherTypes);
+        }
 
         // Let srcByteIndex be srcByteOffset.
         size_t srcByteIndex = srcByteOffset;
@@ -282,9 +293,9 @@ static void initializeTypedArrayFromTypedArray(ExecutionState& state, TypedArray
         // Repeat, while count > 0
         while (count > 0) {
             // Let value be GetValueFromBuffer(srcData, srcByteIndex, srcType).
-            Value value = srcData->getValueFromBuffer(state, srcByteIndex, srcArray->typedArrayType());
+            Value value = srcData->getValueFromBuffer(state, srcByteIndex, srcType);
             // Perform SetValueInBuffer(data, targetByteIndex, elementType, value).
-            data->setValueInBuffer(state, targetByteIndex, obj->typedArrayType(), value);
+            data->setValueInBuffer(state, targetByteIndex, type, value);
             // Set srcByteIndex to srcByteIndex + srcElementSize.
             srcByteIndex += srcElementSize;
             // Set targetByteIndex to targetByteIndex + elementSize.
@@ -825,9 +836,7 @@ static void setTypedArrayFromTypedArray(ExecutionState& state, TypedArrayObject*
         ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, strings->TypedArray.string(), true, strings->set.string(), ErrorObject::Messages::GlobalObject_InvalidArrayLength);
     }
     // If target.[[ContentType]] is not source.[[ContentType]], throw a TypeError exception.
-    bool isSrcBigIntArray = srcType == TypedArrayType::BigInt64 || srcType == TypedArrayType::BigUint64;
-    bool isTargetBigIntArray = targetType == TypedArrayType::BigInt64 || targetType == TypedArrayType::BigUint64;
-    if (isTargetBigIntArray != isSrcBigIntArray) {
+    if (isBigIntTypedArrayType(targetType) != isBigIntTypedArrayType(srcType)) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->TypedArray.string(), true, strings->set.string(), "Cannot mix BigIntArray with other Array");
     }
     // If IsSharedArrayBuffer(srcBuffer) is true, IsSharedArrayBuffer(targetBuffer) is true,
