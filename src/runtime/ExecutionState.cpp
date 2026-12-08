@@ -254,27 +254,23 @@ Object* ExecutionState::convertHomeObjectIntoPrivateMemberContextObject(Object* 
     return o;
 }
 
+Optional<Object*> ExecutionState::nearestPrivateMemberContextObject()
+{
+    for (size_t skipCount = 0; auto home = mostNearestHomeObject(skipCount); ++skipCount) {
+        if (home->isScriptClassConstructorPrototypeObject() || home->isScriptClassConstructorFunctionObject()) {
+            return convertHomeObjectIntoPrivateMemberContextObject(home.value());
+        }
+    }
+    return nullptr;
+}
+
 Object* ExecutionState::findPrivateMemberContextObject()
 {
-    size_t skipCount = 0;
-    Optional<Object*> o;
-    while (true) {
-        auto test = mostNearestHomeObject(skipCount);
-        if (!test) {
-            break;
-        }
-        if (test->isScriptClassConstructorPrototypeObject() || test->isScriptClassConstructorFunctionObject()) {
-            o = test;
-            break;
-        }
-        skipCount++;
-    }
-    if (!o) {
+    auto context = nearestPrivateMemberContextObject();
+    if (!context) {
         ErrorObject::throwBuiltinError(*this, ErrorCode::TypeError, "Cannot read/write private member here");
-        return nullptr;
     }
-
-    return convertHomeObjectIntoPrivateMemberContextObject(o.value());
+    return context.unwrap();
 }
 
 Object* ExecutionState::getNewTarget()

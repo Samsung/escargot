@@ -5502,11 +5502,7 @@ NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& 
             name = AtomicString(state, code->m_name);
         }
 
-        Optional<Object*> outerClassConstructor;
-        auto home = state.mostNearestHomeObject();
-        if (home) {
-            outerClassConstructor = ExecutionState::convertHomeObjectIntoPrivateMemberContextObject(home.value());
-        }
+        auto outerClassConstructor = state.nearestPrivateMemberContextObject();
 
         if (code->m_codeBlock) {
             constructor = new ScriptClassConstructorFunctionObject(state, constructorParent.asObject(), code->m_codeBlock,
@@ -5926,7 +5922,23 @@ NEVER_INLINE void InterpreterSlowPath::binaryInOperation(ExecutionState& state, 
     }
 
     if (UNLIKELY(code->m_extraData)) {
-        registerFile[code->m_dstIndex] = Value(right.toObject(state)->hasPrivateMember(state, state.findPrivateMemberContextObject(), AtomicString(state, left.asString()), false));
+        const AtomicString name(state, left.asString());
+        // 1 searches enclosing classes for an unambiguous name. Larger values
+        // select a single lexical class, where 2 denotes the innermost one.
+        size_t lookup = code->m_extraData;
+        bool present = false;
+        for (Object* owner = state.findPrivateMemberContextObject(); owner;
+             owner = owner->asScriptClassConstructorFunctionObject()->outerClassConstructor().unwrap()) {
+            if (lookup > 2) {
+                --lookup;
+                continue;
+            }
+            present = right.asObject()->hasPrivateMember(state, owner, name, false);
+            if (present || lookup == 2) {
+                break;
+            }
+        }
+        registerFile[code->m_dstIndex] = Value(present);
     } else {
         registerFile[code->m_dstIndex] = Value(right.toObject(state)->hasProperty(state, ObjectPropertyName(state, left)));
     }

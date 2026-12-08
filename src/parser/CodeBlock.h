@@ -806,6 +806,12 @@ public:
         return m_isOneExpressionOnlyVirtualArrowFunctionExpression;
     }
 
+    bool isPrivateClassContext() const
+    {
+        return isClassMethod() || isClassStaticMethod() || isClassConstructor()
+            || isOneExpressionOnlyVirtualArrowFunctionExpression() || isFunctionBodyOnlyVirtualArrowFunctionExpression();
+    }
+
     bool isFunctionBodyOnlyVirtualArrowFunctionExpression() const
     {
         return m_isFunctionBodyOnlyVirtualArrowFunctionExpression;
