@@ -4047,6 +4047,23 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
             code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
             return;
         }
+#if !defined(ESCARGOT_SMALL_CONFIG)
+        // A length cache can describe ordinary slots, but not an array's virtual
+        // slot. Check for it only when this length site is about to fill its cache.
+        if (code->m_cacheMissCount >= GetObjectInlineCacheData::MinCacheFillCount
+            && code->m_cacheMissCount < GetObjectInlineCacheData::MaxCacheMissCount) {
+            const ObjectStructurePropertyName length = state.context()->staticStrings().length;
+            for (Object* holder = obj; holder && holder->isInlineCacheable(); holder = interpreterOrdinaryPrototype(state, holder).unwrap()) {
+                if (holder->isArrayObject()) {
+                    registerFile[code->m_storeRegisterIndex] = Value(holder->asArrayObject()->arrayLength(state));
+                    return;
+                }
+                if (holder->structure()->findProperty(length).first != SIZE_MAX) {
+                    break;
+                }
+            }
+        }
+#endif
     }
 
 #if defined(ESCARGOT_SMALL_CONFIG)
@@ -4099,13 +4116,6 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
             cachedIndex = result.first;
             isPlainDataProperty = result.second->isPlainDataProperty();
             break;
-        }
-
-        if (UNLIKELY(code->m_isLength)) {
-            // Arrays and ordinary objects can share a structure, but only arrays
-            // expose a virtual own length. A structure chain cannot cache this lookup.
-            registerFile[code->m_storeRegisterIndex] = orgObj->get(state, ObjectPropertyName(state, propertyName)).value(state, receiver);
-            return;
         }
 
         obj = interpreterOrdinaryPrototype(state, obj).unwrap();

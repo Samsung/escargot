@@ -120,6 +120,11 @@ public:
     VMInstance(const char* locale = nullptr, const char* timezone = nullptr, const char* baseCacheDir = nullptr);
     ~VMInstance();
 
+    ObjectStructure* arrayObjectStructure()
+    {
+        return m_arrayObjectStructure;
+    }
+
     ObjectStructure* proxyObjectStructure()
     {
         return m_proxyObjectStructure;
@@ -568,6 +573,7 @@ private:
 
     ObjectStructure* m_defaultStructureForObject;
     ObjectStructure* m_proxyObjectStructure;
+    ObjectStructure* m_arrayObjectStructure;
     ObjectStructure* m_defaultStructureForFunctionObject;
     ObjectStructure* m_defaultStructureForNotConstructorFunctionObject;
     ObjectStructure* m_defaultStructureForBuiltinFunctionObject;
