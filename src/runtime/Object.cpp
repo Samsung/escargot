@@ -514,7 +514,12 @@ Object::Object(ExecutionState& state, Object::PrototypeIsNullTag)
 }
 
 Object::Object(ExecutionState& state, Object* proto, size_t defaultSpace)
-    : m_structure(state.context()->defaultStructureForObject())
+    : Object(state.context()->defaultStructureForObject(), proto, defaultSpace)
+{
+}
+
+Object::Object(ObjectStructure* structure, Object* proto, size_t defaultSpace)
+    : m_structure(structure)
     , m_prototype(proto)
 {
     // proto has been marked as a prototype object

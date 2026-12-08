@@ -1464,6 +1464,7 @@ protected:
     }
 
     explicit Object(ExecutionState& state, Object* proto, size_t defaultSpace);
+    Object(ObjectStructure* structure, Object* proto, size_t defaultSpace);
     // ctor for ObjectTemplate
     explicit Object(ObjectStructure* structure, ObjectPropertyValueVector&& values, Object* proto);
 
@@ -1696,6 +1697,10 @@ protected:
     }
     DerivedObject(ExecutionState& state, Object* proto, size_t defaultSpace)
         : Object(state, proto, defaultSpace)
+    {
+    }
+    DerivedObject(ObjectStructure* structure, Object* proto, size_t defaultSpace)
+        : Object(structure, proto, defaultSpace)
     {
     }
     DerivedObject(ObjectStructure* structure, ObjectPropertyValueVector&& values, Object* proto)
