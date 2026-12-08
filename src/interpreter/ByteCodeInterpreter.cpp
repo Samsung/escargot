@@ -4101,6 +4101,13 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
             break;
         }
 
+        if (UNLIKELY(code->m_isLength)) {
+            // Arrays and ordinary objects can share a structure, but only arrays
+            // expose a virtual own length. A structure chain cannot cache this lookup.
+            registerFile[code->m_storeRegisterIndex] = orgObj->get(state, ObjectPropertyName(state, propertyName)).value(state, receiver);
+            return;
+        }
+
         obj = interpreterOrdinaryPrototype(state, obj).unwrap();
 
         if (!obj) {
