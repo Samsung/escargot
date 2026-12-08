@@ -5068,22 +5068,13 @@ NEVER_INLINE ArrayObject* InterpreterSlowPath::createRestElementOperation(Execut
     publishProgramCounter(state, programCounter);
     ASSERT(state.resolveCallee());
 
-    ArrayObject* newArray;
     size_t parameterLen = (size_t)byteCodeBlock->m_codeBlock->parameterCount() - 1; // parameter length except the rest element
     size_t argc = state.argc();
-    Value* argv = state.argv();
-
     if (argc > parameterLen) {
-        size_t arrLen = argc - parameterLen;
-        newArray = new ArrayObject(state, (uint64_t)arrLen);
-        for (size_t i = 0; i < arrLen; i++) {
-            newArray->setIndexedProperty(state, Value(i), argv[parameterLen + i], newArray);
-        }
-    } else {
-        newArray = new ArrayObject(state);
+        return new ArrayObject(state, state.argv() + parameterLen, argc - parameterLen);
     }
 
-    return newArray;
+    return new ArrayObject(state);
 }
 
 NEVER_INLINE InterpreterSlowPath::Continuation InterpreterSlowPath::tryOperation(ExecutionState* state, size_t programCounter, ByteCodeBlock* byteCodeBlock, Value* registerFile)
@@ -7166,9 +7157,8 @@ NEVER_INLINE void InterpreterSlowPath::getMethodOperation(ExecutionState& state,
 NEVER_INLINE Object* InterpreterSlowPath::restBindOperation(ExecutionState& state, IteratorRecord* iteratorRecord, size_t programCounter)
 {
     publishProgramCounter(state, programCounter);
-    auto strings = &state.context()->staticStrings();
 
-    Object* result = new ArrayObject(state);
+    auto* result = new ArrayObject(state);
     Optional<Object*> nextResult;
     Value value;
     size_t index = 0;
@@ -7200,7 +7190,7 @@ NEVER_INLINE Object* InterpreterSlowPath::restBindOperation(ExecutionState& stat
             state.throwException(exceptionValue);
         }
 
-        result->setIndexedProperty(state, Value(index++), value);
+        result->defineOwnPropertyThrowsException(state, ObjectPropertyName(state, index++), ObjectPropertyDescriptor(value, ObjectPropertyDescriptor::AllPresent));
     }
 
     return result;
