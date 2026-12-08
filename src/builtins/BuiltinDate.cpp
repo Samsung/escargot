@@ -146,13 +146,10 @@ static Value builtinDateNow(ExecutionState& state, Value thisValue, size_t argc,
 
 static Value builtinDateParse(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    Value str = argv[0].toPrimitive(state, Value::PreferString);
-    if (str.isString()) {
-        DateObject d(DateObject::StackAllocated);
-        d.setTimeValue(state, str);
-        return Value(Value::DoubleToIntConvertibleTestNeeds, d.primitiveValue());
-    }
-    return Value(Value::NanInit);
+    String* str = argv[0].toString(state);
+    DateObject d(DateObject::StackAllocated);
+    d.setTimeValue(state, str);
+    return Value(Value::DoubleToIntConvertibleTestNeeds, d.primitiveValue());
 }
 
 static Value builtinDateUTC(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
