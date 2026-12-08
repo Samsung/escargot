@@ -516,7 +516,9 @@ public:
 
     static void getObjectPrecomputedCaseOperation(ExecutionState& state, GetObjectPreComputedCase* code, Value* registerFile, ByteCodeBlock* block);
     static void setObjectPreComputedCaseOperation(ExecutionState& state, const Value& willBeObject, const Value& value, SetObjectPreComputedCase* code, ByteCodeBlock* block);
-    static bool typedArrayLengthPropertyIsIntrinsic(ExecutionState& state, Object* obj);
+    static bool cacheTypedArrayLength(ExecutionState& state, GetObjectPreComputedCase* code, Object* receiver, ByteCodeBlock* block);
+    static bool tryGetCachedTypedArrayLength(ExecutionState& state, GetObjectPreComputedCase* code, const Value& receiver, Value& result);
+    static void getLengthSlow(ExecutionState& state, GetObjectPreComputedCase* code, const Value& receiver, Value& result, ByteCodeBlock* block);
 
     static Object* fastToObject(ExecutionState& state, const Value& obj, size_t programCounter);
 
@@ -666,27 +668,93 @@ ALWAYS_INLINE bool InterpreterSlowPath::tryInstanceOfInlineCache(ExecutionState&
     }
 }
 
-// A TypedArray's `.length` is a native accessor on the shared %TypedArray%.prototype, not an
-// intrinsic own property the way Array's is -- so, unlike Array (where `.length` is always the
-// special exotic own property and can't be shadowed), it can be shadowed by an ordinary
-// `Object.defineProperty` on the instance itself or one prototype hop up. Both GetObjectPreComputedCaseLengthOpcode
-// and its retagging slow-path check call this before trusting the fast `arrayLength()` read;
-// anything found at either spot routes back to the general property lookup instead.
-// A member of InterpreterSlowPath (rather than a free function) solely to reuse its existing
-// friendship with Object -- structure() is protected.
-ALWAYS_INLINE bool InterpreterSlowPath::typedArrayLengthPropertyIsIntrinsic(ExecutionState& state, Object* obj)
+// The usual chain is the TypedArray, its concrete prototype, and the shared
+// prototype that owns the getter. Each link and the getter can be replaced.
+NEVER_INLINE bool InterpreterSlowPath::cacheTypedArrayLength(ExecutionState& state, GetObjectPreComputedCase* code, Object* obj, ByteCodeBlock* block)
 {
-    // The bytecode's property-name slot holds a cache pointer once an inline
-    // cache is installed. This check always concerns the static "length" name.
-    const ObjectStructurePropertyName propertyName(state.context()->staticStrings().length);
-    if (UNLIKELY(obj->structure()->findProperty(propertyName).first != SIZE_MAX)) {
+    const ObjectStructurePropertyName name(state.context()->staticStrings().length);
+    if (UNLIKELY(obj->structure()->findProperty(name).first != SIZE_MAX)) {
         return false;
     }
-    Optional<Object*> proto = interpreterOrdinaryPrototype(state, obj);
-    if (UNLIKELY(!proto || proto->structure()->findProperty(propertyName).first != SIZE_MAX)) {
+    auto prototype = interpreterOrdinaryPrototype(state, obj);
+    if (UNLIKELY(!prototype || !prototype->isTypedArrayPrototypeObject()
+                 || prototype->structure()->findProperty(name).first != SIZE_MAX)) {
         return false;
     }
+    auto holder = interpreterOrdinaryPrototype(state, prototype.value());
+    if (UNLIKELY(!holder || !holder->isInlineCacheable())) {
+        return false;
+    }
+    const auto property = holder->structure()->findProperty(name);
+    if (UNLIKELY(property.first == SIZE_MAX || !property.second->isAccessorProperty())) {
+        return false;
+    }
+    const Value accessor = interpreterValue(interpreterPropertySlot(holder->m_values, property.first));
+    auto* getterSetter = accessor.asPointerValue()->asJSGetterSetter();
+    if (UNLIKELY(!getterSetter->hasGetter())) {
+        return false;
+    }
+    const Value getter = getterSetter->getter();
+    if (UNLIKELY(!getter.isObject() || !getter.asObject()->isNativeFunctionObject()
+                 || getter.asObject()->asNativeFunctionObject()->nativeCodeBlock()->nativeFunction() != TypedArrayObject::builtinLengthGetter)) {
+        return false;
+    }
+
+    TypedArrayLengthInlineCache* cache;
+    if (code->m_inlineCacheMode == GetObjectPreComputedCase::TypedArrayLength) {
+        cache = code->m_typedArrayLengthInlineCache;
+    } else {
+        cache = new TypedArrayLengthInlineCache();
+        block->m_otherLiteralData.push_back(cache);
+        code->m_typedArrayLengthInlineCache = cache;
+        code->m_inlineCacheMode = GetObjectPreComputedCase::TypedArrayLength;
+    }
+    cache->m_receiverStructure = obj->structure();
+    cache->m_prototypeStructure = prototype->structure();
+    cache->m_holderStructure = holder->structure();
+    cache->m_accessor = getterSetter;
+    cache->m_index = property.first;
+    cache->m_receiverStructure->markReferencedByInlineCache();
+    cache->m_prototypeStructure->markReferencedByInlineCache();
+    cache->m_holderStructure->markReferencedByInlineCache();
     return true;
+}
+
+ALWAYS_INLINE bool InterpreterSlowPath::tryGetCachedTypedArrayLength(ExecutionState& state, GetObjectPreComputedCase* code, const Value& receiver, Value& result)
+{
+    if (UNLIKELY(!receiver.isObject() || !receiver.asObject()->isTypedArrayObject())) {
+        return false;
+    }
+    auto* obj = receiver.asObject();
+    const auto* cache = code->m_typedArrayLengthInlineCache;
+    if (UNLIKELY(obj->structure() != cache->m_receiverStructure)) {
+        return false;
+    }
+    auto prototype = interpreterOrdinaryPrototype(state, obj);
+    if (UNLIKELY(!prototype || prototype->structure() != cache->m_prototypeStructure)) {
+        return false;
+    }
+    auto holder = interpreterOrdinaryPrototype(state, prototype.value());
+    // Accessor values can change without a shape transition.
+    if (UNLIKELY(!holder || holder->structure() != cache->m_holderStructure
+                 || (interpreterValue<false, false>(interpreterPropertySlot(holder->m_values, cache->m_index)) != Value(cache->m_accessor)))) {
+        return false;
+    }
+    auto* array = obj->asTypedArrayObject();
+    result = UNLIKELY(array->buffer()->isDetachedBuffer()) ? Value(0) : Value(array->arrayLength());
+    return true;
+}
+
+NEVER_INLINE void InterpreterSlowPath::getLengthSlow(ExecutionState& state, GetObjectPreComputedCase* code, const Value& receiver, Value& result, ByteCodeBlock* block)
+{
+    publishProgramCounter(state, code);
+    Object* object = fastToObject(state, receiver, reinterpret_cast<size_t>(code));
+    if (object->isTypedArrayObject() && cacheTypedArrayLength(state, code, object, block)) {
+        auto* array = object->asTypedArrayObject();
+        result = UNLIKELY(array->buffer()->isDetachedBuffer()) ? Value(0) : Value(array->arrayLength());
+        return;
+    }
+    result = object->get(state, ObjectPropertyName(state.context()->staticStrings().length)).value(state, receiver);
 }
 
 /* Pick the indexed-access opcode specialized for `type`. Element types without one fall back to
@@ -1444,42 +1512,64 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
         }
 
-        DEFINE_OPCODE(GetObjectPreComputedCaseLength)
+        DEFINE_OPCODE(GetObjectPreComputedCaseLengthArray)
             :
         {
-            // `.length` on an Array, TypedArray, or (boxed or primitive) String is never a real
-            // cached property lookup -- it's an O(1) read off the object/string itself. Check
-            // all three directly here, in the hot loop, with no function call and (for String)
-            // no boxing. Anything else falls through to the general slow path unchanged.
-            //
-            // TypedArray's `.length` is normally a native accessor 2 prototype hops up on the
-            // shared %TypedArray%.prototype -- this reads the same `m_arrayLength` field the
-            // getter itself reads (see builtinTypedArrayLengthGetter), replicating its detached-
-            // buffer check (0 length) since a detached buffer's `m_arrayLength` field is stale.
-            // Unlike Array's `.length` (an intrinsic own property that can't be shadowed),
-            // TypedArray's can be -- typedArrayLengthPropertyIsIntrinsic() checks the instance and
-            // its immediate prototype for an own "length" override before trusting the fast read.
-            GetObjectPreComputedCase* code = (GetObjectPreComputedCase*)programCounter;
+            auto* code = (GetObjectPreComputedCase*)programCounter;
             const Value& receiver = registerFile[code->m_objectRegisterIndex];
-            if (LIKELY(receiver.isObject())) {
-                Object* obj = receiver.asObject();
-                if (LIKELY(obj->hasArrayObjectTag())) {
-                    // hasArrayObjectTag() (single vtag compare) instead of isArrayObject()
-                    // (which also matches Array.prototype itself, via g_arrayPrototypeObjectTag)
-                    // -- a real ArrayObject instance is the overwhelmingly common receiver here;
-                    // Array.prototype.length directly is rare enough to just fall through below.
-                    registerFile[code->m_storeRegisterIndex] = Value(obj->asArrayObject()->arrayLength(*state));
-                    ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
-                } else if (obj->isTypedArrayObject() && LIKELY(InterpreterSlowPath::typedArrayLengthPropertyIsIntrinsic(*state, obj))) {
-                    TypedArrayObject* ta = obj->asTypedArrayObject();
-                    registerFile[code->m_storeRegisterIndex] = UNLIKELY(ta->buffer()->isDetachedBuffer()) ? Value(0) : Value(ta->arrayLength());
-                    ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
-                }
-            } else if (LIKELY(receiver.isString())) {
+            if (LIKELY(receiver.isObject() && receiver.asObject()->hasArrayObjectTag())) {
+                registerFile[code->m_storeRegisterIndex] = Value(receiver.asObject()->asArrayObject()->arrayLength(*state));
+                ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+            }
+            code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
+            JUMP_INSTRUCTION(GetObjectPreComputedCaseLength);
+        }
+
+        DEFINE_OPCODE(GetObjectPreComputedCaseLengthTypedArray)
+            :
+        {
+            auto* code = (GetObjectPreComputedCase*)programCounter;
+            const Value& receiver = registerFile[code->m_objectRegisterIndex];
+            if (LIKELY(InterpreterSlowPath::tryGetCachedTypedArrayLength(*state, code, receiver, registerFile[code->m_storeRegisterIndex]))) {
+                ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+            }
+            code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
+            JUMP_INSTRUCTION(GetObjectPreComputedCaseLength);
+        }
+
+        DEFINE_OPCODE(GetObjectPreComputedCaseLengthString)
+            :
+        {
+            auto* code = (GetObjectPreComputedCase*)programCounter;
+            const Value& receiver = registerFile[code->m_objectRegisterIndex];
+            if (LIKELY(receiver.isString())) {
                 registerFile[code->m_storeRegisterIndex] = Value(receiver.asString()->length());
                 ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
             }
-            InterpreterSlowPath::getObjectPrecomputedCaseOperation(*state, code, registerFile, byteCodeBlock);
+            code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
+            JUMP_INSTRUCTION(GetObjectPreComputedCaseLength);
+        }
+
+        DEFINE_OPCODE(GetObjectPreComputedCaseLength)
+            :
+        {
+            auto* code = (GetObjectPreComputedCase*)programCounter;
+            const Value& receiver = registerFile[code->m_objectRegisterIndex];
+            Value& result = registerFile[code->m_storeRegisterIndex];
+            if (receiver.isObject()) {
+                if (LIKELY(receiver.asObject()->hasArrayObjectTag())) {
+                    result = Value(receiver.asObject()->asArrayObject()->arrayLength(*state));
+                    ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+                }
+                if (code->m_inlineCacheMode == GetObjectPreComputedCase::TypedArrayLength
+                    && InterpreterSlowPath::tryGetCachedTypedArrayLength(*state, code, receiver, result)) {
+                    ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+                }
+            } else if (receiver.isString()) {
+                result = Value(receiver.asString()->length());
+                ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+            }
+            InterpreterSlowPath::getLengthSlow(*state, code, receiver, result, byteCodeBlock);
             ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
         }
 
@@ -4019,32 +4109,24 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
 
     Object* obj = orgObj;
     if (code->m_isLength) {
-        // Retag to the dedicated Length opcode so future accesses to this callsite check
-        // Array/String directly in the main loop, without coming back through this slow path
-        // at all -- see GetObjectPreComputedCaseLengthOpcode in ByteCodeInterpreter.cpp's main
-        // dispatch loop. String is handled there without boxing; boxing still happens here via
-        // fastToObject() above, but only on this one (first-ever) call.
+        // Keep the current opcode on mixed sites instead of retagging on every miss.
+        const bool specializeLength = code->hasOpcode(GetObjectPreComputedCaseOpcode);
         if (obj->hasArrayObjectTag()) {
-            // hasArrayObjectTag(), not isArrayObject() -- keep this in sync with the main-loop
-            // GetObjectPreComputedCaseLengthOpcode handler's check (see its comment): both must
-            // agree on what counts as "fast", or retagging here would promise a fast path that
-            // the dedicated opcode then never actually takes.
             registerFile[code->m_storeRegisterIndex] = Value(obj->asArrayObject()->arrayLength(state));
-            code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
+            if (specializeLength) {
+                code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthArrayOpcode);
+            }
             return;
-        } else if (obj->isTypedArrayObject() && InterpreterSlowPath::typedArrayLengthPropertyIsIntrinsic(state, obj)) {
-            // keep this in sync with the main-loop GetObjectPreComputedCaseLengthOpcode handler's
-            // check -- both must agree on what counts as "fast", or retagging here would promise
-            // a fast path the dedicated opcode then never actually takes. A false result here
-            // (own or one-hop-prototype "length" override) falls through to the general property
-            // lookup below, unretagged, instead of returning.
+        } else if (specializeLength && obj->isTypedArrayObject() && cacheTypedArrayLength(state, code, obj, block)) {
+            code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthTypedArrayOpcode);
             TypedArrayObject* ta = obj->asTypedArrayObject();
             registerFile[code->m_storeRegisterIndex] = UNLIKELY(ta->buffer()->isDetachedBuffer()) ? Value(0) : Value(ta->arrayLength());
-            code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
             return;
         } else if (receiver.isString()) {
             registerFile[code->m_storeRegisterIndex] = Value(receiver.asString()->length());
-            code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
+            if (specializeLength) {
+                code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthStringOpcode);
+            }
             return;
         }
 #if !defined(ESCARGOT_SMALL_CONFIG)

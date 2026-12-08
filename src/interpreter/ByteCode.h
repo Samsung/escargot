@@ -141,6 +141,9 @@ struct GlobalVariableAccessCacheItem;
     F(GetObjectPreComputedCaseSimpleInlineCache2)                                   \
     F(GetObjectPreComputedCaseSimpleInlineCache)                                    \
     F(GetObjectPreComputedCaseLength)                                               \
+    F(GetObjectPreComputedCaseLengthArray)                                          \
+    F(GetObjectPreComputedCaseLengthTypedArray)                                     \
+    F(GetObjectPreComputedCaseLengthString)                                         \
     F(GetObjectPreComputedCaseComplexInlineCache)                                   \
     F(SetObjectPreComputedCase)                                                     \
     F(SetObjectPreComputedCaseSimpleInlineCache)                                    \
@@ -313,6 +316,15 @@ public:
 #endif
     }
 #endif
+
+    bool hasOpcode(Opcode code) const
+    {
+#if defined(ESCARGOT_COMPUTED_GOTO_INTERPRETER)
+        return m_opcodeInAddress == g_opcodeTable.m_addressTable[code];
+#else
+        return m_opcode == code;
+#endif
+    }
 
     void changeOpcode(Opcode code)
     {
@@ -1645,6 +1657,14 @@ static_assert(sizeof(GetObjectInlineCacheData) == 8, "Complex get-cache entries 
 static_assert(sizeof(GetObjectInlineCacheSimpleCaseData) == 76, "Simple get caches must keep compact structure arrays");
 #endif
 
+struct TypedArrayLengthInlineCache : public gc {
+    ObjectStructure* m_receiverStructure;
+    ObjectStructure* m_prototypeStructure;
+    ObjectStructure* m_holderStructure;
+    JSGetterSetter* m_accessor;
+    size_t m_index;
+};
+
 class GetObjectPreComputedCase : public ByteCode {
 public:
     // [object] -> [value]
@@ -1670,7 +1690,8 @@ public:
     enum GetInlineCacheMode ENSURE_ENUM_UNSIGNED {
         None,
         Simple,
-        Complex
+        Complex,
+        TypedArrayLength
     };
 
     GetInlineCacheMode m_inlineCacheMode : 2;
@@ -1680,6 +1701,7 @@ public:
     union {
         GetObjectInlineCacheSimpleCaseData* m_simpleInlineCache;
         GetObjectInlineCacheComplexCaseData* m_complexInlineCache;
+        TypedArrayLengthInlineCache* m_typedArrayLengthInlineCache;
         ObjectStructurePropertyName m_propertyName;
     };
 
@@ -1716,16 +1738,22 @@ public:
 COMPILE_ASSERT(sizeof(GetObjectPreComputedCaseSimpleInlineCache) == sizeof(GetObjectPreComputedCase), "");
 COMPILE_ASSERT(sizeof(GetObjectPreComputedCaseSimpleInlineCache2) == sizeof(GetObjectPreComputedCase), "");
 
-// Dedicated dispatch tag for `.length` reads (Array/String) -- see the
-// `m_isLength` fast path inside `InterpreterSlowPath::getObjectPrecomputedCaseOperation`,
-// which retags a callsite to this opcode the first time it observes an Array or String
-// receiver. Purely a runtime retag (like Simple/Complex below), never emitted by the
-// bytecode generator directly -- same-size requirement applies, see COMPILE_ASSERT.
+// The specialized length handlers only retag existing property bytecode.
 class GetObjectPreComputedCaseLength : public GetObjectPreComputedCase {
-public:
 };
-
 COMPILE_ASSERT(sizeof(GetObjectPreComputedCaseLength) == sizeof(GetObjectPreComputedCase), "");
+
+class GetObjectPreComputedCaseLengthArray : public GetObjectPreComputedCase {
+};
+COMPILE_ASSERT(sizeof(GetObjectPreComputedCaseLengthArray) == sizeof(GetObjectPreComputedCase), "");
+
+class GetObjectPreComputedCaseLengthTypedArray : public GetObjectPreComputedCase {
+};
+COMPILE_ASSERT(sizeof(GetObjectPreComputedCaseLengthTypedArray) == sizeof(GetObjectPreComputedCase), "");
+
+class GetObjectPreComputedCaseLengthString : public GetObjectPreComputedCase {
+};
+COMPILE_ASSERT(sizeof(GetObjectPreComputedCaseLengthString) == sizeof(GetObjectPreComputedCase), "");
 
 // Dedicated dispatch tag for Complex-tier callsites: lets the main interpreter loop check
 // the Complex cache's MRU front entry (index 0 -- insertion is always at the front) directly,

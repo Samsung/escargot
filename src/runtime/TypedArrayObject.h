@@ -68,6 +68,8 @@ public:
         return m_type;
     }
 
+    static Value builtinLengthGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget);
+
     String* typedArrayName(ExecutionState& state);
     virtual size_t elementSize() override;
     using Object::getIndexedProperty;

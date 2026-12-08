@@ -240,7 +240,7 @@ static Value builtinTypedArrayByteOffsetGetter(ExecutionState& state, Value this
 }
 
 // https://www.ecma-international.org/ecma-262/10.0/#sec-get-%typedarray%.prototype.length
-static Value builtinTypedArrayLengthGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+Value TypedArrayObject::builtinLengthGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     RESOLVE_THIS_BINDING_TO_TYPEDARRAY(buffer, TypedArray, "get byteOffset");
     if (buffer->buffer()->isDetachedBuffer()) {
@@ -2491,7 +2491,7 @@ void GlobalObject::installTypedArray(ExecutionState& state)
     }
     {
         JSGetterSetter gs(
-            new NativeFunctionObject(state, NativeFunctionInfo(strings->getLength, builtinTypedArrayLengthGetter, 0, NativeFunctionInfo::Strict)),
+            new NativeFunctionObject(state, NativeFunctionInfo(strings->getLength, TypedArrayObject::builtinLengthGetter, 0, NativeFunctionInfo::Strict)),
             Value(Value::EmptyValue));
         ObjectPropertyDescriptor lengthDesc(gs, ObjectPropertyDescriptor::ConfigurablePresent);
         typedArrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings->length), lengthDesc);
