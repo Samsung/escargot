@@ -1521,8 +1521,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
                 registerFile[code->m_storeRegisterIndex] = Value(receiver.asObject()->asArrayObject()->arrayLength(*state));
                 ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
             }
-            code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
-            JUMP_INSTRUCTION(GetObjectPreComputedCaseLength);
+            goto PromoteMixedLength;
         }
 
         DEFINE_OPCODE(GetObjectPreComputedCaseLengthTypedArray)
@@ -1533,8 +1532,10 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             if (LIKELY(InterpreterSlowPath::tryGetCachedTypedArrayLength(*state, code, receiver, registerFile[code->m_storeRegisterIndex]))) {
                 ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
             }
-            code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
-            JUMP_INSTRUCTION(GetObjectPreComputedCaseLength);
+            if (code->hasOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode)) {
+                goto LookupLength;
+            }
+            goto PromoteMixedLength;
         }
 
         DEFINE_OPCODE(GetObjectPreComputedCaseLengthString)
@@ -1546,32 +1547,35 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
                 registerFile[code->m_storeRegisterIndex] = Value(receiver.asString()->length());
                 ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
             }
-            code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
-            JUMP_INSTRUCTION(GetObjectPreComputedCaseLength);
+            goto PromoteMixedLength;
         }
+
+    PromoteMixedLength: {
+        ((GetObjectPreComputedCase*)programCounter)->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
+        JUMP_INSTRUCTION(GetObjectPreComputedCaseLength);
+    }
 
         DEFINE_OPCODE(GetObjectPreComputedCaseLength)
             :
         {
             auto* code = (GetObjectPreComputedCase*)programCounter;
             const Value& receiver = registerFile[code->m_objectRegisterIndex];
-            Value& result = registerFile[code->m_storeRegisterIndex];
             if (receiver.isObject()) {
                 if (LIKELY(receiver.asObject()->hasArrayObjectTag())) {
-                    result = Value(receiver.asObject()->asArrayObject()->arrayLength(*state));
-                    ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+                    JUMP_INSTRUCTION(GetObjectPreComputedCaseLengthArray);
                 }
-                if (code->m_inlineCacheMode == GetObjectPreComputedCase::TypedArrayLength
-                    && InterpreterSlowPath::tryGetCachedTypedArrayLength(*state, code, receiver, result)) {
-                    ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+                if (code->m_inlineCacheMode == GetObjectPreComputedCase::TypedArrayLength && receiver.asObject()->isTypedArrayObject()) {
+                    JUMP_INSTRUCTION(GetObjectPreComputedCaseLengthTypedArray);
                 }
             } else if (receiver.isString()) {
-                result = Value(receiver.asString()->length());
-                ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+                JUMP_INSTRUCTION(GetObjectPreComputedCaseLengthString);
             }
-            InterpreterSlowPath::getLengthSlow(*state, code, receiver, result, byteCodeBlock);
-            ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
         }
+    LookupLength: {
+        auto* code = (GetObjectPreComputedCase*)programCounter;
+        InterpreterSlowPath::getLengthSlow(*state, code, registerFile[code->m_objectRegisterIndex], registerFile[code->m_storeRegisterIndex], byteCodeBlock);
+        ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+    }
 
         DEFINE_OPCODE(GetObjectPreComputedCaseComplexInlineCache)
             :
