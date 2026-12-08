@@ -7247,7 +7247,7 @@ NEVER_INLINE void InterpreterSlowPath::setObjectOpcodeSlowCase(ExecutionState& s
         obj->markThisObjectDontNeedStructureTransitionTable();
     }
     Value key = UNLIKELY(property.isObject()) ? property.toPropertyKey(state) : property;
-    bool result = obj->setIndexedProperty(state, key, registerFile[code->m_loadRegisterIndex]);
+    bool result = obj->setIndexedProperty(state, key, registerFile[code->m_loadRegisterIndex], willBeObject);
 
     if (UNLIKELY(!result) && state.inStrictMode()) {
         ObjectPropertyName name(state, key);
