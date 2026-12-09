@@ -6543,8 +6543,8 @@ TEST(Evaluator, MathPowNegativeSubnormalBase)
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1821.js"), false), "true");
 }
 
-#if defined(ENABLE_INTL_SEGMENTER)
-TEST(Evaluator, IntlSegmenterRejectsPrimitiveOptions)
+#if defined(ENABLE_INTL_SEGMENTER) && defined(ENABLE_INTL_DURATIONFORMAT)
+TEST(Evaluator, IntlSegmenterAndDurationFormatRejectPrimitiveOptions)
 {
 #if defined(ENABLE_RUNTIME_ICU_BINDER)
     UVersionInfo version;
@@ -6555,16 +6555,25 @@ TEST(Evaluator, IntlSegmenterRejectsPrimitiveOptions)
 #endif
     const char source[] = R"JS(
         (() => {
-            for (const options of [null, true, 7, "word", Symbol(), 1n]) {
-                try {
-                    new Intl.Segmenter("en", options);
+            const cases = [
+                [Intl.Segmenter, "granularity", "grapheme", "word"],
+                [Intl.DurationFormat, "style", "short", "long"]
+            ];
+            for (const [Constructor, key, defaultValue, setting] of cases) {
+                for (const options of [null, true, 7, "word", Symbol(), 1n]) {
+                    try {
+                        new Constructor("en", options);
+                        return false;
+                    } catch (error) {
+                        if (!(error instanceof TypeError)) return false;
+                    }
+                }
+                if (new Constructor("en", undefined).resolvedOptions()[key] !== defaultValue
+                    || new Constructor("en", { [key]: setting }).resolvedOptions()[key] !== setting) {
                     return false;
-                } catch (error) {
-                    if (!(error instanceof TypeError)) return false;
                 }
             }
-            return new Intl.Segmenter("en", undefined).resolvedOptions().granularity === "grapheme"
-                && new Intl.Segmenter("en", { granularity: "word" }).resolvedOptions().granularity === "word";
+            return true;
         })()
     )JS";
     auto context = ContextRef::create(g_instance.get());
