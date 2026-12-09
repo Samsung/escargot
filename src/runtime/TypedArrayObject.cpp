@@ -23,6 +23,18 @@
 
 namespace Escargot {
 
+// https://tc39.es/ecma262/#sec-typedarray-preventextensions
+bool TypedArrayObject::preventExtensions(ExecutionState& state)
+{
+    // A resizable ArrayBuffer can shrink even an explicitly sized view.
+    // A growable SharedArrayBuffer changes the indices of length-tracking views only.
+    Optional<ArrayBuffer*> viewedBuffer = buffer();
+    if (viewedBuffer && viewedBuffer->isResizableArrayBuffer() && (isAuto() || !viewedBuffer->isSharedArrayBufferObject())) {
+        return false;
+    }
+    return Object::preventExtensions(state);
+}
+
 ObjectHasPropertyResult TypedArrayObject::hasProperty(ExecutionState& state, const ObjectPropertyName& P)
 {
     if (LIKELY(P.isStringType())) {

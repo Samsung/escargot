@@ -123,6 +123,7 @@ public:
         return true;
     }
 
+    virtual bool preventExtensions(ExecutionState& state) override;
     virtual ObjectHasPropertyResult hasProperty(ExecutionState& state, const ObjectPropertyName& P) override;
     virtual ObjectGetResult getOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override;
 

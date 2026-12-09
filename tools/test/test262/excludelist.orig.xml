@@ -746,9 +746,6 @@
     <test id="language/statements/with/get-mutable-binding-binding-deleted-in-get-unscopables-strict-mode"><reason>TODO</reason></test>
     <test id="language/statements/with/set-mutable-binding-idref-compound-assign-with-proxy-env"><reason>TODO</reason></test>
     <test id="language/statements/with/unscopables-inc-dec"><reason>TODO</reason></test>
-    <test id="staging/built-ins/Object/preventExtensions/preventExtensions-variable-length-typed-arrays"><reason>TODO</reason></test>
-    <test id="staging/built-ins/Object/seal/seal-variable-length-typed-arrays"><reason>TODO</reason></test>
-    <test id="staging/built-ins/Reflect/preventExtensions/preventExtensions-variable-length-typed-arrays"><reason>TODO</reason></test>
     <test id="staging/decorators/private-auto-accessor"><reason>TODO</reason></test>
     <test id="staging/decorators/public-auto-accessor"><reason>TODO</reason></test>
     <test id="staging/sm/Array/from-iterator-close"><reason>TODO</reason></test>
