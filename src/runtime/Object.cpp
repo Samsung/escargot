@@ -2126,8 +2126,8 @@ void Object::sort(ExecutionState& state, uint64_t length, const std::function<bo
 
     while (i < (int64_t)length) {
         Value idx = Value(i);
-        if (hasOwnProperty(state, ObjectPropertyName(state, idx))) {
-            deleteOwnProperty(state, ObjectPropertyName(state, Value(i)));
+        if (!isOrdinary() || hasOwnProperty(state, ObjectPropertyName(state, idx))) {
+            deleteOwnPropertyThrowsException(state, ObjectPropertyName(state, idx));
             i++;
         } else {
             int64_t result;
