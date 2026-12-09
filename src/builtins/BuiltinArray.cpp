@@ -2337,14 +2337,12 @@ static Value builtinArrayUnshift(ExecutionState& state, Value thisValue, size_t 
                 // Decrease k by 1.
                 k--;
             } else {
-                int64_t result;
-                Object::nextIndexBackward(state, O, k, -1, result);
-                int64_t r = std::max(result + 1, result - argCount + 1);
-                if (r < k && std::abs(r - k) > argCount) {
-                    k = r;
-                } else {
-                    k--;
-                }
+                // A missing source can still require deleting an existing destination.
+                int64_t nextSource;
+                int64_t nextDestination;
+                Object::nextIndexBackward(state, O, k - 1, -1, nextSource);
+                Object::nextIndexBackward(state, O, k + argCount - 1, -1, nextDestination);
+                k = std::max<int64_t>(0, std::max(nextSource + 1, nextDestination - argCount + 1));
             }
         }
 
