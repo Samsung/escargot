@@ -6543,6 +6543,35 @@ TEST(Evaluator, MathPowNegativeSubnormalBase)
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1821.js"), false), "true");
 }
 
+#if defined(ENABLE_INTL_SEGMENTER)
+TEST(Evaluator, IntlSegmenterRejectsPrimitiveOptions)
+{
+#if defined(ENABLE_RUNTIME_ICU_BINDER)
+    UVersionInfo version;
+    RuntimeICUBinder::ICU::instance().u_getVersion(version);
+    if (version[0] < 69) {
+        GTEST_SKIP() << "Intl.Segmenter requires ICU 69 or later";
+    }
+#endif
+    const char source[] = R"JS(
+        (() => {
+            for (const options of [null, true, 7, "word", Symbol(), 1n]) {
+                try {
+                    new Intl.Segmenter("en", options);
+                    return false;
+                } catch (error) {
+                    if (!(error instanceof TypeError)) return false;
+                }
+            }
+            return new Intl.Segmenter("en", undefined).resolvedOptions().granularity === "grapheme"
+                && new Intl.Segmenter("en", { granularity: "word" }).resolvedOptions().granularity === "word";
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1873.js"), false), "true");
+}
+#endif
+
 TEST(Evaluator, BigIntComparisonTrimsStrings)
 {
     const char source[] = R"JS(
