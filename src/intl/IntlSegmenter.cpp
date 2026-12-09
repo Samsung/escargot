@@ -109,10 +109,7 @@ IntlSegmenterObject::IntlSegmenterObject(ExecutionState& state, Object* proto, V
 #endif
     ValueVector requestedLocales = Intl::canonicalizeLocaleList(state, locales);
 
-    Optional<Object*> options;
-    if (!optionsInput.isUndefined()) {
-        options = optionsInput.toObject(state);
-    }
+    auto options = Intl::getOptionsObject(state, optionsInput);
 
     StringMap opt;
     Value localeMatcherValues[2] = { state.context()->staticStrings().lazyLookup().string(), state.context()->staticStrings().lazyBestFit().string() };
