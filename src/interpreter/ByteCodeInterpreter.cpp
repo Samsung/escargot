@@ -6005,16 +6005,12 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
     switch (code->m_kind) {
     case CallComplexCase::InWithScope: {
         const AtomicString& calleeName = code->m_calleeName;
-        // NOTE: record for with scope
-        Object* receiverObj = NULL;
         Value callee;
-        EnvironmentRecord* bindedRecord = getBindedEnvironmentRecordByName(state, state.lexicalEnvironment(), calleeName, callee);
-        ASSERT(!!bindedRecord);
-
-        if (bindedRecord && bindedRecord->isObjectEnvironmentRecord()) {
-            receiverObj = bindedRecord->asObjectEnvironmentRecord()->bindingObject();
-        } else {
-            receiverObj = state.context()->globalObjectProxy();
+        EnvironmentRecord* record = getBindedEnvironmentRecordByName(state, state.lexicalEnvironment(), calleeName, callee);
+        // WithBaseObject supplies a receiver only for a with binding.
+        Value receiver;
+        if (record->isObjectEnvironmentRecord()) {
+            receiver = record->asObjectEnvironmentRecord()->bindingObject();
         }
 
         if (code->m_isOptional && callee.isUndefinedOrNull()) {
@@ -6023,9 +6019,9 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
             if (code->m_hasSpreadElement) {
                 ValueVector spreadArgs;
                 spreadFunctionArguments(state, &registerFile[code->m_argumentsStartIndex], code->m_argumentCount, spreadArgs, reinterpret_cast<size_t>(code));
-                registerFile[code->m_resultIndex] = Object::call(state, callee, receiverObj, spreadArgs.size(), spreadArgs.data());
+                registerFile[code->m_resultIndex] = Object::call(state, callee, receiver, spreadArgs.size(), spreadArgs.data());
             } else {
-                registerFile[code->m_resultIndex] = Object::call(state, callee, receiverObj, code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
+                registerFile[code->m_resultIndex] = Object::call(state, callee, receiver, code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
             }
         }
         break;
