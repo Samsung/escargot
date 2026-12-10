@@ -514,7 +514,7 @@ public:
     static bool abstractLeftIsLessThanRight(ExecutionState& state, const Value& left, const Value& right, bool switched, size_t programCounter);
     static bool abstractLeftIsLessThanEqualRight(ExecutionState& state, const Value& left, const Value& right, bool switched, size_t programCounter);
 
-    static void getObjectPrecomputedCaseOperation(ExecutionState& state, GetObjectPreComputedCase* code, Value* registerFile, ByteCodeBlock* block);
+    static void getObjectPrecomputedCaseOperation(ExecutionState& state, GetObjectPreComputedCase* code, Value* registerFile, ByteCodeBlock* block, unsigned firstCacheIndex);
     static void setObjectPreComputedCaseOperation(ExecutionState& state, const Value& willBeObject, const Value& value, SetObjectPreComputedCase* code, ByteCodeBlock* block);
     static bool cacheTypedArrayLength(ExecutionState& state, GetObjectPreComputedCase* code, Object* receiver, ByteCodeBlock* block);
     static bool tryGetCachedTypedArrayLength(ExecutionState& state, GetObjectPreComputedCase* code, const Value& receiver, Value& result);
@@ -1508,7 +1508,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             :
         {
             GetObjectPreComputedCase* code = (GetObjectPreComputedCase*)programCounter;
-            InterpreterSlowPath::getObjectPrecomputedCaseOperation(*state, code, registerFile, byteCodeBlock);
+            InterpreterSlowPath::getObjectPrecomputedCaseOperation(*state, code, registerFile, byteCodeBlock, 0);
             ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
         }
 
@@ -1585,7 +1585,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             // checking just that one entry inline covers both the monomorphic case (the only
             // entry there ever is) and the "same shape as last time" case within a polymorphic
             // callsite, without a function call. A front-entry miss defers to the unchanged
-            // slow path, which still does its full linear scan over every entry.
+            // slow path, which checks the remaining entries.
             GetObjectPreComputedCase* code = (GetObjectPreComputedCase*)programCounter;
             const Value& receiver = registerFile[code->m_objectRegisterIndex];
             Object* obj;
@@ -1630,7 +1630,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
                 }
             }
 
-            InterpreterSlowPath::getObjectPrecomputedCaseOperation(*state, code, registerFile, byteCodeBlock);
+            InterpreterSlowPath::getObjectPrecomputedCaseOperation(*state, code, registerFile, byteCodeBlock, 1);
             ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
         }
 
@@ -4053,7 +4053,7 @@ NEVER_INLINE bool InterpreterSlowPath::abstractLeftIsLessThanEqualRightSlowCase(
     }
 }
 
-NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(ExecutionState& state, GetObjectPreComputedCase* code, Value* registerFile, ByteCodeBlock* block)
+NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(ExecutionState& state, GetObjectPreComputedCase* code, Value* registerFile, ByteCodeBlock* block, unsigned firstCacheIndex)
 {
     publishProgramCounter(state, code);
     const Value& receiver = registerFile[code->m_objectRegisterIndex];
@@ -4080,7 +4080,7 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
             obj = interpreterOrdinaryPrototype(state, obj).unwrap();
         }
 
-        for (unsigned currentCacheIndex = 0; currentCacheIndex < cacheFillCount; currentCacheIndex++) {
+        for (unsigned currentCacheIndex = firstCacheIndex; currentCacheIndex < cacheFillCount; currentCacheIndex++) {
             const GetObjectInlineCacheData& data = cacheData[currentCacheIndex];
             const size_t& cSiz = data.m_cachedhiddenClassChainLength;
             ASSERT(cSiz > 0);
