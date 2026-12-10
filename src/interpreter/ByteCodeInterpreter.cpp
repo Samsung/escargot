@@ -5571,7 +5571,7 @@ NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& 
             Value key = std::get<0>(classConstructor->m_staticFieldInitData[code->m_staticFieldSetIndex]);
             Value v = registerFile[code->m_staticPropertySetRegisterIndex];
             if (!v.isUndefined()) {
-                v = v.asPointerValue()->asScriptVirtualArrowFunctionObject()->call(state, Value(classConstructor), classConstructor, key);
+                v = v.asPointerValue()->asScriptVirtualArrowFunctionObject()->callFieldInitializer(state, Value(classConstructor), classConstructor, key);
             }
             classConstructor->defineOwnPropertyThrowsException(state,
                                                                ObjectPropertyName(state, key),
@@ -5580,7 +5580,7 @@ NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& 
             Value v = registerFile[code->m_staticPrivatePropertySetRegisterIndex];
             auto type = code->m_setStaticPrivateFieldType;
             if (type == ScriptClassConstructorFunctionObject::PrivateFieldValue && !v.isUndefined()) {
-                v = v.asPointerValue()->asScriptVirtualArrowFunctionObject()->call(state, Value(classConstructor), classConstructor);
+                v = v.asPointerValue()->asScriptVirtualArrowFunctionObject()->callInitializer(state, Value(classConstructor), classConstructor);
             }
             bool isGetter = type == ScriptClassConstructorFunctionObject::PrivateFieldGetter;
             bool isSetter = type == ScriptClassConstructorFunctionObject::PrivateFieldSetter;
@@ -5595,7 +5595,7 @@ NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& 
             }
         } else if (code->m_stage == InitializeClass::RunStaticInitializer) {
             Value v = registerFile[code->m_staticPropertySetRegisterIndex];
-            v = v.asPointerValue()->asScriptVirtualArrowFunctionObject()->call(state, Value(classConstructor), classConstructor);
+            v = v.asPointerValue()->asScriptVirtualArrowFunctionObject()->callInitializer(state, Value(classConstructor), classConstructor);
         } else {
             ASSERT(code->m_stage == InitializeClass::CleanupStaticData);
             classConstructor->m_staticFieldInitData.clear();
