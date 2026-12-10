@@ -32,19 +32,36 @@ public:
     }
 };
 
-Value ScriptVirtualArrowFunctionObject::call(ExecutionState& state, const Value& thisValue, Object* homeObject, const Value& fieldKey)
+Value ScriptVirtualArrowFunctionObject::callInitializer(ExecutionState& state, const Value& thisValue, Optional<Object*> homeObject)
 {
-    // we should retain homeObject because sub functions can use this later
-    ASSERT(m_prototype == nullptr || m_prototype == homeObject);
-    m_prototype = homeObject;
+    ASSERT(!interpretedCodeBlock()->needsClassFieldKey());
+    if (interpretedCodeBlock()->parameterNamesCount()) {
+        // A named static initializer binds its class constructor.
+        Value classBinding = thisValue;
+        return invokeInitializer(state, thisValue, homeObject, 1, &classBinding);
+    }
+    return invokeInitializer(state, thisValue, homeObject, 0, nullptr);
+}
 
-    // Named static classes bind the constructor as the first virtual parameter.
-    // An initializer that performs named evaluation receives the field key last.
-    const size_t classParameterCount = interpretedCodeBlock()->parameterNamesCount();
-    ASSERT(classParameterCount <= 1);
-    const size_t argc = interpretedCodeBlock()->parameterCount();
-    Value args[] = { Value(homeObject), fieldKey };
-    return FunctionObjectProcessCallGenerator::processCall<ScriptVirtualArrowFunctionObject, false, false, false, ScriptVirtualArrowFunctionObjectThisValueBinder, FunctionObjectNewTargetBinder, FunctionObjectReturnValueBinder>(state, this, thisValue, argc, classParameterCount ? args : args + 1, nullptr);
+Value ScriptVirtualArrowFunctionObject::callFieldInitializer(ExecutionState& state, const Value& thisValue, Optional<Object*> homeObject, Value fieldKey)
+{
+    if (!interpretedCodeBlock()->needsClassFieldKey()) {
+        return callInitializer(state, thisValue, homeObject);
+    }
+    if (interpretedCodeBlock()->parameterNamesCount()) {
+        Value args[] = { thisValue, fieldKey };
+        return invokeInitializer(state, thisValue, homeObject, 2, args);
+    }
+    return invokeInitializer(state, thisValue, homeObject, 1, &fieldKey);
+}
+
+Value ScriptVirtualArrowFunctionObject::invokeInitializer(ExecutionState& state, const Value& thisValue, Optional<Object*> homeObject, size_t argc, Optional<Value*> argv)
+{
+    ASSERT(argc == interpretedCodeBlock()->parameterCount());
+    // Nested functions may need the home object after the initializer returns.
+    ASSERT(m_prototype == nullptr || m_prototype == homeObject.unwrap());
+    m_prototype = homeObject.unwrap();
+    return FunctionObjectProcessCallGenerator::processCall<ScriptVirtualArrowFunctionObject, false, false, false, ScriptVirtualArrowFunctionObjectThisValueBinder, FunctionObjectNewTargetBinder, FunctionObjectReturnValueBinder>(state, this, thisValue, argc, argv.unwrap(), nullptr);
 }
 
 Value ScriptVirtualArrowFunctionObject::call(ExecutionState& state, const Value& thisValue, const size_t argc, Value* argv)
