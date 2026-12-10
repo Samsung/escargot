@@ -1833,7 +1833,7 @@ public:
         , m_propertyName(propertyName)
         , m_inlineCache(nullptr)
         , m_isLength(propertyName.plainString()->equals("length"))
-        , m_inlineCacheProtoTraverseMaxIndex(0)
+        , m_maxTransitionChainLength(0)
         , m_missCount(0)
     {
     }
@@ -1846,7 +1846,8 @@ public:
     static constexpr size_t inlineCacheProtoTraverseMaxCount = 12;
 
     bool m_isLength : 1;
-    unsigned char m_inlineCacheProtoTraverseMaxIndex : 8;
+    // Zero for own-property stores. Transitions count every object, including the receiver.
+    unsigned char m_maxTransitionChainLength : 8;
     uint16_t m_missCount : 16;
 #ifndef NDEBUG
     void dump()
@@ -1862,15 +1863,8 @@ public:
 
 COMPILE_ASSERT(sizeof(SetObjectPreComputedCaseSimpleInlineCache) == sizeof(SetObjectPreComputedCase), "");
 
-// Dedicated dispatch tag for Set callsites whose cache requires prototype-chain verification
-// (own-property writes are covered by the Simple opcode above; this covers everything that
-// needs `m_inlineCacheProtoTraverseMaxIndex > 0` -- both a data property found deeper than the
-// receiver itself and, far more commonly, a brand-new own property transition, which walks the
-// receiver's prototype chain just to confirm none of it changed shape, not to find where to
-// write). Lets the main interpreter loop check the cache's MRU front entry (index 0 -- insertion
-// is always at the front) directly, inline, without a function call into the slow path. A
-// front-entry miss defers to the unchanged slow path, which still does its full linear scan.
-// Runtime-retagged only, same convention as Get's Simple/Length/Complex opcodes above.
+// Complex stores cache the prototype chain used to add a new own property.
+// The inline probes check the first two entries before falling back to the full scan.
 class SetObjectPreComputedCaseComplexInlineCache : public SetObjectPreComputedCase {
 public:
 };
