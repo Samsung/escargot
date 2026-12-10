@@ -95,7 +95,7 @@ struct CodeCacheMetaInfo {
 struct CodeCacheIndex {
     size_t m_srcHash; // hash value of source code
     size_t m_srcLength; // length of source code
-    size_t m_functionIndex; // index of function start position (SIZE_MAX for global code)
+    size_t m_functionIndex; // tagged function start position (SIZE_MAX for global code)
 
     struct ScriptID {
         size_t m_srcHash;
@@ -134,6 +134,8 @@ struct CodeCacheIndex {
     {
         ASSERT(isValid());
     }
+
+    static CodeCacheIndex forFunction(size_t srcHash, size_t srcLength, InterpretedCodeBlock* codeBlock);
 
     ScriptID scriptID() const
     {

@@ -40,7 +40,7 @@ public:
     }
 
     friend class FunctionObjectProcessCallGenerator;
-    Value call(ExecutionState& state, const Value& thisValue, Object* homeObject);
+    Value call(ExecutionState& state, const Value& thisValue, Object* homeObject, const Value& fieldKey = Value());
 
     virtual Value call(ExecutionState& state, const Value& thisValue, const size_t argc, Value* argv) override;
     virtual Value construct(ExecutionState& state, const size_t argc, Value* argv, Object* newTarget) override;

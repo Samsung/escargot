@@ -604,6 +604,7 @@ public:
         SetStaticPrivateFieldData,
         RunStaticInitializer,
         CleanupStaticData,
+        SetFieldFunctionName,
     };
 
     InitializeClass(const ByteCodeLOC& loc, const size_t classRegisterIndex, const size_t classPrototypeRegisterIndex,
@@ -738,11 +739,12 @@ public:
     {
     }
 
-    InitializeClass(const ByteCodeLOC& loc, const size_t classRegisterIndex)
+    InitializeClass(const ByteCodeLOC& loc, const size_t registerIndex, Stage stage = CleanupStaticData)
         : ByteCode(Opcode::InitializeClassOpcode, loc)
-        , m_stage(Stage::CleanupStaticData)
-        , m_classConstructorRegisterIndex(classRegisterIndex)
+        , m_stage(stage)
+        , m_classConstructorRegisterIndex(registerIndex)
     {
+        ASSERT(stage == CleanupStaticData || stage == SetFieldFunctionName);
     }
 
     Stage m_stage : 4;
@@ -822,6 +824,8 @@ public:
             printf("set static field r%u.? = r%u", m_classConstructorRegisterIndex, m_staticPropertySetRegisterIndex);
         } else if (m_stage == Stage::SetStaticPrivateFieldData) {
             printf("set static private field r%u.? = r%u(%u)", m_classConstructorRegisterIndex, m_staticPrivatePropertySetRegisterIndex, m_setStaticPrivateFieldType);
+        } else if (m_stage == Stage::SetFieldFunctionName) {
+            printf("set field function name r%u", m_classConstructorRegisterIndex);
         } else if (m_stage == Stage::RunStaticInitializer) {
             printf("run static initializer r%u(r%u)", m_classConstructorRegisterIndex, m_staticPropertySetRegisterIndex);
         } else {

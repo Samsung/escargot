@@ -4952,8 +4952,7 @@ static Value createObjectPropertyFunctionName(ExecutionState& state, const Value
     StringBuilder builder;
     if (name.isSymbol()) {
         builder.appendString(prefix, prefixLength);
-        if (name.asSymbol()->descriptionString()->length()) {
-            // add symbol name if it is not an empty symbol
+        if (!name.asSymbol()->descriptionValue().isUndefined()) {
             builder.appendString("[", &state);
             builder.appendString(name.asSymbol()->descriptionString(), &state);
             builder.appendString("]", &state);
@@ -5541,6 +5540,11 @@ NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& 
 
         registerFile[code->m_classConstructorRegisterIndex] = constructor;
         registerFile[code->m_classPrototypeRegisterIndex] = proto;
+    } else if (code->m_stage == InitializeClass::SetFieldFunctionName) {
+        ASSERT(state.argc());
+        const Value& key = state.argv()[state.argc() - 1];
+        Value name = key.isSymbol() ? createObjectPropertyFunctionName(state, key, "", 0) : key;
+        registerFile[code->m_classConstructorRegisterIndex].asFunctionObject()->defineOwnProperty(state, state.context()->staticStrings().name, ObjectPropertyDescriptor(name, ObjectPropertyDescriptor::ConfigurablePresent));
     } else {
         auto classConstructor = registerFile[code->m_classConstructorRegisterIndex].asFunctionObject()->asScriptClassConstructorFunctionObject();
         if (code->m_stage == InitializeClass::SetFieldSize) {
@@ -5564,12 +5568,13 @@ NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& 
             std::get<0>(classConstructor->m_staticFieldInitData[code->m_staticPrivateFieldInitIndex]) = registerFile[code->m_staticPrivatePropertyInitRegisterIndex];
             std::get<1>(classConstructor->m_staticFieldInitData[code->m_staticPrivateFieldInitIndex]) = ScriptClassConstructorFunctionObject::PrivateFieldValue;
         } else if (code->m_stage == InitializeClass::SetStaticFieldData) {
+            Value key = std::get<0>(classConstructor->m_staticFieldInitData[code->m_staticFieldSetIndex]);
             Value v = registerFile[code->m_staticPropertySetRegisterIndex];
             if (!v.isUndefined()) {
-                v = v.asPointerValue()->asScriptVirtualArrowFunctionObject()->call(state, Value(classConstructor), classConstructor);
+                v = v.asPointerValue()->asScriptVirtualArrowFunctionObject()->call(state, Value(classConstructor), classConstructor, key);
             }
             classConstructor->defineOwnPropertyThrowsException(state,
-                                                               ObjectPropertyName(state, std::get<0>(classConstructor->m_staticFieldInitData[code->m_staticFieldSetIndex])),
+                                                               ObjectPropertyName(state, key),
                                                                ObjectPropertyDescriptor(v, ObjectPropertyDescriptor::AllPresent));
         } else if (code->m_stage == InitializeClass::SetStaticPrivateFieldData) {
             Value v = registerFile[code->m_staticPrivatePropertySetRegisterIndex];

@@ -88,6 +88,9 @@ public:
 #else
                 m_argument->generateExpressionByteCode(codeBlock, context, r);
 #endif
+                if (context->m_codeBlock->needsClassFieldKey() && m_argument->type() != ClassExpression) {
+                    codeBlock->pushCode(InitializeClass(ByteCodeLOC(m_loc.index), r, InitializeClass::SetFieldFunctionName), context, m_loc.index);
+                }
             } else {
                 r = context->getRegister();
                 codeBlock->pushCode(LoadLiteral(ByteCodeLOC(m_loc.index), r, Value()), context, this->m_loc.index);

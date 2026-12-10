@@ -41,6 +41,13 @@
 
 namespace Escargot {
 
+CodeCacheIndex CodeCacheIndex::forFunction(size_t srcHash, size_t srcLength, InterpretedCodeBlock* codeBlock)
+{
+    // A field initializer and its function expression can start at the same offset.
+    size_t functionIndex = (codeBlock->functionStart().index << 1) | codeBlock->isOneExpressionOnlyVirtualArrowFunctionExpression();
+    return CodeCacheIndex(srcHash, srcLength, functionIndex);
+}
+
 static std::string createCacheFilePath(const std::string& cacheDirPath, const CodeCacheIndex& cacheIndex)
 {
     std::stringstream ss;
@@ -857,7 +864,7 @@ void CodeCache::loadAllByteCodeBlockOfFunctions(Context* context, std::vector<In
     for (size_t i = 0; i < codeBlockVector.size(); i++) {
         InterpretedCodeBlock* codeBlock = codeBlockVector[i];
         ASSERT(script == codeBlock->script());
-        auto result = searchCache(CodeCacheIndex(srcHash, srcLength, codeBlock->functionStart().index));
+        auto result = searchCache(CodeCacheIndex::forFunction(srcHash, srcLength, codeBlock));
         if (result.first) {
             CodeCacheEntry& cacheEntry = result.second;
 
