@@ -1612,7 +1612,8 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
                         cur = interpreterOrdinaryPrototype(*state, cur).unwrap();
                     }
                 }
-                if (LIKELY(ok)) {
+                // A cached miss describes the whole chain, including its null end.
+                if (LIKELY(ok) && (entry.m_cachedIndex != GetObjectInlineCacheData::CachedIndexMax || !interpreterOrdinaryPrototype(*state, cur))) {
                     const auto& cachedIndex = entry.m_cachedIndex;
                     if (LIKELY(cachedIndex != GetObjectInlineCacheData::CachedIndexMax)) {
                         if (LIKELY(entry.m_isPlainDataProperty)) {
@@ -4103,6 +4104,9 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
                             registerFile[code->m_storeRegisterIndex] = objChain[cSiz - 1]->getOwnNonPlainDataPropertyUtilForObject(state, cachedIndex, receiver);
                         }
                     } else {
+                        if (cSiz != fillCount || obj) {
+                            continue;
+                        }
                         registerFile[code->m_storeRegisterIndex] = Value();
                     }
                     return;
@@ -4196,7 +4200,7 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
         auto result = s->findProperty(propertyName);
 
         if (result.first != SIZE_MAX) {
-            if (UNLIKELY(result.first > GetObjectInlineCacheData::CachedIndexMax)) {
+            if (UNLIKELY(result.first >= GetObjectInlineCacheData::CachedIndexMax)) {
                 goto GiveUp;
             }
             cachedIndex = result.first;
