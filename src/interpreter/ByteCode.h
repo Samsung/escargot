@@ -1777,6 +1777,7 @@ struct SetObjectInlineCacheData {
         m_alwaysOne = 1;
         m_cachedIndex = m_cachedhiddenClassChainLength = 0;
         m_isPlainDataProperty = true;
+        m_isTransition = false;
     }
 
     static constexpr size_t CachedIndexMax = std::numeric_limits<uint16_t>::max();
@@ -1788,16 +1789,12 @@ struct SetObjectInlineCacheData {
         ObjectStructure** m_cachedHiddenClassChainData;
         ObjectStructure* m_cachedHiddenClass;
     };
-    // false for a found-but-non-plain-data-or-non-writable own property (accessor, native
-    // getter/setter data property, or readonly) -- cachedIndex is still a real index in that
-    // case (this is always the "own property write" case, never a brand-new-property
-    // transition), but the write must go through Object::setOwnPropertyThrowsExceptionWhenStrictMode
-    // (which dispatches correctly by kind) instead of the direct m_values[] write.
     uint32_t m_alwaysOne : 1;
+    // Existing own accessors and non-writable properties use the ordinary store.
     uint32_t m_isPlainDataProperty : 1;
-    // 14bits of storage is enough (max value 16383)
-    // inlineCacheProtoTraverseMaxCount (depth cap) is only 12
-    uint32_t m_cachedhiddenClassChainLength : 14;
+    uint32_t m_isTransition : 1;
+    uint32_t m_cachedhiddenClassChainLength : 13;
+    // Value slot in the receiver's structure after the store.
     uint32_t m_cachedIndex : 16;
 };
 
