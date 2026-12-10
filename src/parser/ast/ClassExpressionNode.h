@@ -103,6 +103,9 @@ public:
                                 context, this->m_loc.index);
         }
 
+        if (m_inferNameFromClassField) {
+            codeBlock->pushCode(InitializeClass(ByteCodeLOC(m_loc.index), dstIndex, InitializeClass::SetFieldFunctionName), context, m_loc.index);
+        }
         m_class.classBody()->generateClassInitializer(codeBlock, context, dstIndex);
 
         if (m_class.classBodyLexicalBlockIndex() != LEXICAL_BLOCK_INDEX_MAX) {
@@ -155,8 +158,14 @@ public:
         }
     }
 
+    void inferNameFromClassField()
+    {
+        m_inferNameFromClassField = !m_class.id();
+    }
+
 private:
     ClassNode m_class;
+    bool m_inferNameFromClassField = false;
     AtomicString m_implicitName;
 };
 } // namespace Escargot

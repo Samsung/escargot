@@ -3651,6 +3651,11 @@ public:
                 } else {
                     this->addImplicitName(initializer, fieldName);
                 }
+            } else if (initializer->type() == ASTNodeType::ClassExpression
+                       || initializer->type() == ASTNodeType::ArrowFunctionExpression
+                       || (initializer->type() == ASTNodeType::FunctionExpression && this->lastPoppedScopeContext->m_functionName == AtomicString())) {
+                // Pass the evaluated key as an unnamed initializer parameter.
+                this->currentScopeContext->m_parameterCount++;
             }
 
             this->currentScopeContext->m_isArrowFunctionExpression = true;
@@ -7224,7 +7229,11 @@ public:
                 MetaNode nodeStart = this->createNode();
                 Node* expr = this->isolateCoverGrammar(builder, &Parser::parseAssignmentExpression<NodeGenerator, false>);
                 if (expr->type() == ASTNodeType::ClassExpression) {
-                    expr->asClassExpression()->tryToSetImplicitName(this->codeBlock->functionName());
+                    if (this->codeBlock->needsClassFieldKey()) {
+                        expr->asClassExpression()->inferNameFromClassField();
+                    } else {
+                        expr->asClassExpression()->tryToSetImplicitName(this->codeBlock->functionName());
+                    }
                 }
 
                 StatementContainer* container = builder.createStatementContainer();

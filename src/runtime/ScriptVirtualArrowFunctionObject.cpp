@@ -32,21 +32,19 @@ public:
     }
 };
 
-Value ScriptVirtualArrowFunctionObject::call(ExecutionState& state, const Value& thisValue, Object* homeObject)
+Value ScriptVirtualArrowFunctionObject::call(ExecutionState& state, const Value& thisValue, Object* homeObject, const Value& fieldKey)
 {
     // we should retain homeObject because sub functions can use this later
     ASSERT(m_prototype == nullptr || m_prototype == homeObject);
     m_prototype = homeObject;
 
-    if (interpretedCodeBlock()->parameterCount()) {
-        // virtual parameter for static field initialization
-        // should have only one parameter which is for class constructor
-        ASSERT(interpretedCodeBlock()->parameterCount() == 1 && !!homeObject);
-        Value arg = homeObject;
-        return FunctionObjectProcessCallGenerator::processCall<ScriptVirtualArrowFunctionObject, false, false, false, ScriptVirtualArrowFunctionObjectThisValueBinder, FunctionObjectNewTargetBinder, FunctionObjectReturnValueBinder>(state, this, thisValue, 1, &arg, nullptr);
-    } else {
-        return FunctionObjectProcessCallGenerator::processCall<ScriptVirtualArrowFunctionObject, false, false, false, ScriptVirtualArrowFunctionObjectThisValueBinder, FunctionObjectNewTargetBinder, FunctionObjectReturnValueBinder>(state, this, thisValue, 0, nullptr, nullptr);
-    }
+    // Named static classes bind the constructor as the first virtual parameter.
+    // An initializer that performs named evaluation receives the field key last.
+    const size_t classParameterCount = interpretedCodeBlock()->parameterNamesCount();
+    ASSERT(classParameterCount <= 1);
+    const size_t argc = interpretedCodeBlock()->parameterCount();
+    Value args[] = { Value(homeObject), fieldKey };
+    return FunctionObjectProcessCallGenerator::processCall<ScriptVirtualArrowFunctionObject, false, false, false, ScriptVirtualArrowFunctionObjectThisValueBinder, FunctionObjectNewTargetBinder, FunctionObjectReturnValueBinder>(state, this, thisValue, argc, classParameterCount ? args : args + 1, nullptr);
 }
 
 Value ScriptVirtualArrowFunctionObject::call(ExecutionState& state, const Value& thisValue, const size_t argc, Value* argv)

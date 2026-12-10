@@ -237,7 +237,7 @@ void ScriptClassConstructorFunctionObject::initInstanceFieldMembers(ExecutionSta
         case ScriptClassConstructorFunctionObject::NotPrivate:
         case ScriptClassConstructorFunctionObject::PrivateFieldValue:
             if (!value.isUndefined()) {
-                value = value.asPointerValue()->asScriptVirtualArrowFunctionObject()->call(state, Value(instance), homeObject);
+                value = value.asPointerValue()->asScriptVirtualArrowFunctionObject()->call(state, Value(instance), homeObject, name);
             }
             break;
         default:

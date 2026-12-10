@@ -559,7 +559,7 @@ void ScriptParser::generateFunctionByteCode(ExecutionState& state, InterpretedCo
     // Load cache
     if (cacheable) {
         // loading source code hash value can cause computing hash value of entire source code
-        cacheIndex = CodeCacheIndex(codeBlock->script()->sourceCodeHashValue(), codeBlock->script()->source()->length(), codeBlock->functionStart().index);
+        cacheIndex = CodeCacheIndex::forFunction(codeBlock->script()->sourceCodeHashValue(), codeBlock->script()->source()->length(), codeBlock);
         auto result = codeCache->searchCache(cacheIndex);
         if (result.first) {
             GC_disable();
