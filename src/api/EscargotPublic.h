@@ -271,8 +271,22 @@ public:
 
 class ESCARGOT_EXPORT PersistentRefHolderBase {
 public:
+    /*!
+    * @brief Set the Weak object.
+    * Return to the caller early and do nothing if m_holder is false or already a weak object.
+    */
     void setWeak();
+    /*!
+     * @brief Clear the Weak object.
+     * Return to the caller early and do nothing if m_holder is false or not a weak object.
+     */
     void clearWeak();
+    /**
+     * @brief Check whether an object is weak or not.
+     * 
+     * @return true when object is the same kind as GC_ATOMIC_UNCOLLECTABLE_KIND.
+     * @return false when m_holder is false, or object is not the same kind as GC_ATOMIC_UNCOLLECTABLE_KIND.
+     */
     bool isWeak();
 
 protected:
