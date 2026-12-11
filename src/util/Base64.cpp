@@ -39,6 +39,16 @@
  *  USA
  */
 
+/*!
+ * \file Base64.cpp
+ * \copyright GNU Lesser General Public License version 2.1 of the License, or (at your option) any later version.
+ * \author Dawit Alemayehu <adawit@kde.org>
+ * \author Alexey Proskuryakov <ap@webkit.org>
+ * \author Patrick Gansterer <paroga@paroga.com>
+ * \author Seonghyun Kim <sh8281.kim@samsung.com>
+ * \author Anwar Fuadi <anwarfuadi07@outlook.com>
+ */
+
 #include "Escargot.h"
 #include "Base64.h"
 #include "runtime/ErrorObject.h"
