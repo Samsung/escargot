@@ -226,13 +226,8 @@ IntlDurationFormatObject::IntlDurationFormatObject(ExecutionState& state, Object
 #endif
     ValueVector requestedLocales = Intl::canonicalizeLocaleList(state, locales);
 
-    Object* options;
-    if (optionsInput.isUndefined()) {
-        options = new Object(state, Object::PrototypeIsNull);
-    } else {
-        // Else,
-        options = optionsInput.toObject(state);
-    }
+    auto providedOptions = Intl::getOptionsObject(state, optionsInput);
+    Object* options = providedOptions ? providedOptions.value() : new Object(state, Object::PrototypeIsNull);
 
     StringMap opt;
     Value localeMatcherValues[2] = { state.context()->staticStrings().lazyLookup().string(), state.context()->staticStrings().lazyBestFit().string() };

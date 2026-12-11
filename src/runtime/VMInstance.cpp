@@ -171,6 +171,7 @@ void* VMInstance::operator new(size_t size)
 
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForObject));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_proxyObjectStructure));
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_arrayObjectStructure));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForFunctionObject));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForNotConstructorFunctionObject));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_defaultStructureForBuiltinFunctionObject));
@@ -356,7 +357,7 @@ ObjectStructure* VMInstance::regExpResultStructure(bool hasIndices)
         // Share only the immutable property layout, never result values or
         // prototypes. Create the layout on first use in this VM.
         auto descriptor = ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::AllPresent);
-        ObjectStructure* structure = m_defaultStructureForObject->addProperty(m_staticStrings.index, descriptor);
+        ObjectStructure* structure = m_arrayObjectStructure->addProperty(m_staticStrings.index, descriptor);
         structure = structure->addProperty(m_staticStrings.input, descriptor);
         if (hasIndices) {
             structure = structure->addProperty(m_staticStrings.indices, descriptor);
@@ -580,6 +581,8 @@ VMInstance::VMInstance(const char* locale, const char* timezone, const char* bas
     // A Proxy can resolve a property through its target or a trap.
     // Give it a distinct shape so it cannot hit ordinary property caches.
     m_proxyObjectStructure = new ObjectStructureWithTransition(ObjectStructureItemTightVector(), false, false, false, false);
+    // Arrays have a virtual own length. Keep them out of ordinary length caches.
+    m_arrayObjectStructure = new ObjectStructureWithTransition(ObjectStructureItemTightVector(), false, false, false, false);
 
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
     // Transition descriptors store cage offsets; static native accessor data

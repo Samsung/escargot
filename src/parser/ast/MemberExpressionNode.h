@@ -242,10 +242,14 @@ public:
 
             if (UNLIKELY(m_object->isSuperExpression())) {
                 size_t propertyIndex = context->getRegister();
+                // A logical assignment may have released the RHS register before storing it.
+                const bool overlapsValue = propertyIndex == valueIndex;
+                if (overlapsValue) {
+                    propertyIndex = context->getRegister();
+                }
                 codeBlock->pushCode(LoadLiteral(ByteCodeLOC(m_property->asIdentifier()->m_loc.index), propertyIndex, m_property->asIdentifier()->name().string()), context, m_property->m_loc.index);
                 codeBlock->pushCode(ComplexSetObjectOperation(ByteCodeLOC(m_loc.index), objectIndex, propertyIndex, valueIndex), context, this->m_loc.index);
-                context->giveUpRegister();
-                context->giveUpRegister();
+                context->giveUpRegisters(overlapsValue ? 3 : 2);
             } else if (UNLIKELY(hasInfinityPropertyName(codeBlock))) {
                 // Handle Infinity property not to be inline-cached
                 // because TypedArray has a corner case (TypedArrayObject get/set should be invoked)

@@ -44,8 +44,24 @@ public:
         context->giveUpRegister();
         context->giveUpRegister();
 
-        // extra data 1 means private id in operation
-        codeBlock->pushCode(BinaryInOperation(ByteCodeLOC(m_loc.index), src0, src1, dstRegister, 1), context, this->m_loc.index);
+        // Private name lists are retained where declarations can shadow one another.
+        // Pin a known declaration to its lexical class. With no such list, the
+        // name can be searched for along the enclosing classes.
+        size_t classDepth = 0;
+        size_t lookup = 1;
+        for (auto* block = context->m_codeBlock; block; block = block->parent()) {
+            if (!block->isPrivateClassContext()) {
+                continue;
+            }
+            auto names = block->classPrivateNames();
+            if (names && std::find(names->begin(), names->end(), p) != names->end()) {
+                lookup = classDepth + 2;
+                break;
+            }
+            ++classDepth;
+        }
+        ASSERT(lookup <= std::numeric_limits<ByteCodeRegisterIndex>::max());
+        codeBlock->pushCode(BinaryInOperation(ByteCodeLOC(m_loc.index), src0, src1, dstRegister, lookup), context, this->m_loc.index);
 
         context->m_canSkipCopyToRegister = directBefore;
     }

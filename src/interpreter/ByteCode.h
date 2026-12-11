@@ -141,6 +141,9 @@ struct GlobalVariableAccessCacheItem;
     F(GetObjectPreComputedCaseSimpleInlineCache2)                                   \
     F(GetObjectPreComputedCaseSimpleInlineCache)                                    \
     F(GetObjectPreComputedCaseLength)                                               \
+    F(GetObjectPreComputedCaseLengthArray)                                          \
+    F(GetObjectPreComputedCaseLengthTypedArray)                                     \
+    F(GetObjectPreComputedCaseLengthString)                                         \
     F(GetObjectPreComputedCaseComplexInlineCache)                                   \
     F(SetObjectPreComputedCase)                                                     \
     F(SetObjectPreComputedCaseSimpleInlineCache)                                    \
@@ -313,6 +316,15 @@ public:
 #endif
     }
 #endif
+
+    bool hasOpcode(Opcode code) const
+    {
+#if defined(ESCARGOT_COMPUTED_GOTO_INTERPRETER)
+        return m_opcodeInAddress == g_opcodeTable.m_addressTable[code];
+#else
+        return m_opcode == code;
+#endif
+    }
 
     void changeOpcode(Opcode code)
     {
@@ -592,6 +604,7 @@ public:
         SetStaticPrivateFieldData,
         RunStaticInitializer,
         CleanupStaticData,
+        SetFieldFunctionName,
     };
 
     InitializeClass(const ByteCodeLOC& loc, const size_t classRegisterIndex, const size_t classPrototypeRegisterIndex,
@@ -726,11 +739,12 @@ public:
     {
     }
 
-    InitializeClass(const ByteCodeLOC& loc, const size_t classRegisterIndex)
+    InitializeClass(const ByteCodeLOC& loc, const size_t registerIndex, Stage stage = CleanupStaticData)
         : ByteCode(Opcode::InitializeClassOpcode, loc)
-        , m_stage(Stage::CleanupStaticData)
-        , m_classConstructorRegisterIndex(classRegisterIndex)
+        , m_stage(stage)
+        , m_classConstructorRegisterIndex(registerIndex)
     {
+        ASSERT(stage == CleanupStaticData || stage == SetFieldFunctionName);
     }
 
     Stage m_stage : 4;
@@ -810,6 +824,8 @@ public:
             printf("set static field r%u.? = r%u", m_classConstructorRegisterIndex, m_staticPropertySetRegisterIndex);
         } else if (m_stage == Stage::SetStaticPrivateFieldData) {
             printf("set static private field r%u.? = r%u(%u)", m_classConstructorRegisterIndex, m_staticPrivatePropertySetRegisterIndex, m_setStaticPrivateFieldType);
+        } else if (m_stage == Stage::SetFieldFunctionName) {
+            printf("set field function name r%u", m_classConstructorRegisterIndex);
         } else if (m_stage == Stage::RunStaticInitializer) {
             printf("run static initializer r%u(r%u)", m_classConstructorRegisterIndex, m_staticPropertySetRegisterIndex);
         } else {
@@ -1645,6 +1661,14 @@ static_assert(sizeof(GetObjectInlineCacheData) == 8, "Complex get-cache entries 
 static_assert(sizeof(GetObjectInlineCacheSimpleCaseData) == 76, "Simple get caches must keep compact structure arrays");
 #endif
 
+struct TypedArrayLengthInlineCache : public gc {
+    ObjectStructure* m_receiverStructure;
+    ObjectStructure* m_prototypeStructure;
+    ObjectStructure* m_holderStructure;
+    JSGetterSetter* m_accessor;
+    size_t m_index;
+};
+
 class GetObjectPreComputedCase : public ByteCode {
 public:
     // [object] -> [value]
@@ -1670,7 +1694,8 @@ public:
     enum GetInlineCacheMode ENSURE_ENUM_UNSIGNED {
         None,
         Simple,
-        Complex
+        Complex,
+        TypedArrayLength
     };
 
     GetInlineCacheMode m_inlineCacheMode : 2;
@@ -1680,6 +1705,7 @@ public:
     union {
         GetObjectInlineCacheSimpleCaseData* m_simpleInlineCache;
         GetObjectInlineCacheComplexCaseData* m_complexInlineCache;
+        TypedArrayLengthInlineCache* m_typedArrayLengthInlineCache;
         ObjectStructurePropertyName m_propertyName;
     };
 
@@ -1716,16 +1742,22 @@ public:
 COMPILE_ASSERT(sizeof(GetObjectPreComputedCaseSimpleInlineCache) == sizeof(GetObjectPreComputedCase), "");
 COMPILE_ASSERT(sizeof(GetObjectPreComputedCaseSimpleInlineCache2) == sizeof(GetObjectPreComputedCase), "");
 
-// Dedicated dispatch tag for `.length` reads (Array/String) -- see the
-// `m_isLength` fast path inside `InterpreterSlowPath::getObjectPrecomputedCaseOperation`,
-// which retags a callsite to this opcode the first time it observes an Array or String
-// receiver. Purely a runtime retag (like Simple/Complex below), never emitted by the
-// bytecode generator directly -- same-size requirement applies, see COMPILE_ASSERT.
+// The specialized length handlers only retag existing property bytecode.
 class GetObjectPreComputedCaseLength : public GetObjectPreComputedCase {
-public:
 };
-
 COMPILE_ASSERT(sizeof(GetObjectPreComputedCaseLength) == sizeof(GetObjectPreComputedCase), "");
+
+class GetObjectPreComputedCaseLengthArray : public GetObjectPreComputedCase {
+};
+COMPILE_ASSERT(sizeof(GetObjectPreComputedCaseLengthArray) == sizeof(GetObjectPreComputedCase), "");
+
+class GetObjectPreComputedCaseLengthTypedArray : public GetObjectPreComputedCase {
+};
+COMPILE_ASSERT(sizeof(GetObjectPreComputedCaseLengthTypedArray) == sizeof(GetObjectPreComputedCase), "");
+
+class GetObjectPreComputedCaseLengthString : public GetObjectPreComputedCase {
+};
+COMPILE_ASSERT(sizeof(GetObjectPreComputedCaseLengthString) == sizeof(GetObjectPreComputedCase), "");
 
 // Dedicated dispatch tag for Complex-tier callsites: lets the main interpreter loop check
 // the Complex cache's MRU front entry (index 0 -- insertion is always at the front) directly,
@@ -1745,6 +1777,7 @@ struct SetObjectInlineCacheData {
         m_alwaysOne = 1;
         m_cachedIndex = m_cachedhiddenClassChainLength = 0;
         m_isPlainDataProperty = true;
+        m_isTransition = false;
     }
 
     static constexpr size_t CachedIndexMax = std::numeric_limits<uint16_t>::max();
@@ -1756,16 +1789,12 @@ struct SetObjectInlineCacheData {
         ObjectStructure** m_cachedHiddenClassChainData;
         ObjectStructure* m_cachedHiddenClass;
     };
-    // false for a found-but-non-plain-data-or-non-writable own property (accessor, native
-    // getter/setter data property, or readonly) -- cachedIndex is still a real index in that
-    // case (this is always the "own property write" case, never a brand-new-property
-    // transition), but the write must go through Object::setOwnPropertyThrowsExceptionWhenStrictMode
-    // (which dispatches correctly by kind) instead of the direct m_values[] write.
     uint32_t m_alwaysOne : 1;
+    // Existing own accessors and non-writable properties use the ordinary store.
     uint32_t m_isPlainDataProperty : 1;
-    // 14bits of storage is enough (max value 16383)
-    // inlineCacheProtoTraverseMaxCount (depth cap) is only 12
-    uint32_t m_cachedhiddenClassChainLength : 14;
+    uint32_t m_isTransition : 1;
+    uint32_t m_cachedhiddenClassChainLength : 13;
+    // Value slot in the receiver's structure after the store.
     uint32_t m_cachedIndex : 16;
 };
 
@@ -1801,7 +1830,7 @@ public:
         , m_propertyName(propertyName)
         , m_inlineCache(nullptr)
         , m_isLength(propertyName.plainString()->equals("length"))
-        , m_inlineCacheProtoTraverseMaxIndex(0)
+        , m_maxTransitionChainLength(0)
         , m_missCount(0)
     {
     }
@@ -1814,7 +1843,8 @@ public:
     static constexpr size_t inlineCacheProtoTraverseMaxCount = 12;
 
     bool m_isLength : 1;
-    unsigned char m_inlineCacheProtoTraverseMaxIndex : 8;
+    // Zero for own-property stores. Transitions count every object, including the receiver.
+    unsigned char m_maxTransitionChainLength : 8;
     uint16_t m_missCount : 16;
 #ifndef NDEBUG
     void dump()
@@ -1830,15 +1860,8 @@ public:
 
 COMPILE_ASSERT(sizeof(SetObjectPreComputedCaseSimpleInlineCache) == sizeof(SetObjectPreComputedCase), "");
 
-// Dedicated dispatch tag for Set callsites whose cache requires prototype-chain verification
-// (own-property writes are covered by the Simple opcode above; this covers everything that
-// needs `m_inlineCacheProtoTraverseMaxIndex > 0` -- both a data property found deeper than the
-// receiver itself and, far more commonly, a brand-new own property transition, which walks the
-// receiver's prototype chain just to confirm none of it changed shape, not to find where to
-// write). Lets the main interpreter loop check the cache's MRU front entry (index 0 -- insertion
-// is always at the front) directly, inline, without a function call into the slow path. A
-// front-entry miss defers to the unchanged slow path, which still does its full linear scan.
-// Runtime-retagged only, same convention as Get's Simple/Length/Complex opcodes above.
+// Complex stores cache the prototype chain used to add a new own property.
+// The inline probes check the first two entries before falling back to the full scan.
 class SetObjectPreComputedCaseComplexInlineCache : public SetObjectPreComputedCase {
 public:
 };

@@ -89,18 +89,10 @@ Script* ScriptParser::InitializeScriptResult::scriptThrowsExceptionIfParseError(
     return script.value();
 }
 
-static bool isPrivateClassContext(InterpretedCodeBlock* codeBlock)
-{
-    return codeBlock->isClassMethod() || codeBlock->isClassStaticMethod()
-        || codeBlock->isClassConstructor()
-        || codeBlock->isOneExpressionOnlyVirtualArrowFunctionExpression()
-        || codeBlock->isFunctionBodyOnlyVirtualArrowFunctionExpression();
-}
-
 static bool hasShadowedPrivateNameInClassChain(InterpretedCodeBlock* codeBlock)
 {
     for (InterpretedCodeBlock* current = codeBlock; current; current = current->parent()) {
-        if (!isPrivateClassContext(current)) {
+        if (!current->isPrivateClassContext()) {
             continue;
         }
 
@@ -110,7 +102,7 @@ static bool hasShadowedPrivateNameInClassChain(InterpretedCodeBlock* codeBlock)
         }
 
         for (InterpretedCodeBlock* outer = current->parent(); outer; outer = outer->parent()) {
-            if (!isPrivateClassContext(outer)) {
+            if (!outer->isPrivateClassContext()) {
                 continue;
             }
 
@@ -179,6 +171,12 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
             while (c) {
                 if (c->isKindOfFunction()) {
                     if (c->isArrowFunctionExpression()) {
+                        if (c != codeBlock && c->isFunctionBodyOnlyVirtualArrowFunctionExpression()
+                            && scopeCtx->m_hasClassPrivateNameExpression) {
+                            // The static block's environment owns the class home object.
+                            c->m_canAllocateEnvironmentOnStack = false;
+                            break;
+                        }
                         if (c != codeBlock && c->isOneExpressionOnlyVirtualArrowFunctionExpression()
                             && scopeCtx->m_hasClassPrivateNameExpression) {
                             // A field initializer is a virtual arrow. Its
@@ -561,7 +559,7 @@ void ScriptParser::generateFunctionByteCode(ExecutionState& state, InterpretedCo
     // Load cache
     if (cacheable) {
         // loading source code hash value can cause computing hash value of entire source code
-        cacheIndex = CodeCacheIndex(codeBlock->script()->sourceCodeHashValue(), codeBlock->script()->source()->length(), codeBlock->functionStart().index);
+        cacheIndex = CodeCacheIndex::forFunction(codeBlock->script()->sourceCodeHashValue(), codeBlock->script()->source()->length(), codeBlock);
         auto result = codeCache->searchCache(cacheIndex);
         if (result.first) {
             GC_disable();

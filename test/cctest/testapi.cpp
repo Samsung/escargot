@@ -4120,6 +4120,39 @@ TEST(ByteCode, TypedArrayLengthAfterInlineCache)
             if (warmup !== null) check(read(warmup), warmup.length);
         }
     }
+    var typed = new Uint8Array(4);
+    var prototype = Object.getPrototypeOf(typed);
+    var shared = Object.getPrototypeOf(prototype);
+    var originalLength = Object.getOwnPropertyDescriptor(shared, "length");
+    var readLength = new Function("object", "return object.length;");
+    for (var warm = 0; warm < 20; ++warm) check(readLength(typed), 4);
+    try {
+        Object.defineProperty(shared, "length", {
+            configurable: true,
+            get: function () { check(this, typed); return 19; }
+        });
+        check(readLength(typed), 19);
+        delete shared.length;
+        check(readLength(typed), undefined);
+        Object.defineProperty(shared, "length", originalLength);
+        check(readLength(typed), 4);
+
+        Object.setPrototypeOf(typed, [1, 2]);
+        check(readLength(typed), 2);
+        Object.setPrototypeOf(typed, prototype);
+        Object.setPrototypeOf(prototype, new Proxy({}, {
+            get: function (target, name, receiver) {
+                check(receiver, typed);
+                return name === "length" ? 21 : undefined;
+            }
+        }));
+        check(readLength(typed), 21);
+    } finally {
+        Object.setPrototypeOf(prototype, shared);
+        Object.setPrototypeOf(typed, prototype);
+        Object.defineProperty(shared, "length", originalLength);
+    }
+    check(readLength(typed), 4);
     // Original crash reproducer: the second TypedArray hit used a cached
     // pointer as a property name stored by the first hit.
     for (var i = 0; i < 9; i++) (i < 4 ? {} : new Int8Array()).length;
@@ -6509,6 +6542,44 @@ TEST(Evaluator, MathPowNegativeSubnormalBase)
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1821.js"), false), "true");
 }
+
+#if defined(ENABLE_INTL_SEGMENTER) && defined(ENABLE_INTL_DURATIONFORMAT)
+TEST(Evaluator, IntlSegmenterAndDurationFormatRejectPrimitiveOptions)
+{
+#if defined(ENABLE_RUNTIME_ICU_BINDER)
+    UVersionInfo version;
+    RuntimeICUBinder::ICU::instance().u_getVersion(version);
+    if (version[0] < 69) {
+        GTEST_SKIP() << "Intl.Segmenter requires ICU 69 or later";
+    }
+#endif
+    const char source[] = R"JS(
+        (() => {
+            const cases = [
+                [Intl.Segmenter, "granularity", "grapheme", "word"],
+                [Intl.DurationFormat, "style", "short", "long"]
+            ];
+            for (const [Constructor, key, defaultValue, setting] of cases) {
+                for (const options of [null, true, 7, "word", Symbol(), 1n]) {
+                    try {
+                        new Constructor("en", options);
+                        return false;
+                    } catch (error) {
+                        if (!(error instanceof TypeError)) return false;
+                    }
+                }
+                if (new Constructor("en", undefined).resolvedOptions()[key] !== defaultValue
+                    || new Constructor("en", { [key]: setting }).resolvedOptions()[key] !== setting) {
+                    return false;
+                }
+            }
+            return true;
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1873.js"), false), "true");
+}
+#endif
 
 TEST(Evaluator, BigIntComparisonTrimsStrings)
 {

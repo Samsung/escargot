@@ -206,7 +206,7 @@ void ScriptClassConstructorFunctionObject::callConstructor(ExecutionState& state
 void ScriptClassConstructorFunctionObject::initInstanceFieldMembers(ExecutionState& state, Object* instance)
 {
     size_t s = m_instanceFieldInitData.size();
-    Object* homeObject = getFunctionPrototype(state).isObject() ? getFunctionPrototype(state).asObject() : nullptr;
+    Optional<Object*> homeObject = getFunctionPrototype(state).isObject() ? getFunctionPrototype(state).asObject() : nullptr;
     Object* privateContextObject = this;
 
     // phase 1
@@ -237,7 +237,7 @@ void ScriptClassConstructorFunctionObject::initInstanceFieldMembers(ExecutionSta
         case ScriptClassConstructorFunctionObject::NotPrivate:
         case ScriptClassConstructorFunctionObject::PrivateFieldValue:
             if (!value.isUndefined()) {
-                value = value.asPointerValue()->asScriptVirtualArrowFunctionObject()->call(state, Value(instance), homeObject);
+                value = value.asPointerValue()->asScriptVirtualArrowFunctionObject()->callFieldInitializer(state, Value(instance), homeObject, name);
             }
             break;
         default:

@@ -68,6 +68,8 @@ public:
         return m_type;
     }
 
+    static Value builtinLengthGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget);
+
     String* typedArrayName(ExecutionState& state);
     virtual size_t elementSize() override;
     using Object::getIndexedProperty;
@@ -121,6 +123,7 @@ public:
         return true;
     }
 
+    virtual bool preventExtensions(ExecutionState& state) override;
     virtual ObjectHasPropertyResult hasProperty(ExecutionState& state, const ObjectPropertyName& P) override;
     virtual ObjectGetResult getOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override;
 

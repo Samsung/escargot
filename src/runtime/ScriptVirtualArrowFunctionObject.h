@@ -40,7 +40,8 @@ public:
     }
 
     friend class FunctionObjectProcessCallGenerator;
-    Value call(ExecutionState& state, const Value& thisValue, Object* homeObject);
+    Value callInitializer(ExecutionState& state, const Value& thisValue, Optional<Object*> homeObject);
+    Value callFieldInitializer(ExecutionState& state, const Value& thisValue, Optional<Object*> homeObject, Value fieldKey);
 
     virtual Value call(ExecutionState& state, const Value& thisValue, const size_t argc, Value* argv) override;
     virtual Value construct(ExecutionState& state, const size_t argc, Value* argv, Object* newTarget) override;
@@ -55,6 +56,9 @@ public:
         ASSERT(!hasRareData());
         return m_prototype;
     }
+
+private:
+    Value invokeInitializer(ExecutionState& state, const Value& thisValue, Optional<Object*> homeObject, size_t argc, Optional<Value*> argv);
 };
 } // namespace Escargot
 

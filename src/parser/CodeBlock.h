@@ -806,6 +806,19 @@ public:
         return m_isOneExpressionOnlyVirtualArrowFunctionExpression;
     }
 
+    bool needsClassFieldKey() const
+    {
+        // Only the class binding has a parameter name. Named evaluation uses
+        // one additional, unnamed parameter for the evaluated property key.
+        return isOneExpressionOnlyVirtualArrowFunctionExpression() && parameterCount() > parameterNamesCount();
+    }
+
+    bool isPrivateClassContext() const
+    {
+        return isClassMethod() || isClassStaticMethod() || isClassConstructor()
+            || isOneExpressionOnlyVirtualArrowFunctionExpression() || isFunctionBodyOnlyVirtualArrowFunctionExpression();
+    }
+
     bool isFunctionBodyOnlyVirtualArrowFunctionExpression() const
     {
         return m_isFunctionBodyOnlyVirtualArrowFunctionExpression;

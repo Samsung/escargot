@@ -392,6 +392,33 @@ public:
 #endif
     }
 
+    static ALWAYS_INLINE bool matchesSetCacheEntry(ExecutionState& state, Object* object, const SetObjectInlineCacheData& entry)
+    {
+        ASSERT(entry.m_cachedhiddenClassChainLength);
+        if (structureKey(object) != cachedStructureKey(entry.m_cachedHiddenClassChainData[0])) {
+            return false;
+        }
+        for (size_t i = 1; i < entry.m_cachedhiddenClassChainLength; i++) {
+            auto prototype = interpreterOrdinaryPrototype(state, object);
+            if (!prototype || structureKey(prototype.value()) != cachedStructureKey(entry.m_cachedHiddenClassChainData[i])) {
+                return false;
+            }
+            object = prototype.value();
+        }
+        // An addition must match the chain through its null prototype.
+        return !entry.m_isTransition || !interpreterOrdinaryPrototype(state, object);
+    }
+
+    static ALWAYS_INLINE void applySetCacheTransition(Object* object, const SetObjectInlineCacheData& entry, const Value& value)
+    {
+        ASSERT(entry.m_isTransition);
+        ObjectStructure* previousStructure = object->m_structure;
+        size_t previousPropertyCount = previousStructure->propertyCount();
+        object->m_structure = entry.m_cachedHiddenClassChainData[entry.m_cachedhiddenClassChainLength];
+        ASSERT(object->m_structure->propertyCount() == previousPropertyCount + 1);
+        object->addValueForNewProperty(previousStructure, previousPropertyCount, entry.m_cachedIndex, value);
+    }
+
     static ALWAYS_INLINE Optional<LexicalEnvironment*> outerEnvironment(ScriptFunctionObject* function)
     {
 #if defined(ESCARGOT_INTERPRETER_CAGE_REGISTER)
@@ -514,9 +541,11 @@ public:
     static bool abstractLeftIsLessThanRight(ExecutionState& state, const Value& left, const Value& right, bool switched, size_t programCounter);
     static bool abstractLeftIsLessThanEqualRight(ExecutionState& state, const Value& left, const Value& right, bool switched, size_t programCounter);
 
-    static void getObjectPrecomputedCaseOperation(ExecutionState& state, GetObjectPreComputedCase* code, Value* registerFile, ByteCodeBlock* block);
+    static void getObjectPrecomputedCaseOperation(ExecutionState& state, GetObjectPreComputedCase* code, Value* registerFile, ByteCodeBlock* block, unsigned firstCacheIndex);
     static void setObjectPreComputedCaseOperation(ExecutionState& state, const Value& willBeObject, const Value& value, SetObjectPreComputedCase* code, ByteCodeBlock* block);
-    static bool typedArrayLengthPropertyIsIntrinsic(ExecutionState& state, Object* obj);
+    static bool cacheTypedArrayLength(ExecutionState& state, GetObjectPreComputedCase* code, Object* receiver, ByteCodeBlock* block);
+    static bool tryGetCachedTypedArrayLength(ExecutionState& state, GetObjectPreComputedCase* code, const Value& receiver, Value& result);
+    static void getLengthSlow(ExecutionState& state, GetObjectPreComputedCase* code, const Value& receiver, Value& result, ByteCodeBlock* block);
 
     static Object* fastToObject(ExecutionState& state, const Value& obj, size_t programCounter);
 
@@ -666,27 +695,93 @@ ALWAYS_INLINE bool InterpreterSlowPath::tryInstanceOfInlineCache(ExecutionState&
     }
 }
 
-// A TypedArray's `.length` is a native accessor on the shared %TypedArray%.prototype, not an
-// intrinsic own property the way Array's is -- so, unlike Array (where `.length` is always the
-// special exotic own property and can't be shadowed), it can be shadowed by an ordinary
-// `Object.defineProperty` on the instance itself or one prototype hop up. Both GetObjectPreComputedCaseLengthOpcode
-// and its retagging slow-path check call this before trusting the fast `arrayLength()` read;
-// anything found at either spot routes back to the general property lookup instead.
-// A member of InterpreterSlowPath (rather than a free function) solely to reuse its existing
-// friendship with Object -- structure() is protected.
-ALWAYS_INLINE bool InterpreterSlowPath::typedArrayLengthPropertyIsIntrinsic(ExecutionState& state, Object* obj)
+// The usual chain is the TypedArray, its concrete prototype, and the shared
+// prototype that owns the getter. Each link and the getter can be replaced.
+NEVER_INLINE bool InterpreterSlowPath::cacheTypedArrayLength(ExecutionState& state, GetObjectPreComputedCase* code, Object* obj, ByteCodeBlock* block)
 {
-    // The bytecode's property-name slot holds a cache pointer once an inline
-    // cache is installed. This check always concerns the static "length" name.
-    const ObjectStructurePropertyName propertyName(state.context()->staticStrings().length);
-    if (UNLIKELY(obj->structure()->findProperty(propertyName).first != SIZE_MAX)) {
+    const ObjectStructurePropertyName name(state.context()->staticStrings().length);
+    if (UNLIKELY(obj->structure()->findProperty(name).first != SIZE_MAX)) {
         return false;
     }
-    Optional<Object*> proto = interpreterOrdinaryPrototype(state, obj);
-    if (UNLIKELY(!proto || proto->structure()->findProperty(propertyName).first != SIZE_MAX)) {
+    auto prototype = interpreterOrdinaryPrototype(state, obj);
+    if (UNLIKELY(!prototype || !prototype->isTypedArrayPrototypeObject()
+                 || prototype->structure()->findProperty(name).first != SIZE_MAX)) {
         return false;
     }
+    auto holder = interpreterOrdinaryPrototype(state, prototype.value());
+    if (UNLIKELY(!holder || !holder->isInlineCacheable())) {
+        return false;
+    }
+    const auto property = holder->structure()->findProperty(name);
+    if (UNLIKELY(property.first == SIZE_MAX || !property.second->isAccessorProperty())) {
+        return false;
+    }
+    const Value accessor = interpreterValue(interpreterPropertySlot(holder->m_values, property.first));
+    auto* getterSetter = accessor.asPointerValue()->asJSGetterSetter();
+    if (UNLIKELY(!getterSetter->hasGetter())) {
+        return false;
+    }
+    const Value getter = getterSetter->getter();
+    if (UNLIKELY(!getter.isObject() || !getter.asObject()->isNativeFunctionObject()
+                 || getter.asObject()->asNativeFunctionObject()->nativeCodeBlock()->nativeFunction() != TypedArrayObject::builtinLengthGetter)) {
+        return false;
+    }
+
+    TypedArrayLengthInlineCache* cache;
+    if (code->m_inlineCacheMode == GetObjectPreComputedCase::TypedArrayLength) {
+        cache = code->m_typedArrayLengthInlineCache;
+    } else {
+        cache = new TypedArrayLengthInlineCache();
+        block->m_otherLiteralData.push_back(cache);
+        code->m_typedArrayLengthInlineCache = cache;
+        code->m_inlineCacheMode = GetObjectPreComputedCase::TypedArrayLength;
+    }
+    cache->m_receiverStructure = obj->structure();
+    cache->m_prototypeStructure = prototype->structure();
+    cache->m_holderStructure = holder->structure();
+    cache->m_accessor = getterSetter;
+    cache->m_index = property.first;
+    cache->m_receiverStructure->markReferencedByInlineCache();
+    cache->m_prototypeStructure->markReferencedByInlineCache();
+    cache->m_holderStructure->markReferencedByInlineCache();
     return true;
+}
+
+ALWAYS_INLINE bool InterpreterSlowPath::tryGetCachedTypedArrayLength(ExecutionState& state, GetObjectPreComputedCase* code, const Value& receiver, Value& result)
+{
+    if (UNLIKELY(!receiver.isObject() || !receiver.asObject()->isTypedArrayObject())) {
+        return false;
+    }
+    auto* obj = receiver.asObject();
+    const auto* cache = code->m_typedArrayLengthInlineCache;
+    if (UNLIKELY(obj->structure() != cache->m_receiverStructure)) {
+        return false;
+    }
+    auto prototype = interpreterOrdinaryPrototype(state, obj);
+    if (UNLIKELY(!prototype || prototype->structure() != cache->m_prototypeStructure)) {
+        return false;
+    }
+    auto holder = interpreterOrdinaryPrototype(state, prototype.value());
+    // Accessor values can change without a shape transition.
+    if (UNLIKELY(!holder || holder->structure() != cache->m_holderStructure
+                 || (interpreterValue<false, false>(interpreterPropertySlot(holder->m_values, cache->m_index)) != Value(cache->m_accessor)))) {
+        return false;
+    }
+    auto* array = obj->asTypedArrayObject();
+    result = UNLIKELY(array->buffer()->isDetachedBuffer()) ? Value(0) : Value(array->arrayLength());
+    return true;
+}
+
+NEVER_INLINE void InterpreterSlowPath::getLengthSlow(ExecutionState& state, GetObjectPreComputedCase* code, const Value& receiver, Value& result, ByteCodeBlock* block)
+{
+    publishProgramCounter(state, code);
+    Object* object = fastToObject(state, receiver, reinterpret_cast<size_t>(code));
+    if (object->isTypedArrayObject() && cacheTypedArrayLength(state, code, object, block)) {
+        auto* array = object->asTypedArrayObject();
+        result = UNLIKELY(array->buffer()->isDetachedBuffer()) ? Value(0) : Value(array->arrayLength());
+        return;
+    }
+    result = object->get(state, ObjectPropertyName(state.context()->staticStrings().length)).value(state, receiver);
 }
 
 /* Pick the indexed-access opcode specialized for `type`. Element types without one fall back to
@@ -1440,48 +1535,74 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             :
         {
             GetObjectPreComputedCase* code = (GetObjectPreComputedCase*)programCounter;
-            InterpreterSlowPath::getObjectPrecomputedCaseOperation(*state, code, registerFile, byteCodeBlock);
+            InterpreterSlowPath::getObjectPrecomputedCaseOperation(*state, code, registerFile, byteCodeBlock, 0);
             ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
         }
+
+        DEFINE_OPCODE(GetObjectPreComputedCaseLengthArray)
+            :
+        {
+            auto* code = (GetObjectPreComputedCase*)programCounter;
+            const Value& receiver = registerFile[code->m_objectRegisterIndex];
+            if (LIKELY(receiver.isObject() && receiver.asObject()->hasArrayObjectTag())) {
+                registerFile[code->m_storeRegisterIndex] = Value(receiver.asObject()->asArrayObject()->arrayLength(*state));
+                ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+            }
+            goto PromoteMixedLength;
+        }
+
+        DEFINE_OPCODE(GetObjectPreComputedCaseLengthTypedArray)
+            :
+        {
+            auto* code = (GetObjectPreComputedCase*)programCounter;
+            const Value& receiver = registerFile[code->m_objectRegisterIndex];
+            if (LIKELY(InterpreterSlowPath::tryGetCachedTypedArrayLength(*state, code, receiver, registerFile[code->m_storeRegisterIndex]))) {
+                ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+            }
+            if (code->hasOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode)) {
+                goto LookupLength;
+            }
+            goto PromoteMixedLength;
+        }
+
+        DEFINE_OPCODE(GetObjectPreComputedCaseLengthString)
+            :
+        {
+            auto* code = (GetObjectPreComputedCase*)programCounter;
+            const Value& receiver = registerFile[code->m_objectRegisterIndex];
+            if (LIKELY(receiver.isString())) {
+                registerFile[code->m_storeRegisterIndex] = Value(receiver.asString()->length());
+                ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+            }
+            goto PromoteMixedLength;
+        }
+
+    PromoteMixedLength: {
+        ((GetObjectPreComputedCase*)programCounter)->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
+        JUMP_INSTRUCTION(GetObjectPreComputedCaseLength);
+    }
 
         DEFINE_OPCODE(GetObjectPreComputedCaseLength)
             :
         {
-            // `.length` on an Array, TypedArray, or (boxed or primitive) String is never a real
-            // cached property lookup -- it's an O(1) read off the object/string itself. Check
-            // all three directly here, in the hot loop, with no function call and (for String)
-            // no boxing. Anything else falls through to the general slow path unchanged.
-            //
-            // TypedArray's `.length` is normally a native accessor 2 prototype hops up on the
-            // shared %TypedArray%.prototype -- this reads the same `m_arrayLength` field the
-            // getter itself reads (see builtinTypedArrayLengthGetter), replicating its detached-
-            // buffer check (0 length) since a detached buffer's `m_arrayLength` field is stale.
-            // Unlike Array's `.length` (an intrinsic own property that can't be shadowed),
-            // TypedArray's can be -- typedArrayLengthPropertyIsIntrinsic() checks the instance and
-            // its immediate prototype for an own "length" override before trusting the fast read.
-            GetObjectPreComputedCase* code = (GetObjectPreComputedCase*)programCounter;
+            auto* code = (GetObjectPreComputedCase*)programCounter;
             const Value& receiver = registerFile[code->m_objectRegisterIndex];
-            if (LIKELY(receiver.isObject())) {
-                Object* obj = receiver.asObject();
-                if (LIKELY(obj->hasArrayObjectTag())) {
-                    // hasArrayObjectTag() (single vtag compare) instead of isArrayObject()
-                    // (which also matches Array.prototype itself, via g_arrayPrototypeObjectTag)
-                    // -- a real ArrayObject instance is the overwhelmingly common receiver here;
-                    // Array.prototype.length directly is rare enough to just fall through below.
-                    registerFile[code->m_storeRegisterIndex] = Value(obj->asArrayObject()->arrayLength(*state));
-                    ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
-                } else if (obj->isTypedArrayObject() && LIKELY(InterpreterSlowPath::typedArrayLengthPropertyIsIntrinsic(*state, obj))) {
-                    TypedArrayObject* ta = obj->asTypedArrayObject();
-                    registerFile[code->m_storeRegisterIndex] = UNLIKELY(ta->buffer()->isDetachedBuffer()) ? Value(0) : Value(ta->arrayLength());
-                    ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+            if (receiver.isObject()) {
+                if (LIKELY(receiver.asObject()->hasArrayObjectTag())) {
+                    JUMP_INSTRUCTION(GetObjectPreComputedCaseLengthArray);
                 }
-            } else if (LIKELY(receiver.isString())) {
-                registerFile[code->m_storeRegisterIndex] = Value(receiver.asString()->length());
-                ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+                if (code->m_inlineCacheMode == GetObjectPreComputedCase::TypedArrayLength && receiver.asObject()->isTypedArrayObject()) {
+                    JUMP_INSTRUCTION(GetObjectPreComputedCaseLengthTypedArray);
+                }
+            } else if (receiver.isString()) {
+                JUMP_INSTRUCTION(GetObjectPreComputedCaseLengthString);
             }
-            InterpreterSlowPath::getObjectPrecomputedCaseOperation(*state, code, registerFile, byteCodeBlock);
-            ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
         }
+    LookupLength: {
+        auto* code = (GetObjectPreComputedCase*)programCounter;
+        InterpreterSlowPath::getLengthSlow(*state, code, registerFile[code->m_objectRegisterIndex], registerFile[code->m_storeRegisterIndex], byteCodeBlock);
+        ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
+    }
 
         DEFINE_OPCODE(GetObjectPreComputedCaseComplexInlineCache)
             :
@@ -1491,7 +1612,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             // checking just that one entry inline covers both the monomorphic case (the only
             // entry there ever is) and the "same shape as last time" case within a polymorphic
             // callsite, without a function call. A front-entry miss defers to the unchanged
-            // slow path, which still does its full linear scan over every entry.
+            // slow path, which checks the remaining entries.
             GetObjectPreComputedCase* code = (GetObjectPreComputedCase*)programCounter;
             const Value& receiver = registerFile[code->m_objectRegisterIndex];
             Object* obj;
@@ -1518,7 +1639,8 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
                         cur = interpreterOrdinaryPrototype(*state, cur).unwrap();
                     }
                 }
-                if (LIKELY(ok)) {
+                // A cached miss describes the whole chain, including its null end.
+                if (LIKELY(ok) && (entry.m_cachedIndex != GetObjectInlineCacheData::CachedIndexMax || !interpreterOrdinaryPrototype(*state, cur))) {
                     const auto& cachedIndex = entry.m_cachedIndex;
                     if (LIKELY(cachedIndex != GetObjectInlineCacheData::CachedIndexMax)) {
                         if (LIKELY(entry.m_isPlainDataProperty)) {
@@ -1535,7 +1657,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
                 }
             }
 
-            InterpreterSlowPath::getObjectPrecomputedCaseOperation(*state, code, registerFile, byteCodeBlock);
+            InterpreterSlowPath::getObjectPrecomputedCaseOperation(*state, code, registerFile, byteCodeBlock, 1);
             ADVANCE_AND_DISPATCH(GetObjectPreComputedCase);
         }
 
@@ -1547,7 +1669,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             if (LIKELY(willBeObject.isObject())) {
                 Object* obj = willBeObject.asObject();
                 SetObjectInlineCache* const inlineCache = code->m_inlineCache;
-                ASSERT(!!inlineCache && code->m_inlineCacheProtoTraverseMaxIndex == 0);
+                ASSERT(!!inlineCache && code->m_maxTransitionChainLength == 0);
 
                 const auto testItem = InterpreterSlowPath::structureKey(obj);
                 const size_t cacheFillCount = inlineCache->m_cache.size();
@@ -1561,43 +1683,27 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
                     // equality is predicted false, which exiles the whole store body from
                     // interpret()'s entry trace and makes a monomorphic store hit jump away.
                     if (LIKELY(cachedStructureKey(item0.m_cachedHiddenClass) == testItem)) {
-                        if (LIKELY(item0.m_cachedIndex != SetObjectInlineCacheData::CachedIndexMax)) {
-                            if (LIKELY(item0.m_isPlainDataProperty)) {
-                                interpreterStore(interpreterPropertySlot(obj->m_values, item0.m_cachedIndex), registerFile[code->m_loadRegisterIndex]);
-                            } else {
-                                // accessor / native getter-setter / non-writable own property --
-                                // dispatches correctly by kind, no findProperty() needed since
-                                // the index is already cached. Runs the setter, or throws.
-                                PUBLISH_PROGRAM_COUNTER();
-                                obj->setOwnPropertyThrowsExceptionWhenStrictMode(*state, item0.m_cachedIndex, registerFile[code->m_loadRegisterIndex], willBeObject);
-                            }
+                        ASSERT(!item0.m_isTransition);
+                        if (LIKELY(item0.m_isPlainDataProperty)) {
+                            interpreterStore(interpreterPropertySlot(obj->m_values, item0.m_cachedIndex), registerFile[code->m_loadRegisterIndex]);
                         } else {
-                            ObjectStructure* previousStructure = obj->m_structure;
-                            size_t previousPropertyCount = previousStructure->propertyCount();
-                            obj->m_structure = item0.m_cachedHiddenClassChainData[1];
-                            size_t newPropertyIndex = obj->m_structure->findProperty(code->m_propertyName).first;
-                            ASSERT(newPropertyIndex != SIZE_MAX);
-                            obj->addValueForNewProperty(previousStructure, previousPropertyCount, newPropertyIndex, registerFile[code->m_loadRegisterIndex]);
+                            // accessor / native getter-setter / non-writable own property --
+                            // dispatches correctly by kind, no findProperty() needed since
+                            // the index is already cached. Runs the setter, or throws.
+                            PUBLISH_PROGRAM_COUNTER();
+                            obj->setOwnPropertyThrowsExceptionWhenStrictMode(*state, item0.m_cachedIndex, registerFile[code->m_loadRegisterIndex], willBeObject);
                         }
                         ADVANCE_AND_DISPATCH(SetObjectPreComputedCase);
                     }
                     if (UNLIKELY(cacheFillCount > 1)) {
                         const auto& item1 = inlineCache->m_cache[1];
                         if (cachedStructureKey(item1.m_cachedHiddenClass) == testItem) {
-                            if (LIKELY(item1.m_cachedIndex != SetObjectInlineCacheData::CachedIndexMax)) {
-                                if (LIKELY(item1.m_isPlainDataProperty)) {
-                                    interpreterStore(interpreterPropertySlot(obj->m_values, item1.m_cachedIndex), registerFile[code->m_loadRegisterIndex]);
-                                } else {
-                                    PUBLISH_PROGRAM_COUNTER();
-                                    obj->setOwnPropertyThrowsExceptionWhenStrictMode(*state, item1.m_cachedIndex, registerFile[code->m_loadRegisterIndex], willBeObject);
-                                }
+                            ASSERT(!item1.m_isTransition);
+                            if (LIKELY(item1.m_isPlainDataProperty)) {
+                                interpreterStore(interpreterPropertySlot(obj->m_values, item1.m_cachedIndex), registerFile[code->m_loadRegisterIndex]);
                             } else {
-                                ObjectStructure* previousStructure = obj->m_structure;
-                                size_t previousPropertyCount = previousStructure->propertyCount();
-                                obj->m_structure = item1.m_cachedHiddenClassChainData[1];
-                                size_t newPropertyIndex = obj->m_structure->findProperty(code->m_propertyName).first;
-                                ASSERT(newPropertyIndex != SIZE_MAX);
-                                obj->addValueForNewProperty(previousStructure, previousPropertyCount, newPropertyIndex, registerFile[code->m_loadRegisterIndex]);
+                                PUBLISH_PROGRAM_COUNTER();
+                                obj->setOwnPropertyThrowsExceptionWhenStrictMode(*state, item1.m_cachedIndex, registerFile[code->m_loadRegisterIndex], willBeObject);
                             }
                             ADVANCE_AND_DISPATCH(SetObjectPreComputedCase);
                         }
@@ -1625,20 +1731,8 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
                 if (LIKELY(checkCount > 0)) {
                     // Check entry 0
                     const SetObjectInlineCacheData& entry0 = inlineCache->m_cache[0];
-                    const size_t cSiz0 = entry0.m_cachedhiddenClassChainLength;
-                    Object* cur0 = obj;
-                    bool ok0 = true;
-                    for (size_t i = 0; i < cSiz0; i++) {
-                        if (UNLIKELY(!cur0 || InterpreterSlowPath::structureKey(cur0) != cachedStructureKey(entry0.m_cachedHiddenClassChainData[i]))) {
-                            ok0 = false;
-                            break;
-                        }
-                        if (i + 1 < cSiz0) {
-                            cur0 = interpreterOrdinaryPrototype(*state, cur0).unwrap();
-                        }
-                    }
-                    if (LIKELY(ok0)) {
-                        if (LIKELY(entry0.m_cachedIndex != SetObjectInlineCacheData::CachedIndexMax)) {
+                    if (LIKELY(InterpreterSlowPath::matchesSetCacheEntry(*state, obj, entry0))) {
+                        if (LIKELY(!entry0.m_isTransition)) {
                             if (LIKELY(entry0.m_isPlainDataProperty)) {
                                 interpreterStore(interpreterPropertySlot(obj->m_values, entry0.m_cachedIndex), registerFile[code->m_loadRegisterIndex]);
                             } else {
@@ -1646,12 +1740,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
                                 obj->setOwnPropertyThrowsExceptionWhenStrictMode(*state, entry0.m_cachedIndex, registerFile[code->m_loadRegisterIndex], willBeObject);
                             }
                         } else {
-                            ObjectStructure* previousStructure = obj->m_structure;
-                            size_t previousPropertyCount = previousStructure->propertyCount();
-                            obj->m_structure = entry0.m_cachedHiddenClassChainData[cSiz0];
-                            size_t newPropertyIndex = obj->m_structure->findProperty(code->m_propertyName).first;
-                            ASSERT(newPropertyIndex != SIZE_MAX);
-                            obj->addValueForNewProperty(previousStructure, previousPropertyCount, newPropertyIndex, registerFile[code->m_loadRegisterIndex]);
+                            InterpreterSlowPath::applySetCacheTransition(obj, entry0, registerFile[code->m_loadRegisterIndex]);
                         }
                         ADVANCE_AND_DISPATCH(SetObjectPreComputedCase);
                     }
@@ -1659,20 +1748,8 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
                     if (checkCount > 1) {
                         // Check entry 1
                         const SetObjectInlineCacheData& entry1 = inlineCache->m_cache[1];
-                        const size_t cSiz1 = entry1.m_cachedhiddenClassChainLength;
-                        Object* cur1 = obj;
-                        bool ok1 = true;
-                        for (size_t i = 0; i < cSiz1; i++) {
-                            if (UNLIKELY(!cur1 || InterpreterSlowPath::structureKey(cur1) != cachedStructureKey(entry1.m_cachedHiddenClassChainData[i]))) {
-                                ok1 = false;
-                                break;
-                            }
-                            if (i + 1 < cSiz1) {
-                                cur1 = interpreterOrdinaryPrototype(*state, cur1).unwrap();
-                            }
-                        }
-                        if (LIKELY(ok1)) {
-                            if (LIKELY(entry1.m_cachedIndex != SetObjectInlineCacheData::CachedIndexMax)) {
+                        if (LIKELY(InterpreterSlowPath::matchesSetCacheEntry(*state, obj, entry1))) {
+                            if (LIKELY(!entry1.m_isTransition)) {
                                 if (LIKELY(entry1.m_isPlainDataProperty)) {
                                     interpreterStore(interpreterPropertySlot(obj->m_values, entry1.m_cachedIndex), registerFile[code->m_loadRegisterIndex]);
                                 } else {
@@ -1680,12 +1757,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
                                     obj->setOwnPropertyThrowsExceptionWhenStrictMode(*state, entry1.m_cachedIndex, registerFile[code->m_loadRegisterIndex], willBeObject);
                                 }
                             } else {
-                                ObjectStructure* previousStructure = obj->m_structure;
-                                size_t previousPropertyCount = previousStructure->propertyCount();
-                                obj->m_structure = entry1.m_cachedHiddenClassChainData[cSiz1];
-                                size_t newPropertyIndex = obj->m_structure->findProperty(code->m_propertyName).first;
-                                ASSERT(newPropertyIndex != SIZE_MAX);
-                                obj->addValueForNewProperty(previousStructure, previousPropertyCount, newPropertyIndex, registerFile[code->m_loadRegisterIndex]);
+                                InterpreterSlowPath::applySetCacheTransition(obj, entry1, registerFile[code->m_loadRegisterIndex]);
                             }
                             ADVANCE_AND_DISPATCH(SetObjectPreComputedCase);
                         }
@@ -3958,7 +4030,7 @@ NEVER_INLINE bool InterpreterSlowPath::abstractLeftIsLessThanEqualRightSlowCase(
     }
 }
 
-NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(ExecutionState& state, GetObjectPreComputedCase* code, Value* registerFile, ByteCodeBlock* block)
+NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(ExecutionState& state, GetObjectPreComputedCase* code, Value* registerFile, ByteCodeBlock* block, unsigned firstCacheIndex)
 {
     publishProgramCounter(state, code);
     const Value& receiver = registerFile[code->m_objectRegisterIndex];
@@ -3985,7 +4057,7 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
             obj = interpreterOrdinaryPrototype(state, obj).unwrap();
         }
 
-        for (unsigned currentCacheIndex = 0; currentCacheIndex < cacheFillCount; currentCacheIndex++) {
+        for (unsigned currentCacheIndex = firstCacheIndex; currentCacheIndex < cacheFillCount; currentCacheIndex++) {
             const GetObjectInlineCacheData& data = cacheData[currentCacheIndex];
             const size_t& cSiz = data.m_cachedhiddenClassChainLength;
             ASSERT(cSiz > 0);
@@ -4009,6 +4081,9 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
                             registerFile[code->m_storeRegisterIndex] = objChain[cSiz - 1]->getOwnNonPlainDataPropertyUtilForObject(state, cachedIndex, receiver);
                         }
                     } else {
+                        if (cSiz != fillCount || obj) {
+                            continue;
+                        }
                         registerFile[code->m_storeRegisterIndex] = Value();
                     }
                     return;
@@ -4019,34 +4094,43 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
 
     Object* obj = orgObj;
     if (code->m_isLength) {
-        // Retag to the dedicated Length opcode so future accesses to this callsite check
-        // Array/String directly in the main loop, without coming back through this slow path
-        // at all -- see GetObjectPreComputedCaseLengthOpcode in ByteCodeInterpreter.cpp's main
-        // dispatch loop. String is handled there without boxing; boxing still happens here via
-        // fastToObject() above, but only on this one (first-ever) call.
+        // Keep the current opcode on mixed sites instead of retagging on every miss.
+        const bool specializeLength = code->hasOpcode(GetObjectPreComputedCaseOpcode);
         if (obj->hasArrayObjectTag()) {
-            // hasArrayObjectTag(), not isArrayObject() -- keep this in sync with the main-loop
-            // GetObjectPreComputedCaseLengthOpcode handler's check (see its comment): both must
-            // agree on what counts as "fast", or retagging here would promise a fast path that
-            // the dedicated opcode then never actually takes.
             registerFile[code->m_storeRegisterIndex] = Value(obj->asArrayObject()->arrayLength(state));
-            code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
+            if (specializeLength) {
+                code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthArrayOpcode);
+            }
             return;
-        } else if (obj->isTypedArrayObject() && InterpreterSlowPath::typedArrayLengthPropertyIsIntrinsic(state, obj)) {
-            // keep this in sync with the main-loop GetObjectPreComputedCaseLengthOpcode handler's
-            // check -- both must agree on what counts as "fast", or retagging here would promise
-            // a fast path the dedicated opcode then never actually takes. A false result here
-            // (own or one-hop-prototype "length" override) falls through to the general property
-            // lookup below, unretagged, instead of returning.
+        } else if (specializeLength && obj->isTypedArrayObject() && cacheTypedArrayLength(state, code, obj, block)) {
+            code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthTypedArrayOpcode);
             TypedArrayObject* ta = obj->asTypedArrayObject();
             registerFile[code->m_storeRegisterIndex] = UNLIKELY(ta->buffer()->isDetachedBuffer()) ? Value(0) : Value(ta->arrayLength());
-            code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
             return;
         } else if (receiver.isString()) {
             registerFile[code->m_storeRegisterIndex] = Value(receiver.asString()->length());
-            code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthOpcode);
+            if (specializeLength) {
+                code->changeOpcode(Opcode::GetObjectPreComputedCaseLengthStringOpcode);
+            }
             return;
         }
+#if !defined(ESCARGOT_SMALL_CONFIG)
+        // A length cache can describe ordinary slots, but not an array's virtual
+        // slot. Check for it only when this length site is about to fill its cache.
+        if (code->m_cacheMissCount >= GetObjectInlineCacheData::MinCacheFillCount
+            && code->m_cacheMissCount < GetObjectInlineCacheData::MaxCacheMissCount) {
+            const ObjectStructurePropertyName length = state.context()->staticStrings().length;
+            for (Object* holder = obj; holder && holder->isInlineCacheable(); holder = interpreterOrdinaryPrototype(state, holder).unwrap()) {
+                if (holder->isArrayObject()) {
+                    registerFile[code->m_storeRegisterIndex] = Value(holder->asArrayObject()->arrayLength(state));
+                    return;
+                }
+                if (holder->structure()->findProperty(length).first != SIZE_MAX) {
+                    break;
+                }
+            }
+        }
+#endif
     }
 
 #if defined(ESCARGOT_SMALL_CONFIG)
@@ -4093,7 +4177,7 @@ NEVER_INLINE void InterpreterSlowPath::getObjectPrecomputedCaseOperation(Executi
         auto result = s->findProperty(propertyName);
 
         if (result.first != SIZE_MAX) {
-            if (UNLIKELY(result.first > GetObjectInlineCacheData::CachedIndexMax)) {
+            if (UNLIKELY(result.first >= GetObjectInlineCacheData::CachedIndexMax)) {
                 goto GiveUp;
             }
             cachedIndex = result.first;
@@ -4277,7 +4361,7 @@ ALWAYS_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperation(Execut
     }
 
     Object* originalObject = willBeObject.asObject();
-    if (LIKELY(!!code->m_inlineCache) && code->m_inlineCacheProtoTraverseMaxIndex > 0) {
+    if (LIKELY(!!code->m_inlineCache) && code->m_maxTransitionChainLength > 0) {
         setObjectPreComputedCaseOperationSlowCase(state, originalObject, value, code, block);
     } else {
         setObjectPreComputedCaseOperationCacheMiss(state, originalObject, willBeObject, value, code, block);
@@ -4287,16 +4371,13 @@ ALWAYS_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperation(Execut
 NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationSlowCase(ExecutionState& state, Object* originalObject, const Value& value, SetObjectPreComputedCase* code, ByteCodeBlock* block)
 {
     publishProgramCounter(state, code);
-    ASSERT(code->m_inlineCacheProtoTraverseMaxIndex < SetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount);
-    Object* obj = originalObject;
-    Object* objChain[SetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount];
+    ASSERT(code->m_maxTransitionChainLength <= SetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount);
+    Optional<Object*> obj = originalObject;
     InterpreterStructureKey objStructures[SetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount];
-    const auto& maxIndex = code->m_inlineCacheProtoTraverseMaxIndex;
     size_t fillCount;
-    for (fillCount = 0; fillCount <= maxIndex && obj; fillCount++) {
-        objChain[fillCount] = obj;
-        objStructures[fillCount] = structureKey(obj);
-        obj = interpreterOrdinaryPrototype(state, obj).unwrap();
+    for (fillCount = 0; fillCount < code->m_maxTransitionChainLength && obj; fillCount++) {
+        objStructures[fillCount] = structureKey(obj.value());
+        obj = interpreterOrdinaryPrototype(state, obj.value());
     }
 
     SetObjectInlineCache* const inlineCache = code->m_inlineCache;
@@ -4307,6 +4388,10 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationSlowCase
         const auto& cachedClassChainLength = item.m_cachedhiddenClassChainLength;
         ASSERT(cachedClassChainLength > 0 && cachedClassChainLength <= SetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount);
 
+        if (cachedClassChainLength > fillCount
+            || (item.m_isTransition && (cachedClassChainLength != fillCount || obj))) {
+            continue;
+        }
         bool ok = true;
         for (size_t i = 0; i < cachedClassChainLength; i++) {
             if (objStructures[i] != cachedStructureKey(item.m_cachedHiddenClassChainData[i])) {
@@ -4315,7 +4400,7 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationSlowCase
             }
         }
         if (ok) {
-            if (item.m_cachedIndex != SetObjectInlineCacheData::CachedIndexMax) {
+            if (!item.m_isTransition) {
                 ASSERT(cachedClassChainLength == 1);
                 ASSERT(item.m_cachedIndex < originalObject->m_structure->propertyCount());
                 ASSERT(originalObject->structure()->findProperty(code->m_propertyName).first == item.m_cachedIndex);
@@ -4325,18 +4410,8 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationSlowCase
                     originalObject->setOwnPropertyThrowsExceptionWhenStrictMode(state, item.m_cachedIndex, value, originalObject);
                 }
             } else {
-                ASSERT(originalObject->structure()->inTransitionMode());
-                ASSERT((originalObject->structure()->propertyCount() + 1) == item.m_cachedHiddenClassChainData[cachedClassChainLength]->propertyCount());
-                ASSERT(item.m_cachedHiddenClassChainData[cachedClassChainLength]->findProperty(code->m_propertyName).first
-                       == item.m_cachedHiddenClassChainData[cachedClassChainLength]->stringPropertyCount()
-                           - 1);
-                // next object structure save in `item.m_cachedHiddenClassChainData[cachedClassChainLength]`
-                ObjectStructure* previousStructure = originalObject->m_structure;
-                size_t previousPropertyCount = previousStructure->propertyCount();
-                originalObject->m_structure = item.m_cachedHiddenClassChainData[cachedClassChainLength];
-                size_t newPropertyIndex = originalObject->m_structure->findProperty(code->m_propertyName).first;
-                ASSERT(newPropertyIndex != SIZE_MAX);
-                originalObject->addValueForNewProperty(previousStructure, previousPropertyCount, newPropertyIndex, value);
+                ASSERT(item.m_cachedIndex == item.m_cachedHiddenClassChainData[cachedClassChainLength]->findProperty(code->m_propertyName).first);
+                applySetCacheTransition(originalObject, item, value);
             }
             return;
         }
@@ -4396,6 +4471,9 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationCacheMis
 
     auto findResult = originalObject->structure()->findProperty(code->m_propertyName);
     if (findResult.first != SIZE_MAX) {
+        if (UNLIKELY(findResult.first > SetObjectInlineCacheData::CachedIndexMax)) {
+            goto GiveUp;
+        }
         // Accessor / native-getter-setter / non-writable own properties are cached too (not just
         // plain-data-and-writable) -- Object::setOwnPropertyThrowsExceptionWhenStrictMode()
         // already dispatches correctly by kind given just the index, so a cache hit on any of
@@ -4433,7 +4511,7 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationCacheMis
         ASSERT(isPlainDataProperty == (desc.isPlainDataProperty() && desc.isWritable()));
 #endif
 
-        if (code->m_inlineCacheProtoTraverseMaxIndex == 0) {
+        if (code->m_maxTransitionChainLength == 0) {
             // simple case: caching only the current ObjectStructure
             newItem.m_cachedIndex = findResult.first;
             newItem.m_cachedhiddenClassChainLength = 1;
@@ -4474,6 +4552,12 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationCacheMis
                 goto GiveUp;
             }
 
+            // An inherited setter can create an own property as a side effect.
+            // Such a write must keep calling the setter on subsequent receivers.
+            auto inherited = obj->structure()->findProperty(code->m_propertyName);
+            if (inherited.first != SIZE_MAX && !inherited.second->isPlainDataProperty()) {
+                goto GiveUp;
+            }
             cachedhiddenClassChain.push_back(obj->structure());
             proto = obj->getPrototype(state);
         }
@@ -4482,10 +4566,10 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationCacheMis
             // set a new property failed
             // giveup w/o set call
             if (code->m_inlineCache == inlineCache) {
-                inlineCache->clear(code->m_inlineCacheProtoTraverseMaxIndex > 0);
+                inlineCache->clear(code->m_maxTransitionChainLength > 0);
                 code->m_inlineCache = nullptr;
                 code->m_missCount = SetObjectInlineCacheData::MaxCacheMissCount + 1;
-                code->m_inlineCacheProtoTraverseMaxIndex = 0;
+                code->m_maxTransitionChainLength = 0;
                 code->changeOpcode(Opcode::SetObjectPreComputedCaseOpcode);
             }
             if (state.inStrictMode()) {
@@ -4503,13 +4587,13 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationCacheMis
 
         // check invalid case
         auto propertyResult = originalObject->structure()->findProperty(code->m_propertyName);
-        if (UNLIKELY(!originalObject->structure()->inTransitionMode() || propertyResult.first == SIZE_MAX || !propertyResult.second->isWritable())) {
+        if (UNLIKELY(!originalObject->structure()->inTransitionMode() || propertyResult.first > SetObjectInlineCacheData::CachedIndexMax || !propertyResult.second->isWritable())) {
             // clear cache
             // giveup w/o set call
-            inlineCache->clear(code->m_inlineCacheProtoTraverseMaxIndex > 0);
+            inlineCache->clear(code->m_maxTransitionChainLength > 0);
             code->m_inlineCache = nullptr;
             code->m_missCount = SetObjectInlineCacheData::MaxCacheMissCount + 1;
-            code->m_inlineCacheProtoTraverseMaxIndex = 0;
+            code->m_maxTransitionChainLength = 0;
             code->changeOpcode(Opcode::SetObjectPreComputedCaseOpcode);
             return;
         }
@@ -4521,7 +4605,8 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationCacheMis
 #endif
 
         // set new cache item
-        newItem.m_cachedIndex = SetObjectInlineCacheData::CachedIndexMax;
+        newItem.m_isTransition = true;
+        newItem.m_cachedIndex = propertyResult.first;
         newItem.m_cachedhiddenClassChainLength = cachedhiddenClassChain.size();
         // +1 space for next object structure
         newItem.m_cachedHiddenClassChainData = (ObjectStructure**)GC_MALLOC(sizeof(ObjectStructure*) * (newItem.m_cachedhiddenClassChainLength + 1));
@@ -4530,7 +4615,7 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationCacheMis
         newItem.m_cachedHiddenClassChainData[newItem.m_cachedhiddenClassChainLength] = originalObject->structure();
 
 
-        if (code->m_inlineCacheProtoTraverseMaxIndex == 0) {
+        if (code->m_maxTransitionChainLength == 0) {
             // convert simple case to complex case
             for (size_t i = 0; i < inlineCache->m_cache.size(); i++) {
 
@@ -4543,13 +4628,13 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationCacheMis
         }
 
         ASSERT(cachedhiddenClassChain.size() <= SetObjectPreComputedCase::inlineCacheProtoTraverseMaxCount);
-        code->m_inlineCacheProtoTraverseMaxIndex = std::max(cachedhiddenClassChain.size() - 1, (size_t)code->m_inlineCacheProtoTraverseMaxIndex);
+        code->m_maxTransitionChainLength = std::max(cachedhiddenClassChain.size(), (size_t)code->m_maxTransitionChainLength);
     }
 
     // finally, insert a valid new cache item at the end
     // because an exception could occur ahead which makes insertion of cache item invalid
     if (inlineCache->m_cache.size() > SetObjectInlineCacheData::MaxCacheCount) {
-        if (code->m_inlineCacheProtoTraverseMaxIndex > 0) {
+        if (code->m_maxTransitionChainLength > 0) {
             evictedChain = inlineCache->m_cache.back().m_cachedHiddenClassChainData;
         }
         for (size_t i = inlineCache->m_cache.size() - 1; i > 0; i--) {
@@ -4562,11 +4647,8 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationCacheMis
     inlineCache->m_cache[0] = newItem;
     GC_FREE(evictedChain.unwrap());
 
-    // promote to a fast path opcode: Simple if every cached entry is an own-property write
-    // (no proto chain to verify), Complex once any entry needs chain verification -- see
-    // SetObjectPreComputedCaseComplexInlineCache's comment in ByteCode.h for why that covers
-    // property-transition writes as well as deep own-property lookups.
-    if (code->m_inlineCacheProtoTraverseMaxIndex == 0) {
+    // A cached addition requires prototype checks even on a receiver with a null prototype.
+    if (code->m_maxTransitionChainLength == 0) {
         code->changeOpcode(Opcode::SetObjectPreComputedCaseSimpleInlineCacheOpcode);
     } else {
         code->changeOpcode(Opcode::SetObjectPreComputedCaseComplexInlineCacheOpcode);
@@ -4575,10 +4657,10 @@ NEVER_INLINE void InterpreterSlowPath::setObjectPreComputedCaseOperationCacheMis
 
 GiveUp:
     // clear cache and then set the property value
-    inlineCache->clear(code->m_inlineCacheProtoTraverseMaxIndex > 0);
+    inlineCache->clear(code->m_maxTransitionChainLength > 0);
     code->m_inlineCache = nullptr;
     code->m_missCount = SetObjectInlineCacheData::MaxCacheMissCount + 1;
-    code->m_inlineCacheProtoTraverseMaxIndex = 0;
+    code->m_maxTransitionChainLength = 0;
     code->changeOpcode(Opcode::SetObjectPreComputedCaseOpcode);
 
     originalObject->setThrowsExceptionWhenStrictMode(state, ObjectPropertyName(state, code->m_propertyName), value, willBeObject);
@@ -4845,8 +4927,7 @@ static Value createObjectPropertyFunctionName(ExecutionState& state, const Value
     StringBuilder builder;
     if (name.isSymbol()) {
         builder.appendString(prefix, prefixLength);
-        if (name.asSymbol()->descriptionString()->length()) {
-            // add symbol name if it is not an empty symbol
+        if (!name.asSymbol()->descriptionValue().isUndefined()) {
             builder.appendString("[", &state);
             builder.appendString(name.asSymbol()->descriptionString(), &state);
             builder.appendString("]", &state);
@@ -5068,22 +5149,13 @@ NEVER_INLINE ArrayObject* InterpreterSlowPath::createRestElementOperation(Execut
     publishProgramCounter(state, programCounter);
     ASSERT(state.resolveCallee());
 
-    ArrayObject* newArray;
     size_t parameterLen = (size_t)byteCodeBlock->m_codeBlock->parameterCount() - 1; // parameter length except the rest element
     size_t argc = state.argc();
-    Value* argv = state.argv();
-
     if (argc > parameterLen) {
-        size_t arrLen = argc - parameterLen;
-        newArray = new ArrayObject(state, (uint64_t)arrLen);
-        for (size_t i = 0; i < arrLen; i++) {
-            newArray->setIndexedProperty(state, Value(i), argv[parameterLen + i], newArray);
-        }
-    } else {
-        newArray = new ArrayObject(state);
+        return new ArrayObject(state, state.argv() + parameterLen, argc - parameterLen);
     }
 
-    return newArray;
+    return new ArrayObject(state);
 }
 
 NEVER_INLINE InterpreterSlowPath::Continuation InterpreterSlowPath::tryOperation(ExecutionState* state, size_t programCounter, ByteCodeBlock* byteCodeBlock, Value* registerFile)
@@ -5408,11 +5480,7 @@ NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& 
             name = AtomicString(state, code->m_name);
         }
 
-        Optional<Object*> outerClassConstructor;
-        auto home = state.mostNearestHomeObject();
-        if (home) {
-            outerClassConstructor = ExecutionState::convertHomeObjectIntoPrivateMemberContextObject(home.value());
-        }
+        auto outerClassConstructor = state.nearestPrivateMemberContextObject();
 
         if (code->m_codeBlock) {
             constructor = new ScriptClassConstructorFunctionObject(state, constructorParent.asObject(), code->m_codeBlock,
@@ -5447,6 +5515,11 @@ NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& 
 
         registerFile[code->m_classConstructorRegisterIndex] = constructor;
         registerFile[code->m_classPrototypeRegisterIndex] = proto;
+    } else if (code->m_stage == InitializeClass::SetFieldFunctionName) {
+        ASSERT(state.argc());
+        const Value& key = state.argv()[state.argc() - 1];
+        Value name = key.isSymbol() ? createObjectPropertyFunctionName(state, key, "", 0) : key;
+        registerFile[code->m_classConstructorRegisterIndex].asFunctionObject()->defineOwnProperty(state, state.context()->staticStrings().name, ObjectPropertyDescriptor(name, ObjectPropertyDescriptor::ConfigurablePresent));
     } else {
         auto classConstructor = registerFile[code->m_classConstructorRegisterIndex].asFunctionObject()->asScriptClassConstructorFunctionObject();
         if (code->m_stage == InitializeClass::SetFieldSize) {
@@ -5470,18 +5543,19 @@ NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& 
             std::get<0>(classConstructor->m_staticFieldInitData[code->m_staticPrivateFieldInitIndex]) = registerFile[code->m_staticPrivatePropertyInitRegisterIndex];
             std::get<1>(classConstructor->m_staticFieldInitData[code->m_staticPrivateFieldInitIndex]) = ScriptClassConstructorFunctionObject::PrivateFieldValue;
         } else if (code->m_stage == InitializeClass::SetStaticFieldData) {
+            Value key = std::get<0>(classConstructor->m_staticFieldInitData[code->m_staticFieldSetIndex]);
             Value v = registerFile[code->m_staticPropertySetRegisterIndex];
             if (!v.isUndefined()) {
-                v = v.asPointerValue()->asScriptVirtualArrowFunctionObject()->call(state, Value(classConstructor), classConstructor);
+                v = v.asPointerValue()->asScriptVirtualArrowFunctionObject()->callFieldInitializer(state, Value(classConstructor), classConstructor, key);
             }
             classConstructor->defineOwnPropertyThrowsException(state,
-                                                               ObjectPropertyName(state, std::get<0>(classConstructor->m_staticFieldInitData[code->m_staticFieldSetIndex])),
+                                                               ObjectPropertyName(state, key),
                                                                ObjectPropertyDescriptor(v, ObjectPropertyDescriptor::AllPresent));
         } else if (code->m_stage == InitializeClass::SetStaticPrivateFieldData) {
             Value v = registerFile[code->m_staticPrivatePropertySetRegisterIndex];
             auto type = code->m_setStaticPrivateFieldType;
             if (type == ScriptClassConstructorFunctionObject::PrivateFieldValue && !v.isUndefined()) {
-                v = v.asPointerValue()->asScriptVirtualArrowFunctionObject()->call(state, Value(classConstructor), classConstructor);
+                v = v.asPointerValue()->asScriptVirtualArrowFunctionObject()->callInitializer(state, Value(classConstructor), classConstructor);
             }
             bool isGetter = type == ScriptClassConstructorFunctionObject::PrivateFieldGetter;
             bool isSetter = type == ScriptClassConstructorFunctionObject::PrivateFieldSetter;
@@ -5496,7 +5570,7 @@ NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& 
             }
         } else if (code->m_stage == InitializeClass::RunStaticInitializer) {
             Value v = registerFile[code->m_staticPropertySetRegisterIndex];
-            v = v.asPointerValue()->asScriptVirtualArrowFunctionObject()->call(state, Value(classConstructor), classConstructor);
+            v = v.asPointerValue()->asScriptVirtualArrowFunctionObject()->callInitializer(state, Value(classConstructor), classConstructor);
         } else {
             ASSERT(code->m_stage == InitializeClass::CleanupStaticData);
             classConstructor->m_staticFieldInitData.clear();
@@ -5577,7 +5651,7 @@ NEVER_INLINE void InterpreterSlowPath::complexGetObjectOperation(ExecutionState&
         }
 
         Value object = registerFile[code->m_objectRegisterIndex];
-        registerFile[code->m_storeRegisterIndex] = object.toObject(state)->get(state, ObjectPropertyName(state, registerFile[code->m_propertyNameIndex])).value(state, thisValue);
+        registerFile[code->m_storeRegisterIndex] = object.toObject(state)->get(state, ObjectPropertyName(state, registerFile[code->m_propertyNameIndex]), thisValue).value(state, thisValue);
     } else {
         ASSERT(code->m_type == ComplexGetObjectOperation::Private || code->m_type == ComplexGetObjectOperation::PrivateWithoutOuterClass);
         const Value& object = registerFile[code->m_objectRegisterIndex];
@@ -5832,7 +5906,23 @@ NEVER_INLINE void InterpreterSlowPath::binaryInOperation(ExecutionState& state, 
     }
 
     if (UNLIKELY(code->m_extraData)) {
-        registerFile[code->m_dstIndex] = Value(right.toObject(state)->hasPrivateMember(state, state.findPrivateMemberContextObject(), AtomicString(state, left.asString()), false));
+        const AtomicString name(state, left.asString());
+        // 1 searches enclosing classes for an unambiguous name. Larger values
+        // select a single lexical class, where 2 denotes the innermost one.
+        size_t lookup = code->m_extraData;
+        bool present = false;
+        for (Object* owner = state.findPrivateMemberContextObject(); owner;
+             owner = owner->asScriptClassConstructorFunctionObject()->outerClassConstructor().unwrap()) {
+            if (lookup > 2) {
+                --lookup;
+                continue;
+            }
+            present = right.asObject()->hasPrivateMember(state, owner, name, false);
+            if (present || lookup == 2) {
+                break;
+            }
+        }
+        registerFile[code->m_dstIndex] = Value(present);
     } else {
         registerFile[code->m_dstIndex] = Value(right.toObject(state)->hasProperty(state, ObjectPropertyName(state, left)));
     }
@@ -5899,16 +5989,12 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
     switch (code->m_kind) {
     case CallComplexCase::InWithScope: {
         const AtomicString& calleeName = code->m_calleeName;
-        // NOTE: record for with scope
-        Object* receiverObj = NULL;
         Value callee;
-        EnvironmentRecord* bindedRecord = getBindedEnvironmentRecordByName(state, state.lexicalEnvironment(), calleeName, callee);
-        ASSERT(!!bindedRecord);
-
-        if (bindedRecord && bindedRecord->isObjectEnvironmentRecord()) {
-            receiverObj = bindedRecord->asObjectEnvironmentRecord()->bindingObject();
-        } else {
-            receiverObj = state.context()->globalObjectProxy();
+        EnvironmentRecord* record = getBindedEnvironmentRecordByName(state, state.lexicalEnvironment(), calleeName, callee);
+        // WithBaseObject supplies a receiver only for a with binding.
+        Value receiver;
+        if (record->isObjectEnvironmentRecord()) {
+            receiver = record->asObjectEnvironmentRecord()->bindingObject();
         }
 
         if (code->m_isOptional && callee.isUndefinedOrNull()) {
@@ -5917,9 +6003,9 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
             if (code->m_hasSpreadElement) {
                 ValueVector spreadArgs;
                 spreadFunctionArguments(state, &registerFile[code->m_argumentsStartIndex], code->m_argumentCount, spreadArgs, reinterpret_cast<size_t>(code));
-                registerFile[code->m_resultIndex] = Object::call(state, callee, receiverObj, spreadArgs.size(), spreadArgs.data());
+                registerFile[code->m_resultIndex] = Object::call(state, callee, receiver, spreadArgs.size(), spreadArgs.data());
             } else {
-                registerFile[code->m_resultIndex] = Object::call(state, callee, receiverObj, code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
+                registerFile[code->m_resultIndex] = Object::call(state, callee, receiver, code->m_argumentCount, &registerFile[code->m_argumentsStartIndex]);
             }
         }
         break;
@@ -7166,9 +7252,8 @@ NEVER_INLINE void InterpreterSlowPath::getMethodOperation(ExecutionState& state,
 NEVER_INLINE Object* InterpreterSlowPath::restBindOperation(ExecutionState& state, IteratorRecord* iteratorRecord, size_t programCounter)
 {
     publishProgramCounter(state, programCounter);
-    auto strings = &state.context()->staticStrings();
 
-    Object* result = new ArrayObject(state);
+    auto* result = new ArrayObject(state);
     Optional<Object*> nextResult;
     Value value;
     size_t index = 0;
@@ -7200,7 +7285,7 @@ NEVER_INLINE Object* InterpreterSlowPath::restBindOperation(ExecutionState& stat
             state.throwException(exceptionValue);
         }
 
-        result->setIndexedProperty(state, Value(index++), value);
+        result->defineOwnPropertyThrowsException(state, ObjectPropertyName(state, index++), ObjectPropertyDescriptor(value, ObjectPropertyDescriptor::AllPresent));
     }
 
     return result;
@@ -7257,7 +7342,7 @@ NEVER_INLINE void InterpreterSlowPath::setObjectOpcodeSlowCase(ExecutionState& s
         obj->markThisObjectDontNeedStructureTransitionTable();
     }
     Value key = UNLIKELY(property.isObject()) ? property.toPropertyKey(state) : property;
-    bool result = obj->setIndexedProperty(state, key, registerFile[code->m_loadRegisterIndex]);
+    bool result = obj->setIndexedProperty(state, key, registerFile[code->m_loadRegisterIndex], willBeObject);
 
     if (UNLIKELY(!result) && state.inStrictMode()) {
         ObjectPropertyName name(state, key);

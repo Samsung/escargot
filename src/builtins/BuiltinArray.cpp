@@ -36,12 +36,9 @@ namespace Escargot {
 
 Value builtinArrayConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    bool interpretArgumentsAsElements = false;
+    bool interpretArgumentsAsElements = argc > 1;
     uint64_t size = 0;
-    if (argc > 1) {
-        size = argc;
-        interpretArgumentsAsElements = true;
-    } else if (argc == 1) {
+    if (argc == 1) {
         Value& val = argv[0];
         if (val.isNumber()) {
             if (val.equalsTo(state, Value(val.toUint32(state)))) {
@@ -50,7 +47,6 @@ Value builtinArrayConstructor(ExecutionState& state, Value thisValue, size_t arg
                 ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, ErrorObject::Messages::GlobalObject_InvalidArrayLength);
             }
         } else {
-            size = 1;
             interpretArgumentsAsElements = true;
         }
     }
@@ -65,23 +61,10 @@ Value builtinArrayConstructor(ExecutionState& state, Value thisValue, size_t arg
     Object* proto = Object::getPrototypeFromConstructor(state, newTarget.value(), [](ExecutionState& state, Context* constructorRealm) -> Object* {
         return constructorRealm->globalObject()->arrayPrototype();
     });
-    ArrayObject* array = new ArrayObject(state, proto, size);
-
     if (interpretArgumentsAsElements) {
-        if (argc > 1 || !argv[0].isNumber()) {
-            if (array->isFastModeArray()) {
-                for (size_t idx = 0; idx < argc; idx++) {
-                    array->m_fastModeData[idx] = argv[idx];
-                }
-            } else {
-                Value val = argv[0];
-                for (size_t idx = 0; idx < argc; idx++) {
-                    array->setIndexedProperty(state, Value(idx), argv[idx], array);
-                }
-            }
-        }
+        return new ArrayObject(state, proto, argv, argc);
     }
-    return array;
+    return new ArrayObject(state, proto, size);
 }
 
 #define CHECK_ARRAY_LENGTH(COND)                                                                                             \
@@ -2354,14 +2337,12 @@ static Value builtinArrayUnshift(ExecutionState& state, Value thisValue, size_t 
                 // Decrease k by 1.
                 k--;
             } else {
-                int64_t result;
-                Object::nextIndexBackward(state, O, k, -1, result);
-                int64_t r = std::max(result + 1, result - argCount + 1);
-                if (r < k && std::abs(r - k) > argCount) {
-                    k = r;
-                } else {
-                    k--;
-                }
+                // A missing source can still require deleting an existing destination.
+                int64_t nextSource;
+                int64_t nextDestination;
+                Object::nextIndexBackward(state, O, k - 1, -1, nextSource);
+                Object::nextIndexBackward(state, O, k + argCount - 1, -1, nextDestination);
+                k = std::max<int64_t>(0, std::max(nextSource + 1, nextDestination - argCount + 1));
             }
         }
 

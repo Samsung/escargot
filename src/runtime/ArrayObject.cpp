@@ -32,7 +32,7 @@ ObjectPropertyValue ArrayObject::DummyArrayElement;
 #endif
 
 ArrayObject::ArrayObject(ExecutionState& state, ForSpreadArray)
-    : DerivedObject(state, state.context()->globalObject()->arrayPrototype(), ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER)
+    : DerivedObject(state.context()->vmInstance()->arrayObjectStructure(), state.context()->globalObject()->arrayPrototype(), ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER)
     , m_arrayLength(0)
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
     , m_fastModeData()
@@ -51,7 +51,7 @@ ArrayObject::ArrayObject(ExecutionState& state)
 }
 
 ArrayObject::ArrayObject(ExecutionState& state, Object* proto)
-    : DerivedObject(state, proto, ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER)
+    : DerivedObject(state.context()->vmInstance()->arrayObjectStructure(), proto, ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER)
     , m_arrayLength(0)
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
     , m_fastModeData()
@@ -156,7 +156,7 @@ ArrayObject* ArrayObject::createSpreadArray(ExecutionState& state)
 
 #if defined(ENABLE_REGEXP_OPTIMIZATIONS)
 ArrayObject::ArrayObject(ExecutionState& state, Object* proto, ObjectStructure* structure, uint32_t length)
-    : DerivedObject(state, proto, structure->propertyCount())
+    : DerivedObject(structure, proto, structure->propertyCount())
     , m_arrayLength(0)
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
     , m_fastModeData()
@@ -164,7 +164,6 @@ ArrayObject::ArrayObject(ExecutionState& state, Object* proto, ObjectStructure* 
     , m_fastModeData(nullptr)
 #endif
 {
-    m_structure = structure;
     // same fast-mode condition as ArrayObject(ExecutionState&, Object*)
     if (UNLIKELY(state.context()->vmInstance()->didSomePrototypeObjectDefineIndexedProperty()
                  && Object::prototypeChainMayHaveIndexedProperty(proto))) {

@@ -136,15 +136,26 @@ void* ObjectRareData::operator new(size_t size)
     return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
 }
 
+static Value callGetter(ExecutionState& state, JSGetterSetter* accessor, const Value& receiver)
+{
+    if (accessor->hasGetter()) {
+        const Value getter = accessor->getter();
+        if (getter.isObject()) {
+            auto* function = getter.asObject();
+            if (function->isCallable()) {
+                return function->call(state, receiver, 0, nullptr);
+            }
+        }
+    }
+    return Value();
+}
+
 Value ObjectGetResult::valueSlowCase(ExecutionState& state, const Value& receiver) const
 {
     if (LIKELY(isDataProperty())) {
         return m_nativeGetterSetterData.m_nativeGetterSetterData->m_getter(state, m_nativeGetterSetterData.m_object, receiver, m_nativeGetterSetterData.m_internalData);
     }
-    if (m_jsGetterSetter->hasGetter() && m_jsGetterSetter->getter().isCallable()) {
-        return Object::call(state, m_jsGetterSetter->getter(), receiver, 0, nullptr);
-    }
-    return Value();
+    return callGetter(state, m_jsGetterSetter, receiver);
 }
 
 ObjectPropertyDescriptor ObjectGetResult::convertToPropertyDescriptor(ExecutionState& state, const Value& receiver)
@@ -514,7 +525,12 @@ Object::Object(ExecutionState& state, Object::PrototypeIsNullTag)
 }
 
 Object::Object(ExecutionState& state, Object* proto, size_t defaultSpace)
-    : m_structure(state.context()->defaultStructureForObject())
+    : Object(state.context()->defaultStructureForObject(), proto, defaultSpace)
+{
+}
+
+Object::Object(ObjectStructure* structure, Object* proto, size_t defaultSpace)
+    : m_structure(structure)
     , m_prototype(proto)
 {
     // proto has been marked as a prototype object
@@ -2121,8 +2137,8 @@ void Object::sort(ExecutionState& state, uint64_t length, const std::function<bo
 
     while (i < (int64_t)length) {
         Value idx = Value(i);
-        if (hasOwnProperty(state, ObjectPropertyName(state, idx))) {
-            deleteOwnProperty(state, ObjectPropertyName(state, Value(i)));
+        if (!isOrdinary() || hasOwnProperty(state, ObjectPropertyName(state, idx))) {
+            deleteOwnPropertyThrowsException(state, ObjectPropertyName(state, idx));
             i++;
         } else {
             int64_t result;
@@ -2162,10 +2178,7 @@ Value Object::getOwnPropertyUtilForObjectAccCase(ExecutionState& state, size_t i
 {
     Value v = m_values[idx];
     auto gs = v.asPointerValue()->asJSGetterSetter();
-    if (gs->hasGetter() && gs->getter().isCallable()) {
-        return Object::call(state, gs->getter(), receiver, 0, nullptr);
-    }
-    return Value();
+    return callGetter(state, gs, receiver);
 }
 
 bool Object::setOwnPropertyUtilForObjectAccCase(ExecutionState& state, size_t idx, const Value& newValue, const Value& receiver)
