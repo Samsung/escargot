@@ -3352,7 +3352,8 @@ static Value publicFunctionBridge(ExecutionState& state, Value thisValue, size_t
     ExtendedNativeFunctionObject* func = state.resolveCallee()->asExtendedNativeFunctionObject();
     CallPublicFunctionData* code = func->internalSlotAsPointer<CallPublicFunctionData>(FunctionObjectRef::BuiltinFunctionSlot::PublicFunctionIndex);
 
-    ValueRef** newArgv = ALLOCA(sizeof(ValueRef*) * calledArgc, ValueRef*);
+    ValueRef* singleArg;
+    ValueRef** newArgv = calledArgc <= 1 ? &singleArg : ALLOCA(sizeof(ValueRef*) * calledArgc, ValueRef*);
     for (size_t i = 0; i < calledArgc; i++) {
         newArgv[i] = toRef(calledArgv[i]);
     }
@@ -3365,7 +3366,8 @@ static Value publicFunctionBridgeWithNewTarget(ExecutionState& state, Value this
     ExtendedNativeFunctionObject* func = state.resolveCallee()->asExtendedNativeFunctionObject();
     CallPublicFunctionWithNewTargetData* code = func->internalSlotAsPointer<CallPublicFunctionWithNewTargetData>(FunctionObjectRef::BuiltinFunctionSlot::PublicFunctionIndex);
 
-    ValueRef** newArgv = ALLOCA(sizeof(ValueRef*) * calledArgc, ValueRef*);
+    ValueRef* singleArg;
+    ValueRef** newArgv = calledArgc <= 1 ? &singleArg : ALLOCA(sizeof(ValueRef*) * calledArgc, ValueRef*);
     for (size_t i = 0; i < calledArgc; i++) {
         newArgv[i] = toRef(calledArgv[i]);
     }
@@ -3862,24 +3864,55 @@ OptionalRef<ExecutionStateRef> ExecutionStateRef::parent()
 }
 
 // ValueRef
-#define DEFINE_VALUEREF_POINTERVALUE_IS_AS(Name)                                                                     \
-    bool ValueRef::is##Name() { return toImpl(this).isPointerValue() && toImpl(this).asPointerValue()->is##Name(); } \
-    Name##Ref* ValueRef::as##Name() { return toRef(toImpl(this).asPointerValue()->as##Name()); }
+// Typed predicates also accept raw PointerValueRef handles. Both raw and
+// kind-tagged heap references carry the same address once the kind is removed.
+static inline bool isHeapPointerValueRef(ValueRef* value)
+{
+    const auto encoded = EncodedValue::fromPayload(value);
+    const bool isPointer = encoded.isStoredInHeap() && pointerKind(pointerBits(value)) != NumberPointerKind;
+    ASSERT(isPointer == toImpl(value).isPointerValue());
+    return isPointer;
+}
+
+static inline PointerValue* pointerFromValueRef(ValueRef* value)
+{
+    auto* pointer = static_cast<PointerValue*>(untagPointer(pointerBits(value)));
+    ASSERT(toImpl(value).asPointerValue() == pointer);
+    return pointer;
+}
+
+OptionalRef<void> ValueRef::objectExtraData()
+{
+    if (isHeapPointerValueRef(this)) {
+        auto* pointer = pointerFromValueRef(this);
+        if (pointer->isObject()) {
+            return pointer->asObject()->extraData();
+        }
+    }
+    return nullptr;
+}
+
+#define DEFINE_VALUEREF_POINTERVALUE_IS_AS(Name)                                     \
+    bool ValueRef::is##Name()                                                        \
+    {                                                                                \
+        return isHeapPointerValueRef(this) && pointerFromValueRef(this)->is##Name(); \
+    }                                                                                \
+    Name##Ref* ValueRef::as##Name() { return toRef(pointerFromValueRef(this)->as##Name()); }
 
 ESCARGOT_POINTERVALUE_CHILD_REF_LIST(DEFINE_VALUEREF_POINTERVALUE_IS_AS);
 #undef DEFINE_VALUEREF_POINTERVALUE_IS_AS
 
 
-#define DEFINE_VALUEREF_TYPEDARRAY_IS_AS(Name, name, siz, nativeType)                                         \
-    bool ValueRef::is##Name##ArrayObject()                                                                    \
-    {                                                                                                         \
-        return toImpl(this).isPointerValue() && toImpl(this).asPointerValue()->isTypedArrayObject()           \
-            && toImpl(this).asPointerValue()->asTypedArrayObject()->typedArrayType() == TypedArrayType::Name; \
-    }                                                                                                         \
-                                                                                                              \
-    Name##ArrayObjectRef* ValueRef::as##Name##ArrayObject()                                                   \
-    {                                                                                                         \
-        return reinterpret_cast<Name##ArrayObjectRef*>(toImpl(this).asPointerValue()->asTypedArrayObject());  \
+#define DEFINE_VALUEREF_TYPEDARRAY_IS_AS(Name, name, siz, nativeType)                                     \
+    bool ValueRef::is##Name##ArrayObject()                                                                \
+    {                                                                                                     \
+        return isHeapPointerValueRef(this) && pointerFromValueRef(this)->isTypedArrayObject()             \
+            && pointerFromValueRef(this)->asTypedArrayObject()->typedArrayType() == TypedArrayType::Name; \
+    }                                                                                                     \
+                                                                                                          \
+    Name##ArrayObjectRef* ValueRef::as##Name##ArrayObject()                                               \
+    {                                                                                                     \
+        return reinterpret_cast<Name##ArrayObjectRef*>(pointerFromValueRef(this)->asTypedArrayObject());  \
     }
 
 FOR_EACH_TYPEDARRAY_TYPES(DEFINE_VALUEREF_TYPEDARRAY_IS_AS);
@@ -3916,7 +3949,7 @@ bool ValueRef::isUndefined()
 
 bool ValueRef::isPointerValue()
 {
-    return toImpl(this).isPointerValue();
+    return isHeapPointerValueRef(this);
 }
 
 bool ValueRef::isInt32()
@@ -3956,47 +3989,56 @@ bool ValueRef::isConstructible() // can ValueRef::construct
 
 bool ValueRef::isArgumentsObject()
 {
-    return toImpl(this).isPointerValue() && toImpl(this).asPointerValue()->isArgumentsObject();
+    const auto value = toImpl(this);
+    return value.isPointerValue() && value.asPointerValue()->isArgumentsObject();
 }
 
 bool ValueRef::isArrayPrototypeObject()
 {
-    return toImpl(this).isPointerValue() && toImpl(this).asPointerValue()->isArrayPrototypeObject();
+    const auto value = toImpl(this);
+    return value.isPointerValue() && value.asPointerValue()->isArrayPrototypeObject();
 }
 
 bool ValueRef::isGeneratorFunctionObject()
 {
-    return toImpl(this).isPointerValue() && toImpl(this).asPointerValue()->isFunctionObject() && toImpl(this).asPointerValue()->asFunctionObject()->isGenerator();
+    const auto value = toImpl(this);
+    return value.isPointerValue() && value.asPointerValue()->isFunctionObject() && value.asPointerValue()->asFunctionObject()->isGenerator();
 }
 
 bool ValueRef::isGeneratorObject()
 {
-    return toImpl(this).isPointerValue() && toImpl(this).asPointerValue()->isGeneratorObject();
+    const auto value = toImpl(this);
+    return value.isPointerValue() && value.asPointerValue()->isGeneratorObject();
 }
 
 bool ValueRef::isMapIteratorObject()
 {
-    return toImpl(this).isPointerValue() && toImpl(this).asPointerValue()->isMapIteratorObject();
+    const auto value = toImpl(this);
+    return value.isPointerValue() && value.asPointerValue()->isMapIteratorObject();
 }
 
 bool ValueRef::isSetIteratorObject()
 {
-    return toImpl(this).isPointerValue() && toImpl(this).asPointerValue()->isSetIteratorObject();
+    const auto value = toImpl(this);
+    return value.isPointerValue() && value.asPointerValue()->isSetIteratorObject();
 }
 
 bool ValueRef::isTypedArrayObject()
 {
-    return toImpl(this).isPointerValue() && toImpl(this).asPointerValue()->isTypedArrayObject();
+    const auto value = toImpl(this);
+    return value.isPointerValue() && value.asPointerValue()->isTypedArrayObject();
 }
 
 bool ValueRef::isTypedArrayPrototypeObject()
 {
-    return toImpl(this).isPointerValue() && toImpl(this).asPointerValue()->isTypedArrayPrototypeObject();
+    const auto value = toImpl(this);
+    return value.isPointerValue() && value.asPointerValue()->isTypedArrayPrototypeObject();
 }
 
 bool ValueRef::isModuleNamespaceObject()
 {
-    return toImpl(this).isPointerValue() && toImpl(this).asPointerValue()->isModuleNamespaceObject();
+    const auto value = toImpl(this);
+    return value.isPointerValue() && value.asPointerValue()->isModuleNamespaceObject();
 }
 
 bool ValueRef::asBoolean()
@@ -4021,7 +4063,7 @@ uint32_t ValueRef::asUInt32()
 
 PointerValueRef* ValueRef::asPointerValue()
 {
-    return toRef(toImpl(this).asPointerValue());
+    return toRef(pointerFromValueRef(this));
 }
 
 ValueRef* ValueRef::call(ExecutionStateRef* state, ValueRef* receiver, const size_t argc, ValueRef** argv)

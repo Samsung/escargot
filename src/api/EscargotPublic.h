@@ -1085,6 +1085,8 @@ public:
     static ValueRef* createNull();
     static ValueRef* createUndefined();
 
+    // Returns the embedder data for an object receiver, or empty for other values.
+    OptionalRef<void> objectExtraData();
     bool isStoredInHeap();
     bool isBoolean();
     bool isNumber();
