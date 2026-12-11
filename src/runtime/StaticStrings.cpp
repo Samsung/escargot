@@ -33,10 +33,22 @@ void StaticStrings::initStaticStrings()
     AtomicStringMap* atomicStringMap = m_atomicStringMap;
     atomicStringMap->insert(String::emptyString());
 
-#define INIT_STATIC_STRING(name) initStaticStringImpl(name, #name, sizeof(#name) - 1);
-    FOR_EACH_STATIC_STRING(INIT_STATIC_STRING)
-    FOR_EACH_STATIC_THREADING_STRING(INIT_STATIC_STRING)
-#undef INIT_STATIC_STRING
+#define FOR_EACH_EAGER_STRING(F) \
+    FOR_EACH_STATIC_STRING(F)    \
+    FOR_EACH_STATIC_THREADING_STRING(F)
+#define STRING_NAME(name) #name "\0"
+    static constexpr char names[] = FOR_EACH_EAGER_STRING(STRING_NAME);
+#undef STRING_NAME
+#define STRING_MEMBER(name) &StaticStrings::name,
+    static constexpr AtomicString StaticStrings::* members[] = { FOR_EACH_EAGER_STRING(STRING_MEMBER) };
+#undef STRING_MEMBER
+#undef FOR_EACH_EAGER_STRING
+    const char* name = names;
+    for (auto member : members) {
+        size_t length = strlen(name);
+        initStaticStringImpl(this->*member, name, length);
+        name += length + 1;
+    }
 
 #define INIT_STATIC_STRING(atomicString, name) initStaticStringImpl(atomicString, name, sizeof(name) - 1)
 
@@ -90,9 +102,14 @@ void StaticStrings::initStaticStrings()
 
 #undef INIT_STATIC_STRING
 
-#define INIT_STATIC_NUMBER(num) numbers[num].initStaticString(atomicStringMap, new ASCIIString(#num, sizeof(#num) - 1));
-    FOR_EACH_STATIC_NUMBER(INIT_STATIC_NUMBER)
-#undef INIT_STATIC_NUMBER
+#define NUMBER_NAME(num) #num,
+    static constexpr char numberNames[][sizeof("127")] = { FOR_EACH_STATIC_NUMBER(NUMBER_NAME) };
+#undef NUMBER_NAME
+    static_assert(sizeof(numberNames) / sizeof(numberNames[0]) == ESCARGOT_STRINGS_NUMBERS_MAX, "number string table size");
+    for (size_t i = 0; i < ESCARGOT_STRINGS_NUMBERS_MAX; ++i) {
+        const char* name = numberNames[i];
+        numbers[i].initStaticString(atomicStringMap, new ASCIIString(name, strlen(name)));
+    }
 
     for (unsigned i = 0; i < ESCARGOT_ASCII_TABLE_MAX / 2; i++) {
         const char c = static_cast<char>(i);
@@ -105,15 +122,6 @@ void StaticStrings::initStaticStrings()
         buf[1] = 0;
         asciiTable[i].initStaticString(atomicStringMap, new Latin1String(buf, 1));
     }
-
-#define DECLARE_LAZY_STATIC_STRING(Name, unused) m_lazy##Name = AtomicString();
-    FOR_EACH_LAZY_STATIC_STRING(DECLARE_LAZY_STATIC_STRING);
-    FOR_EACH_LAZY_WASM_STATIC_STRING(DECLARE_LAZY_STATIC_STRING);
-    FOR_EACH_LAZY_DEBUGGER_STATIC_STRING(DECLARE_LAZY_STATIC_STRING);
-    FOR_EACH_LAZY_INTL_STATIC_STRING(DECLARE_LAZY_STATIC_STRING);
-    FOR_EACH_LAZY_TEMPORAL_STATIC_STRING(DECLARE_LAZY_STATIC_STRING);
-    FOR_EACH_LAZY_THREADING_STATIC_STRING(DECLARE_LAZY_STATIC_STRING);
-#undef DECLARE_LAZY_STATIC_STRING
 }
 
 #define DECLARE_LAZY_STATIC_STRING(Name, stringContent)                                                                                 \
