@@ -2894,6 +2894,97 @@ TEST(ArrayBufferView, BoundsFollowResizeAndDetach)
     EXPECT_TRUE(result.isSuccessful());
 }
 
+TEST(ArrayBuffer, TransferToFixedLengthRechecksDetachmentAfterLengthConversion)
+{
+    const char source[] = R"JS(
+        (() => {
+            const failures = [];
+            for (const resizable of [false, true]) {
+                for (const hook of ["valueOf", "toString", Symbol.toPrimitive]) {
+                    for (const detach of ["transfer", "transferToFixedLength"]) {
+                        for (const length of [0, 4]) {
+                            const buffer = resizable
+                                ? new ArrayBuffer(8, { maxByteLength: 16 })
+                                : new ArrayBuffer(8);
+                            let calls = 0;
+                            const newLength = { [hook]() {
+                                ++calls;
+                                buffer[detach]();
+                                return length;
+                            } };
+                            let error;
+                            try {
+                                buffer.transferToFixedLength(newLength);
+                            } catch (caught) {
+                                error = caught;
+                            }
+                            if (!(error instanceof TypeError) || calls !== 1 || !buffer.detached) {
+                                failures.push([resizable, String(hook), detach, length].join(":"));
+                            }
+                        }
+                    }
+                }
+            }
+            return failures.join("|");
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("transfer-to-fixed-length-detachment.js"), false), "");
+}
+
+TEST(ArrayBuffer, TransferToFixedLengthPreservesLengthConversionOrdering)
+{
+    const char source[] = R"JS(
+        (() => {
+            for (const invalid of [-1, Infinity, 9007199254740992]) {
+                const buffer = new ArrayBuffer(8);
+                try {
+                    buffer.transferToFixedLength({ valueOf() {
+                        buffer.transfer();
+                        return invalid;
+                    } });
+                    return false;
+                } catch (error) {
+                    if (!(error instanceof RangeError) || !buffer.detached) return false;
+                }
+            }
+
+            const buffer = new ArrayBuffer(8);
+            const marker = {};
+            try {
+                buffer.transferToFixedLength({ valueOf() {
+                    buffer.transfer();
+                    throw marker;
+                } });
+                return false;
+            } catch (error) {
+                if (error !== marker || !buffer.detached) return false;
+            }
+
+            const resizable = new ArrayBuffer(8, { maxByteLength: 16 });
+            new Uint8Array(resizable).set([1, 2, 3, 4, 5, 6, 7, 8]);
+            let conversions = 0;
+            const fixed = resizable.transferToFixedLength({ [Symbol.toPrimitive](hint) {
+                if (hint !== "number") throw new Error("unexpected hint");
+                ++conversions;
+                resizable.resize(4);
+                return 6;
+            } });
+            if (conversions !== 1 || !resizable.detached || fixed.resizable || fixed.byteLength !== 6) return false;
+            if (String(new Uint8Array(fixed)) !== "1,2,3,4,0,0") return false;
+
+            for (const length of [undefined, 0, 4, 12]) {
+                const original = new ArrayBuffer(8);
+                const transferred = original.transferToFixedLength(length);
+                if (!original.detached || transferred.resizable || transferred.byteLength !== (length ?? 8)) return false;
+            }
+            return true;
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("transfer-to-fixed-length-conversion.js"), false), "true");
+}
+
 TEST(BackingStore, Basic1)
 {
     Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {

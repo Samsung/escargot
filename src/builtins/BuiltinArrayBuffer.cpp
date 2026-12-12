@@ -186,6 +186,7 @@ static Value builtinArrayBufferTransferToFixedLength(ExecutionState& state, Valu
         }
     }
 
+    obj->throwTypeErrorIfDetached(state);
     ArrayBuffer* newValue = ArrayBufferObject::allocateArrayBuffer(state, state.context()->globalObject()->arrayBuffer(), newByteLength, newByteLength, false);
     // Let copyLength be min(newByteLength, O.[[ArrayBufferByteLength]]).
     // Perform CopyDataBlockBytes(toBlock, 0, fromBlock, 0, copyLength).
