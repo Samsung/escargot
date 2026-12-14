@@ -2557,6 +2557,41 @@ jobs:
       run: |
         $RUNNER --arch=x86_64 --engine="$GITHUB_WORKSPACE/out/cctest/napi/cctest" cctest
 
+  # The Rust crates in build/rust build the engine themselves through
+  # escargot-sys/build.rs (CMake, -DESCARGOT_C_API=ON), so this job has no
+  # separate engine build step. It catches C API changes that break the
+  # bindings, which no other job compiles.
+  build-test-rust:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: build/rust
+    steps:
+    - uses: Wandalen/wretry.action@v3
+      with:
+        action: actions/checkout@v5
+        attempt_limit: 3
+        attempt_delay: 10000
+    # The engine build needs GCutil only; the tests are in the crates.
+    - name: Init required submodules
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init -- third_party/GCutil && break
+          echo "submodule update failed (attempt $i/3), retrying in 10s..." >&2
+          sleep 10
+        done
+    # The default features load the system ICU at runtime (dlopen).
+    - name: Install Packages
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libicu-dev
+    - name: Check formatting
+      run: cargo fmt --check
+    - name: Test with default features (ICU, Temporal)
+      run: cargo test --locked
+    - name: Test without ICU
+      run: cargo test --locked --no-default-features
+
   build-test-codecache:
     runs-on: ubuntu-latest
     steps:
