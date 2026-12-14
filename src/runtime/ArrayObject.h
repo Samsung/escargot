@@ -41,7 +41,7 @@ class ArrayObject : public DerivedObject {
     friend class Global;
     friend class Interpreter;
     friend class InterpreterSlowPath;
-    friend class EnumerateObject;
+    friend class EnumerateObjectWithSnapshot;
     friend class EnumerateObjectWithDestruction;
     friend class EnumerateObjectWithIteration;
     friend class ArrayIteratorObject;

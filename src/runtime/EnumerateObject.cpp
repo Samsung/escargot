@@ -25,43 +25,49 @@
 
 namespace Escargot {
 
-bool EnumerateObject::checkLastEnumerateKey(ExecutionState& state)
+EnumerateObject* EnumerateObjectWithSnapshot::prepareNextKey(ExecutionState& state)
 {
     if (UNLIKELY(checkIfModified(state))) {
-        update(state);
-    }
-
-    if (m_index < m_keys.size()) {
-        return false;
-    }
-    return true;
-}
-
-void EnumerateObject::update(ExecutionState& state)
-{
-    EncodedValueTightVector newKeys;
-    executeEnumeration(state, newKeys);
-
-    VectorWithInlineStorage<32, Value, GCUtil::gc_malloc_allocator<Value>> differenceKeys;
-    for (size_t i = 0; i < newKeys.size(); i++) {
-        const auto& key = newKeys[i];
-        // If a property that has not yet been visited during enumeration is deleted, then it will not be visited.
-        if (std::find(m_keys.begin(), m_keys.begin() + m_index, key) == m_keys.begin() + m_index && std::find(m_keys.begin() + m_index, m_keys.end(), key) != m_keys.end()) {
-            // If new properties are added to the object being enumerated during enumeration,
-            // the newly added properties are not guaranteed to be visited in the active enumeration.
-            differenceKeys.push_back(key);
+        if (auto replacement = update(state)) {
+            auto* next = replacement->prepareNextKey(state);
+            if (!next) {
+                delete replacement.value();
+            }
+            return next;
         }
     }
 
-    m_index = 0;
-    m_keys.clear();
-    m_keys.resizeWithUninitializedValues(differenceKeys.size());
-    for (size_t i = 0; i < differenceKeys.size(); i++) {
-        m_keys[i] = differenceKeys[i];
-    }
+    return m_index < m_keys.size() ? this : nullptr;
 }
 
-bool EnumerateObject::checkIfModified(ExecutionState& state)
+Optional<EnumerateObject*> EnumerateObjectWithSnapshot::update(ExecutionState& state)
+{
+    EncodedValueTightVector newKeys;
+    if (auto replacement = executeEnumeration(state, newKeys)) {
+        return replacement;
+    }
+
+    VectorWithInlineStorage<32, Value, GCUtil::gc_malloc_allocator<Value>> remainingKeys;
+    for (size_t i = 0; i < newKeys.size(); i++) {
+        const auto& key = newKeys[i];
+        // Retain only keys that were still pending in the previous snapshot.
+        if (std::find(m_keys.begin() + m_index, m_keys.end(), key) != m_keys.end()) {
+            remainingKeys.push_back(key);
+        }
+    }
+
+    // Keep the visited prefix so a later change to the prototype chain can
+    // transfer all visited names to a Proxy enumerator.
+    if (m_keys.size() != m_index + remainingKeys.size()) {
+        m_keys.resizeWithUninitializedValues(m_index + remainingKeys.size());
+    }
+    for (size_t i = 0; i < remainingKeys.size(); i++) {
+        m_keys[m_index + i] = remainingKeys[i];
+    }
+    return NullOption;
+}
+
+bool EnumerateObjectWithSnapshot::checkIfModified(ExecutionState& state)
 {
     if (m_object->isArrayObject()) {
         ArrayObject* obj = m_object->asArrayObject();
@@ -180,7 +186,7 @@ void EnumerateObjectWithDestruction::fillRestElement(ExecutionState& state, Obje
     }
 }
 
-void EnumerateObjectWithDestruction::executeEnumeration(ExecutionState& state, EncodedValueTightVector& keys)
+Optional<EnumerateObject*> EnumerateObjectWithDestruction::executeEnumeration(ExecutionState& state, EncodedValueTightVector& keys)
 {
     ASSERT(!!m_object);
 
@@ -192,7 +198,7 @@ void EnumerateObjectWithDestruction::executeEnumeration(ExecutionState& state, E
         for (size_t i = 0; i < ownKeys.size(); i++) {
             keys[i] = ownKeys[i];
         }
-        return;
+        return NullOption;
     }
 
     if (m_object->isArrayObject()) {
@@ -210,7 +216,7 @@ void EnumerateObjectWithDestruction::executeEnumeration(ExecutionState& state, E
                 static_cast<EncodedValueTightVector*>(data)->pushBack(name.toPropertyKeyValue(state));
             }
             return true; }, &keys, false);
-        return;
+        return NullOption;
     }
 
     struct Properties {
@@ -248,6 +254,7 @@ void EnumerateObjectWithDestruction::executeEnumeration(ExecutionState& state, E
     for (auto& v : properties.symbols) {
         keys[idx++] = v;
     }
+    return NullOption;
 }
 
 bool EnumerateObjectWithDestruction::checkIfModified(ExecutionState& state)
@@ -270,10 +277,112 @@ bool EnumerateObjectWithDestruction::checkIfModified(ExecutionState& state)
         return true;
     }
 
-    return EnumerateObject::checkIfModified(state);
+    return EnumerateObjectWithSnapshot::checkIfModified(state);
 }
 
-void EnumerateObjectWithIteration::executeEnumeration(ExecutionState& state, EncodedValueTightVector& keys)
+struct ForInKeyHash {
+    size_t operator()(String* key) const
+    {
+        return key->hashValue();
+    }
+};
+
+struct ForInKeyEqual {
+    bool operator()(String* a, String* b) const
+    {
+        return a == b || a->equals(b);
+    }
+};
+
+using ForInVisitedKeys = HashSet<String*, ForInKeyHash, ForInKeyEqual, GCUtil::gc_malloc_allocator<String*>>;
+
+class EnumerateObjectWithProxyIteration final : public EnumerateObject {
+public:
+    explicit EnumerateObjectWithProxyIteration(Object* object)
+        : EnumerateObject(object)
+        , m_nextKey(0)
+        , m_depth(0)
+    {
+    }
+
+    EnumerateObjectWithProxyIteration(Object* object, const EncodedValueTightVector& visitedKeys, size_t visitedCount)
+        : EnumerateObjectWithProxyIteration(object)
+    {
+        for (size_t i = 0; i < visitedCount; ++i) {
+            m_visited.insert(Value(visitedKeys[i]).asString());
+        }
+    }
+
+    EnumerateObject* prepareNextKey(ExecutionState& state) override;
+
+private:
+    Object::OwnPropertyKeyVector m_ownKeys;
+    ForInVisitedKeys m_visited;
+    size_t m_nextKey;
+    size_t m_depth;
+};
+
+EnumerateObject* EnumerateObjectWithProxyIteration::prepareNextKey(ExecutionState& state)
+{
+    if (m_index < m_keys.size()) {
+        return this;
+    }
+
+    if (!m_depth) {
+        m_ownKeys = m_object->ownPropertyKeys(state);
+        m_depth = 1;
+    }
+
+    // Read each descriptor just before visiting its key so deletions and traps
+    // occurring between iterations are visible.
+    while (m_object) {
+        while (m_nextKey < m_ownKeys.size()) {
+            Value key = m_ownKeys[m_nextKey++];
+            if (!key.isString() || m_visited.count(key.asString())) {
+                continue;
+            }
+            auto desc = m_object->getOwnProperty(state, ObjectPropertyName(state, key));
+            if (!desc.hasValue()) {
+                continue;
+            }
+            m_visited.insert(key.asString());
+            if (desc.isEnumerable()) {
+                if (m_keys.empty()) {
+                    m_keys.resizeWithUninitializedValues(1);
+                }
+                m_keys[0] = key;
+                m_index = 0;
+                return this;
+            }
+        }
+        Value prototype = m_object->getPrototype(state);
+        m_object = prototype.isObject() ? prototype.asObject() : nullptr;
+        if (m_object) {
+            if (UNLIKELY(++m_depth > 1024 * 128)) {
+                ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Maximum call stack size exceeded");
+            }
+            m_ownKeys = m_object->ownPropertyKeys(state);
+            m_nextKey = 0;
+        }
+    }
+    return nullptr;
+}
+
+EnumerateObject* EnumerateObjectWithIteration::create(ExecutionState& state, Object* object)
+{
+    if (UNLIKELY(object->isProxyObject())) {
+        return new EnumerateObjectWithProxyIteration(object);
+    }
+
+    auto* enumerator = new EnumerateObjectWithIteration(object);
+    if (auto replacement = enumerator->executeEnumeration(state, enumerator->m_keys)) {
+        delete enumerator;
+        return replacement.value();
+    }
+    return enumerator;
+}
+
+Optional<EnumerateObject*> EnumerateObjectWithIteration::executeEnumeration(ExecutionState& state, EncodedValueTightVector& keys)
 {
     ASSERT(!!m_object);
     m_hiddenClassChain.clear();
@@ -281,7 +390,7 @@ void EnumerateObjectWithIteration::executeEnumeration(ExecutionState& state, Enc
     if (UNLIKELY(m_object->isArrayObject())) {
         m_arrayLength = m_object->asArrayObject()->arrayLength(state);
     } else if (UNLIKELY(m_object->isTypedArrayObject() && m_object->asTypedArrayObject()->buffer()->isDetachedBuffer())) {
-        return;
+        return NullOption;
     }
 
     bool shouldSearchProto = false;
@@ -289,6 +398,9 @@ void EnumerateObjectWithIteration::executeEnumeration(ExecutionState& state, Enc
 
     Object* proto = m_object->getPrototypeObject(state);
     while (proto) {
+        if (UNLIKELY(proto->isProxyObject())) {
+            return new EnumerateObjectWithProxyIteration(m_object, m_keys, m_index);
+        }
         if (!shouldSearchProto) {
             if (proto->hasOwnEnumeration()) {
                 proto->enumeration(state, [](ExecutionState& state, Object* self, const ObjectPropertyName& name, const ObjectStructurePropertyDescriptor& desc, void* data) -> bool {
@@ -315,20 +427,8 @@ void EnumerateObjectWithIteration::executeEnumeration(ExecutionState& state, Enc
 
     if (shouldSearchProto) {
         // TODO sorting properties
-        struct KeyHash {
-            size_t operator()(String* key) const
-            {
-                return key->hashValue();
-            }
-        };
-        struct KeyEqual {
-            bool operator()(String* a, String* b) const
-            {
-                return a == b || a->equals(b);
-            }
-        };
         struct EData {
-            std::unordered_set<String*, KeyHash, KeyEqual, GCUtil::gc_malloc_allocator<String*>> visitedKeys;
+            ForInVisitedKeys visitedKeys;
             VectorWithInlineStorage<32, EncodedValue, GCUtil::gc_malloc_allocator<EncodedValue>> keys;
         } eData;
 
@@ -386,26 +486,19 @@ void EnumerateObjectWithIteration::executeEnumeration(ExecutionState& state, Enc
                 return true; }, &keys);
         }
     }
+    return NullOption;
 }
 
 bool EnumerateObjectWithIteration::checkIfModified(ExecutionState& state)
 {
-    Object* obj = m_object;
-    for (size_t i = 0; i < m_hiddenClassChain.size(); i++) {
-        auto hc = m_hiddenClassChain[i];
-        ObjectStructure* structure = obj->structure();
-        if (UNLIKELY(hc != structure)) {
+    Object* object = m_object;
+    for (auto* structure : m_hiddenClassChain) {
+        if (UNLIKELY(!object || structure != object->structure())) {
             return true;
         }
-        Object* val = obj->getPrototypeObject(state);
-        if (val) {
-            obj = val;
-        } else {
-            break;
-        }
+        object = object->getPrototypeObject(state);
     }
 
-    return EnumerateObject::checkIfModified(state);
+    return object || EnumerateObjectWithSnapshot::checkIfModified(state);
 }
 } // namespace Escargot
-;

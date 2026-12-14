@@ -6346,7 +6346,7 @@ NEVER_INLINE void InterpreterSlowPath::createEnumerateObject(ExecutionState& sta
     if (isDestruction) {
         enumObj = new EnumerateObjectWithDestruction(state, obj, code->m_isObjectRest);
     } else {
-        enumObj = new EnumerateObjectWithIteration(state, obj);
+        enumObj = EnumerateObjectWithIteration::create(state, obj);
     }
     registerFile[code->m_dataRegisterIndex] = Value(enumObj);
 }
@@ -6355,12 +6355,16 @@ NEVER_INLINE size_t InterpreterSlowPath::checkLastEnumerateKey(ExecutionState& s
 {
     publishProgramCounter(state, code);
     EnumerateObject* data = (EnumerateObject*)registerFile[code->m_registerIndex].asPointerValue();
-    if (data->checkLastEnumerateKey(state)) {
-        registerFile[code->m_registerIndex] = Value();
-        delete data;
-        return jumpTo(codeBuffer, code->m_exitPosition);
+    auto* next = data->prepareNextKey(state);
+    if (LIKELY(next == data)) {
+        return programCounter + sizeof(CheckLastEnumerateKey);
     }
-    return programCounter + sizeof(CheckLastEnumerateKey);
+    registerFile[code->m_registerIndex] = next ? Value(next) : Value();
+    delete data;
+    if (next) {
+        return programCounter + sizeof(CheckLastEnumerateKey);
+    }
+    return jumpTo(codeBuffer, code->m_exitPosition);
 }
 
 NEVER_INLINE void InterpreterSlowPath::markEnumerateKey(ExecutionState& state, MarkEnumerateKey* code, Value* registerFile)
