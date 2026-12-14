@@ -31,7 +31,8 @@ public:
         return true;
     }
 
-    bool checkLastEnumerateKey(ExecutionState& state);
+    // Returns the active enumerator if a key is ready.
+    virtual EnumerateObject* prepareNextKey(ExecutionState& state) = 0;
 
     virtual void fillRestElement(ExecutionState& state, Object* result)
     {
@@ -45,29 +46,42 @@ protected:
     EnumerateObject(Object* obj)
         : m_index(0)
         , m_object(obj)
-        , m_arrayLength(0)
     {
         ASSERT(!!m_object);
     }
 
-    void update(ExecutionState& state);
+    Object* m_object;
+};
 
-    virtual void executeEnumeration(ExecutionState& state, EncodedValueTightVector& keys) = 0;
+class EnumerateObjectWithSnapshot : public EnumerateObject {
+public:
+    EnumerateObject* prepareNextKey(ExecutionState& state) override;
+
+protected:
+    explicit EnumerateObjectWithSnapshot(Object* object)
+        : EnumerateObject(object)
+        , m_arrayLength(0)
+    {
+    }
+
+    Optional<EnumerateObject*> update(ExecutionState& state);
+
+    // A change in the prototype chain can require a Proxy enumerator.
+    virtual Optional<EnumerateObject*> executeEnumeration(ExecutionState& state, EncodedValueTightVector& keys) = 0;
     virtual bool checkIfModified(ExecutionState& state);
 
-    Object* m_object;
     uint32_t m_arrayLength;
 };
 
 // enumerate object for destruction operation e.g. var obj = { a, ...b };
 // include symbol, exclude prototype chain and check modification during enumetation
-class EnumerateObjectWithDestruction : public EnumerateObject {
+class EnumerateObjectWithDestruction : public EnumerateObjectWithSnapshot {
 public:
     // for an object pattern with a rest element (isObjectRest), the own keys are read only
     // when the rest element is filled, after every other property of the pattern is bound,
     // and m_keys holds the excluded keys until then
     EnumerateObjectWithDestruction(ExecutionState& state, Object* obj, bool isObjectRest = false)
-        : EnumerateObject(obj)
+        : EnumerateObjectWithSnapshot(obj)
         , m_hiddenClass(nullptr)
     {
         if (!isObjectRest) {
@@ -90,7 +104,7 @@ public:
     void* operator new[](size_t size) = delete;
 
 protected:
-    virtual void executeEnumeration(ExecutionState& state, EncodedValueTightVector& keys) override;
+    Optional<EnumerateObject*> executeEnumeration(ExecutionState& state, EncodedValueTightVector& keys) override;
     virtual bool checkIfModified(ExecutionState& state) override;
 
     // m_hiddenClass is left null only for a proxy (see executeEnumeration)
@@ -106,13 +120,9 @@ protected:
 
 // enumerate object for iteration operation (for-in)
 // exclude symbol, include prototype chain and check modification during enumeration
-class EnumerateObjectWithIteration : public EnumerateObject {
+class EnumerateObjectWithIteration : public EnumerateObjectWithSnapshot {
 public:
-    EnumerateObjectWithIteration(ExecutionState& state, Object* obj)
-        : EnumerateObject(obj)
-    {
-        executeEnumeration(state, m_keys);
-    }
+    static EnumerateObject* create(ExecutionState& state, Object* object);
 
     inline void* operator new(size_t size, void* p)
     {
@@ -121,9 +131,14 @@ public:
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
 
-protected:
-    virtual void executeEnumeration(ExecutionState& state, EncodedValueTightVector& keys) override;
-    virtual bool checkIfModified(ExecutionState& state) override;
+private:
+    explicit EnumerateObjectWithIteration(Object* object)
+        : EnumerateObjectWithSnapshot(object)
+    {
+    }
+
+    Optional<EnumerateObject*> executeEnumeration(ExecutionState& state, EncodedValueTightVector& keys) override;
+    bool checkIfModified(ExecutionState& state) override;
 
     Vector<ObjectStructure*, GCUtil::gc_malloc_allocator<ObjectStructure*>> m_hiddenClassChain;
 };
