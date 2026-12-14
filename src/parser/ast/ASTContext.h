@@ -147,6 +147,7 @@ struct ASTBlockContext {
     ASTNodeType m_nodeType;
     LexicalBlockIndex m_blockIndex;
     LexicalBlockIndex m_parentBlockIndex;
+    bool m_isSimpleCatchParameter : 1;
     ASTBlockContextNameInfoVector m_names;
     AtomicStringVector m_usingNames;
     AtomicStringVector m_funcDeclNames;
@@ -169,6 +170,7 @@ struct ASTBlockContext {
         : m_nodeType(ASTNodeType::ASTNodeTypeError)
         , m_blockIndex(LEXICAL_BLOCK_INDEX_MAX)
         , m_parentBlockIndex(LEXICAL_BLOCK_INDEX_MAX)
+        , m_isSimpleCatchParameter(false)
 #ifndef NDEBUG
         , m_loc(SIZE_MAX, SIZE_MAX, SIZE_MAX)
 #endif
@@ -313,6 +315,7 @@ struct ASTScopeContext {
     bool m_allowArguments : 1;
     bool m_hasExplicitArgumentsDeclaration : 1;
     bool m_hasBodyArgumentsVarDeclaration : 1;
+    bool m_copiesAnnexBFunctionBinding : 1;
     bool m_needRareData : 1;
 #ifndef ESCARGOT_DEBUGGER
     bool m_hasStringArguments : 1;
@@ -712,6 +715,7 @@ struct ASTScopeContext {
         , m_allowArguments(true)
         , m_hasExplicitArgumentsDeclaration(false)
         , m_hasBodyArgumentsVarDeclaration(false)
+        , m_copiesAnnexBFunctionBinding(false)
         , m_needRareData(false)
 #ifndef ESCARGOT_DEBUGGER
         , m_hasStringArguments(false)

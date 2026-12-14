@@ -24,8 +24,9 @@ namespace Escargot {
 
 class FunctionDeclarationNode : public StatementNode {
 public:
-    FunctionDeclarationNode(size_t /*subCodeBlockIndex not used yet*/, const AtomicString& functionName)
+    FunctionDeclarationNode(size_t subCodeBlockIndex, const AtomicString& functionName)
         : m_functionName(functionName)
+        , m_subCodeBlockIndex(subCodeBlockIndex)
     {
     }
 
@@ -34,10 +35,36 @@ public:
     virtual void generateStatementByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context) override
     {
         codeBlock->m_shouldClearStack = true;
+
+        auto* scope = context->m_codeBlock;
+        if (!scope->childBlockAt(m_subCodeBlockIndex)->copiesAnnexBFunctionBinding()) {
+            return;
+        }
+
+        // Block instantiation creates the lexical function. Evaluation of the
+        // declaration copies the current lexical value into its var binding.
+        IdentifierNode identifier(m_functionName);
+        identifier.m_loc = m_loc;
+        auto value = context->getRegister();
+        identifier.generateExpressionByteCode(codeBlock, context, value);
+
+        if (!scope->canUseIndexedVariableStorage()) {
+            codeBlock->pushCode(InitializeByName(ByteCodeLOC(m_loc.index), value, m_functionName, false), context, m_loc.index);
+        } else {
+            auto binding = scope->indexedIdentifierInfo(m_functionName, context, true);
+            ASSERT(binding.m_isResultSaved && binding.m_type == InterpretedCodeBlock::IndexedIdentifierInfo::VarDeclared);
+            if (binding.m_isStackAllocated) {
+                codeBlock->pushCode(Move(ByteCodeLOC(m_loc.index), value, REGULAR_REGISTER_LIMIT + binding.m_index), context, m_loc.index);
+            } else {
+                codeBlock->pushCode(StoreByHeapIndex(ByteCodeLOC(m_loc.index), value, binding.m_upperIndex, binding.m_index), context, m_loc.index);
+            }
+        }
+        context->giveUpRegister();
     }
 
 private:
     AtomicString m_functionName;
+    size_t m_subCodeBlockIndex;
 };
 } // namespace Escargot
 

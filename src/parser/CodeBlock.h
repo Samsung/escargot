@@ -795,6 +795,11 @@ public:
         return m_isFunctionDeclaration;
     }
 
+    bool copiesAnnexBFunctionBinding() const
+    {
+        return m_copiesAnnexBFunctionBinding;
+    }
+
     bool isFunctionExpression() const
     {
         return m_isFunctionExpression;
@@ -1035,7 +1040,7 @@ public:
         return false;
     }
 
-    IndexedIdentifierInfo indexedIdentifierInfo(const AtomicString& name, ByteCodeGenerateContext* context);
+    IndexedIdentifierInfo indexedIdentifierInfo(const AtomicString& name, ByteCodeGenerateContext* context, bool skipLexicalBindings = false);
 
     size_t findVarName(const AtomicString& name);
 
@@ -1156,6 +1161,7 @@ protected:
     bool m_usesArgumentsObject : 1;
     bool m_isFunctionExpression : 1;
     bool m_isFunctionDeclaration : 1;
+    bool m_copiesAnnexBFunctionBinding : 1;
     bool m_isArrowFunctionExpression : 1;
     // one expression only arrow function only contains one expression in body(no param, no placeholder, no brace)
     bool m_isOneExpressionOnlyVirtualArrowFunctionExpression : 1;

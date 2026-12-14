@@ -260,6 +260,7 @@ InterpretedCodeBlock::InterpretedCodeBlock(Context* ctx, Script* script)
     , m_usesArgumentsObject(false)
     , m_isFunctionExpression(false)
     , m_isFunctionDeclaration(false)
+    , m_copiesAnnexBFunctionBinding(false)
     , m_isArrowFunctionExpression(false)
     , m_isOneExpressionOnlyVirtualArrowFunctionExpression(false)
     , m_isFunctionBodyOnlyVirtualArrowFunctionExpression(false)
@@ -354,6 +355,7 @@ void InterpretedCodeBlock::recordFunctionParsingInfo(ASTScopeContext* scopeCtx, 
     bool isFE = scopeCtx->m_nodeType == FunctionExpression || scopeCtx->m_nodeType == ArrowFunctionExpression;
     bool isFD = scopeCtx->m_nodeType == FunctionDeclaration;
     m_isFunctionDeclaration = isFD;
+    m_copiesAnnexBFunctionBinding = scopeCtx->m_copiesAnnexBFunctionBinding;
     m_isFunctionExpression = isFE;
 
     m_isArrowFunctionExpression = scopeCtx->m_isArrowFunctionExpression;
@@ -860,7 +862,7 @@ bool InterpretedCodeBlock::needsToLoadThisBindingFromEnvironment()
     return false;
 }
 
-InterpretedCodeBlock::IndexedIdentifierInfo InterpretedCodeBlock::indexedIdentifierInfo(const AtomicString& name, ByteCodeGenerateContext* generatorContext)
+InterpretedCodeBlock::IndexedIdentifierInfo InterpretedCodeBlock::indexedIdentifierInfo(const AtomicString& name, ByteCodeGenerateContext* generatorContext, bool skipLexicalBindings)
 {
     size_t upperIndex = 0;
     IndexedIdentifierInfo info;
@@ -880,7 +882,7 @@ InterpretedCodeBlock::IndexedIdentifierInfo InterpretedCodeBlock::indexedIdentif
 
             ASSERT(bi);
 
-            for (size_t i = 0; i < bi->identifiers().size(); i++) {
+            for (size_t i = 0; !skipLexicalBindings && i < bi->identifiers().size(); i++) {
                 if (bi->identifiers()[i].m_name == name) {
                     info.m_isResultSaved = true;
                     info.m_isStackAllocated = bi->identifiers()[i].m_needToAllocateOnStack;

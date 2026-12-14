@@ -230,7 +230,7 @@ void CodeCacheWriter::storeInterpretedCodeBlock(InterpretedCodeBlock* codeBlock)
     m_buffer.put(codeBlock->m_functionBodyBlockIndex);
     m_buffer.put(codeBlock->m_lexicalBlockIndexFunctionLocatedIn);
 
-    m_buffer.ensureSize(32 * sizeof(bool));
+    m_buffer.ensureSize(33 * sizeof(bool));
     m_buffer.put(codeBlock->m_isFunctionNameUsedBySelf);
     m_buffer.put(codeBlock->m_isFunctionNameSaveOnHeap);
     m_buffer.put(codeBlock->m_isFunctionNameExplicitlyDeclared);
@@ -247,6 +247,7 @@ void CodeCacheWriter::storeInterpretedCodeBlock(InterpretedCodeBlock* codeBlock)
     m_buffer.put(codeBlock->m_usesArgumentsObject);
     m_buffer.put(codeBlock->m_isFunctionExpression);
     m_buffer.put(codeBlock->m_isFunctionDeclaration);
+    m_buffer.put(codeBlock->m_copiesAnnexBFunctionBinding);
     m_buffer.put(codeBlock->m_isArrowFunctionExpression);
     m_buffer.put(codeBlock->m_isOneExpressionOnlyVirtualArrowFunctionExpression);
     m_buffer.put(codeBlock->m_isFunctionBodyOnlyVirtualArrowFunctionExpression);
@@ -930,6 +931,7 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
     codeBlock->m_usesArgumentsObject = m_buffer.get<bool>();
     codeBlock->m_isFunctionExpression = m_buffer.get<bool>();
     codeBlock->m_isFunctionDeclaration = m_buffer.get<bool>();
+    codeBlock->m_copiesAnnexBFunctionBinding = m_buffer.get<bool>();
     codeBlock->m_isArrowFunctionExpression = m_buffer.get<bool>();
     codeBlock->m_isOneExpressionOnlyVirtualArrowFunctionExpression = m_buffer.get<bool>();
     codeBlock->m_isFunctionBodyOnlyVirtualArrowFunctionExpression = m_buffer.get<bool>();
