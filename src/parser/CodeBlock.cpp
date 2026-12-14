@@ -58,6 +58,7 @@ InterpretedCodeBlockWithRareData::InterpretedCodeBlockWithRareData(Context* ctx,
     , m_rareData(new InterpretedCodeBlockRareData(scopeCtx->m_varNamesMap, scopeCtx->m_classPrivateNames))
 {
     ASSERT(scopeCtx->m_needRareData);
+    m_rareData->m_paramsStartLOC = scopeCtx->m_paramsStartLOC;
 #ifdef ESCARGOT_DEBUGGER
     m_rareData->m_debuggerLineStart = scopeCtx->m_debuggerLineStart;
 #endif /* ESCARGOT_DEBUGGER */
@@ -68,6 +69,7 @@ InterpretedCodeBlockWithRareData::InterpretedCodeBlockWithRareData(Context* ctx,
     , m_rareData(new InterpretedCodeBlockRareData(scopeCtx->m_varNamesMap, scopeCtx->m_classPrivateNames))
 {
     ASSERT(scopeCtx->m_needRareData);
+    m_rareData->m_paramsStartLOC = scopeCtx->m_paramsStartLOC;
 #ifdef ESCARGOT_DEBUGGER
     m_rareData->m_debuggerLineStart = scopeCtx->m_debuggerLineStart;
 #endif /* ESCARGOT_DEBUGGER */

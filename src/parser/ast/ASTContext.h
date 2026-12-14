@@ -341,6 +341,8 @@ struct ASTScopeContext {
 #else
     NodeLOC m_bodyEndLOC;
 #endif
+    // location of the parameter list of a method with a computed key (index is SIZE_MAX otherwise)
+    ExtendedNodeLOC m_paramsStartLOC;
 
 #ifdef ESCARGOT_DEBUGGER
     // This field is storing line info data for class field initializers
@@ -732,6 +734,7 @@ struct ASTScopeContext {
 #else
         , m_bodyEndLOC(SIZE_MAX)
 #endif
+        , m_paramsStartLOC(SIZE_MAX, SIZE_MAX, SIZE_MAX)
 #ifdef ESCARGOT_DEBUGGER
         , m_debuggerLineStart(SIZE_MAX)
 #endif /* ESCARGOT_DEBUGGER */

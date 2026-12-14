@@ -295,6 +295,12 @@ void CodeCacheWriter::storeInterpretedCodeBlock(InterpretedCodeBlock* codeBlock)
             m_buffer.ensureSize(sizeof(size_t));
             m_buffer.put((size_t)0);
         }
+
+        const ExtendedNodeLOC& paramsStart = codeBlock->rareData()->m_paramsStartLOC;
+        m_buffer.ensureSize(3 * sizeof(size_t));
+        m_buffer.put(paramsStart.line);
+        m_buffer.put(paramsStart.column);
+        m_buffer.put(paramsStart.index);
     }
 }
 
@@ -969,6 +975,11 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
             }
             codeBlock->rareData()->m_classPrivateNames = nameVector;
         }
+
+        ExtendedNodeLOC& paramsStart = codeBlock->rareData()->m_paramsStartLOC;
+        paramsStart.line = m_buffer.get<size_t>();
+        paramsStart.column = m_buffer.get<size_t>();
+        paramsStart.index = m_buffer.get<size_t>();
     }
 
     return codeBlock;

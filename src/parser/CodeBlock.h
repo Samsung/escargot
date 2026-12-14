@@ -205,6 +205,8 @@ struct InterpretedCodeBlockRareData : public gc {
     Optional<FunctionContextVarMap*> m_identifierInfoMap;
     TightVector<Optional<ArrayObject*>, GCUtil::gc_malloc_allocator<Optional<ArrayObject*>>> m_taggedTemplateLiteralCache;
     Optional<AtomicStringTightVector*> m_classPrivateNames;
+    // location of the parameter list of a method with a computed key (index is SIZE_MAX otherwise)
+    ExtendedNodeLOC m_paramsStartLOC;
 #ifdef ESCARGOT_DEBUGGER
     size_t m_debuggerLineStart;
 #endif /* ESCARGOT_DEBUGGER */
@@ -212,6 +214,7 @@ struct InterpretedCodeBlockRareData : public gc {
     InterpretedCodeBlockRareData()
         : m_identifierInfoMap(nullptr)
         , m_classPrivateNames(nullptr)
+        , m_paramsStartLOC(SIZE_MAX, SIZE_MAX, SIZE_MAX)
 #ifdef ESCARGOT_DEBUGGER
         , m_debuggerLineStart(SIZE_MAX)
 #endif /* ESCARGOT_DEBUGGER */
@@ -221,6 +224,7 @@ struct InterpretedCodeBlockRareData : public gc {
     InterpretedCodeBlockRareData(Optional<FunctionContextVarMap*> map, Optional<AtomicStringTightVector*> classPrivateNames)
         : m_identifierInfoMap(map)
         , m_classPrivateNames(classPrivateNames)
+        , m_paramsStartLOC(SIZE_MAX, SIZE_MAX, SIZE_MAX)
 #ifdef ESCARGOT_DEBUGGER
         , m_debuggerLineStart(SIZE_MAX)
 #endif /* ESCARGOT_DEBUGGER */

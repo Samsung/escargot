@@ -177,6 +177,7 @@ public:
     bool trackUsingNames;
     bool hasLineTerminator;
     bool isParsingSingleFunction;
+    bool lastPropertyKeyIsComputed;
     size_t stackLimit;
     size_t subCodeBlockIndex;
     size_t taggedTemplateExpressionIndex;
@@ -237,6 +238,7 @@ public:
         this->currentClassInfo = outerClassInfo;
         this->trackUsingNames = true;
         this->isParsingSingleFunction = false;
+        this->lastPropertyKeyIsComputed = false;
         this->codeBlock = nullptr;
 
         this->scanner = &scannerInstance;
@@ -569,6 +571,17 @@ public:
         this->subCodeBlockIndex++;
 
         return true;
+    }
+
+    // A computed key may contain tokens (e.g. a regexp or a template) that cannot be
+    // skipped by a plain token scan when the method is parsed again lazily,
+    // so the location of its parameter list is recorded here.
+    void recordMethodParamsStart(const MetaNode& functionStart, const MetaNode& paramsStart)
+    {
+        if (this->lastPropertyKeyIsComputed && paramsStart.index != functionStart.index) {
+            this->currentScopeContext->m_needRareData = true;
+            this->currentScopeContext->m_paramsStartLOC = ExtendedNodeLOC(paramsStart.line, paramsStart.column, paramsStart.index);
+        }
     }
 
     void throwError(const char* messageFormat, String* arg0 = String::emptyString(), String* arg1 = String::emptyString(), ErrorCode code = ErrorCode::SyntaxError)
@@ -1878,12 +1891,14 @@ public:
             this->context->allowSuperCall = true;
         }
 
+        MetaNode paramsStart = this->createNode();
         this->expect(LeftParenthesis);
         BEGIN_FUNCTION_SCANNING(AtomicString());
 
         this->currentScopeContext->m_functionStartLOC.index = functionStart.index;
         this->currentScopeContext->m_functionStartLOC.column = functionStart.column;
         this->currentScopeContext->m_functionStartLOC.line = functionStart.line;
+        this->recordMethodParamsStart(functionStart, paramsStart);
         this->currentScopeContext->m_allowSuperProperty = true;
         if (allowSuperCall) {
             this->currentScopeContext->m_allowSuperCall = true;
@@ -1915,6 +1930,7 @@ public:
     template <class ASTBuilder>
     ASTNode parseObjectPropertyKey(ASTBuilder& builder, bool allowPrivate = false, bool* isPrivateOut = nullptr)
     {
+        this->lastPropertyKeyIsComputed = false;
         MetaNode node = this->createNode();
         if (UNLIKELY(allowPrivate)) {
             *isPrivateOut = this->match(PunctuatorKind::Hash);
@@ -1994,6 +2010,8 @@ public:
             if (token->valuePunctuatorKind == LeftSquareBracket) {
                 key = this->isolateCoverGrammar(builder, &Parser::parseAssignmentExpression<ASTBuilder, false>);
                 this->expect(RightSquareBracket);
+                // set after the key expression, which may parse nested property keys
+                this->lastPropertyKeyIsComputed = true;
             } else {
                 this->throwUnexpectedToken(*token);
             }
@@ -2009,6 +2027,7 @@ public:
     template <class ASTBuilder>
     ASTNode parseObjectProperty(ASTBuilder& builder, bool& propertyNameIs__proto__) //: Node.Property
     {
+        this->lastPropertyKeyIsComputed = false;
         ALLOC_TOKEN(token);
         *token = this->lookahead;
         MetaNode node = this->createNode();
@@ -5837,6 +5856,7 @@ public:
         this->context->allowNewTarget = true;
         this->context->allowArguments = true;
 
+        MetaNode paramsStart = this->createNode();
         this->expect(LeftParenthesis);
         this->expect(RightParenthesis);
 
@@ -5845,6 +5865,7 @@ public:
         this->currentScopeContext->m_functionStartLOC.index = functionStart.index;
         this->currentScopeContext->m_functionStartLOC.column = functionStart.column;
         this->currentScopeContext->m_functionStartLOC.line = functionStart.line;
+        this->recordMethodParamsStart(functionStart, paramsStart);
         this->currentScopeContext->m_allowSuperProperty = true;
         this->currentScopeContext->m_nodeType = ASTNodeType::FunctionExpression;
         this->currentScopeContext->m_isGenerator = isGenerator;
@@ -5886,6 +5907,7 @@ public:
         this->context->allowNewTarget = true;
         this->context->allowArguments = true;
 
+        MetaNode paramsStart = this->createNode();
         this->expect(LeftParenthesis);
 
         BEGIN_FUNCTION_SCANNING(AtomicString());
@@ -5893,6 +5915,7 @@ public:
         this->currentScopeContext->m_functionStartLOC.index = functionStart.index;
         this->currentScopeContext->m_functionStartLOC.column = functionStart.column;
         this->currentScopeContext->m_functionStartLOC.line = functionStart.line;
+        this->recordMethodParamsStart(functionStart, paramsStart);
         this->currentScopeContext->m_allowSuperProperty = true;
         this->currentScopeContext->m_nodeType = ASTNodeType::FunctionExpression;
         this->currentScopeContext->m_isGenerator = isGenerator;
@@ -5937,6 +5960,7 @@ public:
         this->context->allowNewTarget = true;
         this->context->allowArguments = true;
 
+        MetaNode paramsStart = this->createNode();
         this->expect(LeftParenthesis);
 
         BEGIN_FUNCTION_SCANNING(AtomicString());
@@ -5944,6 +5968,7 @@ public:
         this->currentScopeContext->m_functionStartLOC.index = functionStart.index;
         this->currentScopeContext->m_functionStartLOC.column = functionStart.column;
         this->currentScopeContext->m_functionStartLOC.line = functionStart.line;
+        this->recordMethodParamsStart(functionStart, paramsStart);
         this->currentScopeContext->m_allowSuperProperty = true;
         this->currentScopeContext->m_nodeType = ASTNodeType::FunctionExpression;
         this->currentScopeContext->m_isGenerator = true;
@@ -6070,6 +6095,7 @@ public:
                               size_t& instanceFieldInitSize, size_t& staticFieldInitSize,
                               ParserClassPrivateNameVector& privateNames)
     {
+        this->lastPropertyKeyIsComputed = false;
         ALLOC_TOKEN(token);
         *token = this->lookahead;
         MetaNode node = this->createNode();
@@ -7159,19 +7185,30 @@ public:
     {
         ASSERT(this->isParsingSingleFunction);
 
-        size_t squareBraketCount = 0;
-        while (true) {
-            bool isPunctuator = this->lookahead.type == Token::PunctuatorToken;
-            if (isPunctuator) {
-                if (this->lookahead.valuePunctuatorKind == PunctuatorKind::LeftParenthesis && squareBraketCount == 0) {
-                    break;
-                } else if (this->lookahead.valuePunctuatorKind == PunctuatorKind::LeftSquareBracket) {
-                    squareBraketCount++;
-                } else if (this->lookahead.valuePunctuatorKind == PunctuatorKind::RightSquareBracket) {
-                    squareBraketCount--;
-                }
-            }
+        if (UNLIKELY(this->codeBlock->hasRareData() && this->codeBlock->rareData()->m_paramsStartLOC.index != SIZE_MAX)) {
+            // method with a computed key: jump to the parameter list recorded by the first parse
+            const ExtendedNodeLOC& paramsStart = this->codeBlock->rareData()->m_paramsStartLOC;
+            ASSERT(paramsStart.index > this->codeBlock->functionStart().index);
+            this->scanner->index = paramsStart.index - this->codeBlock->functionStart().index;
+            this->scanner->lineNumber = paramsStart.line;
+            this->scanner->lineStart = this->scanner->index - paramsStart.column;
             this->nextToken();
+            ASSERT(this->lookahead.type == Token::PunctuatorToken && this->lookahead.valuePunctuatorKind == PunctuatorKind::LeftParenthesis);
+        } else {
+            size_t squareBraketCount = 0;
+            while (true) {
+                bool isPunctuator = this->lookahead.type == Token::PunctuatorToken;
+                if (isPunctuator) {
+                    if (this->lookahead.valuePunctuatorKind == PunctuatorKind::LeftParenthesis && squareBraketCount == 0) {
+                        break;
+                    } else if (this->lookahead.valuePunctuatorKind == PunctuatorKind::LeftSquareBracket) {
+                        squareBraketCount++;
+                    } else if (this->lookahead.valuePunctuatorKind == PunctuatorKind::RightSquareBracket) {
+                        squareBraketCount--;
+                    }
+                }
+                this->nextToken();
+            }
         }
 
         const bool previousAllowNewTarget = context->allowNewTarget;
