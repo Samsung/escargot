@@ -196,33 +196,12 @@ static Value builtinFunctionHasInstanceOf(ExecutionState& state, Value thisValue
 
 static Value builtinCallerAndArgumentsGetterSetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    FunctionObject* targetFunction = nullptr;
-    bool needThrow = false;
-    if (thisValue.isCallable()) {
-        if (thisValue.isFunctionObject()) {
-            targetFunction = thisValue.asFunctionObject();
-            if (targetFunction->isScriptFunctionObject()) {
-                InterpretedCodeBlock* codeBlock = targetFunction->asScriptFunctionObject()->interpretedCodeBlock();
-                if (codeBlock->isStrict() || codeBlock->isArrowFunctionExpression() || codeBlock->isGenerator()) {
-                    needThrow = true;
-                }
-            } else {
-                ASSERT(targetFunction->isNativeFunctionObject());
-                if (targetFunction->asNativeFunctionObject()->nativeCodeBlock()->isStrict()) {
-                    needThrow = true;
-                }
-            }
-        } else if (thisValue.isObject()) {
-            auto object = thisValue.asObject();
-            if (object->isBoundFunctionObject()) {
-                needThrow = true;
-            }
-        }
-    } else if (!thisValue.isPrimitive() && !thisValue.isObject()) {
-        needThrow = true;
-    }
-
-    if (needThrow) {
+    auto function = thisValue.isFunctionObject() ? thisValue.asFunctionObject() : nullptr;
+    auto targetFunction = function && function->isScriptFunctionObject() ? function->asScriptFunctionObject() : nullptr;
+    auto codeBlock = targetFunction ? targetFunction->interpretedCodeBlock() : nullptr;
+    // The legacy caller lookup is available only to sloppy ordinary functions.
+    if (!codeBlock || codeBlock->isStrict() || codeBlock->isArrowFunctionExpression()
+        || codeBlock->isObjectMethod() || codeBlock->isAsyncOrGenerator()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "'caller' and 'arguments' restrict properties may not be accessed on strict mode functions or the arguments objects for calls to them");
     }
 
@@ -237,7 +216,7 @@ static Value builtinCallerAndArgumentsGetterSetter(ExecutionState& state, Value 
         p = p->parent();
     }
 
-    if (targetFunction && !inStrict) {
+    if (!inStrict) {
         bool foundTargetFunction = false;
         ExecutionState* p = &state;
         while (p) {
