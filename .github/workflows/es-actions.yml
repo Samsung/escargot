@@ -2563,9 +2563,6 @@ jobs:
   # bindings, which no other job compiles.
   build-test-rust:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: build/rust
     steps:
     - uses: Wandalen/wretry.action@v3
       with:
@@ -2586,10 +2583,13 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y libicu-dev
     - name: Check formatting
+      working-directory: build/rust
       run: cargo fmt --check
     - name: Test with default features (ICU, Temporal)
+      working-directory: build/rust
       run: cargo test --locked
     - name: Test without ICU
+      working-directory: build/rust
       run: cargo test --locked --no-default-features
 
   build-test-codecache:
