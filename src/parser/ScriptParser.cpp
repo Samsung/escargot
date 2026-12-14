@@ -126,6 +126,41 @@ static bool hasShadowedPrivateNameInClassChain(InterpretedCodeBlock* codeBlock)
 
 InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* ctx, Script* script, ASTScopeContext* scopeCtx, Optional<InterpretedCodeBlock*> parentCodeBlock, bool isEvalCode, bool isEvalCodeInFunction)
 {
+    // Annex B.3.2.1 adds a var binding only when a declaration of that name
+    // could appear here without conflicting with an enclosing lexical binding.
+    if (!scopeCtx->m_isStrict && scopeCtx->m_nodeType != ASTNodeType::Program) {
+        for (auto* child = scopeCtx->firstChild(); child; child = child->nextSibling()) {
+            auto blockIndex = child->m_lexicalBlockIndexFunctionLocatedIn;
+            if (child->m_nodeType != ASTNodeType::FunctionDeclaration || child->m_isAsync || child->m_isGenerator
+                || blockIndex == scopeCtx->m_functionBodyBlockIndex) {
+                continue;
+            }
+
+            auto name = child->m_functionName;
+            auto varIndex = scopeCtx->findVarName(name);
+            if (varIndex != SIZE_MAX && scopeCtx->m_varNames[varIndex].isParameterName()) {
+                continue;
+            }
+
+            auto parentIndex = scopeCtx->findBlockFromBackward(blockIndex)->m_parentBlockIndex;
+            bool conflicts = false;
+            while (parentIndex != LEXICAL_BLOCK_INDEX_MAX) {
+                auto* parent = scopeCtx->findBlockFromBackward(parentIndex);
+                if (!parent->m_isSimpleCatchParameter && scopeCtx->blockHasName(name, parentIndex)) {
+                    conflicts = true;
+                    break;
+                }
+                parentIndex = parent->m_parentBlockIndex;
+            }
+            if (conflicts) {
+                continue;
+            }
+
+            scopeCtx->insertVarName(name, scopeCtx->m_functionBodyBlockIndex, true);
+            child->m_copiesAnnexBFunctionBinding = true;
+        }
+    }
+
     InterpretedCodeBlock* codeBlock;
     if (!parentCodeBlock) {
         // globalBlock

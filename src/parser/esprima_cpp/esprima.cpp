@@ -4965,6 +4965,7 @@ public:
             this->context->inCatchClause = true;
 
             bool gotSimplyDeclaredVariableName = param->isIdentifier();
+            this->currentBlockContext->m_isSimpleCatchParameter = gotSimplyDeclaredVariableName;
 
             if (gotSimplyDeclaredVariableName) {
                 this->context->catchClauseSimplyDeclaredVariableNames.push_back(std::make_pair(param->asIdentifier()->name(), this->lexicalBlockIndex));
@@ -5472,17 +5473,38 @@ public:
         ASSERT(id);
         AtomicString fnName = id->asIdentifier()->name();
 
+        const size_t declarationIndex = subCodeBlockIndex;
         if (tryToSkipFunctionParsing()) {
-            return this->finalize(node, builder.createFunctionDeclarationNode(subCodeBlockIndex, fnName));
+            return this->finalize(node, builder.createFunctionDeclarationNode(declarationIndex, fnName));
         }
 
-        // https://www.ecma-international.org/ecma-262/10.0/#sec-web-compat-functiondeclarationinstantiation
         bool isTopScope = this->currentScopeContext->m_functionBodyBlockIndex == this->lexicalBlockIndex;
-        if (!isTopScope) {
-            this->currentScopeContext->insertFuncDeclNameAtBlock(fnName, this->lexicalBlockIndex);
-        }
+        bool firstBlockDeclaration = !isTopScope && this->currentScopeContext->insertFuncDeclNameAtBlock(fnName, this->lexicalBlockIndex);
+        bool annexBBlockFunction = !isTopScope && !this->context->strict && !isAsync && !isGenerator
+            && this->currentScopeContext->m_nodeType != ASTNodeType::Program;
 
-        if (this->context->strict) {
+        if (annexBBlockFunction) {
+            auto parentIndex = this->currentBlockContext->m_parentBlockIndex;
+            if (this->context->inCatchClause && parentIndex != LEXICAL_BLOCK_INDEX_MAX) {
+                auto* parent = this->currentScopeContext->findBlockFromBackward(parentIndex);
+                if (parent->m_nodeType == ASTNodeType::CatchClause && this->currentScopeContext->blockHasName(fnName, parentIndex)) {
+                    this->throwError(Messages::Redeclaration, new ASCIIStringFromExternalMemory("Identifier"), fnName.string());
+                }
+            }
+            bool duplicatesBlockFunction = false;
+            if (!firstBlockDeclaration) {
+                for (auto* child = this->currentScopeContext->firstChild(); child; child = child->nextSibling()) {
+                    if (child->m_nodeType == ASTNodeType::FunctionDeclaration && !child->m_isAsync && !child->m_isGenerator
+                        && child->m_lexicalBlockIndexFunctionLocatedIn == this->lexicalBlockIndex && child->m_functionName == fnName) {
+                        duplicatesBlockFunction = true;
+                        break;
+                    }
+                }
+            }
+            if (!duplicatesBlockFunction) {
+                addDeclaredNameIntoContext(fnName, this->lexicalBlockIndex, KeywordKind::LetKeyword);
+            }
+        } else if (this->context->strict) {
             if (isTopScope && UNLIKELY(this->sourceType != SourceType::Module)) {
                 addDeclaredNameIntoContext(fnName, this->lexicalBlockIndex, KeywordKind::VarKeyword);
             } else {
@@ -5547,7 +5569,7 @@ public:
 
         BEGIN_FUNCTION_SCANNING(fnName);
 
-        if (!isTopScope) {
+        if (!isTopScope && !annexBBlockFunction) {
             this->currentScopeContext->insertVarName(fnName, 0, false);
         }
 
@@ -5602,7 +5624,7 @@ public:
         this->context->allowStrictDirective = previousAllowStrictDirective;
 
         END_FUNCTION_SCANNING();
-        return static_cast<ASTNode>(this->finalize(node, builder.createFunctionDeclarationNode(subCodeBlockIndex, fnName)));
+        return static_cast<ASTNode>(this->finalize(node, builder.createFunctionDeclarationNode(declarationIndex, fnName)));
     }
 
     template <class ASTBuilder>
