@@ -160,6 +160,7 @@ issue-1869.js
 issue-1870.js
 issue-1871.js
 issue-1872.js
+issue-1874-arrow.js
 issue-1874.js
 issue-1884-rest-parameter-tdz.js
 issue-1884-update-expression-tdz.js
