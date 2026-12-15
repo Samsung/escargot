@@ -48,6 +48,7 @@ typedef enum StopReason {
     EXCEPTION,
 } StopReason;
 
+typedef HashSet<AtomicString, std::hash<AtomicString>, std::equal_to<AtomicString>, GCUtil::gc_malloc_allocator<AtomicString>> NameSet;
 typedef HashMap<AtomicString, Value, std::hash<AtomicString>, std::equal_to<AtomicString>, GCUtil::gc_malloc_allocator<std::pair<AtomicString const, Value>>> PropertyNameValueMap;
 typedef struct PropertyMaps {
     Object* object{};
@@ -63,6 +64,75 @@ typedef struct PropertyMaps {
 } PropertyMaps;
 typedef Vector<PropertyMaps, GCUtil::gc_malloc_allocator<PropertyMaps>> PropertyNameValueMapVector;
 
+typedef struct DebuggerObject {
+    typedef enum Type {
+        OBJECT,
+        PROPERTIES,
+        PROCESSED_OBJECT,
+    } Type;
+
+    Type type;
+    union data {
+        Value asValue; // OBJECT
+        const PropertyNameValueMap* asPropertyNameValueMap{}; // PROPERTIES
+        const PropertyMaps* asPropertyMaps; // PROCESSED_OBJECT
+
+        explicit data(const Value& value)
+        {
+            asValue = value;
+        }
+        explicit data(const PropertyNameValueMap* propertyNameValueMap)
+        {
+            asPropertyNameValueMap = propertyNameValueMap;
+        }
+        explicit data(const PropertyMaps* propertyMaps)
+        {
+            asPropertyMaps = propertyMaps;
+        }
+        explicit data(const Type type, const data* data)
+        {
+            switch (type) {
+            case OBJECT: {
+                asValue = data->asValue;
+                break;
+            }
+            case PROPERTIES: {
+                asPropertyNameValueMap = data->asPropertyNameValueMap;
+                break;
+            }
+            case PROCESSED_OBJECT: {
+                asPropertyMaps = data->asPropertyMaps;
+                break;
+            }
+            }
+        }
+    } data;
+
+    explicit DebuggerObject(const Value& object)
+        : type(OBJECT)
+        , data(object)
+    {
+    }
+    explicit DebuggerObject(const PropertyNameValueMap& propertyNameValueMap)
+        : type(PROPERTIES)
+        , data(&propertyNameValueMap)
+    {
+    }
+    explicit DebuggerObject(const PropertyMaps& propertyMaps)
+        : type(PROCESSED_OBJECT)
+        , data(&propertyMaps)
+    {
+    }
+
+    DebuggerObject(const DebuggerObject& source)
+        : type(source.type)
+        , data(source.type, &source.data)
+    {
+    }
+
+} DebuggerObject;
+typedef Vector<DebuggerObject, GCUtil::gc_malloc_allocator<DebuggerObject>> DebuggerObjectsVector;
+
 typedef HashMap<uint8_t, ScriptInfo, std::hash<uint8_t>, std::equal_to<uint8_t>, GCUtil::gc_malloc_allocator<std::pair<uint8_t const, ScriptInfo>>> ScriptIDMap;
 
 typedef struct {
@@ -73,7 +143,7 @@ typedef struct {
 
 class DebuggerDevtools : public DebuggerTcp {
 public:
-    DebuggerDevtools(EscargotSocket socket, String* skipSource, const bool verbose = false)
+    DebuggerDevtools(const EscargotSocket socket, String* skipSource, const bool verbose = false)
         : DebuggerTcp(socket, skipSource, ESCARGOT_WS_BUFFER_SIZE, ESCARGOT_DEBUGGER_WEBSOCKET_TEXT_FRAME)
         , m_verboseLogging(verbose)
     {
@@ -84,7 +154,9 @@ public:
     void init(const char* options, Context* context) override;
     bool skipSourceCode(String* srcName) const override;
 
-    void parseCompleted(String* source, String* srcName, size_t originLineOffset, String* error = nullptr) override;
+    ALWAYS_INLINE void clearDebuggerObjectLists();
+    static void addObjectProperties(ExecutionState* state, PropertyNameValueMap* values, Object* object, bool addIndexedProperties, uint32_t indexedItemLimit);
+    void parseCompleted(String* source, String* srcName, size_t originLineOffset, String* error) override;
     bool stopAtBreakpoint(ByteCodeBlock* byteCodeBlock, uint32_t offset, ExecutionState* state) override;
     bool stopAtException(ByteCodeBlock* byteCodeBlock, uint32_t offset, ExecutionState* state, const Value* exceptionValue) override;
     void byteCodeReleaseNotification(ByteCodeBlock* byteCodeBlock) override;
@@ -106,6 +178,7 @@ private:
     bool stepOut(rapidjson::Document& jsonMessage, ExecutionState* state = nullptr);
     bool pause(rapidjson::Document& jsonMessage);
     bool setSkipAllPauses(rapidjson::Document& jsonMessage, ExecutionState* state);
+    void addToRapidjsonContainer(ExecutionState* state, rapidjson::Value& container, const PropertyNameValueMap* propertyNameValueMap, bool sendIndexedProperties, rapidjson::MemoryPoolAllocator<>& allocator);
     bool stepInto(rapidjson::Document& jsonMessage);
     bool sendSourceCode(rapidjson::Document& jsonMessage);
     bool replyOK(rapidjson::Document& jsonMessage);
@@ -123,13 +196,19 @@ private:
     void sendPausedEvent(ByteCodeBlock* byteCodeBlock, uint32_t offset, ExecutionState* state, StopReason stopReason = BREAKPOINT, const Value* exceptionValue = nullptr);
 
 
-    uint32_t registerValuesMap(Object* object, PropertyNameValueMap* newPropertyMap, PropertyNameValueMap* newInternalPropertyMap);
-    PropertyMaps getObjectPropertyMaps(uint32_t objectId);
+    uint32_t registerObject(const DebuggerObject& object);
+    DebuggerObject* getDebuggerObjectById(uint32_t objectId);
+    static rapidjson::Value encodedValueToJsonEntryItem(ExecutionState* state, EncodedValue encodedValue, rapidjson::MemoryPoolAllocator<>& allocator);
     static ObjectDescription generateObjectDescription(ExecutionState* state, Object* object);
     static ObjectDescription generateDescription(ExecutionState* state, const Value& object);
+    rapidjson::Value formatJsonProperty(const AtomicString& name, const std::string& type, const Value& value, const std::string& subtype, rapidjson::MemoryPoolAllocator<>& allocator);
+    static rapidjson::Value formatJsonProperty(const AtomicString& name, const std::string& type, const std::string& value, const std::string& subtype, rapidjson::MemoryPoolAllocator<>& allocator);
+    static rapidjson::Value formatJsonProperty(const AtomicString& name, const std::string& type, const std::string& value, rapidjson::MemoryPoolAllocator<>& allocator);
+    static rapidjson::Value formatJsonProperty(const AtomicString& name, const std::string& type, const uint64_t& value, rapidjson::MemoryPoolAllocator<>& allocator);
     static rapidjson::Value generatePreview(ExecutionState* state, const Value& value, const ObjectDescription& description, rapidjson::MemoryPoolAllocator<>& allocator);
     static rapidjson::Value jsValueToJsonValue(ExecutionState* state, const Value& value, rapidjson::MemoryPoolAllocator<>& allocator);
-    rapidjson::Value jsValueToJsonValueObj(ExecutionState* state, const Value& value, rapidjson::MemoryPoolAllocator<>& allocator);
+    uint32_t extractObjectProperties(ExecutionState* state, const Value& value, bool sendIndexedProperties);
+    rapidjson::Value jsValueToJsonValueObj(ExecutionState* state, const Value& value, bool sendIndexedProperties, rapidjson::MemoryPoolAllocator<>& allocator);
 
     static bool compareBreakpointLocations(const BreakpointByteCodeLocation& a, const BreakpointByteCodeLocation& b)
     {
@@ -152,7 +231,7 @@ private:
     bool m_silentEvals = false;
 
     static constexpr size_t m_arrayListingMaxSize = 100;
-    static constexpr size_t m_arrayPreviewListingMaxSize = 10;
+    static constexpr size_t m_arrayPreviewListingMaxSize = 4;
 
     GlobalObject* m_debuggerGlobalObject = nullptr;
     ExecutionState* m_debuggerGlobalState = nullptr;
@@ -160,7 +239,7 @@ private:
     std::unordered_map<std::string, uint8_t> m_scriptIdByUrl;
     uint8_t m_nextScriptId = 1;
     std::unordered_map<uint8_t, std::set<BreakpointByteCodeLocation, decltype(compareBreakpointLocations)*>> m_breakpointInfo;
-    PropertyNameValueMapVector m_propertyMapsById;
+    DebuggerObjectsVector m_debuggerObjectsById;
     uint32_t m_objectIdVectorIndexOffset = 0;
     uint32_t m_nextObjectId = 0;
     uint32_t m_nextCallFrameId = 1;

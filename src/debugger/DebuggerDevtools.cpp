@@ -59,7 +59,7 @@
 namespace Escargot {
 
 template <typename... Args>
-std::string string_format(const std::string& format, Args... args)
+static std::string string_format(const std::string& format, Args... args)
 {
     const int size_s = std::snprintf(nullptr, 0, format.c_str(), args...) + 1; // Extra space for '\0'
     if (size_s <= 0) {
@@ -72,46 +72,60 @@ std::string string_format(const std::string& format, Args... args)
 }
 
 
-rapidjson::Value stringToRapidjsonValue(const std::string& value, rapidjson::MemoryPoolAllocator<>& allocator)
+static rapidjson::Value stringToRapidjsonValue(const std::string& value, rapidjson::MemoryPoolAllocator<>& allocator)
 {
     rapidjson::Value rapidjsonStringValue(rapidjson::kStringType);
     rapidjsonStringValue.SetString(value.c_str(), value.length(), allocator);
     return rapidjsonStringValue;
 }
 
-std::string objectToStringTypeName(const Value object)
+static bool isErrorObject(const Value& val)
 {
-    std::string objectType;
-    if (object.isSymbol()) {
-        objectType = "symbol";
-    } else if (object.isFunctionObject()) {
-        objectType = "function";
-    } else if (object.isUndefined()) {
-        objectType = "undefined";
-    } else if (object.isNull()) {
-        objectType = "object";
-    } else if (object.isString()) {
-        objectType = "string";
-    } else if (object.isNumber()) {
-        objectType = "number";
-    } else if (object.isBoolean()) {
-        objectType = "boolean";
-    } else if (object.isBigInt()) {
-        objectType = "bigint";
-    } else if (object.isObject()) {
-        objectType = "object";
-    } else {
-        objectType = "object"; // generic object, no subtype
-    }
-    return objectType;
+    return val.isPointerValue() && val.asPointerValue()->isErrorObject();
 }
 
-static void addObjectProperties(ExecutionState* state, PropertyNameValueMap* values, Object* object)
+uint32_t DebuggerDevtools::registerObject(const DebuggerObject& object)
+{
+    ASSERT(m_debuggerObjectsById.size() == m_nextObjectId - m_objectIdVectorIndexOffset)
+    if (object.type == DebuggerObject::OBJECT) {
+        ASSERT(object.data.asValue.isObject() || isErrorObject(object.data.asValue))
+    }
+    m_debuggerObjectsById.push_back(object);
+    return m_nextObjectId++;
+}
+
+DebuggerObject* DebuggerDevtools::getDebuggerObjectById(const uint32_t objectId)
+{
+    const uint32_t index = objectId - m_objectIdVectorIndexOffset;
+    DebuggerObject* object = &m_debuggerObjectsById[index];
+    if (object->type == DebuggerObject::OBJECT) {
+        ASSERT(object->data.asValue.isObject() || isErrorObject(object->data.asValue))
+    }
+    return object;
+}
+
+ALWAYS_INLINE void DebuggerDevtools::clearDebuggerObjectLists()
+{
+    if (!m_silentEvals) {
+        m_objectIdVectorIndexOffset += m_debuggerObjectsById.size();
+        m_debuggerObjectsById.clear();
+    }
+}
+
+void DebuggerDevtools::addObjectProperties(ExecutionState* state, PropertyNameValueMap* values, Object* object, const bool addIndexedProperties = true, const uint32_t indexedItemLimit = m_arrayListingMaxSize)
 {
     Object::OwnPropertyKeyVector keys = object->ownPropertyKeys(*state);
     for (const auto key : keys) {
         ObjectPropertyName propertyName(*state, key);
         AtomicString name(*state, (key.isSymbol() ? key.asSymbol()->symbolDescriptiveString() : key.toStringWithoutException(*state)));
+
+        if (!addIndexedProperties && isIndexString(name.string())) {
+            continue;
+        }
+
+        if (addIndexedProperties && isIndexString(name.string()) && name.string()->tryToUseAsIndex() > indexedItemLimit) {
+            continue;
+        }
 
         try {
             ObjectGetResult result = object->getOwnProperty(*state, propertyName);
@@ -164,29 +178,55 @@ static void addRecordProperties(ExecutionState* state, PropertyNameValueMap* val
     }
 }
 
-static bool isErrorObject(const Value& val)
+rapidjson::Value DebuggerDevtools::formatJsonProperty(const AtomicString& name, const std::string& type, const Value& value, const std::string& subtype, rapidjson::MemoryPoolAllocator<>& allocator)
 {
-    return val.isPointerValue() && val.asPointerValue()->isErrorObject();
+    auto jsonProp = rapidjson::Value(rapidjson::kObjectType);
+
+    jsonProp.AddMember("name", stringToRapidjsonValue(name.string()->toUTF8StringData().data(), allocator), allocator);
+    jsonProp.AddMember("type", stringToRapidjsonValue(type, allocator), allocator);
+    if (!subtype.empty()) {
+        jsonProp.AddMember("subtype", stringToRapidjsonValue(subtype, allocator), allocator);
+    }
+    jsonProp.AddMember("objectId", stringToRapidjsonValue(string_format("%d", registerObject(DebuggerObject(value))), allocator), allocator);
+    return jsonProp;
 }
 
-static std::string encodedValueToString(ExecutionState* state, const EncodedValue encodedValue)
+rapidjson::Value DebuggerDevtools::formatJsonProperty(const AtomicString& name, const std::string& type, const std::string& value, const std::string& subtype, rapidjson::MemoryPoolAllocator<>& allocator)
 {
-    if (encodedValue.toValue<false>().isSymbol()) {
-        return encodedValue.toValue<false>().asSymbol()->symbolDescriptiveString()->toUTF8StringData().data();
-    }
-    if (encodedValue.toValue<false>().isObject()) {
-        return "Object";
-    }
+    auto jsonProp = rapidjson::Value(rapidjson::kObjectType);
 
-    return encodedValue.toValue<false>().toString(*state)->toUTF8StringData().data();
+    jsonProp.AddMember("name", stringToRapidjsonValue(name.string()->toUTF8StringData().data(), allocator), allocator);
+    jsonProp.AddMember("type", stringToRapidjsonValue(type, allocator), allocator);
+    if (!subtype.empty()) {
+        jsonProp.AddMember("subtype", stringToRapidjsonValue(subtype, allocator), allocator);
+    }
+    jsonProp.AddMember("value", stringToRapidjsonValue(value, allocator), allocator);
+
+    return jsonProp;
 }
 
-static rapidjson::Value encodedValueToJsonEntryItem(ExecutionState* state, const EncodedValue encodedValue, rapidjson::MemoryPoolAllocator<>& allocator)
+rapidjson::Value DebuggerDevtools::formatJsonProperty(const AtomicString& name, const std::string& type, const std::string& value, rapidjson::MemoryPoolAllocator<>& allocator)
+{
+    return formatJsonProperty(name, type, value, "", allocator);
+}
+
+rapidjson::Value DebuggerDevtools::formatJsonProperty(const AtomicString& name, const std::string& type, const uint64_t& value, rapidjson::MemoryPoolAllocator<>& allocator)
+{
+    if (type == "bool") {
+        return formatJsonProperty(name, type, (value ? std::string("true") : std::string("false")), allocator);
+    }
+    return formatJsonProperty(name, type, string_format("%d", value), allocator);
+}
+
+
+rapidjson::Value DebuggerDevtools::encodedValueToJsonEntryItem(ExecutionState* state, const EncodedValue encodedValue, rapidjson::MemoryPoolAllocator<>& allocator)
 {
     auto result = rapidjson::Value(rapidjson::kObjectType);
 
-    result.AddMember("description", stringToRapidjsonValue(encodedValueToString(state, encodedValue), allocator), allocator);
-    result.AddMember("type", stringToRapidjsonValue(objectToStringTypeName(encodedValue), allocator), allocator);
+    const ObjectDescription description = generateDescription(state, encodedValue);
+
+    result.AddMember("description", stringToRapidjsonValue(description.description, allocator), allocator);
+    result.AddMember("type", stringToRapidjsonValue(description.type, allocator), allocator);
     result.AddMember("overflow", false, allocator);
     result.AddMember("properties", rapidjson::Value(rapidjson::kArrayType), allocator);
 
@@ -306,6 +346,14 @@ ObjectDescription DebuggerDevtools::generateObjectDescription(ExecutionState* st
     ITERATOR_DESCRIPTION(RegExpString);
 #undef ITERATOR_DESCRIPTION
 
+    if (object->isFunctionObject()) {
+        return {
+            .type = "function",
+            .subType = "",
+            .description = ""
+        };
+    }
+
 #if defined(ENABLE_WASM)
     if (object->isWASMMemoryObject()) {
         WASMMemoryObject* wasmMemObj = object->asWASMMemoryObject();
@@ -340,6 +388,27 @@ ObjectDescription DebuggerDevtools::generateObjectDescription(ExecutionState* st
 
 ObjectDescription DebuggerDevtools::generateDescription(ExecutionState* state, const Value& value)
 {
+    if (value.isNumber()) {
+        return {
+            .type = "number",
+            .subType = "",
+            .description = value.toString(*state)->toUTF8StringData().data()
+        };
+    }
+    if (value.isBoolean()) {
+        return {
+            .type = "boolean",
+            .subType = "",
+            .description = value.toString(*state)->toUTF8StringData().data()
+        };
+    }
+    if (value.isBigInt()) {
+        return {
+            .type = "bigint",
+            .subType = "",
+            .description = value.toString(*state)->toUTF8StringData().data()
+        };
+    }
     if (value.isSymbol()) {
         return {
             .type = "symbol",
@@ -389,34 +458,6 @@ ObjectDescription DebuggerDevtools::generateDescription(ExecutionState* state, c
         .subType = "",
         .description = value.toStringWithoutException(*state)->toUTF8StringData().data()
     };
-}
-
-static rapidjson::Value formatJsonProperty(const AtomicString& name, const std::string& type, const std::string& value, const std::string& subtype, rapidjson::MemoryPoolAllocator<>& allocator)
-{
-    auto jsonProp = rapidjson::Value(rapidjson::kObjectType);
-
-    jsonProp.AddMember("name", stringToRapidjsonValue(name.string()->toUTF8StringData().data(), allocator), allocator);
-    jsonProp.AddMember("type", stringToRapidjsonValue(type, allocator), allocator);
-    if (!subtype.empty()) {
-        jsonProp.AddMember("subtype", stringToRapidjsonValue(subtype, allocator), allocator);
-    }
-    jsonProp.AddMember("type", stringToRapidjsonValue(type, allocator), allocator);
-    jsonProp.AddMember("value", stringToRapidjsonValue(value, allocator), allocator);
-
-    return jsonProp;
-}
-
-static rapidjson::Value formatJsonProperty(const AtomicString& name, const std::string& type, const std::string& value, rapidjson::MemoryPoolAllocator<>& allocator)
-{
-    return formatJsonProperty(name, type, value, "", allocator);
-}
-
-static rapidjson::Value formatJsonProperty(const AtomicString& name, const std::string& type, const uint64_t& value, rapidjson::MemoryPoolAllocator<>& allocator)
-{
-    if (type == "bool") {
-        return formatJsonProperty(name, type, (value ? std::string("true") : std::string("false")), allocator);
-    }
-    return formatJsonProperty(name, type, string_format("%d", value), allocator);
 }
 
 static AtomicString toStateString(ExecutionState* state, PromiseObject* promiseObj)
@@ -476,6 +517,66 @@ static AtomicString iteratorTypeToString(ExecutionState* state, T type)
     }
 }
 
+#if defined(ENABLE_WASM)
+static AtomicString wasmValTypeToTypeName(ExecutionState* state, wasm_valkind_t kind)
+{
+    switch (kind) {
+    case WASM_I32: {
+        return state->context()->staticStrings().lazyWASMI32();
+    }
+    case WASM_I64: {
+        return state->context()->staticStrings().lazyWASMI64();
+    }
+    case WASM_F32: {
+        return state->context()->staticStrings().lazyWASMF32();
+    }
+    case WASM_F64: {
+        return state->context()->staticStrings().lazyWASMF64();
+    }
+    case WASM_V128: {
+        return state->context()->staticStrings().lazyWASMV128();
+    }
+    case WASM_ANYREF: {
+        return state->context()->staticStrings().lazyDebuggerAnyref();
+    }
+    case WASM_FUNCREF: {
+        return state->context()->staticStrings().lazyDebuggerFuncref();
+    }
+    case WASM_EXNREF: {
+        return state->context()->staticStrings().lazyWASMExternref();
+    }
+    default: {
+        return state->context()->staticStrings().lazyDebuggerUnknown();
+    }
+    }
+}
+
+static Value wasmValToValue(wasm_val_t val)
+{
+    switch (val.kind) {
+    case WASM_I32: {
+        return Value(val.of.i32);
+    }
+    case WASM_I64: {
+        return Value(val.of.i64);
+    }
+    case WASM_F32: {
+        return Value(Value::DoubleToIntConvertibleTestNeedsTag::DoubleToIntConvertibleTestNeeds, val.of.f32);
+    }
+    case WASM_F64: {
+        return Value(Value::DoubleToIntConvertibleTestNeedsTag::DoubleToIntConvertibleTestNeeds, val.of.f64);
+    }
+    case WASM_V128:
+    case WASM_ANYREF:
+    case WASM_FUNCREF:
+    case WASM_EXNREF:
+    default: {
+        return Value(val.of.ref);
+    }
+    }
+}
+#endif /* defined(ENABLE_WASM) */
+
 static size_t containerSize(ExecutionState* state, const Value value)
 {
     if (!value.isObject()) {
@@ -503,6 +604,28 @@ static size_t containerSize(ExecutionState* state, const Value value)
     }
     if (object->isWeakSetObject()) {
         return object->asWeakSetObject()->storage().size();
+    }
+    if (object->isSetIteratorObject()) {
+        // Return number of remaining elements
+        const SetIteratorObject* setIterObj = object->asIteratorObject()->asSetIteratorObject();
+        size_t setSize;
+        if (setIterObj->set().hasValue()) {
+            setSize = setIterObj->set().value()->size();
+        } else {
+            setSize = setIterObj->iteratorIndex();
+        }
+        return setSize - setIterObj->iteratorIndex();
+    }
+    if (object->isMapIteratorObject()) {
+        // Return number of remaining elements
+        const MapIteratorObject* mapIterObj = object->asIteratorObject()->asMapIteratorObject();
+        size_t mapSize;
+        if (mapIterObj->map().hasValue()) {
+            mapSize = mapIterObj->map().value()->size();
+        } else {
+            mapSize = mapIterObj->iteratorIndex();
+        }
+        return mapSize - mapIterObj->iteratorIndex();
     }
 
     return 0;
@@ -626,14 +749,16 @@ rapidjson::Value DebuggerDevtools::generatePreview(ExecutionState* state, const 
 
             result["properties"].PushBack(formatJsonProperty(state->context()->staticStrings().lazyDebuggerSectionPromiseState(), "string", toStateString(state, promiseObj).string()->toUTF8StringData().data(), allocator), allocator);
             result["properties"].PushBack(formatJsonProperty(state->context()->staticStrings().lazyDebuggerSectionPromiseResult(), "string", promiseObj->promiseResult().toStringWithoutException(*state)->toUTF8StringData().data(), allocator), allocator);
+
         } else if (value.asObject()->isGeneratorObject()) {
             GeneratorObject* generatorObj = value.asObject()->asGeneratorObject();
-
             result["properties"].PushBack(formatJsonProperty(state->context()->staticStrings().lazyDebuggerSectionGeneratorState(), "string", toStateString(state, generatorObj).string()->toUTF8StringData().data(), allocator), allocator);
+
         } else if (object->isProxyObject()) {
             ProxyObject* proxyObj = value.asObject()->asProxyObject();
             auto targetObjectValue = Value(proxyObj->target());
             return generatePreview(state, targetObjectValue, description, allocator);
+
         } else if (object->isMapIteratorObject()) {
             MapIteratorObject* mapIterObj = object->asIteratorObject()->asMapIteratorObject();
             result.AddMember("entries", rapidjson::Value(rapidjson::kArrayType), allocator);
@@ -678,17 +803,21 @@ rapidjson::Value DebuggerDevtools::generatePreview(ExecutionState* state, const 
 #endif /* defined(ENABLE_WASM) */
         }
 
-        if (containerSize(state, value) > m_arrayPreviewListingMaxSize) {
-            return result;
+        const auto size = containerSize(state, value);
+        if (size > m_arrayPreviewListingMaxSize) {
+            result.AddMember("overflow", true, allocator);
+            if (size > m_arrayListingMaxSize) {
+                return result;
+            }
         }
 
         auto* properties = new (GC) PropertyNameValueMap();
-        addObjectProperties(state, properties, object);
+        addObjectProperties(state, properties, object, true, m_arrayPreviewListingMaxSize);
 
         for (auto property : *properties) {
             auto propertyItem = rapidjson::Value(rapidjson::kObjectType);
             propertyItem.AddMember("name", stringToRapidjsonValue(property.first.string()->toUTF8StringData().data(), allocator), allocator);
-            propertyItem.AddMember("type", stringToRapidjsonValue(objectToStringTypeName(property.second), allocator), allocator);
+            propertyItem.AddMember("type", stringToRapidjsonValue(generateDescription(state, property.second).type, allocator), allocator);
 
             std::string valueString;
             if (property.second.isSymbol()) {
@@ -754,73 +883,352 @@ rapidjson::Value DebuggerDevtools::jsValueToJsonValue(ExecutionState* state, con
     return result;
 }
 
+uint32_t DebuggerDevtools::extractObjectProperties(ExecutionState* state, const Value& value, bool sendIndexedProperties)
+{
+    ASSERT(value.isObject() || isErrorObject(value));
+
+    auto* properties = new (GC) PropertyNameValueMap();
+    auto* internalProperties = new (GC) PropertyNameValueMap();
+
+    if (isErrorObject(value)) {
+        ErrorObject* errorObject = value.asPointerValue()->asErrorObject();
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), errorObject->getPrototype(*state)));
+
+        StringBuilder stackStraceStringBuilder;
+        if (errorObject->stackTraceData().hasValue()) {
+            StackTraceData* stackTrace = errorObject->stackTraceData().value();
+            stackTrace->buildStackTrace(state->context(), stackStraceStringBuilder);
+        }
+        String* stackStraceString = stackStraceStringBuilder.finalize();
+
+        const ObjectPropertyName propertyName(*state, state->context()->staticStrings().message);
+        const Value message = errorObject->getOwnProperty(*state, propertyName).value(*state, value);
+        properties->insert(std::make_pair(state->context()->staticStrings().message, message));
+        properties->insert(std::make_pair(state->context()->staticStrings().stack, Value(stackStraceString)));
+    } else {
+        // Do not add properties if its a container and its size is bigger than `arrayListingMaxSize` (Devtools sets the listing threshold at 100)
+        // Devtools will request them as ranges using `Runtime.callFunctionOn`
+        if (containerSize(state, value) <= m_arrayListingMaxSize) {
+            addObjectProperties(state, properties, value.asObject(), sendIndexedProperties);
+        }
+    }
+
+    Object* object = value.asObject();
+    if (object->isRegExpObject()) {
+        RegExpObject* regExpObj = object->asRegExpObject();
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), regExpObj->getPrototype(*state)));
+
+        const uint32_t regexOptions = regExpObj->getOptions(*state);
+
+        properties->insert(std::make_pair(state->context()->staticStrings().hasIndices, Value(((regexOptions & RegExpObject::Option::HasIndices) > 0))));
+        properties->insert(std::make_pair(state->context()->staticStrings().global, Value(((regexOptions & RegExpObject::Option::Global) > 0))));
+        properties->insert(std::make_pair(state->context()->staticStrings().ignoreCase, Value(((regexOptions & RegExpObject::Option::IgnoreCase) > 0))));
+        properties->insert(std::make_pair(state->context()->staticStrings().multiline, Value(((regexOptions & RegExpObject::Option::MultiLine) > 0))));
+        properties->insert(std::make_pair(state->context()->staticStrings().dotAll, Value(((regexOptions & RegExpObject::Option::DotAll) > 0))));
+        properties->insert(std::make_pair(state->context()->staticStrings().unicode, Value(((regexOptions & RegExpObject::Option::Unicode) > 0))));
+        properties->insert(std::make_pair(state->context()->staticStrings().unicodeSets, Value(((regexOptions & RegExpObject::Option::UnicodeSets) > 0))));
+        properties->insert(std::make_pair(state->context()->staticStrings().sticky, Value(((regexOptions & RegExpObject::Option::Sticky) > 0))));
+
+        properties->insert(std::make_pair(state->context()->staticStrings().flags, RegExpObject::computeRegExpOptionString(*state, regExpObj)));
+        properties->insert(std::make_pair(state->context()->staticStrings().source, regExpObj->source()));
+        properties->insert(std::make_pair(state->context()->staticStrings().lastIndex, regExpObj->lastIndex()));
+
+    } else if (object->isMapObject()) {
+        MapObject* mapObj = object->asMapObject();
+
+        properties->insert(std::make_pair(state->context()->staticStrings().size, Value(mapObj->size())));
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), mapObj->getPrototype(*state)));
+
+        if (sendIndexedProperties) {
+            auto* entries = new ArrayObject(*state, Object::PrototypeIsNull);
+            uint32_t idx = 0;
+            for (const auto& entry_pair : mapObj->storage()) {
+                if (!entry_pair.first.isEmpty()) {
+                    auto* entryObj = new Object(*state, Object::PrototypeIsNull);
+                    entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().lazyDebuggerKey()), ObjectPropertyDescriptor(entry_pair.first.toValue<false>()));
+                    entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().value), ObjectPropertyDescriptor(entry_pair.second.toValue<false>()));
+
+                    entries->defineOwnProperty(*state, ObjectPropertyName(*state, idx), ObjectPropertyDescriptor(Value(entryObj)));
+                    ++idx;
+                }
+            }
+            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionEntries(), Value(entries)));
+        }
+
+    } else if (object->isWeakMapObject()) {
+        WeakMapObject* mapObj = object->asWeakMapObject();
+
+        properties->insert(std::make_pair(state->context()->staticStrings().size, Value(mapObj->storage().size())));
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), mapObj->getPrototype(*state)));
+
+        if (sendIndexedProperties) {
+            auto* entries = new ArrayObject(*state, Object::PrototypeIsNull);
+            uint32_t idx = 0;
+            for (const auto& entry : mapObj->storage()) {
+                if (entry->key.hasValue()) {
+                    auto* entryObj = new Object(*state, Object::PrototypeIsNull);
+                    entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().lazyDebuggerKey()), ObjectPropertyDescriptor(entry->key.value()));
+                    entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().value), ObjectPropertyDescriptor(entry->data.toValue<false>()));
+
+                    entries->defineOwnProperty(*state, ObjectPropertyName(*state, idx), ObjectPropertyDescriptor(Value(entryObj)));
+                } else {
+                    ESCARGOT_LOG_ERROR("Warning: WeakMap key at index %d has no value!", idx);
+                }
+                ++idx;
+            }
+            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionEntries(), Value(entries)));
+        }
+
+    } else if (object->isSetObject()) {
+        SetObject* setObj = object->asSetObject();
+
+        properties->insert(std::make_pair(state->context()->staticStrings().size, Value(setObj->size())));
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), setObj->getPrototype(*state)));
+
+        if (sendIndexedProperties) {
+            auto* entries = new ArrayObject(*state, Object::PrototypeIsNull);
+            uint32_t idx = 0;
+            for (const auto& entry : setObj->storage()) {
+                auto* entryObj = new Object(*state, Object::PrototypeIsNull);
+                entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().value), ObjectPropertyDescriptor(entry.toValue<false>()));
+
+                entries->defineOwnProperty(*state, ObjectPropertyName(*state, idx), ObjectPropertyDescriptor(Value(entryObj)));
+                ++idx;
+            }
+            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionEntries(), Value(entries)));
+        }
+
+    } else if (object->isWeakSetObject()) {
+        WeakSetObject* setObj = object->asWeakSetObject();
+
+        properties->insert(std::make_pair(state->context()->staticStrings().size, Value(setObj->storage().size())));
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), setObj->getPrototype(*state)));
+
+        if (sendIndexedProperties) {
+            auto* entries = new ArrayObject(*state, Object::PrototypeIsNull);
+            uint32_t idx = 0;
+            for (const auto& entry : setObj->storage()) {
+                if (entry->key.hasValue()) {
+                    auto* entryObj = new Object(*state, Object::PrototypeIsNull);
+                    entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().value), ObjectPropertyDescriptor(entry->key.value()));
+
+                    entries->defineOwnProperty(*state, ObjectPropertyName(*state, idx), ObjectPropertyDescriptor(Value(entryObj)));
+                } else {
+                    ESCARGOT_LOG_ERROR("Warning: WeakSet entry at index %d has no value!", idx);
+                }
+                ++idx;
+            }
+            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionEntries(), Value(entries)));
+        }
+
+    } else if (object->isArrayBufferObject()) {
+        ArrayBufferObject* arrayBufObj = object->asArrayBufferObject();
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), arrayBufObj->getPrototype(*state)));
+
+        properties->insert(std::make_pair(state->context()->staticStrings().byteLength, Value(arrayBufObj->byteLength())));
+        properties->insert(std::make_pair(state->context()->staticStrings().detached, Value(arrayBufObj->isDetachedBuffer())));
+        properties->insert(std::make_pair(state->context()->staticStrings().maxByteLength, Value((arrayBufObj->backingStore()->isResizable() ? arrayBufObj->maxByteLength() : arrayBufObj->byteLength()))));
+        properties->insert(std::make_pair(state->context()->staticStrings().resizable, Value(arrayBufObj->isResizableArrayBuffer())));
+
+#define PREVIEW_ARRAY(typeArrayType)                                                                                                                       \
+    auto* previewObj##typeArrayType = new TypedArrayObject(*state, TypedArrayType::typeArrayType);                                                         \
+    previewObj##typeArrayType->setBuffer(arrayBufObj, 0, arrayBufObj->byteLength(), arrayBufObj->byteLength() / previewObj##typeArrayType->elementSize()); \
+    internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSection##typeArrayType##Array(), previewObj##typeArrayType->asObject()));
+
+        PREVIEW_ARRAY(Int8);
+        PREVIEW_ARRAY(Uint8);
+        PREVIEW_ARRAY(Int16);
+        PREVIEW_ARRAY(Int32);
+#undef PREVIEW_ARRAY
+
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionArrayBufferByteLength(), arrayBufObj->byteLength()));
+
+    } else if (object->isTypedArrayObject()) {
+        TypedArrayObject* typedArrayObj = object->asTypedArrayObject();
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), typedArrayObj->getPrototype(*state)));
+
+        const uint64_t length = typedArrayObj->length(*state);
+        if (sendIndexedProperties && length < m_arrayListingMaxSize) {
+            for (size_t i = 0; i < length; ++i) {
+                auto indexName = String::fromUint32(i);
+                Value v;
+                ObjectGetResult getResult = typedArrayObj->get(*state, ObjectPropertyName(*state, indexName), v);
+                properties->insert(std::make_pair(AtomicString(*state, indexName), getResult.value(*state, v)));
+            }
+        }
+        properties->insert(std::make_pair(state->context()->staticStrings().buffer, typedArrayObj->buffer()));
+        properties->insert(std::make_pair(state->context()->staticStrings().byteLength, Value(typedArrayObj->byteLength())));
+        properties->insert(std::make_pair(state->context()->staticStrings().byteOffset, Value(typedArrayObj->byteOffset())));
+        properties->insert(std::make_pair(state->context()->staticStrings().length, Value(length)));
+
+    } else if (object->isDataViewObject()) {
+        DataViewObject* dataViewObj = object->asDataViewObject();
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), dataViewObj->getPrototype(*state)));
+
+        properties->insert(std::make_pair(state->context()->staticStrings().buffer, dataViewObj->buffer()));
+        properties->insert(std::make_pair(state->context()->staticStrings().byteLength, Value(dataViewObj->byteLength())));
+        properties->insert(std::make_pair(state->context()->staticStrings().byteOffset, Value(dataViewObj->byteOffset())));
+
+    } else if (object->isProxyObject()) {
+        ProxyObject* proxyObj = object->asProxyObject();
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), proxyObj->getPrototype(*state)));
+
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionHandler(), proxyObj->handler()));
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionTarget(), proxyObj->target()));
+
+    } else if (object->isPromiseObject()) {
+        PromiseObject* promiseObj = object->asPromiseObject();
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), promiseObj->getPrototype(*state)));
+
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPromiseState(), toStateString(state, promiseObj).string()));
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPromiseResult(), promiseObj->promiseResult()));
+
+    } else if (object->isGeneratorObject()) {
+        GeneratorObject* generatorObj = object->asGeneratorObject();
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), generatorObj->getPrototype(*state)));
+
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionGeneratorState(), toStateString(state, generatorObj).string()));
+
+    } else if (object->isDateObject()) {
+        DateObject* dateObj = object->asDateObject();
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), dateObj->getPrototype(*state)));
+
+    } else if (object->isMapIteratorObject()) {
+        MapIteratorObject* mapIterObj = object->asIteratorObject()->asMapIteratorObject();
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), mapIterObj->getPrototype(*state)));
+
+        if (sendIndexedProperties) {
+            auto* entries = new ArrayObject(*state, Object::PrototypeIsNull);
+            if (mapIterObj->map().hasValue()) {
+                for (size_t idx = mapIterObj->iteratorIndex(); idx < mapIterObj->map()->storage().size(); ++idx) {
+                    const auto& entry_pair = mapIterObj->map()->storage()[idx];
+                    if (!entry_pair.first.isEmpty()) {
+                        auto* entryObj = new Object(*state, Object::PrototypeIsNull);
+                        if (mapIterObj->type() == MapIteratorObject::TypeKey || mapIterObj->type() == MapIteratorObject::TypeKeyValue) {
+                            entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().lazyDebuggerKey()), ObjectPropertyDescriptor(entry_pair.first.toValue<false>()));
+                        }
+                        if (mapIterObj->type() == MapIteratorObject::TypeValue || mapIterObj->type() == MapIteratorObject::TypeKeyValue) {
+                            entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().value), ObjectPropertyDescriptor(entry_pair.second.toValue<false>()));
+                        }
+
+                        entries->defineOwnProperty(*state, ObjectPropertyName(*state, idx), ObjectPropertyDescriptor(Value(entryObj)));
+                    }
+                }
+            }
+            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionEntries(), Value(entries)));
+        }
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerIteratorHasMore(), Value(mapIterObj->map().hasValue() ? mapIterObj->iteratorIndex() < mapIterObj->map()->size() : false)));
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerIteratorIndex(), Value(mapIterObj->iteratorIndex())));
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerIteratorKind(), iteratorTypeToString<MapIteratorObject::Type>(state, mapIterObj->type()).string()));
+
+    } else if (object->isSetIteratorObject()) {
+        SetIteratorObject* setIterObj = object->asIteratorObject()->asSetIteratorObject();
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), setIterObj->getPrototype(*state)));
+
+        if (sendIndexedProperties) {
+            auto* entries = new ArrayObject(*state, Object::PrototypeIsNull);
+            if (setIterObj->set().hasValue()) {
+                for (size_t idx = setIterObj->iteratorIndex(); idx < setIterObj->set()->storage().size(); ++idx) {
+                    const auto& entry = setIterObj->set()->storage()[idx];
+                    if (!entry.isEmpty()) {
+                        auto* entryObj = new Object(*state, Object::PrototypeIsNull);
+                        if (setIterObj->type() == SetIteratorObject::TypeValue || setIterObj->type() == SetIteratorObject::TypeKeyValue) {
+                            entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().value), ObjectPropertyDescriptor(entry.toValue<false>()));
+                        }
+
+                        entries->defineOwnProperty(*state, ObjectPropertyName(*state, idx), ObjectPropertyDescriptor(Value(entryObj)));
+                    }
+                }
+            }
+            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionEntries(), Value(entries)));
+        }
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerIteratorHasMore(), Value(setIterObj->set().hasValue() ? setIterObj->iteratorIndex() < setIterObj->set()->size() : false)));
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerIteratorIndex(), Value(setIterObj->iteratorIndex())));
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerIteratorKind(), iteratorTypeToString<SetIteratorObject::Type>(state, setIterObj->type()).string()));
+
 #if defined(ENABLE_WASM)
-static AtomicString wasmValTypeToTypeName(ExecutionState* state, wasm_valkind_t kind)
-{
-    switch (kind) {
-    case WASM_I32: {
-        return state->context()->staticStrings().lazyWASMI32();
-    }
-    case WASM_I64: {
-        return state->context()->staticStrings().lazyWASMI64();
-    }
-    case WASM_F32: {
-        return state->context()->staticStrings().lazyWASMF32();
-    }
-    case WASM_F64: {
-        return state->context()->staticStrings().lazyWASMF64();
-    }
-    case WASM_V128: {
-        return state->context()->staticStrings().lazyWASMV128();
-    }
-    case WASM_ANYREF: {
-        return state->context()->staticStrings().lazyDebuggerAnyref();
-    }
-    case WASM_FUNCREF: {
-        return state->context()->staticStrings().lazyDebuggerFuncref();
-    }
-    case WASM_EXNREF: {
-        return state->context()->staticStrings().lazyWASMExternref();
-    }
-    default: {
-        return state->context()->staticStrings().lazyDebuggerUnknown();
-    }
-    }
-}
+    } else if (object->isWASMMemoryObject()) {
+        WASMMemoryObject* wasmMemObj = object->asWASMMemoryObject();
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), wasmMemObj->getPrototype(*state)));
 
-static Value wasmValToValue(wasm_val_t val)
-{
-    switch (val.kind) {
-    case WASM_I32: {
-        return Value(val.of.i32);
-    }
-    case WASM_I64: {
-        return Value(val.of.i64);
-    }
-    case WASM_F32: {
-        return Value::fromExternalDouble(val.of.f32);
-    }
-    case WASM_F64: {
-        return Value::fromExternalDouble(val.of.f64);
-    }
-    case WASM_V128:
-    case WASM_ANYREF:
-    case WASM_FUNCREF:
-    case WASM_EXNREF:
-    default: {
-        return Value(val.of.ref);
-    }
-    }
-}
+        ArrayBuffer* memBuffer = wasmMemObj->buffer();
+        if (memBuffer->backingStore().hasValue()) {
+            auto* arrayBufObj = new ArrayBufferObject(*state);
+            arrayBufObj->attachBuffer(memBuffer->backingStore().value());
+            properties->insert(std::make_pair(state->context()->staticStrings().buffer, arrayBufObj->asObject()));
+        }
+    } else if (object->isWASMModuleObject()) {
+        WASMModuleObject* wasmModuleObj = object->asWASMModuleObject();
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), wasmModuleObj->getPrototype(*state)));
+
+        Value argv[1] = { wasmModuleObj };
+        auto exports = builtinWASMModuleExports(*state, Value(), 1, argv, nullptr);
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionExports(), exports));
+
+        auto imports = builtinWASMModuleImports(*state, Value(), 1, argv, nullptr);
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionImports(), imports));
+
+    } else if (object->isWASMInstanceObject()) {
+        WASMInstanceObject* wasmInstObj = object->asWASMInstanceObject();
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), wasmInstObj->getPrototype(*state)));
+
+        auto* exports = new (GC) PropertyNameValueMap();
+        addObjectProperties(state, exports, wasmInstObj->exports());
+
+        auto* fullExports = new Object(*state, Object::PrototypeIsNull);
+        auto* globals = new Object(*state, Object::PrototypeIsNull);
+        auto* functions = new Object(*state, Object::PrototypeIsNull);
+        auto* memories = new Object(*state, Object::PrototypeIsNull);
+
+        for (const auto item : *exports) {
+            const auto nameStr = string_format("$%s", item.first.string()->toUTF8StringData().data());
+            const auto name = AtomicString(*state, nameStr.c_str(), nameStr.length());
+            const Value exportValue = item.second;
+
+            if (exportValue.isObject() && exportValue.asObject()->isWASMGlobalObject()) {
+                wasm_val_t globalVal;
+                wasm_global_get(exportValue.asObject()->asWASMGlobalObject()->global(), &globalVal);
+
+                auto* obj = new Object(*state, Object::PrototypeIsNull);
+                obj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().lazyDebuggerType()), ObjectPropertyDescriptor(wasmValTypeToTypeName(state, globalVal.kind).string()));
+                obj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().value), ObjectPropertyDescriptor(wasmValToValue(globalVal)));
+
+                globals->defineOwnProperty(*state, ObjectPropertyName(name), ObjectPropertyDescriptor(obj));
+                fullExports->defineOwnProperty(*state, ObjectPropertyName(name), ObjectPropertyDescriptor(obj));
+
+            } else if (exportValue.isObject() && exportValue.asObject()->isFunctionObject()) {
+                FunctionObject* funcObj = exportValue.asObject()->asFunctionObject();
+
+                functions->defineOwnProperty(*state, ObjectPropertyName(name), ObjectPropertyDescriptor(funcObj));
+                fullExports->defineOwnProperty(*state, ObjectPropertyName(name), ObjectPropertyDescriptor(funcObj));
+            } else if (exportValue.isObject() && exportValue.asObject()->isWASMMemoryObject()) {
+                WASMMemoryObject* memObj = exportValue.asObject()->asWASMMemoryObject();
+
+                memories->defineOwnProperty(*state, ObjectPropertyName(name), ObjectPropertyDescriptor(memObj));
+                fullExports->defineOwnProperty(*state, ObjectPropertyName(name), ObjectPropertyDescriptor(memObj));
+            }
+        }
+
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionExports(), fullExports));
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionFunctions(), functions));
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionGlobals(), globals));
+        internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionMemories(), memories));
 #endif /* defined(ENABLE_WASM) */
+    } else {
+        if (object->getPrototype(*state) != Value(Value::Null)) {
+            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), object->getPrototype(*state)));
+        }
+    }
+    return registerObject(DebuggerObject(PropertyMaps(object, properties, internalProperties)));
+}
 
-rapidjson::Value DebuggerDevtools::jsValueToJsonValueObj(ExecutionState* state, const Value& value, rapidjson::MemoryPoolAllocator<>& allocator)
+rapidjson::Value DebuggerDevtools::jsValueToJsonValueObj(ExecutionState* state, const Value& value, const bool sendIndexedProperties, rapidjson::MemoryPoolAllocator<>& allocator)
 {
     auto result = rapidjson::Value(rapidjson::kObjectType);
 
     const ObjectDescription description = generateDescription(state, value);
 
-    result.AddMember("type", stringToRapidjsonValue(objectToStringTypeName(value), allocator), allocator);
+    result.AddMember("type", stringToRapidjsonValue(description.type, allocator), allocator);
     if (value.isUndefined()) {
         return result;
     }
@@ -845,324 +1253,7 @@ rapidjson::Value DebuggerDevtools::jsValueToJsonValueObj(ExecutionState* state, 
     result.AddMember("description", stringToRapidjsonValue(description.description, allocator), allocator); // string representation of the object
 
     if (value.isObject() || isErrorObject(value)) {
-        auto* properties = new (GC) PropertyNameValueMap();
-        auto* internalProperties = new (GC) PropertyNameValueMap();
-
-        if (isErrorObject(value)) {
-            ErrorObject* errorObject = value.asPointerValue()->asErrorObject();
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), errorObject->getPrototype(*state)));
-
-            StringBuilder stackStraceStringBuilder;
-            if (errorObject->stackTraceData().hasValue()) {
-                StackTraceData* stackTrace = errorObject->stackTraceData().value();
-                stackTrace->buildStackTrace(state->context(), stackStraceStringBuilder);
-            }
-            String* stackStraceString = stackStraceStringBuilder.finalize();
-
-            const ObjectPropertyName propertyName(*state, state->context()->staticStrings().message);
-            const Value message = errorObject->getOwnProperty(*state, propertyName).value(*state, value);
-            properties->insert(std::make_pair(state->context()->staticStrings().message, message));
-            properties->insert(std::make_pair(state->context()->staticStrings().stack, Value(stackStraceString)));
-        } else {
-            // Do not add properties if its a container and its size is bigger than `arrayListingMaxSize` (Devtools sets the listing threshold at 100)
-            // Devtools will request them as ranges using `Runtime.callFunctionOn`
-            if (containerSize(state, value) <= m_arrayListingMaxSize) {
-                addObjectProperties(state, properties, value.asObject());
-            }
-        }
-
-        Object* object = value.asObject();
-        if (object->isRegExpObject()) {
-            RegExpObject* regExpObj = object->asRegExpObject();
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), regExpObj->getPrototype(*state)));
-
-            const uint32_t regexOptions = regExpObj->getOptions(*state);
-
-            properties->insert(std::make_pair(state->context()->staticStrings().hasIndices, Value(((regexOptions & RegExpObject::Option::HasIndices) > 0))));
-            properties->insert(std::make_pair(state->context()->staticStrings().global, Value(((regexOptions & RegExpObject::Option::Global) > 0))));
-            properties->insert(std::make_pair(state->context()->staticStrings().ignoreCase, Value(((regexOptions & RegExpObject::Option::IgnoreCase) > 0))));
-            properties->insert(std::make_pair(state->context()->staticStrings().multiline, Value(((regexOptions & RegExpObject::Option::MultiLine) > 0))));
-            properties->insert(std::make_pair(state->context()->staticStrings().dotAll, Value(((regexOptions & RegExpObject::Option::DotAll) > 0))));
-            properties->insert(std::make_pair(state->context()->staticStrings().unicode, Value(((regexOptions & RegExpObject::Option::Unicode) > 0))));
-            properties->insert(std::make_pair(state->context()->staticStrings().unicodeSets, Value(((regexOptions & RegExpObject::Option::UnicodeSets) > 0))));
-            properties->insert(std::make_pair(state->context()->staticStrings().sticky, Value(((regexOptions & RegExpObject::Option::Sticky) > 0))));
-
-            properties->insert(std::make_pair(state->context()->staticStrings().flags, RegExpObject::computeRegExpOptionString(*state, regExpObj)));
-            properties->insert(std::make_pair(state->context()->staticStrings().source, regExpObj->source()));
-            properties->insert(std::make_pair(state->context()->staticStrings().lastIndex, regExpObj->lastIndex()));
-
-        } else if (object->isMapObject()) {
-            MapObject* mapObj = object->asMapObject();
-
-            properties->insert(std::make_pair(state->context()->staticStrings().size, Value(mapObj->size())));
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), mapObj->getPrototype(*state)));
-
-            auto* entries = new ArrayObject(*state, Object::PrototypeIsNull);
-            uint32_t idx = 0;
-            for (const auto& entry_pair : mapObj->storage()) {
-                if (!entry_pair.first.isEmpty()) {
-                    auto* entryObj = new Object(*state, Object::PrototypeIsNull);
-                    entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().lazyDebuggerKey()), ObjectPropertyDescriptor(entry_pair.first.toValue<false>()));
-                    entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().value), ObjectPropertyDescriptor(entry_pair.second.toValue<false>()));
-
-                    entries->defineOwnProperty(*state, ObjectPropertyName(*state, idx), ObjectPropertyDescriptor(Value(entryObj)));
-                    ++idx;
-                }
-            }
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionEntries(), Value(entries)));
-
-        } else if (object->isWeakMapObject()) {
-            WeakMapObject* mapObj = object->asWeakMapObject();
-
-            properties->insert(std::make_pair(state->context()->staticStrings().size, Value(mapObj->storage().size())));
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), mapObj->getPrototype(*state)));
-
-            auto* entries = new ArrayObject(*state, Object::PrototypeIsNull);
-            uint32_t idx = 0;
-            for (const auto& entry : mapObj->storage()) {
-                if (entry->key.hasValue()) {
-                    auto* entryObj = new Object(*state, Object::PrototypeIsNull);
-                    entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().lazyDebuggerKey()), ObjectPropertyDescriptor(entry->key.value()));
-                    entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().value), ObjectPropertyDescriptor(entry->data.toValue<false>()));
-
-                    entries->defineOwnProperty(*state, ObjectPropertyName(*state, idx), ObjectPropertyDescriptor(Value(entryObj)));
-                    ++idx;
-                }
-            }
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionEntries(), Value(entries)));
-
-        } else if (object->isSetObject()) {
-            SetObject* setObj = object->asSetObject();
-
-            properties->insert(std::make_pair(state->context()->staticStrings().size, Value(setObj->size())));
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), setObj->getPrototype(*state)));
-
-            auto* entries = new ArrayObject(*state, Object::PrototypeIsNull);
-            uint32_t idx = 0;
-            for (const auto& entry : setObj->storage()) {
-                auto* entryObj = new Object(*state, Object::PrototypeIsNull);
-                entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().value), ObjectPropertyDescriptor(entry.toValue<false>()));
-
-                entries->defineOwnProperty(*state, ObjectPropertyName(*state, idx), ObjectPropertyDescriptor(Value(entryObj)));
-                ++idx;
-            }
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionEntries(), Value(entries)));
-
-        } else if (object->isWeakSetObject()) {
-            WeakSetObject* setObj = object->asWeakSetObject();
-
-            properties->insert(std::make_pair(state->context()->staticStrings().size, Value(setObj->storage().size())));
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), setObj->getPrototype(*state)));
-
-            auto* entries = new ArrayObject(*state, Object::PrototypeIsNull);
-            uint32_t idx = 0;
-            for (const auto& entry : setObj->storage()) {
-                if (entry->key.hasValue()) {
-                    auto* entryObj = new Object(*state, Object::PrototypeIsNull);
-                    entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().value), ObjectPropertyDescriptor(entry->key.value()));
-
-                    entries->defineOwnProperty(*state, ObjectPropertyName(*state, idx), ObjectPropertyDescriptor(Value(entryObj)));
-                    ++idx;
-                }
-            }
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionEntries(), Value(entries)));
-
-        } else if (object->isArrayBufferObject()) {
-            ArrayBufferObject* arrayBufObj = object->asArrayBufferObject();
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), arrayBufObj->getPrototype(*state)));
-
-            properties->insert(std::make_pair(state->context()->staticStrings().byteLength, Value(arrayBufObj->byteLength())));
-            properties->insert(std::make_pair(state->context()->staticStrings().detached, Value(arrayBufObj->isDetachedBuffer())));
-            properties->insert(std::make_pair(state->context()->staticStrings().maxByteLength, Value((arrayBufObj->backingStore()->isResizable() ? arrayBufObj->maxByteLength() : arrayBufObj->byteLength()))));
-            properties->insert(std::make_pair(state->context()->staticStrings().resizable, Value(arrayBufObj->isResizableArrayBuffer())));
-
-#define PREVIEW_ARRAY(typeArrayType)                                                                                                                       \
-    auto* previewObj##typeArrayType = new TypedArrayObject(*state, TypedArrayType::typeArrayType);                                                         \
-    previewObj##typeArrayType->setBuffer(arrayBufObj, 0, arrayBufObj->byteLength(), arrayBufObj->byteLength() / previewObj##typeArrayType->elementSize()); \
-    internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSection##typeArrayType##Array(), previewObj##typeArrayType->asObject()));
-
-            PREVIEW_ARRAY(Int8);
-            PREVIEW_ARRAY(Uint8);
-            PREVIEW_ARRAY(Int16);
-            PREVIEW_ARRAY(Int32);
-#undef PREVIEW_ARRAY
-
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionArrayBufferByteLength(), arrayBufObj->byteLength()));
-
-        } else if (object->isTypedArrayObject()) {
-            TypedArrayObject* typedArrayObj = object->asTypedArrayObject();
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), typedArrayObj->getPrototype(*state)));
-
-            const uint64_t length = typedArrayObj->length(*state);
-            if (length < m_arrayListingMaxSize) {
-                for (size_t i = 0; i < length; ++i) {
-                    auto indexName = String::fromUint32(i);
-                    Value v;
-                    ObjectGetResult getResult = typedArrayObj->get(*state, ObjectPropertyName(*state, indexName), v);
-                    properties->insert(std::make_pair(AtomicString(*state, indexName), getResult.value(*state, v)));
-                }
-            }
-            properties->insert(std::make_pair(state->context()->staticStrings().buffer, typedArrayObj->buffer()));
-            properties->insert(std::make_pair(state->context()->staticStrings().byteLength, Value(typedArrayObj->byteLength())));
-            properties->insert(std::make_pair(state->context()->staticStrings().byteOffset, Value(typedArrayObj->byteOffset())));
-            properties->insert(std::make_pair(state->context()->staticStrings().length, Value(length)));
-
-        } else if (object->isDataViewObject()) {
-            DataViewObject* dataViewObj = object->asDataViewObject();
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), dataViewObj->getPrototype(*state)));
-
-            properties->insert(std::make_pair(state->context()->staticStrings().buffer, dataViewObj->buffer()));
-            properties->insert(std::make_pair(state->context()->staticStrings().byteLength, Value(dataViewObj->byteLength())));
-            properties->insert(std::make_pair(state->context()->staticStrings().byteOffset, Value(dataViewObj->byteOffset())));
-
-        } else if (object->isProxyObject()) {
-            ProxyObject* proxyObj = object->asProxyObject();
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), proxyObj->getPrototype(*state)));
-
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionHandler(), proxyObj->handler()));
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionTarget(), proxyObj->target()));
-
-        } else if (object->isPromiseObject()) {
-            PromiseObject* promiseObj = object->asPromiseObject();
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), promiseObj->getPrototype(*state)));
-
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPromiseState(), toStateString(state, promiseObj).string()));
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPromiseResult(), promiseObj->promiseResult()));
-
-        } else if (object->isGeneratorObject()) {
-            GeneratorObject* generatorObj = object->asGeneratorObject();
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), generatorObj->getPrototype(*state)));
-
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionGeneratorState(), toStateString(state, generatorObj).string()));
-
-        } else if (object->isDateObject()) {
-            DateObject* dateObj = object->asDateObject();
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), dateObj->getPrototype(*state)));
-
-        } else if (object->isMapIteratorObject()) {
-            MapIteratorObject* mapIterObj = object->asIteratorObject()->asMapIteratorObject();
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), mapIterObj->getPrototype(*state)));
-
-            auto* entries = new ArrayObject(*state, Object::PrototypeIsNull);
-            if (mapIterObj->map().hasValue()) {
-                for (size_t idx = mapIterObj->iteratorIndex(); idx < mapIterObj->map()->storage().size(); ++idx) {
-                    const auto& entry_pair = mapIterObj->map()->storage()[idx];
-                    if (!entry_pair.first.isEmpty()) {
-                        auto* entryObj = new Object(*state, Object::PrototypeIsNull);
-                        if (mapIterObj->type() == MapIteratorObject::TypeKey || mapIterObj->type() == MapIteratorObject::TypeKeyValue) {
-                            entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().lazyDebuggerKey()), ObjectPropertyDescriptor(entry_pair.first.toValue<false>()));
-                        }
-                        if (mapIterObj->type() == MapIteratorObject::TypeValue || mapIterObj->type() == MapIteratorObject::TypeKeyValue) {
-                            entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().value), ObjectPropertyDescriptor(entry_pair.second.toValue<false>()));
-                        }
-
-                        entries->defineOwnProperty(*state, ObjectPropertyName(*state, idx), ObjectPropertyDescriptor(Value(entryObj)));
-                    }
-                }
-            }
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionEntries(), Value(entries)));
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerIteratorHasMore(), Value(mapIterObj->map().hasValue() ? mapIterObj->iteratorIndex() < mapIterObj->map()->size() : false)));
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerIteratorIndex(), Value(mapIterObj->iteratorIndex())));
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerIteratorKind(), iteratorTypeToString<MapIteratorObject::Type>(state, mapIterObj->type()).string()));
-
-        } else if (object->isSetIteratorObject()) {
-            SetIteratorObject* setIterObj = object->asIteratorObject()->asSetIteratorObject();
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), setIterObj->getPrototype(*state)));
-
-            auto* entries = new ArrayObject(*state, Object::PrototypeIsNull);
-            if (setIterObj->set().hasValue()) {
-                for (size_t idx = setIterObj->iteratorIndex(); idx < setIterObj->set()->storage().size(); ++idx) {
-                    const auto& entry = setIterObj->set()->storage()[idx];
-                    if (!entry.isEmpty()) {
-                        auto* entryObj = new Object(*state, Object::PrototypeIsNull);
-                        if (setIterObj->type() == SetIteratorObject::TypeValue || setIterObj->type() == SetIteratorObject::TypeKeyValue) {
-                            entryObj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().value), ObjectPropertyDescriptor(entry.toValue<false>()));
-                        }
-
-                        entries->defineOwnProperty(*state, ObjectPropertyName(*state, idx), ObjectPropertyDescriptor(Value(entryObj)));
-                    }
-                }
-            }
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionEntries(), Value(entries)));
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerIteratorHasMore(), Value(setIterObj->set().hasValue() ? setIterObj->iteratorIndex() < setIterObj->set()->size() : false)));
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerIteratorIndex(), Value(setIterObj->iteratorIndex())));
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerIteratorKind(), iteratorTypeToString<SetIteratorObject::Type>(state, setIterObj->type()).string()));
-
-#if defined(ENABLE_WASM)
-        } else if (object->isWASMMemoryObject()) {
-            WASMMemoryObject* wasmMemObj = object->asWASMMemoryObject();
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), wasmMemObj->getPrototype(*state)));
-
-            ArrayBuffer* memBuffer = wasmMemObj->buffer();
-            if (memBuffer->backingStore().hasValue()) {
-                auto* arrayBufObj = new ArrayBufferObject(*state);
-                arrayBufObj->attachBuffer(memBuffer->backingStore().value());
-                properties->insert(std::make_pair(state->context()->staticStrings().buffer, arrayBufObj->asObject()));
-            }
-        } else if (object->isWASMModuleObject()) {
-            WASMModuleObject* wasmModuleObj = object->asWASMModuleObject();
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), wasmModuleObj->getPrototype(*state)));
-
-            Value argv[1] = { wasmModuleObj };
-            auto exports = builtinWASMModuleExports(*state, Value(), 1, argv, nullptr);
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionExports(), exports));
-
-            auto imports = builtinWASMModuleImports(*state, Value(), 1, argv, nullptr);
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionImports(), imports));
-
-        } else if (object->isWASMInstanceObject()) {
-            WASMInstanceObject* wasmInstObj = object->asWASMInstanceObject();
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), wasmInstObj->getPrototype(*state)));
-
-            auto* exports = new (GC) PropertyNameValueMap();
-            addObjectProperties(state, exports, wasmInstObj->exports());
-
-            auto* fullExports = new Object(*state, Object::PrototypeIsNull);
-            auto* globals = new Object(*state, Object::PrototypeIsNull);
-            auto* functions = new Object(*state, Object::PrototypeIsNull);
-            auto* memories = new Object(*state, Object::PrototypeIsNull);
-
-            for (const auto item : *exports) {
-                const auto nameStr = string_format("$%s", item.first.string()->toUTF8StringData().data());
-                const auto name = AtomicString(*state, nameStr.c_str(), nameStr.length());
-                const Value exportValue = item.second;
-
-                if (exportValue.isObject() && exportValue.asObject()->isWASMGlobalObject()) {
-                    wasm_val_t globalVal;
-                    wasm_global_get(exportValue.asObject()->asWASMGlobalObject()->global(), &globalVal);
-
-                    auto* obj = new Object(*state, Object::PrototypeIsNull);
-                    obj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().lazyDebuggerType()), ObjectPropertyDescriptor(wasmValTypeToTypeName(state, globalVal.kind).string()));
-                    obj->defineOwnProperty(*state, ObjectPropertyName(state->context()->staticStrings().value), ObjectPropertyDescriptor(wasmValToValue(globalVal)));
-
-                    globals->defineOwnProperty(*state, ObjectPropertyName(name), ObjectPropertyDescriptor(obj));
-                    fullExports->defineOwnProperty(*state, ObjectPropertyName(name), ObjectPropertyDescriptor(obj));
-
-                } else if (exportValue.isObject() && exportValue.asObject()->isFunctionObject()) {
-                    FunctionObject* funcObj = exportValue.asObject()->asFunctionObject();
-
-                    functions->defineOwnProperty(*state, ObjectPropertyName(name), ObjectPropertyDescriptor(funcObj));
-                    fullExports->defineOwnProperty(*state, ObjectPropertyName(name), ObjectPropertyDescriptor(funcObj));
-                } else if (exportValue.isObject() && exportValue.asObject()->isWASMMemoryObject()) {
-                    WASMMemoryObject* memObj = exportValue.asObject()->asWASMMemoryObject();
-
-                    memories->defineOwnProperty(*state, ObjectPropertyName(name), ObjectPropertyDescriptor(memObj));
-                    fullExports->defineOwnProperty(*state, ObjectPropertyName(name), ObjectPropertyDescriptor(memObj));
-                }
-            }
-
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionExports(), fullExports));
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionFunctions(), functions));
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionGlobals(), globals));
-            internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionMemories(), memories));
-#endif /* defined(ENABLE_WASM) */
-        } else {
-            if (object->getPrototype(*state) != Value(Value::Null)) {
-                internalProperties->insert(std::make_pair(state->context()->staticStrings().lazyDebuggerSectionPrototype(), object->getPrototype(*state)));
-            }
-        }
-
-        result.AddMember("objectId", stringToRapidjsonValue(string_format("%d", registerValuesMap(object, properties, internalProperties)), allocator), allocator);
+        result.AddMember("objectId", stringToRapidjsonValue(string_format("%d", registerObject(DebuggerObject(value))), allocator), allocator);
     }
 
     return result;
@@ -1272,7 +1363,7 @@ void DebuggerDevtools::parseCompleted(String* source, String* srcName, const siz
 
     for (size_t i = 0; i < breakpointLocationsSize; i++) {
         /* function bytecode information */
-        InterpretedCodeBlock* codeBlock = reinterpret_cast<InterpretedCodeBlock*>(m_breakpointLocationsVector[i]->weakCodeRef);
+        auto* codeBlock = reinterpret_cast<InterpretedCodeBlock*>(m_breakpointLocationsVector[i]->weakCodeRef);
         uint8_t* byteCodeStart = codeBlock->byteCodeBlock()->m_code.data();
 
         /* save breakpoint locations. */
@@ -1320,10 +1411,6 @@ void DebuggerDevtools::sendPausedEvent(ByteCodeBlock* byteCodeBlock, const uint3
     const uint64_t stopLine = stopByteCode->m_loc.line - 1; // chrome starts line indexes at 0
     const uint64_t stopColumn = stopByteCode->m_loc.column - 1; // chrome starts column indexes at 0
 
-    if (!m_silentEvals) {
-        m_objectIdVectorIndexOffset += m_propertyMapsById.size();
-        m_propertyMapsById.clear();
-    }
     rapidjson::Document reply;
     reply.SetObject();
 
@@ -1367,7 +1454,7 @@ void DebuggerDevtools::sendPausedEvent(ByteCodeBlock* byteCodeBlock, const uint3
         } else {
             exception = *exceptionValue;
         }
-        reply["params"].AddMember("data", jsValueToJsonValueObj(state, exception, reply.GetAllocator()), reply.GetAllocator());
+        reply["params"].AddMember("data", jsValueToJsonValueObj(state, exception, false, reply.GetAllocator()), reply.GetAllocator());
         reply["params"]["data"].AddMember("uncaught", false, reply.GetAllocator()); // we can't tell is a given error will be caught or not
         if (isError) {
             reply["params"]["data"].AddMember("subtype", "error", reply.GetAllocator());
@@ -1474,7 +1561,7 @@ void DebuggerDevtools::sendPausedEvent(ByteCodeBlock* byteCodeBlock, const uint3
             scopeChain.AddMember("object", rapidjson::Value(rapidjson::kObjectType), reply.GetAllocator());
 
             scopeChain["object"].AddMember("type", stringToRapidjsonValue("object", reply.GetAllocator()), reply.GetAllocator());
-            scopeChain["object"].AddMember("objectId", stringToRapidjsonValue(string_format("%d", registerValuesMap(nullptr, typedValueMap.first, nullptr)), reply.GetAllocator()), reply.GetAllocator());
+            scopeChain["object"].AddMember("objectId", stringToRapidjsonValue(string_format("%d", registerObject(DebuggerObject(*typedValueMap.first))), reply.GetAllocator()), reply.GetAllocator());
             scopeChain.AddMember("type", stringToRapidjsonValue(typedValueMap.second, reply.GetAllocator()), reply.GetAllocator());
             callFrameObject["scopeChain"].PushBack(scopeChain, reply.GetAllocator());
         }
@@ -1594,6 +1681,8 @@ bool DebuggerDevtools::resume(rapidjson::Document& jsonMessage)
     if (m_stopState != ESCARGOT_DEBUGGER_IN_WAIT_MODE) {
         return true;
     }
+
+    clearDebuggerObjectLists();
     m_stopState = nullptr;
 
     replyOK(jsonMessage);
@@ -1605,6 +1694,8 @@ bool DebuggerDevtools::stepInto(rapidjson::Document& jsonMessage)
     if (m_stopState == ESCARGOT_DEBUGGER_IN_EVAL_MODE) {
         return true;
     }
+
+    clearDebuggerObjectLists();
     m_stopState = ESCARGOT_DEBUGGER_ALWAYS_STOP;
 
     replyOK(jsonMessage);
@@ -1616,6 +1707,8 @@ bool DebuggerDevtools::stepOver(rapidjson::Document& jsonMessage, ExecutionState
     if (m_stopState != ESCARGOT_DEBUGGER_IN_WAIT_MODE) {
         return true;
     }
+
+    clearDebuggerObjectLists();
     m_stopState = state;
 
     replyOK(jsonMessage);
@@ -1627,6 +1720,8 @@ bool DebuggerDevtools::stepOut(rapidjson::Document& jsonMessage, ExecutionState*
     if (m_stopState != ESCARGOT_DEBUGGER_IN_WAIT_MODE) {
         return true;
     }
+
+    clearDebuggerObjectLists();
 
     const LexicalEnvironment* lexEnv = getFunctionLexEnv(state);
 
@@ -1670,23 +1765,49 @@ bool DebuggerDevtools::setSkipAllPauses(rapidjson::Document& jsonMessage, Execut
     return false;
 }
 
-uint32_t DebuggerDevtools::registerValuesMap(Object* object, PropertyNameValueMap* newPropertyMap, PropertyNameValueMap* newInternalPropertyMap)
+void DebuggerDevtools::addToRapidjsonContainer(ExecutionState* state, rapidjson::Value& container, const PropertyNameValueMap* propertyNameValueMap, const bool sendIndexedProperties, rapidjson::MemoryPoolAllocator<>& allocator)
 {
-    ASSERT(m_propertyMapsById.size() == m_nextObjectId - m_objectIdVectorIndexOffset);
-    m_propertyMapsById.push_back({ object, newPropertyMap, newInternalPropertyMap });
-    return m_nextObjectId++;
-}
+    if (propertyNameValueMap == nullptr) {
+        return;
+    }
+    for (const auto& property : *propertyNameValueMap) {
+        const std::string& propertyName = property.first.string()->toUTF8StringData().data();
+        const Value& propertyValue = property.second;
 
+        rapidjson::Value propertyObject(rapidjson::kObjectType);
+        propertyObject.SetObject();
 
-ALWAYS_INLINE PropertyMaps DebuggerDevtools::getObjectPropertyMaps(const uint32_t objectId)
-{
-    return m_propertyMapsById[objectId - m_objectIdVectorIndexOffset];
+        rapidjson::Value propertyNameStringValue = stringToRapidjsonValue(propertyName, allocator);
+
+        propertyObject.AddMember("name", propertyNameStringValue, allocator);
+        propertyObject.AddMember("configurable", true, allocator);
+        propertyObject.AddMember("enumerable", true, allocator);
+        propertyObject.AddMember("symbol", propertyValue.isSymbol(), allocator);
+
+        propertyObject.AddMember("value", jsValueToJsonValueObj(state, propertyValue, sendIndexedProperties, allocator), allocator);
+
+        container.PushBack(propertyObject, allocator);
+    }
 }
 
 bool DebuggerDevtools::sendProperties(rapidjson::Document& jsonMessage, ExecutionState* state)
 {
-    bool sendInternalProperties = !jsonMessage["params"]["accessorPropertiesOnly"].GetBool();
-    bool sendOwnProperties = jsonMessage["params"]["ownProperties"].GetBool();
+    bool sendInternalProperties = true;
+    bool sendOwnProperties = true;
+    bool sendIndexedProperties = true;
+
+    if (jsonMessage["params"].HasMember("accessorPropertiesOnly")) {
+        sendInternalProperties = !jsonMessage["params"]["accessorPropertiesOnly"].GetBool();
+    }
+
+    if (jsonMessage["params"].HasMember("ownProperties")) {
+        sendOwnProperties = jsonMessage["params"]["ownProperties"].GetBool();
+    }
+
+    if (jsonMessage["params"].HasMember("nonIndexedPropertiesOnly")) {
+        sendIndexedProperties = !jsonMessage["params"]["nonIndexedPropertiesOnly"].GetBool();
+    }
+
     // NOTE: Devtools requests scope, object and internal properties in separate messages
     // NOTE: for the time being all properties (scope, object, and internal) are sent in the same message,
     // NOTE: the other messages are returned blank to prevent values showing multiple times in the UI
@@ -1711,46 +1832,25 @@ bool DebuggerDevtools::sendProperties(rapidjson::Document& jsonMessage, Executio
     }
 
     reply["result"].AddMember("result", rapidjson::Value(rapidjson::kArrayType), reply.GetAllocator());
+    const DebuggerObject* debuggerObject = getDebuggerObjectById(objectId);
 
-    if (sendScopeProperties) {
-        PropertyNameValueMap* properties = getObjectPropertyMaps(objectId).properties;
-        for (const auto& property : *properties) {
-            const std::string& propertyName = property.first.string()->toUTF8StringData().data();
-            const Value& propertyValue = property.second;
-
-            rapidjson::Value propertyObject(rapidjson::kObjectType);
-            propertyObject.SetObject();
-
-            rapidjson::Value propertyNameStringValue = stringToRapidjsonValue(propertyName, reply.GetAllocator());
-
-            propertyObject.AddMember("name", propertyNameStringValue, reply.GetAllocator());
-            propertyObject.AddMember("configurable", true, reply.GetAllocator());
-            propertyObject.AddMember("enumerable", true, reply.GetAllocator());
-            propertyObject.AddMember("symbol", propertyValue.isSymbol(), reply.GetAllocator());
-
-            propertyObject.AddMember("value", jsValueToJsonValueObj(state, propertyValue, reply.GetAllocator()), reply.GetAllocator());
-
-            reply["result"]["result"].PushBack(propertyObject, reply.GetAllocator());
+    if (debuggerObject->type == DebuggerObject::PROPERTIES) {
+        addToRapidjsonContainer(state, reply["result"]["result"], debuggerObject->data.asPropertyNameValueMap, sendIndexedProperties, reply.GetAllocator());
+    } else {
+        if (debuggerObject->type == DebuggerObject::OBJECT) {
+            objectId = extractObjectProperties(state, debuggerObject->data.asValue, sendIndexedProperties);
+            debuggerObject = getDebuggerObjectById(objectId);
         }
+        ASSERT(debuggerObject->type == DebuggerObject::PROCESSED_OBJECT);
 
-        PropertyNameValueMap* internalProperties = getObjectPropertyMaps(objectId).internalProperties;
+        const auto* properties = debuggerObject->data.asPropertyMaps->properties;
+        const auto* internalProperties = debuggerObject->data.asPropertyMaps->internalProperties;
+
+        addToRapidjsonContainer(state, reply["result"]["result"], properties, sendIndexedProperties, reply.GetAllocator());
+
         if (internalProperties != nullptr) {
             reply["result"].AddMember("internalProperties", rapidjson::Value(rapidjson::kArrayType), reply.GetAllocator());
-
-            for (const auto& property : *internalProperties) {
-                const std::string& propertyName = property.first.string()->toUTF8StringData().data();
-                const Value& propertyValue = property.second;
-
-                rapidjson::Value propertyObject(rapidjson::kObjectType);
-                propertyObject.SetObject();
-
-                rapidjson::Value propertyNameStringValue = stringToRapidjsonValue(propertyName, reply.GetAllocator());
-
-                propertyObject.AddMember("name", propertyNameStringValue, reply.GetAllocator());
-                propertyObject.AddMember("value", jsValueToJsonValueObj(state, propertyValue, reply.GetAllocator()), reply.GetAllocator());
-
-                reply["result"]["internalProperties"].PushBack(propertyObject, reply.GetAllocator());
-            }
+            addToRapidjsonContainer(state, reply["result"]["internalProperties"], internalProperties, sendIndexedProperties, reply.GetAllocator());
         }
     }
 
@@ -1789,6 +1889,11 @@ bool DebuggerDevtools::replyOK(rapidjson::Document& jsonMessage)
 
 bool DebuggerDevtools::enableNetwork(rapidjson::Document& jsonMessage)
 {
+    constexpr int maxMessageSize = 65536;
+    if (jsonMessage["params"]["maxPostDataSize"].GetInt() > maxMessageSize) {
+        ESCARGOT_LOG_INFO("Warning: messages larger than %d are not supported!\n", maxMessageSize);
+    }
+
     this->m_networkEnabled = true;
     return replyOK(jsonMessage);
 }
@@ -1846,7 +1951,7 @@ bool DebuggerDevtools::setPauseOnExceptions(rapidjson::Document& jsonMessage)
     return replyOK(jsonMessage);
 }
 
-void setBreakpointState(ByteCode* breakpoint, const bool enabled)
+static void setBreakpointState(ByteCode* breakpoint, const bool enabled)
 {
 #if defined(ESCARGOT_COMPUTED_GOTO_INTERPRETER)
     if (enabled) {
@@ -2043,7 +2148,7 @@ bool DebuggerDevtools::takeHeapSnapshot(rapidjson::Document& jsonMessage, Execut
         abort();
     }
 
-    const uint16_t bufferSize = 4096 * 4;
+    constexpr uint16_t bufferSize = 4096 * 4;
     char buffer[bufferSize];
     while (!file.eof()) {
         file.read(buffer, bufferSize);
@@ -2090,9 +2195,9 @@ bool DebuggerDevtools::evaluate(rapidjson::Document& jsonMessage, ExecutionState
     }
 
     const char* source = jsonMessage["params"]["expression"].GetString();
-    size_t sourceLen = jsonMessage["params"]["expression"].GetStringLength();
+    const size_t sourceLen = jsonMessage["params"]["expression"].GetStringLength();
 
-    Value evalExpression(new Latin1String(source, sourceLen));
+    const Value evalExpression(new Latin1String(source, sourceLen));
     Value result(Value::ForceUninitialized);
 
     m_stopState = ESCARGOT_DEBUGGER_IN_EVAL_MODE;
@@ -2112,64 +2217,7 @@ bool DebuggerDevtools::evaluate(rapidjson::Document& jsonMessage, ExecutionState
     reply.AddMember("id", jsonMessage["id"], reply.GetAllocator());
     reply.AddMember("result", rapidjson::Value(rapidjson::kObjectType), reply.GetAllocator());
 
-    auto resultObj = rapidjson::Value(rapidjson::kObjectType);
-
-    if (result.isString()) {
-        resultObj.AddMember("type", "string", reply.GetAllocator());
-
-        auto str = std::string(result.asString()->toUTF8StringData().data());
-        resultObj.AddMember("value", stringToRapidjsonValue(str, reply.GetAllocator()), reply.GetAllocator());
-        resultObj.AddMember("description", stringToRapidjsonValue(str, reply.GetAllocator()), reply.GetAllocator());
-    } else if (result.isNumber()) {
-        std::string description;
-        if (result.isDouble()) {
-            description = std::to_string(result.asDouble());
-        } else {
-            description = std::to_string(result.asInt32());
-        }
-
-        resultObj.AddMember("type", "number", reply.GetAllocator());
-        resultObj.AddMember("value", result.asNumber(), reply.GetAllocator());
-        resultObj.AddMember("description", stringToRapidjsonValue(description, reply.GetAllocator()), reply.GetAllocator());
-    } else if (result.isBigInt()) {
-        std::string str = result.asBigInt()->toString()->toUTF8StringData().data();
-
-        resultObj.AddMember("type", "bigint", reply.GetAllocator());
-        resultObj.AddMember("value", stringToRapidjsonValue(str, reply.GetAllocator()), reply.GetAllocator());
-        resultObj.AddMember("description", stringToRapidjsonValue(str, reply.GetAllocator()), reply.GetAllocator());
-    } else if (result.isUndefined()) {
-        resultObj.AddMember("type", "undefined", reply.GetAllocator());
-    } else if (result.isObject()) {
-        Object* resObj = result.asObject();
-
-        if (resObj->isArray(*state)) {
-            rapidjson::Value arrayDescription;
-
-            if (result.toStringWithoutException(*state) != nullptr) {
-                UTF8StringData arrayStr = result.toStringWithoutException(*state)->toUTF8StringData();
-                arrayDescription = stringToRapidjsonValue("Array: [" + std::string(arrayStr.data(), arrayStr.length()) + "]", reply.GetAllocator());
-            }
-
-            resultObj.AddMember("type", "array", reply.GetAllocator());
-            resultObj.AddMember("className", "Array", reply.GetAllocator());
-            resultObj.AddMember("description", arrayDescription, reply.GetAllocator());
-        } else {
-            rapidjson::Value objectDescription;
-
-            if (result.toStringWithoutException(*state) != nullptr) {
-                UTF8StringData objectStr = result.toStringWithoutException(*state)->toUTF8StringData();
-                objectDescription = stringToRapidjsonValue("Object: " + std::string(objectStr.data(), objectStr.length()), reply.GetAllocator());
-            }
-            resultObj.AddMember("type", "object", reply.GetAllocator());
-            resultObj.AddMember("className", "Object", reply.GetAllocator());
-            resultObj.AddMember("description", objectDescription, reply.GetAllocator());
-        }
-    } else {
-        auto msg = "Could not determine result type of expression!";
-        consoleOut(String::fromUTF8(msg, std::strlen(msg)));
-        return true;
-    }
-    reply["result"].AddMember("result", resultObj, reply.GetAllocator());
+    reply["result"].AddMember("result", jsValueToJsonValueObj(state, result, true, reply.GetAllocator()), reply.GetAllocator());
 
     sendJSONDocument(reply);
 
@@ -2192,11 +2240,22 @@ bool DebuggerDevtools::evalOnObject(rapidjson::Document& jsonMessage, ExecutionS
     reply.AddMember("id", jsonMessage["id"], reply.GetAllocator());
     reply.AddMember("result", rapidjson::Value(rapidjson::kObjectType), reply.GetAllocator());
 
-    Object* targetObj = getObjectPropertyMaps(std::stoi(jsonMessage["params"]["objectId"].GetString())).object;
+    DebuggerObject* targetDebuggerObject = getDebuggerObjectById(std::stoi(jsonMessage["params"]["objectId"].GetString()));
+    Object* targetObj;
+    if (targetDebuggerObject->type == DebuggerObject::OBJECT) {
+        targetObj = targetDebuggerObject->data.asValue.asObject();
+    } else if (targetDebuggerObject->type == DebuggerObject::PROCESSED_OBJECT) {
+        targetObj = targetDebuggerObject->data.asPropertyMaps->object;
+    } else {
+        ESCARGOT_LOG_ERROR("Eval on object failed: object id only refers to property list, not object.");
+        sendJSONDocument(reply);
+        return true;
+    }
     if (targetObj == nullptr) {
         if (m_verboseLogging) {
             ESCARGOT_LOG_ERROR("Eval on object failed: object reference is null\n");
         }
+        sendJSONDocument(reply);
         return true;
     }
 
@@ -2265,24 +2324,27 @@ bool DebuggerDevtools::evalOnObject(rapidjson::Document& jsonMessage, ExecutionS
     try {
         m_debuggerGlobalObject->eval(*m_debuggerGlobalState, evalExpression);
         functionObj = m_debuggerGlobalObject->eval(*m_debuggerGlobalState, String::fromASCII(functionName.c_str(), functionName.length()));
-        printf("Eval res: %s\n", functionObj.toStringWithoutException(*state)->toUTF8StringData().data());
     } catch (const Value& val) {
-        functionObj = val;
-        printf("Eval res: %s\n", functionObj.toStringWithoutException(*state)->toUTF8StringData().data());
         if (m_verboseLogging) {
-            ESCARGOT_LOG_ERROR("Evaluating function failed: %s", functionObj.toStringWithoutException(*state)->toUTF8StringData().data());
+            ESCARGOT_LOG_ERROR("Evaluating function failed: %s", val.toStringWithoutException(*state)->toUTF8StringData().data());
         }
     }
     m_stopState = ESCARGOT_DEBUGGER_IN_WAIT_MODE;
 
-    const Value callResult = Object::call(*m_debuggerGlobalState, functionObj, targetObj, arguments.size(), arguments.data());
+    if (functionObj.isObject()
+        && (functionObj.asObject()->isFunctionObject()
+            || functionObj.asObject()->isScriptFunctionObject()
+            || functionObj.asObject()->isScriptArrowFunctionObject()
+            || functionObj.asObject()->isScriptSimpleFunctionObject())) {
+        const Value callResult = Object::call(*m_debuggerGlobalState, functionObj, targetObj, arguments.size(), arguments.data());
 
-    if (returnByValue) {
-        reply["result"].AddMember("result", rapidjson::Value(rapidjson::kObjectType), reply.GetAllocator());
-        reply["result"]["result"].AddMember("type", stringToRapidjsonValue(objectToStringTypeName(callResult), reply.GetAllocator()), reply.GetAllocator());
-        reply["result"]["result"].AddMember("value", jsValueToJsonValue(state, callResult, reply.GetAllocator()), reply.GetAllocator());
-    } else {
-        reply["result"].AddMember("result", jsValueToJsonValueObj(state, callResult, reply.GetAllocator()), reply.GetAllocator());
+        if (returnByValue) {
+            reply["result"].AddMember("result", rapidjson::Value(rapidjson::kObjectType), reply.GetAllocator());
+            reply["result"]["result"].AddMember("type", stringToRapidjsonValue(generateDescription(state, callResult).type, reply.GetAllocator()), reply.GetAllocator());
+            reply["result"]["result"].AddMember("value", jsValueToJsonValue(state, callResult, reply.GetAllocator()), reply.GetAllocator());
+        } else {
+            reply["result"].AddMember("result", jsValueToJsonValueObj(state, callResult, true, reply.GetAllocator()), reply.GetAllocator());
+        }
     }
 
     sendJSONDocument(reply);
@@ -2302,7 +2364,7 @@ MESSAGE_TYPE(1);
 MESSAGE_TYPE(2);
 MESSAGE_TYPE(3);
 
-bool DebuggerDevtools::processEvents(ExecutionState* state, Optional<ByteCodeBlock*> byteCodeBlock, bool isBlockingRequest)
+bool DebuggerDevtools::processEvents(ExecutionState* state, const Optional<ByteCodeBlock*> byteCodeBlock, const bool isBlockingRequest)
 {
     uint8_t buffer[ESCARGOT_WS_MAX_MESSAGE_LENGTH];
     size_t length;
