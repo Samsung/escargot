@@ -1090,6 +1090,12 @@ void VMInstance::enqueueJob(Job* job)
     Global::platform()->markJSJobEnqueued(job->relatedContext());
 }
 
+void VMInstance::enqueueFinalizationRegistryCleanupJob(Job* job)
+{
+    m_jobQueue->enqueueJob(job);
+    Global::platform()->markFinalizationRegistryCleanupJobEnqueued(job->relatedContext());
+}
+
 bool VMInstance::hasPendingJob()
 {
     return m_jobQueue->hasNextJob();

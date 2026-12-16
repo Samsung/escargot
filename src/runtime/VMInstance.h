@@ -306,6 +306,8 @@ public:
     }
 
     void enqueueJob(Job* job);
+    // for a job enqueued from a GC finalizer; see Platform::markFinalizationRegistryCleanupJobEnqueued
+    void enqueueFinalizationRegistryCleanupJob(Job* job);
     bool hasPendingJob();
     SandBox::SandBoxResult executePendingJob();
 

@@ -223,26 +223,12 @@ void FinalizationRegistryObject::finalizer(PointerValue* self, void* data)
     ASSERT(deleteResult);
 
     if (!wasCallbackDeleted && Globals::isInitialized()) {
-        if (UNLIKELY(GC_is_disabled())) {
-            // GC is disabled around the engine's own non-reentrant work -- most notably
-            // parsing and bytecode generation, which hold state that a nested parse would
-            // pull out from under them (the AST allocator is shared per thread, so the
-            // nested parse's reset() frees the pools the outer parse is still building
-            // its AST in). A finalizer can run at any allocation point, including one of
-            // those, and calling the cleanup callback here would re-enter JS right there:
-            // a lazily compiled callee alone is enough to start that nested parse.
-            // Run the callback from a job instead, which is where the spec puts it anyway
-            // (HostEnqueueFinalizationRegistryCleanupJob).
-            realm->vmInstance()->enqueueJob(new FinalizationRegistryCleanupJob(realm, callback, heldValue));
-        } else {
-            try {
-                ExecutionState tempState(realm);
-                Value argv = heldValue;
-                Object::call(tempState, callback, Value(), 1, &argv);
-            } catch (const Value& v) {
-                // do nothing
-            }
-        }
+        // The spec runs cleanup callbacks from a host-enqueued job
+        // (HostEnqueueFinalizationRegistryCleanupJob), never synchronously at
+        // collection time. A finalizer can run at any allocation point, including
+        // inside engine work that is not reentrant, so calling script from here
+        // would reenter it. The job keeps the callback and held value alive.
+        realm->vmInstance()->enqueueFinalizationRegistryCleanupJob(new FinalizationRegistryCleanupJob(realm, callback, heldValue));
     }
 }
 
