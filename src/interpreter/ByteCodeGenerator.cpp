@@ -290,6 +290,7 @@ ByteCodeBlock* ByteCodeGenerator::generateByteCode(Context* context, Interpreted
     block->m_code.shrinkToFit();
     block->m_requiredTotalRegisterNumber = block->m_requiredOperandRegisterNumber + codeBlock->totalStackAllocatedVariableSize() + block->m_numeralLiteralData.size();
     block->m_needsExtendedExecutionState = ctx.m_needsExtendedExecutionState;
+    block->m_isInParameterScope = codeBlock->isInParameterScope();
 
 #if defined(ENABLE_CODE_CACHE)
     // cache bytecode right before relocation

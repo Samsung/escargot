@@ -53,6 +53,7 @@ struct IdentifierRecord {
     bool m_canDelete : 1;
     bool m_isMutable : 1;
     bool m_isVarDeclaration : 1;
+    bool m_isDeclaredByEvalInParameterScope : 1;
 };
 
 typedef Vector<IdentifierRecord, GCUtil::gc_malloc_atomic_allocator<IdentifierRecord>> IdentifierRecordVector;

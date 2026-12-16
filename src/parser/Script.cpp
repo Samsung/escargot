@@ -519,6 +519,9 @@ Value Script::execute(ExecutionState& state, bool isExecuteOnEvalFunction, bool 
 Value Script::executeLocal(ExecutionState& state, Value thisValue, InterpretedCodeBlock* parentCodeBlock, bool isStrictModeOutside, bool isEvalCodeOnFunction, bool isInParameterScope)
 {
     ByteCodeBlock* byteCodeBlock = m_topCodeBlock->byteCodeBlock();
+    // an eval run by an eval in the parameters is in the parameters too
+    m_topCodeBlock->setIsEvalCodeInParameterScope(isInParameterScope || (parentCodeBlock->isEvalCode() && parentCodeBlock->isEvalCodeInParameterScope()));
+    byteCodeBlock->m_isInParameterScope = m_topCodeBlock->isInParameterScope();
 
     EnvironmentRecord* record;
     bool inStrict = false;

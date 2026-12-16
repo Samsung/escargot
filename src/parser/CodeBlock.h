@@ -981,6 +981,27 @@ public:
         return m_isEvalCodeInFunction;
     }
 
+    bool isEvalCodeInParameterScope() const
+    {
+        return m_isEvalCodeInParameterScope;
+    }
+
+    void setIsEvalCodeInParameterScope(bool isEvalCodeInParameterScope)
+    {
+        m_isEvalCodeInParameterScope = isEvalCodeInParameterScope;
+    }
+
+    // whether the code is in the parameters of an enclosing function, or in a function or eval located there
+    bool isInParameterScope()
+    {
+        for (InterpretedCodeBlock* codeBlock = this; codeBlock->parent(); codeBlock = codeBlock->parent()) {
+            if (codeBlock->isEvalCode() ? codeBlock->isEvalCodeInParameterScope() : codeBlock->lexicalBlockIndexFunctionLocatedIn() < codeBlock->parent()->functionBodyBlockIndex()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool needsVirtualIDOperation()
     {
         return m_needsVirtualIDOperation;
@@ -1079,6 +1100,9 @@ public:
         return false;
     }
 
+    // whether code in the parameter scope sees the variable of this name; it does not see the variables of the body
+    bool isVarNameVisibleFromParameterScope(const AtomicString& name);
+
     void markHeapAllocatedEnvironmentFromHere(LexicalBlockIndex blockIndex = 0, InterpretedCodeBlock* to = nullptr);
 
     void setConstructedObjectPropertyCount(size_t s)
@@ -1158,6 +1182,7 @@ protected:
     bool m_inWith : 1;
     bool m_isEvalCode : 1;
     bool m_isEvalCodeInFunction : 1;
+    bool m_isEvalCodeInParameterScope : 1;
     bool m_usesArgumentsObject : 1;
     bool m_isFunctionExpression : 1;
     bool m_isFunctionDeclaration : 1;
