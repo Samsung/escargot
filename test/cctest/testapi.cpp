@@ -5865,6 +5865,17 @@ static void collectEverythingUnreachable()
     }
 }
 
+// FinalizationRegistry cleanup callbacks run from jobs, which evalScript drains
+// only after its script returns, so read the count in a later script.
+template <size_t N>
+static std::string cleanupAndReadCollected(ContextRef* context, const char (&fileName)[N])
+{
+    EXPECT_EQ(evalScript(context, StringRef::createFromASCII("registry.cleanupSome();"),
+                         StringRef::createFromASCII(fileName), false),
+              "undefined");
+    return evalScript(context, StringRef::createFromASCII("collected;"), StringRef::createFromASCII(fileName), false);
+}
+
 TEST(GCLeak, FinalizationRegistryCollectsPrivateSelfCycles)
 {
     PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
@@ -5884,12 +5895,10 @@ TEST(GCLeak, FinalizationRegistryCollectsPrivateSelfCycles)
 
     clearWeakTestStack();
     collectEverythingUnreachable();
-    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("registry.cleanupSome(); collected;"),
-                         StringRef::createFromASCII("private-finalizer-cleanup.js"), false),
+    EXPECT_EQ(cleanupAndReadCollected(context.get(), "private-finalizer-cleanup.js"),
               "32");
     collectEverythingUnreachable();
-    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("registry.cleanupSome(); collected;"),
-                         StringRef::createFromASCII("private-finalizer-cleanup-again.js"), false),
+    EXPECT_EQ(cleanupAndReadCollected(context.get(), "private-finalizer-cleanup-again.js"),
               "32");
 }
 
@@ -6031,8 +6040,7 @@ TEST(GCLeak, IntlNativeCleanupSurvivesObjectFinalizers)
     collectEverythingUnreachable();
     EXPECT_EQ(counter.nativeCount, 32u);
     EXPECT_EQ(counter.objectCount, 16u);
-    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("registry.cleanupSome(); collected;"),
-                         StringRef::createFromASCII("intl-finalizer-cleanup.js"), false),
+    EXPECT_EQ(cleanupAndReadCollected(context.get(), "intl-finalizer-cleanup.js"),
               "32");
     collectEverythingUnreachable();
     EXPECT_EQ(counter.nativeCount, 32u);
