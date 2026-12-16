@@ -82,6 +82,7 @@ public:
             generateFunctionNameByteCode(codeBlock, context);
 
             m_params->generateStatementByteCode(codeBlock, context);
+            codeBlock->m_parameterCodeEnd = codeBlock->currentCodeSize();
 
             addExecutionPauseIfNeeds(codeBlock, context);
 

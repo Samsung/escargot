@@ -82,6 +82,7 @@ void GlobalEnvironmentRecord::createBinding(ExecutionState& state, const AtomicS
         r.m_canDelete = false;
         r.m_isMutable = isMutable;
         r.m_isVarDeclaration = false;
+        r.m_isDeclaredByEvalInParameterScope = false;
         r.m_name = name;
 
         m_globalDeclarativeRecord->push_back(r);
@@ -217,6 +218,7 @@ void DeclarativeEnvironmentRecordNotIndexed::createBinding(ExecutionState& state
     record.m_canDelete = false;
     record.m_isMutable = isMutable;
     record.m_isVarDeclaration = isVarDeclaration;
+    record.m_isDeclaredByEvalInParameterScope = false;
     m_recordVector.pushBack(record);
     if (isVarDeclaration) {
         m_heapStorage.pushBack(Value());
@@ -340,6 +342,7 @@ FunctionEnvironmentRecordNotIndexed<canBindThisValue, hasNewTarget>::FunctionEnv
         record.m_canDelete = false;
         record.m_isVarDeclaration = true;
         record.m_isMutable = vec[i].m_isMutable;
+        record.m_isDeclaredByEvalInParameterScope = false;
         m_recordVector[i] = record;
         m_heapStorage[i] = Value();
     }
@@ -350,6 +353,8 @@ void FunctionEnvironmentRecordNotIndexed<canBindThisValue, hasNewTarget>::create
 {
     ASSERT(isVarDeclaration);
 
+    // a variable of an eval in the parameters stays visible there, even if the body declares it too
+    bool isDeclaredByEvalInParameterScope = relatedCodeBlock && relatedCodeBlock->isEvalCodeInParameterScope();
     size_t idx = hasBinding(state, name).m_index;
     if (idx == SIZE_MAX) {
         IdentifierRecord record;
@@ -357,10 +362,14 @@ void FunctionEnvironmentRecordNotIndexed<canBindThisValue, hasNewTarget>::create
         record.m_canDelete = canDelete;
         record.m_isMutable = isMutable;
         record.m_isVarDeclaration = true;
+        record.m_isDeclaredByEvalInParameterScope = isDeclaredByEvalInParameterScope;
         m_recordVector.pushBack(record);
         m_heapStorage.pushBack(Value());
     } else {
         m_recordVector[idx].m_isMutable = isMutable;
+        if (isDeclaredByEvalInParameterScope) {
+            m_recordVector[idx].m_isDeclaredByEvalInParameterScope = true;
+        }
     }
 }
 

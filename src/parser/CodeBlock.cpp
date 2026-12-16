@@ -257,6 +257,7 @@ InterpretedCodeBlock::InterpretedCodeBlock(Context* ctx, Script* script)
     , m_inWith(false)
     , m_isEvalCode(false)
     , m_isEvalCodeInFunction(false)
+    , m_isEvalCodeInParameterScope(false)
     , m_usesArgumentsObject(false)
     , m_isFunctionExpression(false)
     , m_isFunctionDeclaration(false)
@@ -922,7 +923,7 @@ InterpretedCodeBlock::IndexedIdentifierInfo InterpretedCodeBlock::indexedIdentif
 
         bool canUseVarName;
         if (startBlockIndex < blk->functionBodyBlockIndex()) {
-            canUseVarName = blk->isParameterName(name) || name == blk->functionName() || name == context()->staticStrings().arguments;
+            canUseVarName = blk->isVarNameVisibleFromParameterScope(name);
         } else {
             canUseVarName = true;
         }
@@ -955,6 +956,11 @@ InterpretedCodeBlock::IndexedIdentifierInfo InterpretedCodeBlock::indexedIdentif
     }
 
     return info;
+}
+
+bool InterpretedCodeBlock::isVarNameVisibleFromParameterScope(const AtomicString& name)
+{
+    return isParameterName(name) || name == functionName() || name == m_context->staticStrings().arguments;
 }
 
 size_t InterpretedCodeBlock::findVarName(const AtomicString& name)

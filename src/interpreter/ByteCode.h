@@ -4164,6 +4164,7 @@ public:
     bool m_isOwnerMayFreed : 1;
     bool m_needsExtendedExecutionState : 1;
     bool m_isAccounted : 1; // whether accountCompiledByteCodeSize() has run
+    bool m_isInParameterScope : 1; // see InterpretedCodeBlock::isInParameterScope()
     // number of bytecode registers used for bytecode operation like adding...moving...
     ByteCodeRegisterIndex m_requiredOperandRegisterNumber : REGISTER_INDEX_IN_BIT;
     // precomputed value of total register number which is "m_requiredTotalRegisterNumber + stack allocated variables size"
@@ -4171,6 +4172,8 @@ public:
 
     size_t m_lastUsedGcEpoch;
     uint32_t m_survivalCount;
+    // code before this position initializes the parameters
+    uint32_t m_parameterCodeEnd;
 
     ByteCodeBlockData m_code;
     ByteCodeNumeralLiteralData m_numeralLiteralData;

@@ -867,6 +867,11 @@ public:
         return false;
     }
 
+    virtual bool isDeclaredByEvalInParameterScope(ExecutionState& state, const AtomicString& name)
+    {
+        return false;
+    }
+
     Object* homeObject()
     {
         return functionObject()->homeObject();
@@ -1184,6 +1189,12 @@ public:
     virtual bool isVarDeclarationTarget() override
     {
         return true;
+    }
+
+    virtual bool isDeclaredByEvalInParameterScope(ExecutionState& state, const AtomicString& name) override
+    {
+        size_t idx = hasBinding(state, name).m_index;
+        return idx != SIZE_MAX && m_recordVector[idx].m_isDeclaredByEvalInParameterScope;
     }
 
     virtual bool deleteBinding(ExecutionState& state, const AtomicString& atomicName) override
