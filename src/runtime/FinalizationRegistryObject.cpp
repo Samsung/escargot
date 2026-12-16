@@ -62,6 +62,9 @@ FinalizationRegistryObject::FinalizationRegistryObject(ExecutionState& state, Ob
         }
         s->m_cells.clear();
         s->m_deletedCellCount = 0;
+        // A cleanup job queued from a target's finalizer in this same collection
+        // keeps the registry reachable; this tells that job the registry is dead.
+        s->m_cleanupCallback = nullptr;
     },
                  nullptr);
 }
@@ -217,9 +220,10 @@ void FinalizationRegistryObject::finalizer(PointerValue* self, void* data)
     }
 
     // A cleanup callback can change registrations and reuse the detached cell.
-    Context* realm = item->source->m_realm;
+    FinalizationRegistryObject* registry = item->source;
+    Context* realm = registry->m_realm;
     EncodedValue heldValue = item->heldValue;
-    bool deleteResult = item->source->deleteCellOnly(item);
+    bool deleteResult = registry->deleteCellOnly(item);
     ASSERT(deleteResult);
 
     if (!wasCallbackDeleted && Globals::isInitialized()) {
@@ -228,7 +232,7 @@ void FinalizationRegistryObject::finalizer(PointerValue* self, void* data)
         // collection time. A finalizer can run at any allocation point, including
         // inside engine work that is not reentrant, so calling script from here
         // would reenter it. The job keeps the callback and held value alive.
-        realm->vmInstance()->enqueueFinalizationRegistryCleanupJob(new FinalizationRegistryCleanupJob(realm, callback, heldValue));
+        realm->vmInstance()->enqueueFinalizationRegistryCleanupJob(new FinalizationRegistryCleanupJob(realm, registry, callback, heldValue));
     }
 }
 

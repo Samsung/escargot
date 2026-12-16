@@ -146,6 +146,16 @@ SandBox::SandBoxResult CleanupSomeJob::run()
 
 SandBox::SandBoxResult FinalizationRegistryCleanupJob::run()
 {
+    if (!m_registry->m_cleanupCallback) {
+        // The registry died in the same collection as the target, and its own
+        // finalizer ran after this job was queued. A registry that is no longer
+        // live gets no cleanup (the spec leaves the timing and the occurrence of
+        // cleanup to the host), so don't run script for it.
+        SandBox::SandBoxResult result;
+        result.result = Value();
+        return result;
+    }
+
     SandBox sandbox(relatedContext());
     return sandbox.run([](ExecutionState& state, void* data) -> Value {
         FinalizationRegistryCleanupJob* self = reinterpret_cast<FinalizationRegistryCleanupJob*>(data);

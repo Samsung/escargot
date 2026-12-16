@@ -26,6 +26,7 @@ namespace Escargot {
 
 class FinalizationRegistryObject : public DerivedObject {
     friend class CleanupSomeJob;
+    friend class FinalizationRegistryCleanupJob;
 
 public:
     struct FinalizationRegistryObjectItem : public gc {
