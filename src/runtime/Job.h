@@ -104,8 +104,9 @@ private:
 // FinalizationRegistryObject::finalizer() always defers the callback to this job.
 class FinalizationRegistryCleanupJob : public Job {
 public:
-    FinalizationRegistryCleanupJob(Context* relatedContext, Object* callback, const EncodedValue& heldValue)
+    FinalizationRegistryCleanupJob(Context* relatedContext, FinalizationRegistryObject* registry, Object* callback, const EncodedValue& heldValue)
         : Job(relatedContext)
+        , m_registry(registry)
         , m_callback(callback)
         , m_heldValue(heldValue)
     {
@@ -114,6 +115,9 @@ public:
     SandBox::SandBoxResult run();
 
 private:
+    FinalizationRegistryObject* m_registry;
+    // the callback in effect when the target was collected; cleanupSome() can
+    // substitute its own for the duration of its collection
     Object* m_callback;
     EncodedValue m_heldValue;
 };
