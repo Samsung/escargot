@@ -2474,6 +2474,16 @@ public:
     // may called from another thread. ex) notify or timed out of Atomics.waitAsync
     virtual void markJSJobFromAnotherThreadExists(ContextRef* relatedContext) = 0;
 
+    // Called instead of markJSJobEnqueued for a FinalizationRegistry cleanup job
+    // (HostEnqueueFinalizationRegistryCleanupJob). It is called from a GC finalizer,
+    // so it can run at any allocation point, outside any host task too: it must not
+    // run script or reenter host state that is not reentrant. Arrange for
+    // VMInstanceRef::executePendingJob to run from a later task instead.
+    virtual void markFinalizationRegistryCleanupJobEnqueued(ContextRef* relatedContext)
+    {
+        markJSJobEnqueued(relatedContext);
+    }
+
     // Module
     enum ModuleType {
         ModuleES,

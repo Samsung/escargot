@@ -156,6 +156,11 @@ public:
         m_platform->markJSJobFromAnotherThreadExists(toRef(relatedContext));
     }
 
+    virtual void markFinalizationRegistryCleanupJobEnqueued(Context* relatedContext) override
+    {
+        m_platform->markFinalizationRegistryCleanupJobEnqueued(toRef(relatedContext));
+    }
+
     virtual LoadModuleResult onLoadModule(Context* relatedContext, Script* whereRequestFrom, String* moduleSrc, ModuleType type) override
     {
         LoadModuleResult result;

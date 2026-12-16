@@ -43,6 +43,9 @@ public:
     // may called from another thread. ex) notify or timed out of Atomics.waitAsync
     virtual void markJSJobFromAnotherThreadExists(Context* relatedContext) = 0;
 
+    // called from a GC finalizer; see PlatformRef::markFinalizationRegistryCleanupJobEnqueued
+    virtual void markFinalizationRegistryCleanupJobEnqueued(Context* relatedContext) = 0;
+
     // Module
     enum ModuleType {
         ModuleES,

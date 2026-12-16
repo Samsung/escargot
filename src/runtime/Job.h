@@ -100,8 +100,8 @@ private:
     Optional<Object*> m_callback;
 };
 
-// Runs a FinalizationRegistry cleanup callback that could not be run from the GC
-// finalizer that triggered it -- see FinalizationRegistryObject::finalizer().
+// Runs a FinalizationRegistry cleanup callback for a target the GC collected.
+// FinalizationRegistryObject::finalizer() always defers the callback to this job.
 class FinalizationRegistryCleanupJob : public Job {
 public:
     FinalizationRegistryCleanupJob(Context* relatedContext, Object* callback, const EncodedValue& heldValue)
