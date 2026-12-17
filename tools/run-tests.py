@@ -474,17 +474,20 @@ def _run_regression_tests(engine, assert_js, files, is_fail):
 
     return fails
 
+def _read_regression_test_list():
+    REGRESSION_LIST = join(PROJECT_SOURCE_DIR, 'tools', 'test', 'regression-tests', 'regression-test-cases.txt')
+    names = [line.strip() for line in readfile(REGRESSION_LIST)]
+    return [name for name in names if name and not name.startswith('#')]
+
 
 @runner('regression-tests', default=True)
 def run_regression_tests(engine, arch, extra_arg):
     REGRESSION_DIR = join(PROJECT_SOURCE_DIR, 'test', 'vendortest', 'Escargot', 'regression-tests')
     REGRESSION_XFAIL_DIR = join(REGRESSION_DIR, 'xfail')
     REGRESSION_ASSERT_JS = join(REGRESSION_DIR, 'assert.js')
-    REGRESSION_LIST = join(PROJECT_SOURCE_DIR, 'tools', 'test', 'regression-tests', 'regression-test-cases.txt')
 
     print('Running regression tests:')
-    names = [line.strip() for line in readfile(REGRESSION_LIST)]
-    names = [name for name in names if name and not name.startswith('#')]
+    names = _read_regression_test_list()
     xpass = [join(REGRESSION_DIR, name) for name in names]
     found = glob(join(REGRESSION_DIR, 'issue-*.js')) + glob(join(REGRESSION_DIR, 'issue-*.mjs'))
     for name in sorted(set(basename(file) for file in found) - set(names)):
@@ -804,7 +807,7 @@ def run_escargot_test_dump(engine, arch, extra_arg):
     REGRESSION_DIR = join(PROJECT_SOURCE_DIR, 'test', 'vendortest', 'Escargot', 'regression-tests')
     REGRESSION_XFAIL_DIR = join(REGRESSION_DIR, 'xfail')
     REGRESSION_ASSERT_JS = join(REGRESSION_DIR, 'assert.js')
-    xpass = glob(join(REGRESSION_DIR, 'issue-*.js'))
+    xpass = [join(REGRESSION_DIR, name) for name in _read_regression_test_list() if name.endswith('.js')]
     xfail = glob(join(REGRESSION_XFAIL_DIR, 'issue-*.js'))
 
     INTL_DIR = join(PROJECT_SOURCE_DIR, 'test', 'vendortest', 'Escargot', 'intl')
