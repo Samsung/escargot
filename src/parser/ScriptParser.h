@@ -21,6 +21,7 @@
 #define __EscargotScriptParser__
 
 #include "parser/ScriptSource.h"
+#include "runtime/Platform.h"
 
 namespace Escargot {
 
@@ -63,7 +64,14 @@ public:
         return initializeScript(ScriptSource::createFromString(source), srcName, isModule);
     }
 
-    Script* initializeJSONModule(String* source, String* srcName);
+    Script* initializeJSONModule(String* source, String* srcName)
+    {
+        return initializeSyntheticModule(source, srcName, Platform::ModuleJSON);
+    }
+    Script* initializeTextModule(String* source, String* srcName)
+    {
+        return initializeSyntheticModule(source, srcName, Platform::ModuleText);
+    }
 
     Context* context() const { return m_context; }
 
@@ -75,6 +83,8 @@ public:
 #endif
 
 private:
+    Script* initializeSyntheticModule(String* source, String* srcName, Platform::ModuleType type);
+
     InterpretedCodeBlock* generateCodeBlockTreeFromAST(Context* ctx, Script* script, ProgramNode* program, bool isEvalCode, bool isEvalCodeInFunction);
     InterpretedCodeBlock* generateCodeBlockTreeFromASTWalker(Context* ctx, Script* script, ASTScopeContext* scopeCtx, Optional<InterpretedCodeBlock*> parentCodeBlock, bool isEvalCode, bool isEvalCodeInFunction);
     void generateCodeBlockTreeFromASTWalkerPostProcess(InterpretedCodeBlock* cb);

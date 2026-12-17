@@ -79,7 +79,7 @@ Value Script::moduleEvaluationError()
 
 Context* Script::context()
 {
-    return m_topCodeBlock->context();
+    return m_topCodeBlock ? m_topCodeBlock->context() : m_moduleData->m_syntheticModuleContext;
 }
 
 Script* Script::loadModuleFromScript(ExecutionState& state, ModuleRequest& request)
@@ -973,7 +973,8 @@ Script::ModuleExecutionResult Script::innerModuleEvaluation(ExecutionState& stat
         moduleRecord->createBinding(state, state.context()->staticStrings().stringStarDefaultStar, false, false, false);
 
         try {
-            moduleRecord->initializeBinding(state, state.context()->staticStrings().stringStarDefaultStar, JSON::parse(state, sourceCode(), Value()));
+            Value value = md->m_type == Platform::ModuleText ? Value(sourceCode()) : JSON::parse(state, sourceCode(), Value());
+            moduleRecord->initializeBinding(state, state.context()->staticStrings().stringStarDefaultStar, value);
         } catch (const Value& e) {
             md->m_evaluationError = EncodedValue(e);
         }

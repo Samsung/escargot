@@ -410,7 +410,6 @@
     <test id="language/expressions/dynamic-import/catch/top-level-import-catch-import-source-source-text-module"><reason>TODO</reason></test>
     <test id="language/expressions/dynamic-import/catch/top-level-import-catch-import-source-specifier-tostring"><reason>TODO</reason></test>
     <test id="language/expressions/dynamic-import/catch/top-level-import-catch-import-source-specifier-tostring-abrupt-rejects"><reason>TODO</reason></test>
-    <test id="language/expressions/dynamic-import/import-attributes/2nd-param-with-type-text"><reason>TODO</reason></test>
     <test id="language/expressions/dynamic-import/import-defer/import-defer-async-module/main"><reason>TODO</reason></test>
     <test id="language/expressions/dynamic-import/import-defer/import-defer-transitive-async-module/main"><reason>TODO</reason></test>
     <test id="language/expressions/dynamic-import/import-defer/import-defer-transitive-async-module/promise-prototype-then-not-called"><reason>TODO</reason></test>
@@ -541,11 +540,6 @@
     <test id="language/expressions/prefix-increment/S11.4.4_A6_T3"><reason>TODO</reason></test>
     <test id="language/expressions/super/call-proto-not-ctor"><reason>TODO</reason></test>
     <test id="language/identifier-resolution/assign-to-global-undefined"><reason>TODO</reason></test>
-    <test id="language/import/import-attributes/text-empty"><reason>TODO</reason></test>
-    <test id="language/import/import-attributes/text-javascript"><reason>TODO</reason></test>
-    <test id="language/import/import-attributes/text-self"><reason>TODO</reason></test>
-    <test id="language/import/import-attributes/text-string"><reason>TODO</reason></test>
-    <test id="language/import/import-attributes/text-via-namespace"><reason>TODO</reason></test>
     <test id="language/import/import-bytes/bytes-from-empty"><reason>TODO</reason></test>
     <test id="language/import/import-bytes/bytes-from-js"><reason>TODO</reason></test>
     <test id="language/import/import-bytes/bytes-from-json"><reason>TODO</reason></test>

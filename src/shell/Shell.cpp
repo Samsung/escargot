@@ -282,9 +282,9 @@ ValueRef* builtinPrint(ExecutionStateRef* state, ValueRef* thisValue, size_t arg
     return ValueRef::createUndefined();
 }
 
-static OptionalRef<StringRef> builtinHelperFileRead(OptionalRef<ExecutionStateRef> state, const char* fileName, const char* builtinName)
+static OptionalRef<StringRef> builtinHelperFileRead(OptionalRef<ExecutionStateRef> state, const char* fileName, const char* builtinName, bool binary = false)
 {
-    FILE* fp = fopen(fileName, "r");
+    FILE* fp = fopen(fileName, binary ? "rb" : "r");
     if (fp) {
         StringRef* src = StringRef::emptyString();
         std::string fileContents;
@@ -853,12 +853,12 @@ public:
         }
 
         for (size_t i = 0; i < loadedModules.size(); i++) {
-            if (std::get<0>(loadedModules[i]) == absPath && std::get<1>(loadedModules[i]) == relatedContext) {
+            if (std::get<0>(loadedModules[i]) == absPath && std::get<1>(loadedModules[i]) == relatedContext && getModuleType(std::get<2>(loadedModules[i])) == type) {
                 return LoadModuleResult(std::get<2>(loadedModules[i]));
             }
         }
 
-        OptionalRef<StringRef> source = builtinHelperFileRead(nullptr, absPath.data(), "");
+        OptionalRef<StringRef> source = builtinHelperFileRead(nullptr, absPath.data(), "", type == ModuleText);
         if (!source) {
             std::string s = "Error reading : " + absPath;
             return LoadModuleResult(ErrorObjectRef::Code::None, StringRef::createFromUTF8(s.data(), s.length()));
@@ -869,6 +869,8 @@ public:
 
         if (type == ModuleJSON) {
             parseResult = relatedContext->scriptParser()->initializeJSONModule(source.value(), srcName);
+        } else if (type == ModuleText) {
+            parseResult = relatedContext->scriptParser()->initializeTextModule(source.value(), srcName);
         } else {
             parseResult = relatedContext->scriptParser()->initializeScript(source.value(), srcName, true);
         }
