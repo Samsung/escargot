@@ -8,6 +8,8 @@
     <test id="staging/sm/regress/regress-1507322-deep-weakmap"><reason>TOO SLOW</reason></test>
     <test id="staging/Temporal/v8/instant-to-json"><reason>TODO(sometimes fail)</reason></test>
 
+    <test id="intl402/Temporal/ZonedDateTime/prototype/equals/canonical-not-equal"><reason>TOO SLOW: compares every pair of supported time zones</reason></test>
+
     <!-- Canonical ICU 78.1 limitations. Keep these here so make_excludelist.py
          preserves the demonstrated ICU reason when it regenerates the list. -->
 
