@@ -983,6 +983,31 @@ TEST(Temporal, TruncatedMonthDayStrings)
     )JS";
     EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("temporal-monthday-eof.js"), false), "true");
 }
+
+TEST(Temporal, DistinctCanonicalTimeZones)
+{
+    const char source[] = R"JS(
+        (() => {
+            const ids = Intl.supportedValuesOf('timeZone');
+            if (ids.length < 2) throw new Error('Expected distinct canonical time zones');
+
+            // Sample across the supported list and reuse the same instant in each zone.
+            const count = Math.min(ids.length, 100);
+            const zones = Array.from({ length: count }, (_, index) => {
+                const id = ids[Math.floor(index * (ids.length - 1) / (count - 1))];
+                return new Temporal.ZonedDateTime(0n, id);
+            });
+            for (let i = 0; i < zones.length; ++i) {
+                for (let j = i + 1; j < zones.length; ++j) {
+                    if (zones[i].equals(zones[j]))
+                        throw new Error(zones[i].timeZoneId + ' equals ' + zones[j].timeZoneId);
+                }
+            }
+            return true;
+        })()
+    )JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("temporal-distinct-time-zones.js"), false), "true");
+}
 #endif
 
 #if defined(ENABLE_THREADING)

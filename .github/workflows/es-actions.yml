@@ -1893,27 +1893,8 @@ jobs:
         cmake --build build/out_linux64/
     - name: Test
       run: |
-        # intl402/Temporal/ZonedDateTime/prototype/equals/canonical-not-equal
-        # loops over every pairwise combination of Intl.supportedValuesOf("timeZone")
-        # (~400 IANA zones => ~80k Temporal.ZonedDateTime constructions +
-        # .equals() calls) -- excessively slow on this runner and occasionally
-        # times out the whole 60-minute job, losing coverage of every test
-        # that would've run after it. Skipped from the main run and re-run in
-        # isolation below (own timeout, doesn't gate the rest of the suite).
-        LD_LIBRARY_PATH=/usr/icu78-32/lib/ GC_FREE_SPACE_DIVISOR=1 ESCARGOT_LD_PRELOAD=${{ github.workspace }}/backtrace-hooking-32.so $RUNNER --arch=x86 --engine="${{ github.workspace }}/build/out_linux/escargot" test262 --test262-extra-arg="--skip intl402/Temporal/ZonedDateTime/prototype/equals/canonical-not-equal"
+        LD_LIBRARY_PATH=/usr/icu78-32/lib/ GC_FREE_SPACE_DIVISOR=1 ESCARGOT_LD_PRELOAD=${{ github.workspace }}/backtrace-hooking-32.so $RUNNER --arch=x86 --engine="${{ github.workspace }}/build/out_linux/escargot" test262
         LD_LIBRARY_PATH=/usr/icu78-64/lib/ python tools/kangax/run-kangax.py --engine="${{ github.workspace }}/build/out_linux64/escargot"
-    # Isolated re-run of the slow test skipped above -- own timeout so a slow
-    # (or hung) run here can't eat into/kill the main Test step's results.
-    # continue-on-error: a timeout here is a known perf characteristic of this
-    # runner, not a correctness signal; a genuine correctness failure (wrong
-    # assertion, crash) would show up the same way a timeout does in this
-    # job's exit code, so this can't distinguish them automatically -- if this
-    # step is red, check its own log before assuming it's just slow again.
-    - name: Test (slow Temporal canonical-not-equal, isolated)
-      timeout-minutes: 20
-      continue-on-error: true
-      run: |
-        LD_LIBRARY_PATH=/usr/icu78-32/lib/ GC_FREE_SPACE_DIVISOR=1 ESCARGOT_LD_PRELOAD=${{ github.workspace }}/backtrace-hooking-32.so $RUNNER --arch=x86 --engine="${{ github.workspace }}/build/out_linux/escargot" test262 --test262-extra-arg="intl402/Temporal/ZonedDateTime/prototype/equals/canonical-not-equal"
 
   # Split off from build-test-on-self-hosted-linux: these release combos are
   # only ~3x slower on hosted vCPUs (measured), and running 4 of them
