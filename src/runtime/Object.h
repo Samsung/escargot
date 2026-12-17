@@ -1356,7 +1356,7 @@ public:
     }
 
     virtual void addFinalizer(FinalizerFunction fn, void* data) override;
-    virtual bool removeFinalizer(FinalizerFunction fn, void* data) override;
+    virtual bool removeFinalizer(FinalizerFunction fn, void* data, bool shrink) override;
 
     // true when this object can answer an array-index own property that its
     // ObjectStructure does not record -- string/typed-array/arguments elements,

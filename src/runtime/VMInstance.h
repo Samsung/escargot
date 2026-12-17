@@ -34,6 +34,7 @@ class Context;
 class CodeBlock;
 class JobQueue;
 class Job;
+class FinalizationRegistryCleanupJob;
 class Symbol;
 class String;
 class IteratorRecord;
@@ -306,8 +307,8 @@ public:
     }
 
     void enqueueJob(Job* job);
-    // for a job enqueued from a GC finalizer; see Platform::markFinalizationRegistryCleanupJobEnqueued
-    void enqueueFinalizationRegistryCleanupJob(Job* job);
+    // called from a GC finalizer: allocation-free; see JobQueue::enqueueJobFromFinalizer
+    void enqueueFinalizationRegistryCleanupJob(FinalizationRegistryCleanupJob* job);
     bool hasPendingJob();
     SandBox::SandBoxResult executePendingJob();
 

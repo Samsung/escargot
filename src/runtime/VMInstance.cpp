@@ -1090,9 +1090,9 @@ void VMInstance::enqueueJob(Job* job)
     Global::platform()->markJSJobEnqueued(job->relatedContext());
 }
 
-void VMInstance::enqueueFinalizationRegistryCleanupJob(Job* job)
+void VMInstance::enqueueFinalizationRegistryCleanupJob(FinalizationRegistryCleanupJob* job)
 {
-    m_jobQueue->enqueueJob(job);
+    m_jobQueue->enqueueJobFromFinalizer(job);
     Global::platform()->markFinalizationRegistryCleanupJobEnqueued(job->relatedContext());
 }
 

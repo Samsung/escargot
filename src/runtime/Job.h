@@ -103,12 +103,15 @@ private:
 // Runs a FinalizationRegistry cleanup callback for a target the GC collected.
 // FinalizationRegistryObject::finalizer() always defers the callback to this job.
 class FinalizationRegistryCleanupJob : public Job {
+    friend class JobQueue;
+
 public:
     FinalizationRegistryCleanupJob(Context* relatedContext, FinalizationRegistryObject* registry, Object* callback, const EncodedValue& heldValue)
         : Job(relatedContext)
         , m_registry(registry)
         , m_callback(callback)
         , m_heldValue(heldValue)
+        , m_nextJobFromFinalizer(nullptr)
     {
     }
 
@@ -120,6 +123,7 @@ private:
     // substitute its own for the duration of its collection
     Object* m_callback;
     EncodedValue m_heldValue;
+    FinalizationRegistryCleanupJob* m_nextJobFromFinalizer;
 };
 
 class EvaluateJob : public Job {

@@ -28,16 +28,28 @@ class ExecutionState;
 
 class JobQueue : public gc {
 public:
-    JobQueue() {}
+    JobQueue()
+        : m_jobsFromFinalizers(nullptr)
+    {
+    }
     void enqueueJob(Job* job);
+    // A GC finalizer can run at any allocation, including one that m_jobs makes
+    // while it is being resized, so a job enqueued from a finalizer goes on a
+    // list that is linked without allocating, and joins m_jobs later.
+    void enqueueJobFromFinalizer(FinalizationRegistryCleanupJob* job)
+    {
+        job->m_nextJobFromFinalizer = m_jobsFromFinalizers;
+        m_jobsFromFinalizers = job;
+    }
     void clearJobRelatedWithSpecificContext(Context* context);
     bool hasNextJob()
     {
-        return !m_jobs.empty();
+        return !m_jobs.empty() || m_jobsFromFinalizers;
     }
 
     Job* nextJob()
     {
+        moveJobsFromFinalizers();
         ASSERT(!m_jobs.empty());
         Job* job = *m_jobs.begin();
         m_jobs.erase(0);
@@ -45,7 +57,11 @@ public:
     }
 
 private:
+    void moveJobsFromFinalizers();
+
     Vector<Job*, gc_allocator<Job*>> m_jobs;
+    // newest first
+    FinalizationRegistryCleanupJob* m_jobsFromFinalizers;
 };
 } // namespace Escargot
 #endif // __EscargotJobQueue__

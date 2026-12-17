@@ -698,7 +698,8 @@ public:
         RELEASE_ASSERT_NOT_REACHED();
     }
 
-    virtual bool removeFinalizer(FinalizerFunction fn, void* data)
+    // shrink: false when called from a GC finalizer, which must not allocate
+    virtual bool removeFinalizer(FinalizerFunction fn, void* data, bool shrink)
     {
         RELEASE_ASSERT_NOT_REACHED();
     }
