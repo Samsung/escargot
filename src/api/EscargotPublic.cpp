@@ -250,6 +250,13 @@ static ValueRef* notifyHostImportModuleDynamicallyInnerExecute(ExecutionStateRef
     return ValueRef::createUndefined();
 }
 
+PlatformRef::ModuleType PlatformRef::getModuleType(ScriptRef* script)
+{
+    auto* impl = toImpl(script);
+    ASSERT(impl->isModule());
+    return static_cast<ModuleType>(impl->moduleData()->m_type);
+}
+
 void PlatformRef::notifyHostImportModuleDynamicallyResult(ContextRef* relatedContext, ScriptRef* referrer, StringRef* src, PromiseObjectRef* promise, LoadModuleResult loadModuleResult)
 {
     auto result = Evaluator::execute(relatedContext, notifyHostImportModuleDynamicallyInnerExecute,
@@ -5427,6 +5434,13 @@ ScriptParserRef::InitializeScriptResult ScriptParserRef::initializeJSONModule(St
     ScriptParserRef::InitializeScriptResult result;
 
     result.script = toRef(toImpl(this)->initializeJSONModule(toImpl(sourceCode), toImpl(srcName)));
+    return result;
+}
+
+ScriptParserRef::InitializeScriptResult ScriptParserRef::initializeTextModule(StringRef* sourceCode, StringRef* srcName)
+{
+    InitializeScriptResult result;
+    result.script = toRef(toImpl(this)->initializeTextModule(toImpl(sourceCode), toImpl(srcName)));
     return result;
 }
 

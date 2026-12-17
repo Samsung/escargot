@@ -2410,6 +2410,8 @@ public:
     InitializeFunctionScriptResult initializeFunctionScript(StringRef* sourceName, AtomicStringRef* functionName, size_t argumentCount, ValueRef** argumentNameArray, ValueRef* functionBody);
     // parse the input JSON data and return the result (Script)
     InitializeScriptResult initializeJSONModule(StringRef* sourceCode, StringRef* srcName);
+    // create a text module whose default export is the supplied string
+    InitializeScriptResult initializeTextModule(StringRef* sourceCode, StringRef* srcName);
 };
 
 class ESCARGOT_EXPORT ScriptRef {
@@ -2476,9 +2478,12 @@ public:
     enum ModuleType {
         ModuleES,
         ModuleJSON,
+        ModuleText,
     };
 
-    // client needs cache module map<absolute_module_path, ScriptRef*>
+    static ModuleType getModuleType(ScriptRef* script);
+
+    // cache modules by context, resolved path, and module type
     struct ESCARGOT_EXPORT LoadModuleResult {
         LoadModuleResult(ScriptRef* result);
         LoadModuleResult(ErrorObjectRef::Code errorCode, StringRef* errorMessage);

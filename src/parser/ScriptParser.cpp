@@ -659,9 +659,9 @@ void ScriptParser::generateFunctionByteCode(ExecutionState& state, InterpretedCo
     GC_enable();
 }
 
-Script* ScriptParser::initializeJSONModule(String* source, String* srcName)
+Script* ScriptParser::initializeSyntheticModule(String* source, String* srcName, Platform::ModuleType type)
 {
-    Script::ModuleData* moduleData = new Script::ModuleData();
+    Script::ModuleData* moduleData = new Script::ModuleData(type, m_context);
 
     Script::ExportEntry entry;
     entry.m_exportName = m_context->staticStrings().stringDefault;

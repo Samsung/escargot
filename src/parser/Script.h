@@ -85,7 +85,9 @@ public:
     typedef Vector<ExportEntry, GCUtil::gc_malloc_allocator<ExportEntry>> ExportEntryVector;
 
     struct ModuleData : public gc {
+        Platform::ModuleType m_type;
         bool m_didCallLoadedCallback;
+        Context* m_syntheticModuleContext;
         // Abstract Module Records
         // https://tc39.es/ecma262/#sec-abstract-module-records
         // [[Environment]]
@@ -156,8 +158,10 @@ public:
             HeapEncodedValue m_value;
         };
 
-        ModuleData()
-            : m_didCallLoadedCallback(false)
+        explicit ModuleData(Platform::ModuleType type = Platform::ModuleES, Context* syntheticModuleContext = nullptr)
+            : m_type(type)
+            , m_didCallLoadedCallback(false)
+            , m_syntheticModuleContext(syntheticModuleContext)
             , m_moduleRecord(nullptr)
             , m_status(Unlinked)
             , m_asyncEvaluating(false)

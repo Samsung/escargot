@@ -47,6 +47,7 @@ public:
     enum ModuleType {
         ModuleES,
         ModuleJSON,
+        ModuleText,
     };
     struct LoadModuleResult {
         Optional<Script*> script;

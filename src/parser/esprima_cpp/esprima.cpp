@@ -6627,7 +6627,7 @@ public:
     template <class ASTBuilder>
     Platform::ModuleType parseModuleWith(ASTBuilder& builder)
     {
-        // Parse: with { type: "json" }
+        // Parse: with { type: "json" } or with { type: "text" }
 
         if (this->hasLineTerminator || this->lookahead.relatedSource(this->scanner) != "with") {
             return Platform::ModuleES;
@@ -6636,7 +6636,8 @@ public:
         this->nextToken();
         expect(LeftBrace);
 
-        if (this->lookahead.relatedSource(this->scanner) != "type") {
+        if ((this->lookahead.type != IdentifierToken && this->lookahead.type != StringLiteralToken)
+            || !this->lookahead.valueStringLiteral(this->scanner).equals("type")) {
             this->throwError("Unsupported key in assertion");
         }
 
@@ -6649,14 +6650,22 @@ public:
 
         ParserStringView type = this->lookahead.valueStringLiteral(this->scanner);
 
-        if (!type.equals("json")) {
+        Platform::ModuleType moduleType = Platform::ModuleES;
+        if (type.equals("json")) {
+            moduleType = Platform::ModuleJSON;
+        } else if (type.equals("text")) {
+            moduleType = Platform::ModuleText;
+        } else {
             this->throwError("Unsupported value for 'type'");
         }
 
         this->nextToken();
+        if (this->match(Comma)) {
+            this->nextToken();
+        }
         expect(RightBrace);
 
-        return Platform::ModuleJSON;
+        return moduleType;
     }
 
     // import {<foo as bar>} ...;

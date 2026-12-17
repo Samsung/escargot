@@ -159,7 +159,7 @@ public:
         }
 
         for (size_t i = 0; i < loadedModules.size(); i++) {
-            if (std::get<0>(loadedModules[i]) == absPath && std::get<1>(loadedModules[i]) == relatedContext) {
+            if (std::get<0>(loadedModules[i]) == absPath && std::get<1>(loadedModules[i]) == relatedContext && getModuleType(std::get<2>(loadedModules[i])) == type) {
                 return LoadModuleResult(std::get<2>(loadedModules[i]));
             }
         }
@@ -175,6 +175,8 @@ public:
 
         if (type == ModuleJSON) {
             parseResult = relatedContext->scriptParser()->initializeJSONModule(source.value(), srcName);
+        } else if (type == ModuleText) {
+            parseResult = relatedContext->scriptParser()->initializeTextModule(source.value(), srcName);
         } else {
             parseResult = relatedContext->scriptParser()->initializeScript(source.value(), srcName, true);
         }

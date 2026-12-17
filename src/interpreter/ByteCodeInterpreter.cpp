@@ -7517,6 +7517,7 @@ NEVER_INLINE void InterpreterSlowPath::loadArgumentsElementOperation(ExecutionSt
 
 NEVER_INLINE int InterpreterSlowPath::evaluateImportWithOperation(ExecutionState& state, const Value& options)
 {
+    Platform::ModuleType moduleType = Platform::ModuleES;
     // Let attributes be a new empty List.
     // If options is not undefined, then
     if (!options.isUndefined()) {
@@ -7553,16 +7554,21 @@ NEVER_INLINE int InterpreterSlowPath::evaluateImportWithOperation(ExecutionState
                         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "key and value of import options.with are not String");
                     }
                     //  b. Append the ImportAttribute Record { [[Key]]: key, [[Value]]: value } to attributes.
-                    if (key.asString()->equals("type") && value.asString()->equals("json")) {
-                        return Platform::ModuleJSON;
+                    if (!key.asString()->equals("type")) {
+                        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Unsupported import attribute");
+                    }
+                    if (value.asString()->equals("json")) {
+                        moduleType = Platform::ModuleJSON;
+                    } else if (value.asString()->equals("text")) {
+                        moduleType = Platform::ModuleText;
                     } else {
-                        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Unsupported import type or");
+                        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Unsupported import type");
                     }
                 }
             }
         }
     }
-    return Platform::ModuleES;
+    return moduleType;
 }
 
 #if defined(ENABLE_TCO)
