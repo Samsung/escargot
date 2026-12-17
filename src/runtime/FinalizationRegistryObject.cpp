@@ -51,9 +51,10 @@ FinalizationRegistryObject::FinalizationRegistryObject(ExecutionState& state, Ob
         for (size_t i = 0; i < s->m_cells.size(); i++) {
             auto cell = s->m_cells[i];
             if (cell->weakRefTarget) {
-                cell->weakRefTarget->removeFinalizer(finalizer, cell);
+                // a finalizer must not allocate, so don't shrink the lists
+                cell->weakRefTarget->removeFinalizer(finalizer, cell, false);
                 if (cell->unregisterToken.hasValue() && cell->unregisterToken.value() != cell->weakRefTarget) {
-                    cell->unregisterToken->removeFinalizer(finalizerUnregisterToken, cell);
+                    cell->unregisterToken->removeFinalizer(finalizerUnregisterToken, cell, false);
                 }
             }
             // Set source to nullptr to indicate that FinalizationRegistryObject is being collected.
@@ -137,9 +138,9 @@ bool FinalizationRegistryObject::deleteCell(PointerValue* unregisterToken)
     for (size_t i = 0; i < m_cells.size(); i++) {
         if (m_cells[i]->weakRefTarget && m_cells[i]->unregisterToken.hasValue() && m_cells[i]->unregisterToken.value() == unregisterToken) {
             ASSERT(!!m_cells[i]->weakRefTarget);
-            m_cells[i]->weakRefTarget->removeFinalizer(finalizer, m_cells[i]);
+            m_cells[i]->weakRefTarget->removeFinalizer(finalizer, m_cells[i], true);
             if (unregisterToken != m_cells[i]->weakRefTarget) {
-                unregisterToken->removeFinalizer(finalizerUnregisterToken, m_cells[i]);
+                unregisterToken->removeFinalizer(finalizerUnregisterToken, m_cells[i], true);
             }
             m_cells[i]->reset();
             m_deletedCellCount++;
@@ -164,12 +165,12 @@ bool FinalizationRegistryObject::deleteCellOnly(FinalizationRegistryObjectItem* 
         if (m_cells[i] == item) {
             ASSERT(!!m_cells[i]->weakRefTarget);
             if (m_cells[i]->unregisterToken.hasValue() && m_cells[i]->unregisterToken.value() != m_cells[i]->weakRefTarget) {
-                m_cells[i]->unregisterToken->removeFinalizer(finalizerUnregisterToken, m_cells[i]);
+                m_cells[i]->unregisterToken->removeFinalizer(finalizerUnregisterToken, m_cells[i], false);
             }
             m_cells[i]->reset();
             m_deletedCellCount++;
-
-            tryToShrinkCells();
+            // This runs in a GC finalizer, which must not allocate; the cleanup
+            // job shrinks the cells later.
             return true;
         }
     }
@@ -256,16 +257,24 @@ void FinalizationRegistryObject::tryToShrinkCells()
         FinalizationRegistryObjectCells newCells;
         newCells.resizeFitWithUninitializedValues(newSize);
 
+        // A finalizer that runs in the allocation above can delete more cells,
+        // so fewer than newSize may be live now; keep deleted cells in the
+        // remaining slots rather than leaving them uninitialized.
         size_t j = 0;
         for (size_t i = 0; i < oldSize; i++) {
             if (m_cells[i]->weakRefTarget) {
                 newCells[j++] = m_cells[i];
             }
         }
-        ASSERT(j == newSize);
+        size_t deletedCellCount = newSize - j;
+        for (size_t i = 0; j < newSize; i++) {
+            if (!m_cells[i]->weakRefTarget) {
+                newCells[j++] = m_cells[i];
+            }
+        }
 
         m_cells = std::move(newCells);
-        m_deletedCellCount = 0;
+        m_deletedCellCount = deletedCellCount;
     }
 }
 

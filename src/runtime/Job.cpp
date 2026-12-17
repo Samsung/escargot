@@ -155,6 +155,9 @@ SandBox::SandBoxResult FinalizationRegistryCleanupJob::run()
         result.result = Value();
         return result;
     }
+    // The finalizer that queued this job could not shrink the cells (a finalizer
+    // must not allocate); this runs outside the collector, so do it here.
+    m_registry->tryToShrinkCells();
 
     SandBox sandbox(relatedContext());
     return sandbox.run([](ExecutionState& state, void* data) -> Value {

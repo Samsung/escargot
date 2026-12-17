@@ -156,7 +156,7 @@ void Symbol::addFinalizer(FinalizerFunction fn, void* data)
     finData->m_finalizer.pushBack(std::make_pair(fn, data));
 }
 
-bool Symbol::removeFinalizer(FinalizerFunction fn, void* data)
+bool Symbol::removeFinalizer(FinalizerFunction fn, void* data, bool shrink)
 {
     auto finData = finalizerData();
     for (size_t i = 0; i < finData->m_finalizer.size(); i++) {
@@ -165,7 +165,9 @@ bool Symbol::removeFinalizer(FinalizerFunction fn, void* data)
             finData->m_finalizer[i].second = nullptr;
             finData->m_removedFinalizerCount++;
 
-            tryToShrinkFinalizers();
+            if (shrink) {
+                tryToShrinkFinalizers();
+            }
             return true;
         }
     }
@@ -191,10 +193,16 @@ void Symbol::tryToShrinkFinalizers()
                 j++;
             }
         }
-        ASSERT(j == newSize);
+        // A finalizer that runs in the allocation above can remove more
+        // entries; leave the remaining slots empty rather than uninitialized.
+        size_t removedFinalizerCount = newSize - j;
+        for (; j < newSize; j++) {
+            newFinalizer[j].first = nullptr;
+            newFinalizer[j].second = nullptr;
+        }
 
         finData->m_finalizer = std::move(newFinalizer);
-        finData->m_removedFinalizerCount = 0;
+        finData->m_removedFinalizerCount = removedFinalizerCount;
     }
 }
 

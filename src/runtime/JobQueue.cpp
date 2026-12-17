@@ -31,8 +31,30 @@ void JobQueue::enqueueJob(Job* job)
     m_jobs.push_back(job);
 }
 
+void JobQueue::moveJobsFromFinalizers()
+{
+    // Detach the list first: appending to m_jobs allocates, and a finalizer that
+    // runs there starts a new list instead of changing this one.
+    FinalizationRegistryCleanupJob* reversed = nullptr;
+    FinalizationRegistryCleanupJob* job = m_jobsFromFinalizers;
+    m_jobsFromFinalizers = nullptr;
+    while (job) {
+        FinalizationRegistryCleanupJob* next = job->m_nextJobFromFinalizer;
+        job->m_nextJobFromFinalizer = reversed;
+        reversed = job;
+        job = next;
+    }
+    while (reversed) {
+        FinalizationRegistryCleanupJob* next = reversed->m_nextJobFromFinalizer;
+        reversed->m_nextJobFromFinalizer = nullptr;
+        m_jobs.push_back(reversed);
+        reversed = next;
+    }
+}
+
 void JobQueue::clearJobRelatedWithSpecificContext(Context* context)
 {
+    moveJobsFromFinalizers();
     for (size_t i = 0; i < m_jobs.size();) {
         if (m_jobs[i]->relatedContext() == context) {
             m_jobs.erase(i);

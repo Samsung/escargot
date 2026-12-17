@@ -561,7 +561,7 @@ void Memory::gcRegisterFinalizer(ObjectRef* ptr, GCAllocatedMemoryFinalizer call
 
 void Memory::gcUnregisterFinalizer(ObjectRef* ptr, GCAllocatedMemoryFinalizer callback, void* data)
 {
-    toImpl(ptr)->removeFinalizer(reinterpret_cast<FinalizerFunction>(callback), data);
+    toImpl(ptr)->removeFinalizer(reinterpret_cast<FinalizerFunction>(callback), data, true);
 }
 
 bool Memory::gcHasFinalizer(ObjectRef* ptr)
@@ -595,7 +595,7 @@ void Memory::gcRegisterFinalizer(SymbolRef* ptr, GCAllocatedMemoryFinalizer call
 
 void Memory::gcUnregisterFinalizer(SymbolRef* ptr, GCAllocatedMemoryFinalizer callback, void* data)
 {
-    toImpl(ptr)->removeFinalizer(reinterpret_cast<FinalizerFunction>(callback), data);
+    toImpl(ptr)->removeFinalizer(reinterpret_cast<FinalizerFunction>(callback), data, true);
 }
 
 bool Memory::gcHasFinalizer(SymbolRef* ptr)

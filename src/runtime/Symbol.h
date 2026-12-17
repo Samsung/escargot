@@ -72,7 +72,7 @@ public:
     static Value keyForSymbol(VMInstance* vm, Symbol* sym);
 
     virtual void addFinalizer(FinalizerFunction fn, void* data) override;
-    virtual bool removeFinalizer(FinalizerFunction fn, void* data) override;
+    virtual bool removeFinalizer(FinalizerFunction fn, void* data, bool shrink) override;
 
 private:
     SymbolFinalizerData* ensureFinalizerData();
