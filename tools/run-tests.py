@@ -480,9 +480,15 @@ def run_regression_tests(engine, arch, extra_arg):
     REGRESSION_DIR = join(PROJECT_SOURCE_DIR, 'test', 'vendortest', 'Escargot', 'regression-tests')
     REGRESSION_XFAIL_DIR = join(REGRESSION_DIR, 'xfail')
     REGRESSION_ASSERT_JS = join(REGRESSION_DIR, 'assert.js')
+    REGRESSION_LIST = join(PROJECT_SOURCE_DIR, 'tools', 'test', 'regression-tests', 'regression-test-cases.txt')
 
     print('Running regression tests:')
-    xpass = glob(join(REGRESSION_DIR, 'issue-*.js')) + glob(join(REGRESSION_DIR, 'issue-*.mjs'))
+    names = [line.strip() for line in readfile(REGRESSION_LIST)]
+    names = [name for name in names if name and not name.startswith('#')]
+    xpass = [join(REGRESSION_DIR, name) for name in names]
+    found = glob(join(REGRESSION_DIR, 'issue-*.js')) + glob(join(REGRESSION_DIR, 'issue-*.mjs'))
+    for name in sorted(set(basename(file) for file in found) - set(names)):
+        print('%sNOT LISTED: %s%s' % (COLOR_YELLOW, name, COLOR_RESET))
     xpass_result = _run_regression_tests(engine, REGRESSION_ASSERT_JS, xpass, False)
 
     print('Running regression tests expected to fail:')
