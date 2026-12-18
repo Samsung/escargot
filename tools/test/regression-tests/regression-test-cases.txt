@@ -166,6 +166,7 @@ issue-1884-update-expression-tdz.js
 issue-1893-for-in-of-head-binding.js
 issue-1894-parameter-initializer-lookup.js
 issue-1894-parameter-scope-lookup.js
+issue-1896-shorthand-default-capture.js
 issue-225.js
 issue-235.js
 issue-236.js
