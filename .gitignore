@@ -1,3 +1,5 @@
+#documentation_output
+docs/doxygen
 #error_report
 /escargot
 escargot.x*
