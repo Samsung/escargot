@@ -8896,6 +8896,122 @@ TEST_F(V8Compat, MessageTextIncludesUncaughtPrefix)
 #if defined(ESCARGOT_TEST_V8_COMPAT)
 class V8CompatSafety : public V8Compat {};
 
+TEST_F(V8CompatSafety, StringConversionsPreserveCodeUnits)
+{
+    auto literal = v8::String::NewFromUtf8Literal(isolate(), "a\0b");
+    EXPECT_EQ(text(literal), std::string("a\0b", 3));
+    const uint16_t units[] = { 0xd55c, 0x0000, 0xd83c, 0xdfac, 0xd800, 0 };
+    auto value = v8::String::NewFromTwoByte(isolate(), units, v8::NewStringType::kNormal, 5).ToLocalChecked();
+    v8::String::Value decoded(isolate(), value);
+    ASSERT_EQ(decoded.length(), 5);
+    EXPECT_TRUE(std::equal(units, units + 6, *decoded));
+    EXPECT_EQ(v8::String::NewFromTwoByte(isolate(), units).ToLocalChecked()->Length(), 1);
+    EXPECT_EQ(v8::String::NewFromTwoByte(isolate(), nullptr, v8::NewStringType::kNormal, 0).ToLocalChecked()->Length(), 0);
+    EXPECT_TRUE(v8::String::NewFromTwoByte(isolate(), nullptr).IsEmpty());
+    EXPECT_TRUE(v8::String::NewFromTwoByte(isolate(), units, v8::NewStringType::kNormal, -2).IsEmpty());
+    v8::TryCatch caught(isolate());
+    v8::String::Value invalid(isolate(), eval("({ toString() { throw 1; } })"));
+    EXPECT_EQ(*invalid, nullptr);
+    EXPECT_FALSE(caught.HasCaught());
+    EXPECT_EQ(text(eval("123n")->TypeOf(isolate())), "bigint");
+    EXPECT_EQ(text(v8::Null(isolate())->TypeOf(isolate())), "object");
+}
+
+TEST_F(V8CompatSafety, PropertyNamesPreserveNumericIndices)
+{
+    auto object = eval("({0: 0, 7: 0, '01': 0, 4294967294: 0, 4294967295: 0, '-0': 0})").As<v8::Object>();
+    EXPECT_TRUE(object->Has(context, 7u).FromMaybe(false));
+    EXPECT_FALSE(object->Has(context, 1u).FromMaybe(true));
+    expose("keys", object->GetPropertyNames(context).ToLocalChecked());
+    EXPECT_EQ(text(eval("JSON.stringify(keys)")), R"([0,7,4294967294,"01","4294967295","-0"])");
+}
+
+TEST_F(V8CompatSafety, NativeAccessorPreservesReceiverAndCallbackData)
+{
+    auto objectTemplate = v8::ObjectTemplate::New(isolate());
+    {
+        v8::HandleScope handles(isolate());
+        objectTemplate->Set(isolate(), "base", v8::Integer::New(isolate(), 39));
+        objectTemplate->SetAccessor(
+            str("value"),
+            [](v8::Local<v8::String> name, const v8::PropertyCallbackInfo<v8::Value>& info) {
+                auto* isolate = info.GetIsolate();
+                auto context = isolate->GetCurrentContext();
+                EXPECT_EQ(name->Length(), 5);
+                auto base = v8::String::NewFromUtf8Literal(isolate, "base");
+                auto add = info.Data()->Int32Value(context).FromJust();
+                auto value = info.This()->Get(context, base).ToLocalChecked()->Int32Value(context).FromJust();
+                info.GetReturnValue().Set(value + add);
+            },
+            [](v8::Local<v8::String>, v8::Local<v8::Value> value, const v8::PropertyCallbackInfo<void>& info) {
+                auto* isolate = info.GetIsolate();
+                if (!value->IsNumber()) {
+                    isolate->ThrowException(v8::Exception::TypeError(v8::String::NewFromUtf8Literal(isolate, "number required")));
+                    return;
+                }
+                auto base = v8::String::NewFromUtf8Literal(isolate, "base");
+                EXPECT_TRUE(info.This()->Set(isolate->GetCurrentContext(), base, value).FromMaybe(false));
+            },
+            v8::Integer::New(isolate(), 3));
+    }
+    isolate()->LowMemoryNotification();
+    expose("parent", objectTemplate->NewInstance(context).ToLocalChecked());
+    EXPECT_EQ(eval("parent.value")->Int32Value(context).FromJust(), 42);
+    EXPECT_EQ(text(eval("let child = Object.create(parent); child.value = 4; [child.value, parent.value].join()")), "7,42");
+    EXPECT_TRUE(eval("try { child.value = null; false } catch (e) { e instanceof TypeError }")->BooleanValue(isolate()));
+}
+
+TEST_F(V8CompatSafety, FunctionNamesAndReportedStack)
+{
+    v8::Local<v8::Function> function;
+    {
+        v8::EscapableHandleScope handles(isolate());
+        function = handles.Escape(v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>&) {}).ToLocalChecked());
+    }
+    EXPECT_EQ(function->GetIsolate(), isolate());
+    function->SetName(str("nativeAdd"));
+    expose("native", function);
+    EXPECT_EQ(text(eval("native.name")), "nativeAdd");
+    EXPECT_FALSE(eval("Object.keys(native).includes('name')")->BooleanValue(isolate()));
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(caught.StackTrace(context).IsEmpty());
+    EXPECT_TRUE(run("throw {}", context).IsEmpty());
+    EXPECT_TRUE(caught.StackTrace(context).IsEmpty());
+    caught.Reset();
+    EXPECT_TRUE(run("throw { stack: undefined }", context).IsEmpty());
+    EXPECT_TRUE(caught.StackTrace(context).ToLocalChecked()->IsUndefined());
+    caught.Reset();
+    EXPECT_TRUE(run("throw { stack: 'trace' }", context).IsEmpty());
+    EXPECT_EQ(text(caught.StackTrace(context).ToLocalChecked()), "trace");
+    auto message = caught.Message();
+    EXPECT_EQ(message->GetEndColumn(), message->GetStartColumn() + 1);
+    caught.Reset();
+    EXPECT_TRUE(run("throw { get stack() { throw 'nested'; } }", context).IsEmpty());
+    EXPECT_TRUE(caught.StackTrace(context).IsEmpty());
+    EXPECT_TRUE(caught.Exception()->IsObject());
+    caught.Reset();
+}
+
+TEST(V8CompatLifecycle, CommandLineFlagsPreserveApplicationOptions)
+{
+    char executable[] = "host";
+    char application[] = "--file";
+    char sizeFlag[] = "--optimize_for_size";
+    char resetFlag[] = "--no-optimize-for-size";
+    char file[] = "example.js";
+    char* argv[] = { executable, sizeFlag, application, resetFlag, file, nullptr };
+    int argc = 5;
+    v8::V8::SetFlagsFromCommandLine(&argc, argv, false);
+    ASSERT_EQ(argc, 5);
+    EXPECT_EQ(argv[1], sizeFlag);
+    v8::V8::SetFlagsFromCommandLine(&argc, argv, true);
+    ASSERT_EQ(argc, 3);
+    EXPECT_EQ(argv[0], executable);
+    EXPECT_EQ(argv[1], application);
+    EXPECT_EQ(argv[2], file);
+    EXPECT_EQ(argv[3], nullptr);
+}
+
 #if defined(ENABLE_THREADING)
 TEST(V8CompatLifecycle, SizeFlagRespectsThreadOwnership)
 {

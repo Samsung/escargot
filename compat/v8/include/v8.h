@@ -29,6 +29,10 @@ template <typename T>
 using Optional = std::optional<T>;
 
 class Isolate;
+class CppHeap;
+class SnapshotCreator;
+class PromiseRejectMessage;
+struct OOMDetails;
 class Context;
 class Value;
 class Name;
@@ -74,6 +78,8 @@ class TryCatch;
     F(Float64Array, Float64ArrayObject, double)
 template <typename T>
 class Global;
+template <typename T>
+using PersistentBase = Global<T>;
 template <typename T>
 class TracedGlobal;
 
@@ -247,6 +253,8 @@ public:
     bool IsNullOrUndefined() const { return IsNull() || IsUndefined(); }
     bool IsBoolean() const;
     bool IsNumber() const;
+    bool IsBigInt() const;
+    Local<String> TypeOf(Isolate* isolate) const;
     bool IsString() const;
     bool IsSymbol() const;
     bool IsObject() const;
@@ -269,6 +277,7 @@ public:
     Maybe<uint32_t> Uint32Value(Local<Context> context) const;
     Maybe<int64_t> IntegerValue(Local<Context> context) const;
     bool BooleanValue(Isolate* isolate) const;
+    Maybe<bool> BooleanValue(Local<Context> context) const;
     MaybeLocal<Boolean> ToBoolean(Isolate* isolate) const;
     MaybeLocal<Number> ToNumber(Local<Context> context) const;
     MaybeLocal<Object> ToObject(Local<Context> context) const;
@@ -300,7 +309,17 @@ public:
     static MaybeLocal<String> NewFromUtf8(Isolate* isolate, const char* data,
                                           NewStringType type = NewStringType::kNormal,
                                           int length = -1);
+    template <size_t N>
+    static Local<String> NewFromUtf8Literal(Isolate* isolate, const char (&bytes)[N],
+                                            NewStringType type = NewStringType::kNormal)
+    {
+        static_assert(N - 1 <= 0x7fffffff, "String literal too long");
+        return NewFromUtf8(isolate, bytes, type, static_cast<int>(N - 1)).ToLocalChecked();
+    }
     static MaybeLocal<String> NewFromOneByte(Isolate* isolate, const uint8_t* data,
+                                             NewStringType type = NewStringType::kNormal,
+                                             int length = -1);
+    static MaybeLocal<String> NewFromTwoByte(Isolate* isolate, const uint16_t* data,
                                              NewStringType type = NewStringType::kNormal,
                                              int length = -1);
     static Local<String> Empty(Isolate* isolate);
@@ -312,9 +331,19 @@ public:
                      int start = 0, int length = -1,
                      int options = NO_OPTIONS) const;
 
+    class Value {
+    public:
+        Value(Isolate* isolate, Local<v8::Value> value);
+        const uint16_t* operator*() const { return m_text.empty() ? nullptr : m_text.data(); }
+        int length() const { return m_text.empty() ? 0 : static_cast<int>(m_text.size() - 1); }
+
+    private:
+        std::vector<uint16_t> m_text;
+    };
+
     class Utf8Value {
     public:
-        Utf8Value(Isolate* isolate, Local<Value> value);
+        Utf8Value(Isolate* isolate, Local<v8::Value> value);
         const char* operator*() const { return m_text.c_str(); }
         int length() const { return static_cast<int>(m_text.size()); }
 
@@ -377,6 +406,8 @@ public:
     MaybeLocal<Value> Get(Local<Context> context, Local<Value> key);
     MaybeLocal<Value> Get(Local<Context> context, uint32_t index);
     MaybeLocal<Array> GetPropertyNames(Local<Context> context);
+    Maybe<bool> Has(Local<Context> context, Local<Value> key);
+    Maybe<bool> Has(Local<Context> context, uint32_t index);
     Maybe<bool> Set(Local<Context> context, Local<Value> key, Local<Value> value);
     Maybe<bool> Set(Local<Context> context, uint32_t index, Local<Value> value);
     MaybeLocal<Value> CallAsFunction(Local<Context> context,
@@ -606,6 +637,7 @@ class Function : public Object {
 public:
     explicit Function(Escargot::ValueRef* value);
     Data* clone() const override;
+    void SetName(Local<String> name);
     static MaybeLocal<Function> New(Local<Context> context, FunctionCallback callback,
                                     Local<Value> data = Local<Value>(), int length = 0);
     MaybeLocal<Value> Call(Local<Context> context, Local<Value> receiver,
@@ -744,6 +776,11 @@ enum Intrinsic { kErrorPrototype };
 class Template : public Data {
 public:
     Escargot::TemplateRef* escargotTemplate() const { return m_template.get(); }
+    template <typename T>
+    void Set(Isolate* isolate, const char* name, Local<T> value)
+    {
+        Set(String::NewFromUtf8(isolate, name, NewStringType::kInternalized).ToLocalChecked(), value);
+    }
     void Set(Local<Name> name, Local<Value> value, PropertyAttribute attributes = None);
     void Set(Local<Name> name, Local<FunctionTemplate> value,
              PropertyAttribute attributes = None);
@@ -756,6 +793,9 @@ protected:
     mutable Escargot::PersistentRefHolder<Escargot::TemplateRef> m_template;
 };
 
+using AccessorGetterCallback = void (*)(Local<String>, const PropertyCallbackInfo<Value>&);
+using AccessorSetterCallback = void (*)(Local<String>, Local<Value>, const PropertyCallbackInfo<void>&);
+
 class ObjectTemplate : public Template {
 public:
     explicit ObjectTemplate(Escargot::ObjectTemplateRef* value);
@@ -763,6 +803,8 @@ public:
     const void* identity() const override { return escargotTemplate(); }
     static Local<ObjectTemplate> New(Isolate* isolate);
     MaybeLocal<Object> NewInstance(Local<Context> context);
+    void SetAccessor(Local<String> name, AccessorGetterCallback getter,
+                     AccessorSetterCallback setter = nullptr, Local<Value> data = {});
     void SetHandler(const NamedPropertyHandlerConfiguration& configuration);
     void SetHandler(const IndexedPropertyHandlerConfiguration& configuration);
     void SetInternalFieldCount(int count);
@@ -838,13 +880,41 @@ enum class MicrotasksPolicy { kExplicit,
                               kScoped,
                               kAuto };
 
+using FatalErrorCallback = void (*)(const char*, const char*);
+using OOMErrorCallback = void (*)(const char*, const OOMDetails&);
+using PrepareStackTraceCallback = MaybeLocal<Value> (*)(Local<Context>, Local<Value>, Local<Array>);
+using PromiseRejectCallback = void (*)(PromiseRejectMessage);
+using ModifyCodeGenerationFromStringsCallback2 = ModifyCodeGenerationFromStringsResult (*)(Local<Context>, Local<Value>, bool);
+using AllowWasmCodeGenerationCallback = bool (*)(Local<Context>, Local<String>);
+
+// V8 clients read, assign and delete these public pointer fields directly.
+// Keep nullability explicit in the adapter and convert at the API boundary.
+namespace detail {
+template <typename T>
+class PointerField {
+public:
+    PointerField(T* value = nullptr)
+    {
+        if (value)
+            m_value = value;
+    }
+    T* unwrap() const { return m_value.value_or(nullptr); }
+    operator T*() const { return unwrap(); }
+    T* operator->() const { return unwrap(); }
+
+private:
+    Optional<T*> m_value;
+};
+} // namespace detail
+
 class Isolate {
 public:
+    using AbortOnUncaughtExceptionCallback = bool (*)(Isolate*);
     using MessageCallback = void (*)(Local<Message>, Local<Value>);
-    using ModifyCodeGenerationFromStringsCallback = ModifyCodeGenerationFromStringsResult (*)(Local<Context>, Local<Value>, bool);
-    using AllowWasmCodeGenerationCallback = bool (*)(Local<Context>, Local<String>);
+    using ModifyCodeGenerationFromStringsCallback = ModifyCodeGenerationFromStringsCallback2;
+    using AllowWasmCodeGenerationCallback = v8::AllowWasmCodeGenerationCallback;
     struct CreateParams {
-        Optional<ArrayBuffer::Allocator*> array_buffer_allocator;
+        detail::PointerField<ArrayBuffer::Allocator> array_buffer_allocator;
         std::shared_ptr<ArrayBuffer::Allocator> array_buffer_allocator_shared;
     };
     enum class TimeZoneDetection { kSkip,
@@ -1100,7 +1170,7 @@ public:
         CachedData(const CachedData&) = delete;
         CachedData& operator=(const CachedData&) = delete;
 
-        Optional<const uint8_t*> data;
+        detail::PointerField<const uint8_t> data;
         int length;
         bool rejected = false;
 
@@ -1181,6 +1251,8 @@ public:
     Maybe<int> GetLineNumber(Local<Context> context) const;
     int GetStartColumn() const { return m_column; }
     Maybe<int> GetStartColumn(Local<Context> context) const;
+    int GetEndColumn() const;
+    Maybe<int> GetEndColumn(Local<Context> context) const;
     MaybeLocal<String> GetSourceLine(Local<Context> context) const;
     Local<StackTrace> GetStackTrace() const;
     int ErrorLevel() const { return Isolate::kMessageError; }
@@ -1743,6 +1815,7 @@ public:
     bool HasCaught() const;
     Local<Value> Exception() const;
     Local<v8::Message> Message() const;
+    MaybeLocal<Value> StackTrace(Local<Context> context) const;
     void Reset();
     Local<Value> ReThrow();
 
@@ -1839,8 +1912,12 @@ private:
 
 class V8 {
 public:
+    static bool InitializeICUDefaultLocation(const char* executable, const char* dataFile = nullptr);
+    static void InitializeExternalStartupData(const char* directory);
     static void InitializePlatform(Platform* platform);
+    static void SetFlagsFromCommandLine(int* argc, char** argv, bool removeFlags);
     static void ShutdownPlatform();
+    static void SetFlagsFromString(const char* flags);
     static void SetFlagsFromString(const char* flags, int length);
     static bool Initialize();
     static bool Dispose();
