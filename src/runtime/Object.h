@@ -892,6 +892,7 @@ public:
     static Object* createWithStructure(ExecutionState& state, ObjectStructure* structure, ObjectPropertyValueVector&& values);
     explicit Object(ExecutionState& state, Object* proto);
     enum PrototypeIsNullTag { PrototypeIsNull };
+    explicit Object(ObjectStructure* structure, PrototypeIsNullTag);
     explicit Object(ExecutionState& state, PrototypeIsNullTag); // I added new function for reducing checking null for prototype
     // create huge object
     explicit Object(ExecutionState& state, size_t propertyCount,

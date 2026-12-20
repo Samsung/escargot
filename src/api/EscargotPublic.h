@@ -847,6 +847,9 @@ public:
     void collectGarbageForArrayBufferAllocation(size_t byteLength);
     void accountArrayBufferAllocation(size_t byteLength);
 
+    // A template can hold native data before the embedder creates a realm.
+    ObjectRef* createObjectWithNullPrototype();
+
     // this function enforce do gc,
     // remove every compiled bytecodes(if enabled),
     // remove regexp cache,
@@ -1519,6 +1522,10 @@ public:
         AllPresent = WritablePresent | EnumerablePresent | ConfigurablePresent
     };
 
+    // Inspect the flags without reading a native accessor's value.
+    // Returns NotPresent for a missing own property.
+    PresentAttribute getOwnPropertyAttributes(ExecutionStateRef* state, ValueRef* propertyName);
+
     class DataPropertyDescriptor {
     public:
         DataPropertyDescriptor(ValueRef* value, PresentAttribute attr)
@@ -1566,6 +1573,8 @@ public:
         // For writable, getter-only template properties, store the first
         // assigned value directly on the receiving instance.
         bool m_replaceOnWrite : 1;
+        // Place this accessor before properties already in the template.
+        bool m_prependToTemplate : 1;
         NativeDataAccessorPropertyGetter m_getter;
         NativeDataAccessorPropertySetter m_setter;
 
@@ -1575,6 +1584,7 @@ public:
             , m_isEnumerable(isEnumerable)
             , m_isConfigurable(isConfigurable)
             , m_replaceOnWrite(false)
+            , m_prependToTemplate(false)
             , m_getter(getter)
             , m_setter(setter)
         {

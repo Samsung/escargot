@@ -32,6 +32,11 @@ std::unique_ptr<Platform> NewDefaultPlatform(
     InProcessStackDumping stackDumping = InProcessStackDumping::kDisabled,
     std::unique_ptr<TracingController> tracingController = nullptr);
 
+inline Platform* CreateDefaultPlatform(int threadPoolSize = 0)
+{
+    return NewDefaultPlatform(threadPoolSize).release();
+}
+
 std::unique_ptr<JobHandle> NewDefaultJobHandle(
     Platform* platform, TaskPriority priority,
     std::unique_ptr<JobTask> task, size_t workerCount);

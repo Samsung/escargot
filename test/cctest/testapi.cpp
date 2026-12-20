@@ -8974,6 +8974,104 @@ TEST_F(V8Compat, MessageTextIncludesUncaughtPrefix)
 #if defined(ESCARGOT_TEST_V8_COMPAT)
 class V8CompatSafety : public V8Compat {};
 
+TEST_F(V8CompatSafety, NestedConstructorPreservesAnOuterThrow)
+{
+    auto nested = v8::FunctionTemplate::New(isolate())->GetFunction(context).ToLocalChecked();
+    auto outer = v8::FunctionTemplate::New(isolate(), [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        auto* isolate = info.GetIsolate();
+        isolate->ThrowException(info[0]);
+        auto inner = info.Data().As<v8::Function>()->NewInstance(isolate->GetCurrentContext());
+        EXPECT_FALSE(inner.IsEmpty());
+    }, nested);
+    expose("Outer", outer->GetFunction(context).ToLocalChecked());
+    EXPECT_EQ(text(eval("try { new Outer('outer'); } catch (e) { e }")), "outer");
+    EXPECT_EQ(text(eval("6 * 7")), "42");
+}
+
+TEST_F(V8CompatSafety, TemplateDataBeforeTheFirstContext)
+{
+    std::unique_ptr<v8::Isolate, DisposeIsolate> child(v8::Isolate::New());
+    v8::Isolate::Scope entered(child.get());
+    v8::HandleScope handles(child.get());
+    ASSERT_FALSE(child->InContext());
+    int payload = 42;
+    auto global = v8::ObjectTemplate::New(child.get());
+    {
+        v8::HandleScope inner(child.get());
+        auto data = v8::External::New(child.get(), &payload);
+        ASSERT_FALSE(data.IsEmpty());
+        auto function = v8::FunctionTemplate::New(
+            child.get(), [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                ASSERT_TRUE(info.Data()->IsExternal());
+                info.GetReturnValue().Set(*static_cast<int*>(info.Data().As<v8::External>()->Value()));
+            },
+            data);
+        v8::Local<v8::Data> property = function;
+        EXPECT_TRUE(property->IsFunctionTemplate());
+        global->Set(child.get(), "read", property);
+    }
+    child->LowMemoryNotification();
+    auto ctx = v8::Context::New(child.get(), nullptr, global);
+    v8::Context::Scope active(ctx);
+    auto script = v8::Script::Compile(ctx, v8::String::NewFromUtf8Literal(child.get(), "read()")).ToLocalChecked();
+    EXPECT_EQ(script->Run(ctx).ToLocalChecked()->Int32Value(ctx).FromJust(), 42);
+}
+
+TEST_F(V8CompatSafety, JsonUsesIntrinsicsAndPreservesErrors)
+{
+    eval("JSON.parse = JSON.stringify = () => { throw 'replaced' }");
+    auto object = v8::JSON::Parse(context, str(R"({"n":42})")).ToLocalChecked();
+    EXPECT_EQ(text(v8::JSON::Stringify(context, object, str("  ")).ToLocalChecked()), "{\n  \"n\": 42\n}");
+    EXPECT_EQ(text(v8::JSON::Stringify(context, v8::Undefined(isolate())).ToLocalChecked()), "undefined");
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(v8::JSON::Parse(context, str("!")).IsEmpty());
+    ASSERT_TRUE(caught.HasCaught());
+    EXPECT_TRUE(caught.Exception()->IsNativeError());
+    caught.Reset();
+    ASSERT_TRUE(object.As<v8::Object>()->Set(context, str("self"), object).FromJust());
+    EXPECT_TRUE(v8::JSON::Stringify(context, object).IsEmpty());
+    EXPECT_TRUE(caught.HasCaught());
+}
+
+TEST_F(V8CompatSafety, IsolateEntryAndTaggedHandleLifetime)
+{
+    std::unique_ptr<v8::Isolate, DisposeIsolate> child(v8::Isolate::New());
+    EXPECT_FALSE(child->IsInUse());
+    child->Enter();
+    child->Enter();
+    child->Exit();
+    EXPECT_TRUE(child->IsInUse());
+    EXPECT_EQ(child.get(), v8::Isolate::TryGetCurrent());
+    child->Exit();
+    EXPECT_EQ(isolate(), v8::Isolate::GetCurrent());
+    EXPECT_EQ(m_allocator.get(), isolate()->GetArrayBufferAllocator());
+
+    struct Visitor final : v8::PersistentHandleVisitor {
+        v8::Global<v8::Object> handle;
+        int visits = 0;
+        void VisitPersistentHandle(v8::Persistent<v8::Value>* value, uint16_t id) override
+        {
+            EXPECT_EQ(id, 42);
+            EXPECT_EQ(id, value->WrapperClassId());
+            EXPECT_TRUE(value->IsWeak());
+            EXPECT_TRUE(handle == value->Get(v8::Isolate::GetCurrent()));
+            ++visits;
+            handle.Reset();
+        }
+    } visitor;
+    v8::Global<v8::Object> original(isolate(), v8::Object::New(isolate()));
+    original.SetWrapperClassId(42);
+    visitor.handle = original.Pass();
+    EXPECT_EQ(original.WrapperClassId(), 0);
+    isolate()->VisitWeakHandles(&visitor);
+    EXPECT_EQ(visitor.visits, 0);
+    visitor.handle.SetWeak();
+    isolate()->VisitWeakHandles(&visitor);
+    isolate()->VisitHandlesWithClassIds(&visitor);
+    EXPECT_EQ(visitor.visits, 1);
+    EXPECT_TRUE(visitor.handle.IsEmpty());
+}
+
 TEST_F(V8CompatSafety, ContextEntryRestoresTheCaller)
 {
     v8::Persistent<v8::Context> second;
@@ -9086,6 +9184,48 @@ TEST_F(V8CompatSafety, PropertyNamesPreserveNumericIndices)
     EXPECT_FALSE(object->Has(context, 1u).FromMaybe(true));
     expose("keys", object->GetPropertyNames(context).ToLocalChecked());
     EXPECT_EQ(text(eval("JSON.stringify(keys)")), R"([0,7,4294967294,"01","4294967295","-0"])");
+}
+
+TEST_F(V8CompatSafety, KeyFiltersRespectSymbolsShadowingAndNativeAccessors)
+{
+    auto object = eval("const sym = Symbol('k'); const p = {hidden: 0, visible: 1};"
+                       "Object.defineProperty({__proto__:p, 1:1, [sym]:2}, 'hidden', {value:3})")
+                      .As<v8::Object>();
+    expose("own", object->GetOwnPropertyNames(context, v8::ALL_PROPERTIES, v8::KeyConversionMode::kConvertToString).ToLocalChecked());
+    EXPECT_TRUE(eval("own.length === 3 && own[0] === '1' && own[1] === 'hidden' && own[2] === sym")->IsTrue());
+    expose("all", object->GetPropertyNames(context).ToLocalChecked());
+    EXPECT_EQ(text(eval("JSON.stringify(all)")), R"([1,"visible"])");
+    expose("symbols", object->GetPropertyNames(context, v8::KeyCollectionMode::kOwnOnly, v8::SKIP_STRINGS,
+                                               v8::IndexFilter::kSkipIndices).ToLocalChecked());
+    EXPECT_TRUE(eval("symbols.length === 1 && symbols[0] === sym")->IsTrue());
+    EXPECT_EQ(object->GetPropertyAttributes(context, str("hidden")).FromJust(), v8::ReadOnly | v8::DontEnum | v8::DontDelete);
+    auto descriptor = object->GetOwnPropertyDescriptor(context, eval("sym").As<v8::Name>()).ToLocalChecked();
+    expose("descriptor", descriptor);
+    EXPECT_TRUE(eval("descriptor.value === 2 && descriptor.enumerable")->IsTrue());
+
+    int reads = 0;
+    auto tmpl = v8::ObjectTemplate::New(isolate());
+    v8::Global<v8::External> weak;
+    {
+        v8::HandleScope scope(isolate());
+        auto data = v8::External::New(isolate(), &reads);
+        weak.Reset(isolate(), data);
+        weak.SetWeak();
+        tmpl->Set(isolate(), "field", str("constant"));
+        tmpl->SetAccessor(str("other"), [](v8::Local<v8::String>, const v8::PropertyCallbackInfo<v8::Value>&) {});
+        tmpl->SetAccessor(str("count"), [](v8::Local<v8::String>, const v8::PropertyCallbackInfo<v8::Value>& info) {
+            auto* counter = static_cast<int*>(info.Data().As<v8::External>()->Value());
+            info.GetReturnValue().Set(++*counter);
+        }, nullptr, data);
+    }
+    collectV8WeakObjects(isolate());
+    ASSERT_FALSE(weak.IsEmpty());
+    auto instance = tmpl->NewInstance(context).ToLocalChecked();
+    expose("instanceKeys", instance->GetOwnPropertyNames(context).ToLocalChecked());
+    EXPECT_EQ(text(eval("instanceKeys.join()")), "count,other,field");
+    EXPECT_EQ(instance->GetPropertyAttributes(context, str("count")).FromJust(), v8::ReadOnly);
+    EXPECT_EQ(reads, 0);
+    EXPECT_EQ(instance->Get(context, str("count")).ToLocalChecked()->Int32Value(context).FromJust(), 1);
 }
 
 TEST_F(V8CompatSafety, NativeAccessorPreservesReceiverAndCallbackData)

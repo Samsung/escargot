@@ -517,7 +517,12 @@ Object::Object(ExecutionState& state, Object* proto)
 }
 
 Object::Object(ExecutionState& state, Object::PrototypeIsNullTag)
-    : m_structure(state.context()->defaultStructureForObject())
+    : Object(state.context()->defaultStructureForObject(), PrototypeIsNull)
+{
+}
+
+Object::Object(ObjectStructure* structure, Object::PrototypeIsNullTag)
+    : m_structure(structure)
     , m_prototype(nullptr)
 {
     // create a new ordinary object

@@ -2650,6 +2650,11 @@ bool ObjectPropertyDescriptorRef::hasWritable() const
     return ((ObjectPropertyDescriptor*)m_privateData)->isWritablePresent();
 }
 
+ObjectRef* VMInstanceRef::createObjectWithNullPrototype()
+{
+    return toRef(new Object(toImpl(this)->m_defaultStructureForObject, Object::PrototypeIsNull));
+}
+
 ObjectRef* ObjectRef::create(ExecutionStateRef* state)
 {
 #if defined(ESCARGOT_SMALL_CONFIG)
@@ -2804,8 +2809,21 @@ ValueRef* ObjectRef::getOwnProperty(ExecutionStateRef* state, ValueRef* property
 
 ValueRef* ObjectRef::getOwnPropertyDescriptor(ExecutionStateRef* state, ValueRef* propertyName)
 {
-    Value name = toImpl(propertyName).toString(*toImpl(state));
-    return toRef(toImpl(this)->getOwnPropertyDescriptor(*toImpl(state), ObjectPropertyName(*toImpl(state), name)));
+    return toRef(toImpl(this)->getOwnPropertyDescriptor(*toImpl(state), ObjectPropertyName(*toImpl(state), toImpl(propertyName))));
+}
+
+ObjectRef::PresentAttribute ObjectRef::getOwnPropertyAttributes(ExecutionStateRef* state, ValueRef* propertyName)
+{
+    auto result = toImpl(this)->getOwnProperty(*toImpl(state), ObjectPropertyName(*toImpl(state), toImpl(propertyName)));
+    if (!result.hasValue()) {
+        return NotPresent;
+    }
+    int attributes = result.isEnumerable() ? EnumerablePresent : NonEnumerablePresent;
+    attributes |= result.isConfigurable() ? ConfigurablePresent : NonConfigurablePresent;
+    if (result.isDataProperty()) {
+        attributes |= result.isWritable() ? WritablePresent : NonWritablePresent;
+    }
+    return static_cast<PresentAttribute>(attributes);
 }
 
 void* ObjectRef::NativeDataAccessorPropertyData::operator new(size_t size)
@@ -5326,7 +5344,7 @@ void TemplateRef::setNativeDataAccessorProperty(ValueRef* propertyName, ObjectRe
         };
     }
 
-    toImpl(this)->setNativeDataAccessorProperty(toImpl(propertyName), innerData, publicData);
+    toImpl(this)->setNativeDataAccessorProperty(toImpl(propertyName), innerData, publicData, publicData->m_prependToTemplate);
 }
 
 bool TemplateRef::has(ValueRef* propertyName)

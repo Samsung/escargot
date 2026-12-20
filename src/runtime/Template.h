@@ -69,7 +69,7 @@ class Template : public gc {
 public:
     void set(const Value& propertyName, const TemplateData& data, bool isWritable, bool isEnumerable, bool isConfigurable);
     void setAccessorProperty(const Value& propertyName, Optional<FunctionTemplate*> getter, Optional<FunctionTemplate*> setter, bool isEnumerable, bool isConfigurable);
-    void setNativeDataAccessorProperty(const Value& propertyName, ObjectPropertyNativeGetterSetterData* nativeGetterSetterData, void* privateData);
+    void setNativeDataAccessorProperty(const Value& propertyName, ObjectPropertyNativeGetterSetterData* nativeGetterSetterData, void* privateData, bool prepend = false);
 
     bool has(const Value& propertyName);
     // return true if removed
@@ -204,13 +204,14 @@ protected:
             m_propertyData = m_propertyData | (attr << 4);
         }
 
-        TemplatePropertyData(ObjectPropertyNativeGetterSetterData* nativeGetterSetterData, void* privateData)
+        TemplatePropertyData(ObjectPropertyNativeGetterSetterData* nativeGetterSetterData, void* privateData, bool prepend)
         {
             m_nativeAccessorData.m_nativeGetterSetterData = nativeGetterSetterData;
             m_nativeAccessorData.m_privateData = privateData;
 
             m_propertyData = 1;
             m_propertyData = m_propertyData | (PropertyNativeAccessorData << 1);
+            m_propertyData |= prepend ? PrependBit : 0;
             m_propertyData = m_propertyData | (nativeGetterSetterData->m_presentAttributes << 4);
         }
 
@@ -225,6 +226,11 @@ protected:
         PropertyType propertyType() const
         {
             return (PropertyType)((m_propertyData >> 1) & 0x3);
+        }
+
+        bool isPrepended() const
+        {
+            return m_propertyData & PrependBit;
         }
 
         ObjectStructurePropertyDescriptor::PresentAttribute presentAttributes() const
@@ -263,6 +269,8 @@ protected:
         }
 
     protected:
+        // Bits 1 and 2 encode the kind. Attributes start at bit 4.
+        static constexpr size_t PrependBit = 1u << 3;
         size_t m_propertyData;
 
         union {

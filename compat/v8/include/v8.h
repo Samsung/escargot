@@ -31,6 +31,7 @@ using Optional = std::optional<T>;
 class Isolate;
 class CppHeap;
 class SnapshotCreator;
+class PersistentHandleVisitor;
 class PromiseRejectMessage;
 struct OOMDetails;
 class Context;
@@ -103,6 +104,7 @@ public:
     }
 
     bool IsEmpty() const { return !m_value.has_value(); }
+    void Clear() { m_value.reset(); }
     T* operator->() const { return m_value.value(); }
     T* operator*() const { return m_value.value(); }
     T* get() const { return m_value.value_or(nullptr); }
@@ -196,6 +198,8 @@ public:
     }
     bool IsNothing() const { return !m_value.has_value(); }
     bool IsJust() const { return m_value.has_value(); }
+    bool operator==(const Maybe& other) const { return m_value == other.m_value; }
+    bool operator!=(const Maybe& other) const { return !(*this == other); }
     bool To(T* out) const
     {
         if (!m_value.has_value()) {
@@ -228,6 +232,10 @@ Maybe<T> Just(const T& value)
 class Data {
 public:
     virtual ~Data() = default;
+    virtual bool IsValue() const { return false; }
+    virtual bool IsContext() const { return false; }
+    virtual bool IsFunctionTemplate() const { return false; }
+    virtual bool IsObjectTemplate() const { return false; }
     virtual Data* clone() const = 0;
     virtual const void* identity() const = 0;
     virtual Optional<Escargot::ValueRef*> nativeValue() const { return {}; }
@@ -247,6 +255,7 @@ private:
 
 class Value : public Data {
 public:
+    bool IsValue() const override { return true; }
     explicit Value(Escargot::ValueRef* value);
     Escargot::ValueRef* escargotValue() const { return m_value.get(); }
     Optional<Escargot::ValueRef*> nativeValue() const override
@@ -256,6 +265,7 @@ public:
     }
     void setWeakReference() override { m_value.setWeak(); }
     void clearWeakReference() override { m_value.clearWeak(); }
+    bool isWeakReference() const { return m_value.isWeak(); }
     Data* clone() const override;
     const void* identity() const override { return escargotValue(); }
 
@@ -288,6 +298,7 @@ public:
     bool IsPromise() const;
     bool IsExternal() const;
     bool IsDate() const;
+    bool IsNativeError() const { return escargotValue()->isErrorObject(); }
     Maybe<double> NumberValue(Local<Context> context) const;
     Maybe<int32_t> Int32Value(Local<Context> context) const;
     Maybe<uint32_t> Uint32Value(Local<Context> context) const;
@@ -421,12 +432,27 @@ public:
     bool Value() const;
 };
 
+enum AccessControl { DEFAULT = 0 };
+
 enum PropertyAttribute {
     None = 0,
     ReadOnly = 1 << 0,
     DontEnum = 1 << 1,
     DontDelete = 1 << 2,
 };
+
+enum PropertyFilter {
+    ALL_PROPERTIES = 0,
+    ONLY_WRITABLE = 1,
+    ONLY_ENUMERABLE = 2,
+    ONLY_CONFIGURABLE = 4,
+    SKIP_STRINGS = 8,
+    SKIP_SYMBOLS = 16,
+};
+
+enum class KeyCollectionMode { kOwnOnly, kIncludePrototypes };
+enum class IndexFilter { kIncludeIndices, kSkipIndices };
+enum class KeyConversionMode { kConvertToString, kKeepNumbers, kNoNumbers };
 
 class Object : public Value {
 public:
@@ -444,6 +470,14 @@ public:
     MaybeLocal<Value> Get(Local<Context> context, Local<Value> key);
     MaybeLocal<Value> Get(Local<Context> context, uint32_t index);
     MaybeLocal<Array> GetPropertyNames(Local<Context> context);
+    MaybeLocal<Array> GetPropertyNames(Local<Context> context, KeyCollectionMode mode,
+                                       PropertyFilter filter, IndexFilter indices,
+                                       KeyConversionMode conversion = KeyConversionMode::kKeepNumbers);
+    MaybeLocal<Array> GetOwnPropertyNames(Local<Context> context);
+    MaybeLocal<Array> GetOwnPropertyNames(Local<Context> context, PropertyFilter filter,
+                                          KeyConversionMode conversion = KeyConversionMode::kKeepNumbers);
+    MaybeLocal<Value> GetOwnPropertyDescriptor(Local<Context> context, Local<Name> key);
+    Maybe<PropertyAttribute> GetPropertyAttributes(Local<Context> context, Local<Value> key);
     Maybe<bool> Has(Local<Context> context, Local<Value> key);
     Maybe<bool> Has(Local<Context> context, uint32_t index);
     Maybe<bool> HasOwnProperty(Local<Context> context, Local<Name> key);
@@ -624,6 +658,11 @@ public:
     }
 
     void SetUndefined() const { *m_slot = Escargot::ValueRef::createUndefined(); }
+    Isolate* GetIsolate() const { return m_isolate; }
+    void SetNull() const { *m_slot = Escargot::ValueRef::createNull(); }
+    void SetEmptyString() const { Set(String::Empty(m_isolate)); }
+    void SetTrue() const { Set(true); }
+    void SetFalse() const { Set(false); }
     void Set(bool value) const;
     void Set(int32_t value) const;
     void Set(uint32_t value) const;
@@ -828,9 +867,7 @@ public:
     {
         Set(String::NewFromUtf8(isolate, name, NewStringType::kInternalized).ToLocalChecked(), value);
     }
-    void Set(Local<Name> name, Local<Value> value, PropertyAttribute attributes = None);
-    void Set(Local<Name> name, Local<FunctionTemplate> value,
-             PropertyAttribute attributes = None);
+    void Set(Local<Name> name, Local<Data> value, PropertyAttribute attributes = None);
     void SetAccessorProperty(Local<Name> name, Local<FunctionTemplate> getter,
                              Local<FunctionTemplate> setter = Local<FunctionTemplate>(),
                              PropertyAttribute attributes = None);
@@ -847,13 +884,15 @@ using AccessorNameSetterCallback = void (*)(Local<Name>, Local<Value>, const Pro
 
 class ObjectTemplate : public Template {
 public:
+    bool IsObjectTemplate() const override { return true; }
     explicit ObjectTemplate(Escargot::ObjectTemplateRef* value);
     Data* clone() const override;
     const void* identity() const override { return escargotTemplate(); }
     static Local<ObjectTemplate> New(Isolate* isolate);
     MaybeLocal<Object> NewInstance(Local<Context> context);
     void SetAccessor(Local<String> name, AccessorGetterCallback getter,
-                     AccessorSetterCallback setter = nullptr, Local<Value> data = {});
+                     AccessorSetterCallback setter = nullptr, Local<Value> data = {},
+                     AccessControl settings = DEFAULT, PropertyAttribute attributes = None);
     void SetNativeDataProperty(Local<Name> name, AccessorNameGetterCallback getter,
                                AccessorNameSetterCallback setter = nullptr, Local<Value> data = {},
                                PropertyAttribute attributes = None);
@@ -866,6 +905,7 @@ public:
 
 class FunctionTemplate : public Template {
 public:
+    bool IsFunctionTemplate() const override { return true; }
     explicit FunctionTemplate(Escargot::FunctionTemplateRef* value);
     Data* clone() const override;
     const void* identity() const override { return escargotTemplate(); }
@@ -959,6 +999,12 @@ private:
 };
 } // namespace detail
 
+class PersistentHandleVisitor {
+public:
+    virtual ~PersistentHandleVisitor() = default;
+    virtual void VisitPersistentHandle(Persistent<Value>*, uint16_t) {}
+};
+
 class Isolate {
 public:
     using AbortOnUncaughtExceptionCallback = bool (*)(Isolate*);
@@ -984,17 +1030,25 @@ public:
         ~Scope();
 
     private:
-        Optional<Isolate*> m_previous;
+        Isolate* m_isolate;
+        Scope(const Scope&) = delete;
+        Scope& operator=(const Scope&) = delete;
     };
 
     static Isolate* New(const CreateParams& params = CreateParams());
     static Isolate* NewFromEscargot(Escargot::VMInstanceRef* vm);
     static Isolate* GetCurrent();
+    static Isolate* TryGetCurrent() { return GetCurrent(); }
+    void Enter();
+    void Exit();
+    bool IsInUse() const;
+    ArrayBuffer::Allocator* GetArrayBufferAllocator() const;
     void Dispose();
 
     Escargot::VMInstanceRef* escargotVM() const;
     std::thread::id ownerThread() const;
     Local<Context> GetCurrentContext() const;
+    Local<Context> GetEnteredContext() const { return GetEnteredOrMicrotaskContext(); }
     Local<Context> GetEnteredOrMicrotaskContext() const;
     static int GetNumberOfDataSlots();
     void SetData(uint32_t slot, void* data);
@@ -1027,6 +1081,8 @@ public:
     bool AddMessageListener(MessageCallback callback);
     bool AddMessageListenerWithErrorLevel(MessageCallback callback, int levels);
     void RemoveMessageListeners(MessageCallback callback);
+    void VisitHandlesWithClassIds(PersistentHandleVisitor* visitor);
+    void VisitWeakHandles(PersistentHandleVisitor* visitor);
 
     template <typename T, typename... Args>
     Local<T> makeLocal(Args&&... args)
@@ -1063,6 +1119,10 @@ private:
     explicit Isolate(Optional<Escargot::VMInstanceRef*> vm = {});
     ~Isolate();
     void track(Data* value);
+    template <typename T>
+    friend class Global;
+    void setClassId(Value* handle, uint16_t id);
+    void visitHandles(PersistentHandleVisitor* visitor, bool weakOnly);
     size_t handleCount() const;
     std::shared_ptr<ArrayBuffer::Allocator> arrayBufferAllocator() const;
     void closeHandles(size_t count);
@@ -1079,6 +1139,7 @@ private:
     friend class ApiCallScope;
     friend class MicrotasksScope;
     friend class TryCatch;
+    friend class Exception;
     friend class ExecutionContextScope;
     struct Impl;
     std::unique_ptr<Impl> m_impl;
@@ -1102,6 +1163,7 @@ class HandleScope {
 public:
     explicit HandleScope(Isolate* isolate);
     ~HandleScope();
+    Isolate* GetIsolate() const { return m_isolate; }
     static int NumberOfHandles(Isolate* isolate)
     {
         return static_cast<int>(isolate->handleCount());
@@ -1137,6 +1199,15 @@ class EscapableHandleScope {
 public:
     explicit EscapableHandleScope(Isolate* isolate);
     ~EscapableHandleScope();
+    Isolate* GetIsolate() const { return m_isolate; }
+
+    template <typename T>
+    MaybeLocal<T> EscapeMaybe(MaybeLocal<T> value)
+    {
+        Local<T> local;
+        return value.ToLocal(&local) ? Escape(local) : Local<T>();
+    }
+
 
     template <typename T>
     Local<T> Escape(Local<T> value)
@@ -1156,6 +1227,7 @@ private:
 
 class Context : public Data {
 public:
+    bool IsContext() const override { return true; }
     explicit Context(Isolate* isolate, Escargot::ContextRef* context);
     Data* clone() const override;
     const void* identity() const override { return escargotContext(); }
@@ -1407,6 +1479,7 @@ public:
     }
     ~Global() { Reset(); }
     Global(const Global&) = delete;
+    Global&& Pass() { return std::move(*this); }
     Global& operator=(const Global&) = delete;
     Global(Global&& other) { moveFrom(other); }
     Global& operator=(Global&& other)
@@ -1418,21 +1491,37 @@ public:
         return *this;
     }
 
-    bool IsEmpty() const { return !m_value; }
+    bool IsEmpty() const { return m_value.IsEmpty(); }
     bool IsWeak() const { return m_finalizer.has_value(); }
+    uint16_t WrapperClassId() const { return m_classId; }
+    void SetWrapperClassId(uint16_t id)
+    {
+        static_assert(std::is_base_of<Value, T>::value, "Only JS values have wrapper class IDs");
+        if (!m_value.IsEmpty() && m_classId != id) {
+            m_value->owner()->setClassId(m_value.get(), id);
+            m_classId = id;
+        }
+    }
     void Reset()
     {
         detachFinalizer();
-        m_value.reset();
-        m_isolate.reset();
+        if constexpr (std::is_base_of<Value, T>::value) {
+            if (m_classId)
+                SetWrapperClassId(0);
+        }
+        delete m_value.get();
+        m_value.Clear();
     }
     void Reset(Isolate* isolate, Local<T> value)
     {
-        Reset();
+        // The input can be a borrowed local pointing to this handle's clone.
+        Local<T> replacement;
         if (!value.IsEmpty()) {
-            m_isolate = isolate;
-            m_value.reset(static_cast<T*>(value->clone()));
+            replacement = Local<T>(static_cast<T*>(value->clone()));
+            replacement->setOwner(isolate);
         }
+        Reset();
+        m_value = replacement;
     }
     template <typename S>
     void Reset(Isolate* isolate, const Global<S>& source)
@@ -1443,11 +1532,11 @@ public:
     Local<T> Get(Isolate* isolate) const
     {
         if constexpr (std::is_base_of<Value, T>::value) {
-            if (m_value && m_value->escargotValue() == nullptr) {
+            if (!m_value.IsEmpty() && m_value->escargotValue() == nullptr) {
                 return {};
             }
         }
-        return m_value ? isolate->adoptLocal(static_cast<T*>(m_value->clone())) : Local<T>();
+        return !m_value.IsEmpty() ? isolate->adoptLocal(static_cast<T*>(m_value->clone())) : Local<T>();
     }
 
     template <typename P>
@@ -1505,7 +1594,7 @@ public:
     template <typename U>
     bool operator==(Local<U> other) const
     {
-        return m_value ? !other.IsEmpty() && m_value->identity() == other->identity()
+        return !m_value.IsEmpty() ? !other.IsEmpty() && m_value->identity() == other->identity()
                        : other.IsEmpty();
     }
 
@@ -1524,7 +1613,7 @@ private:
     Finalizer* prepareWeak(WeakCallbackType type)
     {
         static_assert(std::is_base_of<Value, T>::value, "weak handles require JavaScript values");
-        if (!m_value) {
+        if (m_value.IsEmpty()) {
             return nullptr;
         }
         // Native object/resource finalizers are not resurrection-safe yet.
@@ -1536,7 +1625,7 @@ private:
         if (target == nullptr || !(target->isObject() || target->isSymbol() || target->isString())) {
             std::abort();
         }
-        auto* record = new Finalizer{ this, m_isolate.value(), target, {}, {}, type };
+        auto* record = new Finalizer{ this, m_value->owner(), target, {}, {}, type };
         m_finalizer = record;
         Escargot::Memory::gcRegisterFinalizer(target, finalizerCallback, record);
         return record;
@@ -1575,18 +1664,20 @@ private:
     }
     void moveFrom(Global& other)
     {
-        m_value = std::move(other.m_value);
-        m_isolate = other.m_isolate;
+        m_classId = std::exchange(other.m_classId, 0);
+        m_value = std::exchange(other.m_value, Local<T>());
         m_finalizer = other.m_finalizer;
         if (m_finalizer.has_value()) {
             m_finalizer.value()->owner = this;
         }
-        other.m_isolate.reset();
         other.m_finalizer.reset();
     }
 
-    std::unique_ptr<T> m_value;
-    Optional<Isolate*> m_isolate;
+    friend class Isolate;
+    // Some source embedders borrow the leading Local for a strong handle.
+    // The Global owns this clone independently of any HandleScope.
+    Local<T> m_value;
+    uint16_t m_classId = 0;
     Optional<Finalizer*> m_finalizer;
 };
 
@@ -1914,17 +2005,32 @@ private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     bool m_rethrow = false;
+    friend class Exception;
     friend class Isolate;
+};
+
+class JSON {
+public:
+    static MaybeLocal<Value> Parse(Local<Context> context, Local<String> text);
+    static MaybeLocal<String> Stringify(Local<Context> context, Local<Value> value, Local<String> gap = {});
 };
 
 class Exception {
 public:
-    static Local<Value> Error(Local<String> message, Isolate* isolate = nullptr);
-    static Local<Value> TypeError(Local<String> message, Isolate* isolate = nullptr);
-    static Local<Value> RangeError(Local<String> message, Isolate* isolate = nullptr);
-    static Local<Value> ReferenceError(Local<String> message, Isolate* isolate = nullptr);
-    static Local<Value> SyntaxError(Local<String> message, Isolate* isolate = nullptr);
-    static Local<Value> URIError(Local<String> message, Isolate* isolate = nullptr);
+    static Local<Message> CreateMessage(Isolate* isolate, Local<Value> exception);
+    static Local<StackTrace> GetStackTrace(Local<Value> exception);
+    static Local<Value> Error(Local<String> message) { return Error(message, Isolate::GetCurrent()); }
+    static Local<Value> Error(Local<String> message, Isolate* isolate);
+    static Local<Value> TypeError(Local<String> message) { return TypeError(message, Isolate::GetCurrent()); }
+    static Local<Value> TypeError(Local<String> message, Isolate* isolate);
+    static Local<Value> RangeError(Local<String> message) { return RangeError(message, Isolate::GetCurrent()); }
+    static Local<Value> RangeError(Local<String> message, Isolate* isolate);
+    static Local<Value> ReferenceError(Local<String> message) { return ReferenceError(message, Isolate::GetCurrent()); }
+    static Local<Value> ReferenceError(Local<String> message, Isolate* isolate);
+    static Local<Value> SyntaxError(Local<String> message) { return SyntaxError(message, Isolate::GetCurrent()); }
+    static Local<Value> SyntaxError(Local<String> message, Isolate* isolate);
+    static Local<Value> URIError(Local<String> message) { return URIError(message, Isolate::GetCurrent()); }
+    static Local<Value> URIError(Local<String> message, Isolate* isolate);
 };
 
 class MicrotasksScope {
@@ -2013,6 +2119,8 @@ public:
     static const char* GetVersion();
 };
 
+inline Local<Boolean> True(Isolate* isolate) { return Boolean::New(isolate, true); }
+inline Local<Boolean> False(Isolate* isolate) { return Boolean::New(isolate, false); }
 Local<Value> Undefined(Isolate* isolate);
 Local<Value> Null(Isolate* isolate);
 
