@@ -423,6 +423,10 @@ void ScriptParser::deleteCodeBlockCacheInfo()
 ScriptParser::InitializeScriptResult ScriptParser::initializeScript(Optional<String*> originSource, size_t originLineOffset, ScriptSource* source, String* srcName, Optional<InterpretedCodeBlock*> parentCodeBlock, bool isModule, bool isEvalMode, bool isEvalCodeInFunction, bool inWithOperation, bool strictFromOutside, bool allowSuperCall, bool allowSuperProperty, bool allowNewTarget, bool needByteCodeGeneration)
 {
     ASSERT(m_context->astAllocator().isInitialized());
+    // Check previous native allocations before parsing disables collection.
+    if (m_context->vmInstance()->optimizeForSize()) {
+        m_context->vmInstance()->collectGarbageForExternalAllocation(sizeof(ByteCode));
+    }
 
 #if defined(ENABLE_CODE_CACHE)
     UNUSED_PARAMETER(originSource);
@@ -579,6 +583,10 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(Optional<Str
 
 void ScriptParser::generateFunctionByteCode(ExecutionState& state, InterpretedCodeBlock* codeBlock)
 {
+    if (m_context->vmInstance()->optimizeForSize()) {
+        m_context->vmInstance()->collectGarbageForExternalAllocation(sizeof(ByteCode));
+    }
+
 #ifdef ESCARGOT_DEBUGGER
     // When the debugger is enabled, lazy compilation is disabled, so the functions are compiled
     // during parsing, and this function is never called. However, implicit class constructors and dynamically generated functions

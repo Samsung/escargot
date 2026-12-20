@@ -119,8 +119,22 @@ void NonSharedBackingStore::reallocate(size_t newByteLength)
         return;
     }
 
+    // A resizable store owns maxByteLength bytes throughout its lifetime.
+    // Its logical length cannot be passed to the platform as the allocation
+    // size, and changing the allocation would invalidate its maximum.
+    if (m_isResizable) {
+        if (newByteLength <= m_maxByteLength) {
+            resize(newByteLength);
+        }
+        return;
+    }
+
     if (m_isAllocatedByPlatform) {
-        m_data = Global::platform()->onReallocArrayBufferObjectDataBuffer(m_data, m_byteLength, newByteLength);
+        Optional<void*> replacement = Global::platform()->onReallocArrayBufferObjectDataBuffer(m_data, m_byteLength, newByteLength);
+        if (!replacement && newByteLength) {
+            return;
+        }
+        m_data = replacement.unwrap();
         m_byteLength = newByteLength;
     } else {
         // Note) even if BackingStore was previously allocated by other allocator,

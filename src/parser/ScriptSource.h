@@ -110,6 +110,7 @@ public:
     static ScriptSource* createFromASCII(const char* data, size_t length);
     // invalid UTF-8 sequences are replaced by U+FFFD, like String::fromUTF8 does
     static ScriptSource* createFromUTF8(const char* data, size_t length);
+    static ScriptSource* createFromOwnedUTF8(VMInstance* instance, std::string&& utf8);
     static void* allocateUTF8Buffer(size_t byteLength);
     static void deallocateUTF8Buffer(void* buffer, size_t byteLength);
     static ScriptSource* createFromAlreadyAllocatedUTF8Buffer(VMInstance* instance, void* buffer, size_t byteLength);
@@ -162,7 +163,7 @@ public:
 
     // Decode a bounded run for the parser's sliding window. The caller owns the
     // buffer; no String containing the whole source is created.
-    void copyUTF16(size_t start, size_t count, char16_t* buffer, uint32_t* byteOffsets = nullptr) const;
+    void copyUTF16(size_t start, size_t count, char16_t* buffer, Optional<uint32_t*> byteOffsets = nullptr) const;
 
     // A source window with one byte per UTF-16 unit can be read directly.
     Optional<const char*> asciiBytes(size_t start, size_t count) const;
@@ -256,7 +257,8 @@ private:
 
     // one entry of m_utf8Index per this many UTF-16 code units
     static const size_t utf8IndexGranularity = 512;
-    static const size_t minimumCompressibleUTF8Length = 8 * 1024 * 1024;
+    // Match the VM's threshold for compressing ordinary source strings.
+    static const size_t minimumCompressibleUTF8Length = 128 * 1024;
     // the byte offset an entry holds is packed with the flag below, which caps the
     // size of a raw UTF-8 storage. a bigger source falls back to flat storage
     static const size_t maxUTF8StorageLength = 0x7fffffff;

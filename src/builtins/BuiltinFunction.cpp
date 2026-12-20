@@ -36,7 +36,7 @@ static Value builtinFunctionEmptyFunction(ExecutionState& state, Value thisValue
 
 static Value builtinFunctionConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    if (newTarget.hasValue() && UNLIKELY((bool)state.context()->securityPolicyCheckCallback())) {
+    if (UNLIKELY((bool)state.context()->securityPolicyCheckCallback())) {
         Value checkMSG = state.context()->securityPolicyCheckCallback()(state, false);
         if (!checkMSG.isEmpty()) {
             ASSERT(checkMSG.isString());

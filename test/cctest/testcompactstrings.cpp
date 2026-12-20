@@ -7,6 +7,11 @@
 #include "Escargot.h"
 #include "api/EscargotPublic.h"
 #include "runtime/AtomicString.h"
+#if defined(ENABLE_COMPRESSIBLE_STRING)
+#include "parser/ScriptSource.h"
+#include "runtime/CompressibleString.h"
+#include "runtime/VMInstance.h"
+#endif
 #include "runtime/RopeString.h"
 #include "runtime/StringView.h"
 #include "gtest/gtest.h"
@@ -157,3 +162,90 @@ TEST(CompactStrings, ExternalUTF16BufferDoesNotRetainCageAlias)
     GC_FREE(alias.second);
 #endif
 }
+
+#if defined(ENABLE_COMPRESSIBLE_STRING)
+TEST(CompactStrings, MovedScriptBufferSurvivesCompressionAndRangeReads)
+{
+    auto* instance = new VMInstance();
+    constexpr size_t length = 128 * 1024;
+    std::string text(length, 'a');
+    text.front() = '(';
+    text.back() = ')';
+    const char* original = text.data();
+    auto* source = ScriptSource::createFromOwnedUTF8(instance, std::move(text));
+    ASSERT_TRUE(source->hasFlatString());
+    ASSERT_TRUE(source->flatString()->isCompressibleString());
+    auto* storage = static_cast<CompressibleString*>(source->flatString());
+    {
+        auto access = storage->bufferAccessData();
+        EXPECT_EQ(access.buffer, original);
+        text.assign(length, '?');
+        source->compactUTF8(instance);
+        EXPECT_FALSE(storage->isCompressed());
+        EXPECT_EQ(access.charAt(0), u'(');
+    }
+    for (unsigned round = 0; round < 3; ++round) {
+        source->compactUTF8(instance);
+        ASSERT_TRUE(storage->isCompressed());
+        collectAndChurn();
+        EXPECT_EQ(source->charAt(length - 1), u')');
+        EXPECT_TRUE(storage->isPartiallyDecompressed());
+        EXPECT_EQ(source->charAt(0), u'(');
+        EXPECT_EQ(storage->bufferAccessData().charAt(length / 2), u'a');
+    }
+}
+
+TEST(CompactStrings, CompressedScriptLocationReadsStayBounded)
+{
+    auto* instance = new VMInstance();
+    constexpr size_t chunk = 64 * 1024;
+    constexpr size_t length = 4 * chunk;
+    auto* buffer = static_cast<char*>(ScriptSource::allocateUTF8Buffer(length));
+    memset(buffer, 'a', length);
+    buffer[chunk] = 'b';
+    auto* source = ScriptSource::createFromAlreadyAllocatedUTF8Buffer(instance, buffer, length);
+    ASSERT_TRUE(source->hasFlatString());
+    ASSERT_TRUE(source->flatString()->isCompressibleString());
+    auto* storage = static_cast<CompressibleString*>(source->flatString());
+
+    source->compactUTF8(instance);
+    ASSERT_TRUE(storage->isCompressed());
+    EXPECT_EQ(source->charAt(chunk), u'b');
+    EXPECT_TRUE(storage->isPartiallyDecompressed());
+
+    source->compactUTF8(instance);
+    ASSERT_TRUE(storage->isCompressed());
+    char16_t chars[3];
+    source->copyUTF16(chunk - 1, 3, chars);
+    EXPECT_EQ(chars[0], u'a');
+    EXPECT_EQ(chars[1], u'b');
+    EXPECT_EQ(chars[2], u'a');
+    EXPECT_TRUE(storage->isPartiallyDecompressed());
+}
+
+TEST(CompactStrings, CompressedScriptByteOffsetsAfterMultibyteText)
+{
+    auto* instance = new VMInstance();
+    constexpr size_t length = 256 * 1024;
+    constexpr size_t boundary = 64 * 1024;
+    auto* buffer = static_cast<char*>(ScriptSource::allocateUTF8Buffer(length));
+    memset(buffer, 'a', length);
+    memcpy(buffer + boundary - 1, u8"한😀abc", 10);
+    auto* source = ScriptSource::createFromAlreadyAllocatedUTF8Buffer(instance, buffer, length);
+    ASSERT_FALSE(source->hasFlatString());
+    source->compactUTF8(instance);
+
+    char16_t chars[3];
+    uint32_t offsets[4];
+    // Match the lexer's collection-disabled window into compressed storage.
+    GC_disable();
+    source->copyUTF16(boundary + 2, 3, chars, offsets);
+    GC_enable();
+    EXPECT_EQ(chars[0], u'a');
+    EXPECT_EQ(chars[1], u'b');
+    EXPECT_EQ(chars[2], u'c');
+    for (size_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(offsets[i], boundary + 6 + i);
+    }
+}
+#endif

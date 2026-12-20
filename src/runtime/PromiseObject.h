@@ -108,11 +108,18 @@ public:
         return true;
     }
 
-    void fulfill(ExecutionState& state, Value value);
-    void reject(ExecutionState& state, Value reason);
+    struct JobCheckpoint {
+        void (*callback)(ExecutionState&, void*);
+        void* data;
+        void run(ExecutionState& state) const { callback(state, data); }
+    };
+
+    Optional<Value> resolve(ExecutionState& state, Value value, Optional<JobCheckpoint*> checkpoint = {});
+    void fulfill(ExecutionState& state, Value value, Optional<JobCheckpoint*> checkpoint = {});
+    void reject(ExecutionState& state, Value reason, Optional<JobCheckpoint*> checkpoint = {});
 
     typedef Vector<PromiseReaction, GCUtil::gc_malloc_allocator<PromiseReaction> > Reactions;
-    void triggerPromiseReactions(ExecutionState& state, Reactions& reactions);
+    void triggerPromiseReactions(ExecutionState& state, Reactions& reactions, Optional<JobCheckpoint*> checkpoint = {});
 
     void appendReaction(Object* onFulfilled, Object* onRejected, PromiseReaction::Capability& capability)
     {

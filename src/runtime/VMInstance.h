@@ -111,6 +111,7 @@ public:
         CompressCompressibleStringsEnterIdle = 1 << 3,
         PruneCompiledByteCodesEnterIdle = 1 << 4,
         UnloadReloadableStringsEnterIdle = 1 << 5,
+        OptimizeForSize = 1 << 6,
 
         Default = CompressCompressibleStringsWhileGC | PruneCompiledByteCodesWhileGC | CompressCompressibleStringsEnterIdle | PruneCompiledByteCodesEnterIdle | UnloadReloadableStringsEnterIdle
     };
@@ -152,6 +153,11 @@ public:
     void setConfig(size_t s)
     {
         m_config = s;
+    }
+
+    bool optimizeForSize() const
+    {
+        return m_config & static_cast<size_t>(ConfigFlag::OptimizeForSize);
     }
 
     void enterIdleMode();
@@ -253,8 +259,8 @@ public:
         return m_inIdleMode;
     }
 
-    void collectGarbageForArrayBufferAllocation(size_t byteLength);
-    void accountArrayBufferAllocation(size_t byteLength);
+    void collectGarbageForExternalAllocation(size_t byteLength);
+    void accountExternalAllocation(size_t byteLength);
 
     // whether any object in the heap is dirty as a prototype. a pure
     // short-circuit: while it is false no prototype chain can answer an array
@@ -325,6 +331,13 @@ public:
     size_t& compiledByteCodeSize()
     {
         return m_compiledByteCodeSize;
+    }
+
+    // Native capacity retained by compiled code, including auxiliary arrays
+    // and lazily generated source locations. GC-managed literals are separate.
+    size_t& compiledByteCodeMemorySize()
+    {
+        return m_compiledByteCodeMemorySize;
     }
 
     bool isPruningCompiledByteCodes() const
@@ -572,7 +585,7 @@ private:
 
     uint64_t m_lastGCMarkStartTickCount;
     // Native backing stores do not contribute to BDWGC's allocation counter.
-    size_t m_arrayBufferBytesSinceGC{ 0 };
+    size_t m_externalBytesSinceGC{ 0 };
 
     ObjectStructure* m_defaultStructureForObject;
     ObjectStructure* m_proxyObjectStructure;
@@ -602,6 +615,7 @@ private:
     // sum of the sizes registered by ByteCodeBlock::accountCompiledByteCodeSize();
     // each block's registered amount is subtracted back in its disclaim callback
     size_t m_compiledByteCodeSize;
+    size_t m_compiledByteCodeMemorySize;
     size_t m_maxCompiledByteCodeSize;
     // true while a bytecode pruning GC cycle is in progress.
     // the InterpretedCodeBlock mark procedure skips tracing m_byteCodeBlock

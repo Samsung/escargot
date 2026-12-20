@@ -1304,15 +1304,15 @@ TEST(EvalScript, ScriptSourceUTF8)
 
 TEST(EvalScript, ScriptSourceOwnedUTF8Buffer)
 {
-    for (size_t length : { size_t(0), size_t(1), size_t(65535), size_t(65536), size_t(8 * 1024 * 1024 - 1), size_t(8 * 1024 * 1024) }) {
+    for (size_t length : { size_t(0), size_t(1), size_t(65535), size_t(65536), size_t(128 * 1024 - 1), size_t(128 * 1024), size_t(8 * 1024 * 1024 - 1), size_t(8 * 1024 * 1024) }) {
         void* buffer = ScriptSourceRef::allocateUTF8Buffer(length);
         memset(buffer, ' ', length);
         ScriptSourceRef* source = ScriptSourceRef::createFromAlreadyAllocatedUTF8Buffer(g_context->vmInstance(), buffer, length);
         EXPECT_EQ(source->length(), length);
         EXPECT_EQ(source->storageLength(), length);
         EXPECT_EQ(source->encoding(), ScriptSourceRef::Encoding::UTF8);
-        EXPECT_EQ(source->string()->isCompressibleString(), length >= 8 * 1024 * 1024 && StringRef::isCompressibleStringEnabled());
-        if (length >= 8 * 1024 * 1024 && StringRef::isCompressibleStringEnabled()) {
+        EXPECT_EQ(source->string()->isCompressibleString(), length >= 128 * 1024 && StringRef::isCompressibleStringEnabled());
+        if (length >= 128 * 1024 && StringRef::isCompressibleStringEnabled()) {
             auto access = source->string()->stringBufferAccessData();
             EXPECT_EQ(access.buffer, buffer);
         }
@@ -2572,14 +2572,14 @@ TEST(ObjectTemplate, Basic6)
         EXPECT_TRUE(json->toString(state)->toStdUTF8String() == "{\"value\":555.555,\"writable\":true,\"enumerable\":false,\"configurable\":false}");
 
         int pcnt = 0;
-        // FIXME enumration operation
+        // Indexed keys precede named keys, including with prototype enumeration.
         obj->enumerateObjectOwnProperties(state, [&](ExecutionStateRef* state, ValueRef* propertyName, bool isWritable, bool isEnumerable, bool isConfigurable) -> bool {
-            if (pcnt == 0) {
+            if (pcnt == 2) {
                 EXPECT_TRUE(propertyName->toString(state)->toStdUTF8String() == "aaa");
                 EXPECT_TRUE(isWritable);
                 EXPECT_TRUE(isEnumerable);
                 EXPECT_TRUE(isConfigurable);
-            } else if (pcnt == 1) {
+            } else if (pcnt == 3) {
                 EXPECT_TRUE(propertyName->toString(state)->toStdUTF8String() == "ccc");
                 EXPECT_TRUE(isWritable);
                 EXPECT_TRUE(!isEnumerable);
@@ -2623,14 +2623,14 @@ TEST(ObjectTemplate, Basic6)
         EXPECT_TRUE(json->toString(state)->toStdUTF8String() == "{\"value\":555.555,\"writable\":true,\"enumerable\":false,\"configurable\":false}");
 
         int pcnt = 0;
-        // FIXME enumration operation
+        // Indexed keys precede named keys, including with prototype enumeration.
         obj->enumerateObjectOwnProperties(state, [&](ExecutionStateRef* state, ValueRef* propertyName, bool isWritable, bool isEnumerable, bool isConfigurable) -> bool {
-            if (pcnt == 2) {
+            if (pcnt == 0) {
                 EXPECT_TRUE(propertyName->tryToUseAsIndexProperty(state) == 1);
                 EXPECT_TRUE(isWritable);
                 EXPECT_TRUE(isEnumerable);
                 EXPECT_TRUE(isConfigurable);
-            } else if (pcnt == 3) {
+            } else if (pcnt == 1) {
                 EXPECT_TRUE(propertyName->tryToUseAsIndexProperty(state) == 3);
                 EXPECT_TRUE(isWritable);
                 EXPECT_TRUE(!isEnumerable);
@@ -3052,6 +3052,35 @@ TEST(ArrayBuffer, TransferToFixedLengthPreservesLengthConversionOrdering)
     )JS";
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("transfer-to-fixed-length-conversion.js"), false), "true");
+}
+
+TEST(BackingStore, ReallocateResizablePreservesReservation)
+{
+    auto result = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        auto* buffer = ArrayBufferObjectRef::create(state);
+        constexpr size_t maximum = 2 * 1024 * 1024 + 31;
+        buffer->allocateResizableBuffer(state, 8, maximum);
+        auto store = buffer->backingStore();
+        if (!store) {
+            return ValueRef::create(false);
+        }
+        auto* bytes = static_cast<uint8_t*>(store->data());
+        bytes[0] = 17;
+        bytes[7] = 42;
+        store->reallocate(1);
+        EXPECT_EQ(buffer->byteLength(), 1u);
+        store->reallocate(maximum);
+        EXPECT_EQ(buffer->byteLength(), maximum);
+        EXPECT_EQ(buffer->maxByteLength(), maximum);
+        EXPECT_EQ(store->data(), bytes);
+        EXPECT_EQ(static_cast<uint8_t*>(store->data())[0], 17u);
+        EXPECT_EQ(static_cast<uint8_t*>(store->data())[7], 0u);
+        EXPECT_EQ(static_cast<uint8_t*>(store->data())[maximum - 1], 0u);
+        store->reallocate(maximum + 1);
+        EXPECT_EQ(buffer->byteLength(), maximum);
+        return ValueRef::create(true);
+    });
+    EXPECT_TRUE(result.isSuccessful() && result.result->asBoolean());
 }
 
 TEST(BackingStore, Basic1)
@@ -5784,6 +5813,25 @@ TEST(WeakPtr, CompressedPointerInRegisterHighHalf)
 static void finalizerTester(void* obj, void* data)
 {
     (*((size_t*)data))++;
+}
+
+TEST(Finalizer, UnregisterMatchesCallbackAndData)
+{
+    void* target = Memory::gcMalloc(16);
+    int first = 0, second = 0;
+    auto callback = [](void*, void* data) { ++*static_cast<int*>(data); };
+    auto otherCallback = [](void*, void* data) { ++*static_cast<int*>(data); };
+    Memory::gcRegisterFinalizer(target, callback, &first);
+    Memory::gcRegisterFinalizer(target, callback, &second);
+    Memory::gcRegisterFinalizer(target, otherCallback, &second);
+    Memory::gcUnregisterFinalizer(target, callback, &second);
+    EXPECT_TRUE(Memory::gcHasFinalizer(target, callback, &first));
+    EXPECT_FALSE(Memory::gcHasFinalizer(target, callback, &second));
+    EXPECT_TRUE(Memory::gcHasFinalizer(target, otherCallback, &second));
+    Memory::gcUnregisterFinalizer(target, callback, &first);
+    Memory::gcUnregisterFinalizer(target, otherCallback, &second);
+    EXPECT_FALSE(Memory::gcHasFinalizer(target));
+    Memory::gcFree(target);
 }
 
 TEST(Finalizer, Basic)

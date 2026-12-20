@@ -301,7 +301,9 @@ static ByteCodeBlock* byteCodeBlockToTrace(InterpretedCodeBlock* codeBlock)
             uint32_t survivalCount = codeBlock->survivalCount();
             size_t currentEpoch = ThreadLocal::gcEpoch();
             size_t age = currentEpoch - block->m_lastUsedGcEpoch;
-            size_t longLiveAge = 128;
+            // Calls refresh the epoch, so frequently used code stays cached.
+            // Bound retention of code whose past use no longer reflects demand.
+            const size_t longLiveAge = codeBlock->context()->vmInstance()->optimizeForSize() ? 2 : 128;
             size_t allowedAge;
 
             if (pruningCount >= 1 || survivalCount >= 5) {

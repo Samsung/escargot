@@ -146,23 +146,30 @@ PromiseReaction::Capability PromiseObject::newPromiseCapability(ExecutionState& 
 }
 
 // https://www.ecma-international.org/ecma-262/10.0/#sec-fulfillpromise
-void PromiseObject::fulfill(ExecutionState& state, Value value)
+void PromiseObject::fulfill(ExecutionState& state, Value value, Optional<JobCheckpoint*> checkpoint)
 {
+    // The embedding API can settle this promise before a queued thenable job.
+    if (m_state != PromiseState::Pending) {
+        return;
+    }
     m_state = PromiseState::FulFilled;
     m_promiseResult = value;
-    triggerPromiseReactions(state, m_fulfillReactions.vector());
+    triggerPromiseReactions(state, m_fulfillReactions.vector(), checkpoint);
 
     m_fulfillReactions.clear();
     m_rejectReactions.clear();
 }
 
 // https://www.ecma-international.org/ecma-262/10.0/#sec-rejectpromise
-void PromiseObject::reject(ExecutionState& state, Value reason)
+void PromiseObject::reject(ExecutionState& state, Value reason, Optional<JobCheckpoint*> checkpoint)
 {
+    if (m_state != PromiseState::Pending) {
+        return;
+    }
     m_state = PromiseState::Rejected;
     m_promiseResult = reason;
     if (LIKELY(hasRejectHandlers())) {
-        triggerPromiseReactions(state, m_rejectReactions.vector());
+        triggerPromiseReactions(state, m_rejectReactions.vector(), checkpoint);
     } else if (state.context()->vmInstance()->isPromiseRejectCallbackRegistered()) {
         state.context()->vmInstance()->triggerPromiseRejectCallback(state, this, reason, VMInstance::PromiseRejectEvent::PromiseRejectWithNoHandler);
     }
@@ -232,10 +239,13 @@ Optional<Object*> PromiseObject::then(ExecutionState& state, Value onFulfilledVa
     }
 }
 
-void PromiseObject::triggerPromiseReactions(ExecutionState& state, PromiseObject::Reactions& reactions)
+void PromiseObject::triggerPromiseReactions(ExecutionState& state, PromiseObject::Reactions& reactions, Optional<JobCheckpoint*> checkpoint)
 {
     for (size_t i = 0; i < reactions.size(); i++) {
         state.context()->vmInstance()->enqueueJob(new PromiseReactionJob(state.context(), reactions[i], m_promiseResult));
+        if (checkpoint.hasValue()) {
+            checkpoint.value()->run(state);
+        }
     }
 }
 
@@ -317,15 +327,24 @@ static Value promiseResolveFunctions(ExecutionState& state, Value thisValue, siz
     // Set alreadyResolved.[[Value]] to true.
     alreadyResolved->defineOwnProperty(state, ObjectPropertyName(strings->value), ObjectPropertyDescriptor(Value(true), ObjectPropertyDescriptor::AllPresent));
 
-    Value resolutionValue = argv[0];
-    if (resolutionValue == Value(promise)) {
-        promise->reject(state, ErrorObject::createError(state, ErrorCode::TypeError, new ASCIIStringFromExternalMemory("Self resolution error")));
-        return Value();
+    promise->resolve(state, argv[0]);
+    return Value();
+}
+
+Optional<Value> PromiseObject::resolve(ExecutionState& state, Value resolutionValue, Optional<JobCheckpoint*> checkpoint)
+{
+    if (m_state != PromiseState::Pending) {
+        return {};
+    }
+    auto strings = &state.context()->staticStrings();
+    if (resolutionValue == Value(this)) {
+        reject(state, ErrorObject::createError(state, ErrorCode::TypeError, new ASCIIStringFromExternalMemory("Self resolution error")), checkpoint);
+        return {};
     }
 
     if (!resolutionValue.isObject()) {
-        promise->fulfill(state, resolutionValue);
-        return Value();
+        fulfill(state, resolutionValue, checkpoint);
+        return {};
     }
     Object* resolution = resolutionValue.asObject();
 
@@ -334,17 +353,20 @@ static Value promiseResolveFunctions(ExecutionState& state, Value thisValue, siz
         then = resolution->get(state, strings->then).value(state, resolution);
     } catch (const Value& v) {
         Value reason = v;
-        promise->reject(state, reason);
-        return Value();
+        reject(state, reason, checkpoint);
+        return reason;
     }
 
     if (then.isCallable()) {
-        state.context()->vmInstance()->enqueueJob(new PromiseResolveThenableJob(state.context(), promise, resolution, then.asObject()));
+        state.context()->vmInstance()->enqueueJob(new PromiseResolveThenableJob(state.context(), this, resolution, then.asObject()));
+        if (checkpoint.hasValue()) {
+            checkpoint.value()->run(state);
+        }
     } else {
-        promise->fulfill(state, resolution);
+        fulfill(state, resolution, checkpoint);
     }
 
-    return Value();
+    return {};
 }
 
 // https://www.ecma-international.org/ecma-262/10.0/#sec-promise-reject-functions

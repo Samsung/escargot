@@ -45,6 +45,8 @@ public:
         , m_definer(data.definer)
         , m_descriptor(data.descriptor)
         , m_data(data.data)
+        , m_nonMasking(data.nonMasking)
+        , m_onlyInterceptStrings(data.onlyInterceptStrings)
     {
     }
 
@@ -71,6 +73,8 @@ private:
     PropertyHandlerDefineOwnPropertyCallback m_definer;
     PropertyHandlerGetPropertyDescriptorCallback m_descriptor;
     void* m_data;
+    bool m_nonMasking;
+    bool m_onlyInterceptStrings;
 };
 
 class ObjectWithPropertyHandler : public DerivedObject {
@@ -92,7 +96,7 @@ public:
 
     virtual ObjectGetResult getOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override
     {
-        ObjectTemplatePropertyHandlerData* propertyHandler = propertyHandlerFor(P);
+        auto propertyHandler = propertyHandlerFor(state, P);
         if (propertyHandler && propertyHandler->m_getter) {
             auto ret = propertyHandler->m_getter(toRef(&state), toRef(this), toRef(this), propertyHandler->m_data,
                                                  toRef(P.toPlainValue()));
@@ -113,7 +117,7 @@ public:
 
     virtual Value getOwnPropertyDescriptor(ExecutionState& state, const ObjectPropertyName& P) override
     {
-        ObjectTemplatePropertyHandlerData* propertyHandler = propertyHandlerFor(P);
+        auto propertyHandler = propertyHandlerFor(state, P);
         if (propertyHandler && propertyHandler->m_descriptor) {
             auto ret = propertyHandler->m_descriptor(toRef(&state), toRef(this), toRef(this), propertyHandler->m_data,
                                                      toRef(P.toPlainValue()));
@@ -127,7 +131,7 @@ public:
 
     virtual bool defineOwnProperty(ExecutionState& state, const ObjectPropertyName& P, const ObjectPropertyDescriptor& desc) override
     {
-        ObjectTemplatePropertyHandlerData* propertyHandler = propertyHandlerFor(P);
+        auto propertyHandler = propertyHandlerFor(state, P);
         if (propertyHandler) {
             if (propertyHandler->m_definer) {
                 auto ret = propertyHandler->m_definer(toRef(&state), toRef(this), toRef(this), propertyHandler->m_data, toRef(P.toPlainValue()), ObjectPropertyDescriptorRef((void*)&desc));
@@ -147,11 +151,13 @@ public:
 
     virtual bool hasOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override
     {
-        ObjectTemplatePropertyHandlerData* propertyHandler = propertyHandlerFor(P);
+        auto propertyHandler = propertyHandlerFor(state, P);
         if (propertyHandler && propertyHandler->m_query) {
             auto attr = propertyHandler->m_query(toRef(&state), toRef(this), toRef(this), propertyHandler->m_data,
                                                  toRef(P.toPlainValue()));
-            return attr & ObjectTemplatePropertyAttribute::PropertyAttributeExist;
+            if (attr & ObjectTemplatePropertyAttribute::PropertyAttributeExist) {
+                return true;
+            }
         }
 
         return Object::hasOwnProperty(state, P);
@@ -159,7 +165,7 @@ public:
 
     virtual ObjectHasPropertyResult hasProperty(ExecutionState& state, const ObjectPropertyName& P) override
     {
-        ObjectTemplatePropertyHandlerData* propertyHandler = propertyHandlerFor(P);
+        auto propertyHandler = propertyHandlerFor(state, P);
         if (propertyHandler) {
             if (propertyHandler->m_query) {
                 auto attr = propertyHandler->m_query(toRef(&state), toRef(this), toRef(this), propertyHandler->m_data,
@@ -195,7 +201,7 @@ public:
 
     virtual bool deleteOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override
     {
-        ObjectTemplatePropertyHandlerData* propertyHandler = propertyHandlerFor(P);
+        auto propertyHandler = propertyHandlerFor(state, P);
         if (propertyHandler && propertyHandler->m_deleter) {
             auto ret = propertyHandler->m_deleter(toRef(&state), toRef(this), toRef(this), propertyHandler->m_data,
                                                   toRef(P.toPlainValue()));
@@ -209,7 +215,7 @@ public:
 
     virtual void enumeration(ExecutionState& state, bool (*callback)(ExecutionState& state, Object* self, const ObjectPropertyName&, const ObjectStructurePropertyDescriptor& desc, void* data), void* data, bool shouldSkipSymbolKey = true) override
     {
-        ObjectTemplatePropertyHandlerData* propertyHandler = m_namedPropertyHandler;
+        Optional<ObjectTemplatePropertyHandlerData*> propertyHandler = m_indexedPropertyHandler;
         for (size_t i = 0; i < 2; i++) {
             if (propertyHandler && propertyHandler->m_enumerator) {
                 auto ret = propertyHandler->m_enumerator(toRef(&state), toRef(this), toRef(this), propertyHandler->m_data);
@@ -241,7 +247,7 @@ public:
                 }
             }
 
-            propertyHandler = m_indexedPropertyHandler;
+            propertyHandler = m_namedPropertyHandler;
         }
 
         Object::enumeration(state, callback, data, shouldSkipSymbolKey);
@@ -249,28 +255,29 @@ public:
 
     virtual ObjectGetResult get(ExecutionState& state, const ObjectPropertyName& P, const Value& receiver) override
     {
-        ObjectTemplatePropertyHandlerData* propertyHandler = propertyHandlerFor(P);
+        auto propertyHandler = propertyHandlerFor(state, P);
         if (propertyHandler && propertyHandler->m_getter) {
             auto ret = propertyHandler->m_getter(toRef(&state), toRef(this), toRef(receiver), propertyHandler->m_data,
                                                  toRef(P.toPlainValue()));
 
             if (ret.hasValue()) {
-                if (propertyHandler->m_query) {
-                    auto attr = propertyHandler->m_query(toRef(&state), toRef(this), toRef(receiver), propertyHandler->m_data,
-                                                         toRef(P.toPlainValue()));
-                    return ObjectGetResult(toImpl(ret.value()), attr & ObjectTemplatePropertyAttribute::PropertyAttributeWritable, attr & ObjectTemplatePropertyAttribute::PropertyAttributeEnumerable, attr & ObjectTemplatePropertyAttribute::PropertyAttributeConfigurable);
-                } else {
-                    return ObjectGetResult(toImpl(ret.value()), true, true, true);
-                }
+                // [[Get]] needs only the value. Querying attributes here calls
+                // the embedder twice and can change observable getter effects.
+                return ObjectGetResult(toImpl(ret.value()), true, true, true);
             }
         }
 
-        return Object::get(state, P, receiver);
+        auto own = Object::getOwnProperty(state, P);
+        if (own.hasValue()) {
+            return own;
+        }
+        Optional<Object*> parent = getPrototypeObject(state);
+        return parent ? parent->get(state, P, receiver) : ObjectGetResult();
     }
 
     virtual bool set(ExecutionState& state, const ObjectPropertyName& P, const Value& v, const Value& receiver) override
     {
-        ObjectTemplatePropertyHandlerData* propertyHandler = propertyHandlerFor(P);
+        auto propertyHandler = propertyHandlerFor(state, P);
         if (propertyHandler && propertyHandler->m_setter) {
             auto ret = propertyHandler->m_setter(toRef(&state), toRef(this), toRef(receiver), propertyHandler->m_data, toRef(P.toPlainValue()), toRef(v));
             if (ret.hasValue()) {
@@ -292,11 +299,24 @@ public:
     }
 
 private:
-    ObjectTemplatePropertyHandlerData* propertyHandlerFor(const ObjectPropertyName& name) const
+    Optional<ObjectTemplatePropertyHandlerData*> propertyHandlerFor(ExecutionState& state, const ObjectPropertyName& name) const
     {
-        ObjectTemplatePropertyHandlerData* indexed = m_indexedPropertyHandler;
-        ObjectTemplatePropertyHandlerData* named = m_namedPropertyHandler;
-        return name.isIndexString() ? indexed : named;
+        Optional<ObjectTemplatePropertyHandlerData*> handler = name.isIndexString()
+            ? static_cast<ObjectTemplatePropertyHandlerData*>(m_indexedPropertyHandler)
+            : static_cast<ObjectTemplatePropertyHandlerData*>(m_namedPropertyHandler);
+        if (!handler || (handler->m_onlyInterceptStrings && name.toPlainValue().isSymbol())) {
+            return nullptr;
+        }
+        if (handler->m_nonMasking) {
+            Optional<Object*> current = const_cast<ObjectWithPropertyHandler*>(this);
+            while (current) {
+                if (current->Object::getOwnProperty(state, name).hasValue()) {
+                    return nullptr;
+                }
+                current = current->getPrototypeObject(state);
+            }
+        }
+        return handler;
     }
 
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)

@@ -24,11 +24,23 @@
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
 #include "lz4.h"
+#if defined(ESCARGOT_STRING_COMPRESSION_ZSTD)
+#include <zstd.h>
+#endif
 #include "util/OSMemory.h"
 
 namespace Escargot {
 
-CompressibleString::CompressibleString(VMInstance* instance)
+#if defined(ESCARGOT_STRING_COMPRESSION_ZSTD)
+// Lazy parsing and stack traces often only need a few characters. Keep
+// each decoded range small, but large enough to discard whole OS pages.
+static const size_t g_compressChunkSize = std::max<size_t>(16 * 1024, OSMemory::pageSize());
+#else
+constexpr static const size_t g_compressChunkSize = 65536;
+static_assert(LZ4_COMPRESSBOUND(g_compressChunkSize) == 65809, "");
+#endif
+
+CompressibleString::CompressibleString(VMInstance* instance, size_t byteLength)
     : String()
     , m_isOwnerMayFreed(false)
     , m_isCompressed(false)
@@ -47,6 +59,9 @@ CompressibleString::CompressibleString(VMInstance* instance)
 {
     m_bufferData.hasSpecialImpl = true;
 
+    if (instance->optimizeForSize()) {
+        instance->collectGarbageForExternalAllocation(byteLength);
+    }
     auto& v = instance->compressibleStrings();
     v.push_back(this);
     GC_REGISTER_FINALIZER_NO_ORDER(this, [](void* obj, void*) {
@@ -54,7 +69,7 @@ CompressibleString::CompressibleString(VMInstance* instance)
         ASSERT(self->refCount() == 0);
 
         if (!self->isCompressed()) {
-            deallocateOwnedStringDataBuffer(const_cast<void*>(self->m_bufferData.buffer), self->m_bufferData.length * (self->m_bufferData.has8BitContent ? 1 : 2), self->m_bufferIsOSAllocated);
+            self->releaseBuffer();
         }
         self->m_compressedData.~CompressedDataVector();
         self->m_isChunkDecompressed.~vector<char>();
@@ -72,7 +87,7 @@ CompressibleString::CompressibleString(VMInstance* instance)
 }
 
 CompressibleString::CompressibleString(VMInstance* instance, const char* str, size_t len)
-    : CompressibleString(instance)
+    : CompressibleString(instance, len)
 {
     char* buf = (char*)allocateOwnedStringDataBuffer(sizeof(char) * len);
     memcpy(buf, str, len);
@@ -80,7 +95,7 @@ CompressibleString::CompressibleString(VMInstance* instance, const char* str, si
 }
 
 CompressibleString::CompressibleString(VMInstance* instance, const LChar* str, size_t len)
-    : CompressibleString(instance)
+    : CompressibleString(instance, len)
 {
     char* buf = (char*)allocateOwnedStringDataBuffer(sizeof(char) * len);
     memcpy(buf, str, len);
@@ -88,7 +103,7 @@ CompressibleString::CompressibleString(VMInstance* instance, const LChar* str, s
 }
 
 CompressibleString::CompressibleString(VMInstance* instance, const char16_t* str, size_t len)
-    : CompressibleString(instance)
+    : CompressibleString(instance, len * sizeof(char16_t))
 {
     char* buf = (char*)allocateOwnedStringDataBuffer(sizeof(char) * len * 2);
     memcpy(buf, str, len * 2);
@@ -96,15 +111,33 @@ CompressibleString::CompressibleString(VMInstance* instance, const char16_t* str
 }
 
 CompressibleString::CompressibleString(VMInstance* instance, void* buffer, size_t stringLength, bool is8bit)
-    : CompressibleString(instance)
+    : CompressibleString(instance, stringLength * (is8bit ? 1 : sizeof(char16_t)))
 {
     initBufferAccessData(buffer, stringLength, is8bit, false);
 }
 
 CompressibleString::CompressibleString(VMInstance* instance, void* buffer, size_t stringLength, bool is8bit, bool bufferIsOSAllocated)
-    : CompressibleString(instance)
+    : CompressibleString(instance, stringLength * (is8bit ? 1 : sizeof(char16_t)))
 {
     initBufferAccessData(buffer, stringLength, is8bit, bufferIsOSAllocated);
+}
+
+CompressibleString::CompressibleString(VMInstance* instance, std::string&& utf8)
+    : CompressibleString(instance, utf8.size())
+{
+    auto* owner = new std::string(std::move(utf8));
+    m_ownedUTF8 = owner;
+    initBufferAccessData(const_cast<char*>(owner->data()), owner->size(), true, false);
+}
+
+void CompressibleString::releaseBuffer()
+{
+    if (m_ownedUTF8) {
+        delete m_ownedUTF8.value();
+        m_ownedUTF8 = nullptr;
+    } else {
+        deallocateOwnedStringDataBuffer(const_cast<void*>(m_bufferData.buffer), m_bufferData.length * (m_bufferData.has8BitContent ? 1 : 2), m_bufferIsOSAllocated);
+    }
 }
 
 void CompressibleString::initBufferAccessData(void* data, size_t len, bool is8bit, bool bufferIsOSAllocated)
@@ -115,6 +148,9 @@ void CompressibleString::initBufferAccessData(void* data, size_t len, bool is8bi
     m_bufferIsOSAllocated = bufferIsOSAllocated;
 
     m_vmInstance->compressibleStringsUncomressedBufferSize() += decomressedBufferSize();
+    if (m_vmInstance->optimizeForSize()) {
+        m_vmInstance->accountExternalAllocation(decomressedBufferSize());
+    }
 }
 
 UTF8StringDataNonGCStd CompressibleString::toNonGCUTF8StringData(int options) const
@@ -240,8 +276,39 @@ void CompressibleString::decompressRange(size_t start, size_t length)
     }
 }
 
-constexpr static const size_t g_compressChunkSize = 65536;
-static_assert(LZ4_COMPRESSBOUND(g_compressChunkSize) == 65809, "");
+static int stringCompressionBound(int sourceSize)
+{
+#if defined(ESCARGOT_STRING_COMPRESSION_ZSTD)
+    size_t bound = ZSTD_compressBound(sourceSize);
+    RELEASE_ASSERT(!ZSTD_isError(bound) && bound <= static_cast<size_t>(std::numeric_limits<int>::max()));
+    return static_cast<int>(bound);
+#else
+    return LZ4::LZ4_compressBound(sourceSize);
+#endif
+}
+
+static int compressStringChunk(const char* source, char* destination, int sourceSize, int capacity, int acceleration = 1)
+{
+#if defined(ESCARGOT_STRING_COMPRESSION_ZSTD)
+    // Each chunk is independent, so range reads never need a preceding chunk
+    // or a retained codec context/dictionary. Faster requests use level one.
+    size_t result = ZSTD_compress(destination, capacity, source, sourceSize, acceleration > 1 ? 1 : 3);
+    return ZSTD_isError(result) ? 0 : static_cast<int>(result);
+#else
+    return LZ4::LZ4_compress_fast(source, destination, sourceSize, capacity, acceleration);
+#endif
+}
+
+static int decompressStringChunk(const char* source, char* destination, size_t sourceSize, int capacity)
+{
+#if defined(ESCARGOT_STRING_COMPRESSION_ZSTD)
+    size_t result = ZSTD_decompress(destination, capacity, source, sourceSize);
+    return ZSTD_isError(result) ? -1 : static_cast<int>(result);
+#else
+    return LZ4::LZ4_decompress_safe(source, destination, sourceSize, capacity);
+#endif
+}
+
 
 void CompressibleString::compressColdChunks(uint64_t currentTickCount, uint64_t idleInterval)
 {
@@ -276,12 +343,12 @@ void CompressibleString::compressColdChunks(uint64_t currentTickCount, uint64_t 
         }
 
         if (m_compressedData[chunkIndex].empty()) {
-            const int boundLength = LZ4::LZ4_compressBound(srcSize);
+            const int boundLength = stringCompressionBound(srcSize);
             if (boundLength > lastBoundLength) {
                 compBuffer.reset(new char[boundLength]);
                 lastBoundLength = boundLength;
             }
-            const int compressedLength = LZ4::LZ4_compress_default(m_bufferData.bufferAs8Bit + srcIndex, compBuffer.get(), srcSize, boundLength);
+            const int compressedLength = compressStringChunk(m_bufferData.bufferAs8Bit + srcIndex, compBuffer.get(), srcSize, boundLength);
             if (!compressedLength) {
                 continue;
             }
@@ -317,13 +384,13 @@ bool CompressibleString::compressWorker(int acceleration)
 
             const size_t srcIndex = chunkIndex * g_compressChunkSize;
             const int srcSize = (int)std::min(g_compressChunkSize, originByteLength - srcIndex);
-            const int boundLength = LZ4::LZ4_compressBound(srcSize);
+            const int boundLength = stringCompressionBound(srcSize);
             if (boundLength > lastBoundLength) {
                 compBuffer.reset(new char[boundLength]);
                 lastBoundLength = boundLength;
             }
 
-            const int compressedLength = LZ4::LZ4_compress_default(m_bufferData.bufferAs8Bit + srcIndex, compBuffer.get(), srcSize, boundLength);
+            const int compressedLength = compressStringChunk(m_bufferData.bufferAs8Bit + srcIndex, compBuffer.get(), srcSize, boundLength);
             if (!compressedLength) {
                 return false;
             }
@@ -332,7 +399,7 @@ bool CompressibleString::compressWorker(int acceleration)
 
         m_vmInstance->compressibleStringsUncomressedBufferSize() -= decomressedBufferSize();
 
-        deallocateOwnedStringDataBuffer(const_cast<void*>(m_bufferData.buffer), m_bufferData.length * (m_bufferData.has8BitContent ? 1 : 2), m_bufferIsOSAllocated);
+        releaseBuffer();
 
         m_bufferData.bufferAs8Bit = nullptr;
         m_bufferIsOSAllocated = false;
@@ -350,13 +417,13 @@ bool CompressibleString::compressWorker(int acceleration)
     std::unique_ptr<char[]> compBuffer;
     for (size_t srcIndex = 0; srcIndex < originByteLength; srcIndex += g_compressChunkSize) {
         int srcSize = (int)std::min(g_compressChunkSize, originByteLength - srcIndex);
-        int boundLength = LZ4::LZ4_compressBound(srcSize);
+        int boundLength = stringCompressionBound(srcSize);
         if (boundLength > lastBoundLength) {
             compBuffer.reset(new char[boundLength]);
             lastBoundLength = boundLength;
         }
 
-        int compressedLength = LZ4::LZ4_compress_fast(m_bufferData.bufferAs8Bit + srcIndex, (char*)compBuffer.get(), srcSize, boundLength, acceleration);
+        int compressedLength = compressStringChunk(m_bufferData.bufferAs8Bit + srcIndex, (char*)compBuffer.get(), srcSize, boundLength, acceleration);
         if (!compressedLength) {
             // compression fail
             return false;
@@ -369,7 +436,7 @@ bool CompressibleString::compressWorker(int acceleration)
     m_vmInstance->compressibleStringsUncomressedBufferSize() -= decomressedBufferSize();
 
     // immediately free the original string after compression when there is no reference on stack
-    deallocateOwnedStringDataBuffer(const_cast<void*>(m_bufferData.buffer), m_bufferData.length * (m_bufferData.has8BitContent ? 1 : 2), m_bufferIsOSAllocated);
+    releaseBuffer();
 
     m_bufferData.bufferAs8Bit = nullptr;
     m_bufferIsOSAllocated = false;
@@ -407,12 +474,15 @@ void CompressibleString::decompressWorker()
             size_t srcIndex = chunkIndex * g_compressChunkSize;
             int srcSize = (int)std::min(g_compressChunkSize, originByteLength - srcIndex);
 
-            int decompressedLength = LZ4::LZ4_decompress_safe(m_compressedData[chunkIndex].data(), dstBuffer + srcIndex, m_compressedData[chunkIndex].size(), srcSize);
-            if (!decompressedLength) {
+            int decompressedLength = decompressStringChunk(m_compressedData[chunkIndex].data(), dstBuffer + srcIndex, m_compressedData[chunkIndex].size(), srcSize);
+            if (decompressedLength != srcSize) {
                 // decompress fail
                 RELEASE_ASSERT_NOT_REACHED();
             }
             m_isChunkDecompressed[chunkIndex] = true;
+            if (m_vmInstance->optimizeForSize()) {
+                m_vmInstance->accountExternalAllocation(srcSize);
+            }
         }
     }
 
@@ -462,12 +532,15 @@ void CompressibleString::decompressRangeWorker(size_t start, size_t length)
             size_t srcIndex = chunkIndex * g_compressChunkSize;
             int srcSize = (int)std::min(g_compressChunkSize, originByteLength - srcIndex);
 
-            int decompressedLength = LZ4::LZ4_decompress_safe(m_compressedData[chunkIndex].data(), dstBuffer + srcIndex, m_compressedData[chunkIndex].size(), srcSize);
-            if (!decompressedLength) {
+            int decompressedLength = decompressStringChunk(m_compressedData[chunkIndex].data(), dstBuffer + srcIndex, m_compressedData[chunkIndex].size(), srcSize);
+            if (decompressedLength != srcSize) {
                 // decompress fail
                 RELEASE_ASSERT_NOT_REACHED();
             }
             m_isChunkDecompressed[chunkIndex] = true;
+            if (m_vmInstance->optimizeForSize()) {
+                m_vmInstance->accountExternalAllocation(srcSize);
+            }
             std::vector<char>().swap(m_compressedData[chunkIndex]);
         }
         m_chunkLastUsedTicks[chunkIndex] = currentTickCount;

@@ -112,16 +112,23 @@ static ObjectPropertyNativeGetterSetterData regexpLastIndexGetterSetterData(
 #define ESCARGOT_COMPRESSIBLE_COMPRESS_MIN_SIZE 1024 * 128
 #endif
 
+static uint64_t compressionInterval(const VMInstance* vm, uint64_t interval)
+{
+    // In size mode, release decoded chunks between short bursts of script activity.
+    return vm->optimizeForSize() ? std::min<uint64_t>(interval, 250) : interval;
+}
+
 void VMInstance::compressStringsIfNeeds(uint64_t currentTickCount)
 {
+    const auto idleInterval = compressionInterval(this, ESCARGOT_COMPRESSIBLE_COMPRESS_USED_BEFORE_INTERVAL);
     auto& currentAllocatedCompressibleStrings = compressibleStrings();
     const size_t& currentAllocatedCompressibleStringsCount = currentAllocatedCompressibleStrings.size();
     size_t mostBigIndex = SIZE_MAX;
 
     for (size_t i = 0; i < currentAllocatedCompressibleStringsCount; i++) {
-        currentAllocatedCompressibleStrings[i]->compressColdChunks(currentTickCount, ESCARGOT_COMPRESSIBLE_COMPRESS_USED_BEFORE_INTERVAL);
+        currentAllocatedCompressibleStrings[i]->compressColdChunks(currentTickCount, idleInterval);
         if (!currentAllocatedCompressibleStrings[i]->isCompressed()
-            && currentTickCount - currentAllocatedCompressibleStrings[i]->m_lastUsedTickcount > ESCARGOT_COMPRESSIBLE_COMPRESS_USED_BEFORE_INTERVAL
+            && currentTickCount - currentAllocatedCompressibleStrings[i]->m_lastUsedTickcount > idleInterval
             && currentAllocatedCompressibleStrings[i]->decomressedBufferSize() > ESCARGOT_COMPRESSIBLE_COMPRESS_MIN_SIZE) {
             if (mostBigIndex == SIZE_MAX) {
                 mostBigIndex = i;
@@ -253,8 +260,9 @@ void vmMarkStartCallback(void* data)
         self->m_regexpCache->pruneUnused();
     }
 
+    const size_t compiledSize = self->optimizeForSize() ? self->compiledByteCodeMemorySize() : self->compiledByteCodeSize();
     if (!self->m_isPruningCompiledByteCodes
-        && ((self->compiledByteCodeSize() > self->maxCompiledByteCodeSize() && (self->m_config & (size_t)VMInstance::ConfigFlag::PruneCompiledByteCodesWhileGC)) || UNLIKELY(inIdleMode && (self->m_config & (size_t)VMInstance::ConfigFlag::PruneCompiledByteCodesEnterIdle)))) {
+        && ((compiledSize > self->maxCompiledByteCodeSize() && (self->m_config & (size_t)VMInstance::ConfigFlag::PruneCompiledByteCodesWhileGC)) || UNLIKELY(inIdleMode && (self->m_config & (size_t)VMInstance::ConfigFlag::PruneCompiledByteCodesEnterIdle)))) {
         // NOTE
         // start a bytecode pruning cycle. while this flag is set, the mark procedure of
         // InterpretedCodeBlock does not trace m_byteCodeBlock references (see CustomAllocator.cpp),
@@ -286,10 +294,10 @@ void vmReclaimEndCallback(void* data)
     }
 
     ThreadLocal::gcEpoch() = GC_get_gc_no();
-    self->m_arrayBufferBytesSinceGC = 0;
+    self->m_externalBytesSinceGC = 0;
 #if defined(ENABLE_COMPRESSIBLE_STRING)
     auto currentTick = fastTickCount();
-    if (currentTick - self->m_lastCompressibleStringsTestTime > ESCARGOT_COMPRESSIBLE_COMPRESS_GC_CHECK_INTERVAL) {
+    if (currentTick - self->m_lastCompressibleStringsTestTime > compressionInterval(self, ESCARGOT_COMPRESSIBLE_COMPRESS_GC_CHECK_INTERVAL)) {
         if (self->m_config & (size_t)VMInstance::ConfigFlag::CompressCompressibleStringsWhileGC) {
             self->compressStringsIfNeeds(currentTick);
         }
@@ -298,9 +306,13 @@ void vmReclaimEndCallback(void* data)
 #endif
 
     if (self->m_isPruningCompiledByteCodes) {
-        size_t remainingSize = self->compiledByteCodeSize();
-        size_t newLimit = std::max((size_t)SCRIPT_FUNCTION_OBJECT_BYTECODE_SIZE_MAX, remainingSize + SCRIPT_FUNCTION_OBJECT_BYTECODE_SIZE_MAX);
-        self->setMaxCompiledByteCodeSize(newLimit);
+        // In size mode, keep aging cold code even when compilation stops.
+        // Other VMs retain their normal headroom above the surviving code.
+        if (!self->optimizeForSize()) {
+            size_t remainingSize = self->compiledByteCodeSize();
+            size_t newLimit = std::max((size_t)SCRIPT_FUNCTION_OBJECT_BYTECODE_SIZE_MAX, remainingSize + SCRIPT_FUNCTION_OBJECT_BYTECODE_SIZE_MAX);
+            self->setMaxCompiledByteCodeSize(newLimit);
+        }
         // the pruning cycle started at MARK_START is finished.
         // dead ByteCodeBlocks already subtracted their registered size from
         // compiledByteCodeSize() through the disclaim callback (this kind is swept
@@ -470,6 +482,7 @@ VMInstance::VMInstance(const char* locale, const char* timezone, const char* bas
     , m_iteratorRecordPoolSize(0)
     , m_lastGCMarkStartTickCount(fastTickCount())
     , m_compiledByteCodeSize(0)
+    , m_compiledByteCodeMemorySize(0)
     , m_maxCompiledByteCodeSize(SCRIPT_FUNCTION_OBJECT_BYTECODE_SIZE_MAX)
     , m_isPruningCompiledByteCodes(false)
 #if defined(ENABLE_COMPRESSIBLE_STRING)
@@ -958,7 +971,7 @@ void VMInstance::clearCachesRelatedWithContext()
     }
 }
 
-void VMInstance::collectGarbageForArrayBufferAllocation(size_t byteLength)
+void VMInstance::collectGarbageForExternalAllocation(size_t byteLength)
 {
     if (!byteLength || GC_is_disabled() || GC_get_disable_automatic_collection()) {
         return;
@@ -969,7 +982,7 @@ void VMInstance::collectGarbageForArrayBufferAllocation(size_t byteLength)
     const size_t heapSize = GC_get_heap_size() + GC_get_unmapped_bytes();
     const size_t budget = std::max(heapSize / (size_t)GC_get_free_space_divisor(), (size_t)1);
     const GC_word gcNo = GC_get_gc_no();
-    if (m_arrayBufferBytesSinceGC >= budget) {
+    if (m_externalBytesSinceGC >= budget) {
         // Account for native storage independently of the managed heap. One
         // collection suffices; the next buffer's size does not justify repeats.
         GC_gcollect_and_unmap();
@@ -983,9 +996,9 @@ void VMInstance::collectGarbageForArrayBufferAllocation(size_t byteLength)
     }
 }
 
-void VMInstance::accountArrayBufferAllocation(size_t byteLength)
+void VMInstance::accountExternalAllocation(size_t byteLength)
 {
-    m_arrayBufferBytesSinceGC += std::min(byteLength, std::numeric_limits<size_t>::max() - m_arrayBufferBytesSinceGC);
+    m_externalBytesSinceGC += std::min(byteLength, std::numeric_limits<size_t>::max() - m_externalBytesSinceGC);
 }
 
 void VMInstance::enterIdleMode()

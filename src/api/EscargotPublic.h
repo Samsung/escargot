@@ -236,6 +236,9 @@ public:
     static void enableGC();
 
     static size_t heapSize(); // Return the number of bytes in the heap.  Excludes bdwgc private data structures. Excludes the unmapped memory
+    // Allocated heap space, including fragmentation, excluding free blocks.
+    // This is not an exact count of bytes occupied by reachable objects.
+    static size_t allocatedHeapSize();
     static size_t totalSize(); // Return the total number of bytes allocated in this process
 
     enum GCEventType {
@@ -248,6 +251,25 @@ public:
     typedef void (*OnGCEventListener)(void* data);
     static void addGCEventListener(GCEventType type, OnGCEventListener l, void* data);
     static bool removeGCEventListener(GCEventType type, OnGCEventListener l, void* data);
+
+    // Cross-heap edges are processed whenever the collector's mark stack is
+    // empty, until marking reaches a fixed point. These callbacks run under
+    // the collector lock: do not allocate GC memory, execute JavaScript, or
+    // change persistent holders/listeners. The context is valid only during
+    // trace(). A listener is not a GC root and must outlive its registration.
+    class GCMarkingContext {
+    public:
+        virtual ~GCMarkingContext() = default;
+        virtual bool isMarked(ValueRef* value) const = 0;
+        virtual void mark(ValueRef* value) = 0;
+    };
+    class GCMarkingListener {
+    public:
+        virtual ~GCMarkingListener() = default;
+        virtual void trace(GCMarkingContext& context) = 0;
+    };
+    static void addGCMarkingListener(GCMarkingListener* listener);
+    static void removeGCMarkingListener(GCMarkingListener* listener);
 
     // NOTE bdwgc(c/c++ gc library escargot use) allocate at least N/GC_free_space_divisor bytes between collections
     // (Allocated memory by GC x 2) / (Frequency parameter value)
@@ -283,15 +305,7 @@ protected:
         *(reinterpret_cast<T**>(m_holder)) = initialValue;
     }
 
-    void destoryHolderSpace()
-    {
-        if (!m_holder) {
-            return;
-        }
-        clearWeak();
-        Memory::gcFree(m_holder);
-        m_holder = nullptr;
-    }
+    void destroyHolderSpace();
 
     void** m_holder;
 };
@@ -302,7 +316,7 @@ class ESCARGOT_EXPORT PersistentRefHolder : public PersistentRefHolderBase {
 public:
     ~PersistentRefHolder()
     {
-        destoryHolderSpace();
+        destroyHolderSpace();
     }
 
     PersistentRefHolder()
@@ -325,7 +339,7 @@ public:
     const PersistentRefHolder<T>& operator=(PersistentRefHolder<T>&& src)
     {
         if (this != &src) {
-            destoryHolderSpace();
+            destroyHolderSpace();
             m_holder = src.m_holder;
             src.m_holder = nullptr;
         }
@@ -338,7 +352,7 @@ public:
     void reset(T* ptr)
     {
         if (!ptr) {
-            destoryHolderSpace();
+            destroyHolderSpace();
             return;
         }
         if (m_holder && isWeak()) {
@@ -369,7 +383,7 @@ public:
     {
         if (m_holder) {
             T* ptr = *(reinterpret_cast<T**>(m_holder));
-            destoryHolderSpace();
+            destroyHolderSpace();
             return ptr;
         }
         return nullptr;
@@ -647,9 +661,15 @@ public:
         }
     };
 
+    // Deferred frames retain the original source and leave sourceCode
+    // empty. This avoids decoding whole scripts just to walk a stack.
+    enum class StackTraceSource { Full,
+                                  Deferred };
+
     struct ESCARGOT_EXPORT StackTraceData {
         StringRef* srcName;
         StringRef* sourceCode;
+        OptionalRef<ScriptSourceRef> scriptSource;
         LOC loc;
         StringRef* functionName;
         OptionalRef<FunctionObjectRef> callee;
@@ -682,14 +702,21 @@ public:
     static EvaluatorResult execute(ContextRef* ctx, F&& closure, Args... args)
     {
         typedef ValueRef* (*Closure)(ExecutionStateRef* state, Args...);
-        return executeImpl(ctx, Closure(closure), args...);
+        return executeImpl(ctx, StackTraceSource::Full, Closure(closure), args...);
+    }
+
+    template <typename... Args, typename F>
+    static EvaluatorResult executeWithDeferredSource(ContextRef* ctx, F&& closure, Args... args)
+    {
+        typedef ValueRef* (*Closure)(ExecutionStateRef* state, Args...);
+        return executeImpl(ctx, StackTraceSource::Deferred, Closure(closure), args...);
     }
 
     template <typename... Args, typename F>
     static EvaluatorResult execute(ExecutionStateRef* parent, F&& closure, Args... args)
     {
         typedef ValueRef* (*Closure)(ExecutionStateRef* state, Args...);
-        return executeImpl(parent, Closure(closure), args...);
+        return executeImpl(parent, StackTraceSource::Full, Closure(closure), args...);
     }
 
     // Keep the requested realm while linking a synchronous call in the same VM.
@@ -699,13 +726,19 @@ public:
     static EvaluatorResult executeFunction(ExecutionStateRef* parent, ValueRef* (*runner)(ExecutionStateRef* state, void* passedData, void* passedData2), void* data, void* data2);
 
 private:
+    static EvaluatorResult executeFunction(ContextRef* ctx, StackTraceSource source, ValueRef* (*runner)(ExecutionStateRef*, void*, void*), void* data, void* data2);
+    static EvaluatorResult executeFunction(ExecutionStateRef* parent, StackTraceSource, ValueRef* (*runner)(ExecutionStateRef*, void*, void*), void* data, void* data2)
+    {
+        return executeFunction(parent, runner, data, data2);
+    }
+
     template <typename P, typename... Args>
-    static EvaluatorResult executeImpl(P* p, ValueRef* (*fn)(ExecutionStateRef* state, Args...), Args... args)
+    static EvaluatorResult executeImpl(P* p, StackTraceSource source, ValueRef* (*fn)(ExecutionStateRef* state, Args...), Args... args)
     {
         typedef ValueRef* (*Closure)(ExecutionStateRef* state, Args...);
         std::tuple<ExecutionStateRef*, Args...> tuple = std::tuple<ExecutionStateRef*, Args...>(nullptr, args...);
 
-        return executeFunction(p, [](ExecutionStateRef* state, void* tuplePtr, void* fnPtr) -> ValueRef* {
+        return executeFunction(p, source, [](ExecutionStateRef* state, void* tuplePtr, void* fnPtr) -> ValueRef* {
             std::tuple<ExecutionStateRef*, Args...>* tuple = (std::tuple<ExecutionStateRef*, Args...>*)tuplePtr;
             Closure fn = (Closure)fnPtr;
 
@@ -745,6 +778,7 @@ public:
     void checkStackOverflow();
 
     GCManagedVector<Evaluator::StackTraceData> computeStackTrace();
+    GCManagedVector<Evaluator::StackTraceData> computeStackTrace(Evaluator::StackTraceSource source);
 
     ContextRef* context();
 
@@ -801,9 +835,17 @@ public:
         CompressCompressibleStringsEnterIdle = 1 << 3,
         PruneCompiledByteCodesEnterIdle = 1 << 4,
         UnloadReloadableStringsEnterIdle = 1 << 5,
+        OptimizeForSize = 1 << 6,
     };
     size_t config();
     void setConfig(size_t s);
+
+    // For embedders allocating ArrayBuffer storage through their own allocator.
+    // Check pressure before allocating, then account a successful allocation
+    // before creating GC objects or registering backing-store observers.
+    // Do not account again when another ArrayBuffer shares an existing store.
+    void collectGarbageForArrayBufferAllocation(size_t byteLength);
+    void accountArrayBufferAllocation(size_t byteLength);
 
     // this function enforce do gc,
     // remove every compiled bytecodes(if enabled),
@@ -832,6 +874,7 @@ public:
 
     bool hasPendingJob();
     Evaluator::EvaluatorResult executePendingJob();
+    Evaluator::EvaluatorResult executePendingJob(Evaluator::StackTraceSource source);
     typedef ValueRef* (*EvaluateJobCallback)(ExecutionStateRef* state, void* data);
     void enqueueEvaluateJob(ContextRef* relatedContext, EvaluateJobCallback callback, void* data);
 
@@ -1055,6 +1098,7 @@ public:
         return create(c, str, N - 1);
     }
     static AtomicStringRef* create(ContextRef* c, StringRef* src);
+    static AtomicStringRef* create(VMInstanceRef* vm, StringRef* src);
     static AtomicStringRef* emptyAtomicString();
     StringRef* string();
 
@@ -1999,6 +2043,8 @@ public:
     size_t byteLength();
     // Indicates whether the backing store is SharedDataBlock(for SharedArrayBuffer)
     bool isShared();
+    // For resizable buffers this changes the logical length only. Requests
+    // above the maximum leave the buffer unchanged.
     void reallocate(size_t newByteLength);
 };
 
@@ -2124,6 +2170,16 @@ public:
 
     void fulfill(ExecutionStateRef* state, ValueRef* value);
     void reject(ExecutionStateRef* state, ValueRef* reason);
+
+    // Apply the resolution procedure; return an exception caught while reading
+    // a thenable's `then` property, which has already rejected the promise.
+    OptionalRef<ValueRef> resolve(ExecutionStateRef* state, ValueRef* value);
+
+    // The non-null callback is invoked after each newly queued job, only during
+    // this API call. Ordinary JavaScript resolution doesn't use this callback.
+    typedef void (*JobCheckpointCallback)(ExecutionStateRef* state);
+    OptionalRef<ValueRef> resolveWithCheckpoint(ExecutionStateRef* state, ValueRef* value, JobCheckpointCallback checkpoint);
+    void rejectWithCheckpoint(ExecutionStateRef* state, ValueRef* reason, JobCheckpointCallback checkpoint);
 
     bool hasResolveHandlers();
     bool hasRejectHandlers();
@@ -2255,6 +2311,8 @@ struct ESCARGOT_EXPORT ObjectTemplatePropertyHandlerConfiguration {
     PropertyHandlerDefineOwnPropertyCallback definer;
     PropertyHandlerGetPropertyDescriptorCallback descriptor;
     void* data; // this data member is guaranteed to be kept in GC heap
+    bool nonMasking = false;
+    bool onlyInterceptStrings = false;
 
     ObjectTemplatePropertyHandlerConfiguration(
         PropertyHandlerGetterCallback getter = nullptr,
@@ -2305,6 +2363,8 @@ public:
 
     // setName and setLength should be called before instantiate
     void setName(AtomicStringRef* name);
+    // Use the first property name supplied before instantiation as the name.
+    void setInferredName(AtomicStringRef* name);
     void setLength(size_t length);
 
     // Like TemplateRef::instantiate(ctx), but when addToContextCache is false
@@ -2324,6 +2384,9 @@ public:
 
     void inherit(OptionalRef<FunctionTemplateRef> parent);
     OptionalRef<FunctionTemplateRef> parent();
+    void removePrototype();
+    void readOnlyPrototype();
+    void useIntrinsicErrorPrototype();
 };
 
 class ESCARGOT_EXPORT SerializerRef {
@@ -2354,6 +2417,9 @@ public:
     static void* allocateUTF8Buffer(size_t byteLength);
     static void deallocateUTF8Buffer(void* buffer, size_t byteLength);
     static ScriptSourceRef* createFromAlreadyAllocatedUTF8Buffer(VMInstanceRef* instance, void* buffer, size_t byteLength);
+    // Move the initial bytes of large compressible sources into the VM.
+    // Short strings and builds without compression use a private copy.
+    static ScriptSourceRef* createFromOwnedUTF8(VMInstanceRef* instance, std::string utf8);
     // Callbacks supply raw UTF-8 bytes. Every reload must return identical
     // content of byteLength bytes; the source retains the callback data.
     // Requires reloadable string support. No full UTF-16 source copy is kept.
@@ -2369,6 +2435,8 @@ public:
     // number of units(bytes for ASCII/Latin-1/UTF-8, char16_t for UTF-16) of the input
     size_t storageLength();
     StringRef* string();
+    // The line containing the UTF-16 index, excluding the line terminator.
+    StringRef* sourceLine(size_t index);
 };
 
 class ESCARGOT_EXPORT ScriptParserRef {
@@ -2460,12 +2528,12 @@ public:
 
     virtual void* onReallocArrayBufferObjectDataBuffer(void* oldBuffer, size_t oldSizeInByte, size_t newSizeInByte)
     {
-        void* ptr = realloc(oldBuffer, newSizeInByte);
-        if (oldSizeInByte < newSizeInByte) {
-            uint8_t* s = static_cast<uint8_t*>(ptr);
+        OptionalRef<void> ptr = realloc(oldBuffer, newSizeInByte);
+        if (ptr && oldSizeInByte < newSizeInByte) {
+            uint8_t* s = static_cast<uint8_t*>(ptr.value());
             memset(s + oldSizeInByte, 0, newSizeInByte - oldSizeInByte);
         }
-        return ptr;
+        return ptr.get();
     }
 
     // If you want to add a Job event, you should call VMInstanceRef::executePendingJob after event. see Shell.cpp

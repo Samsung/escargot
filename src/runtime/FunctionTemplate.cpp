@@ -95,8 +95,6 @@ FunctionTemplate::FunctionTemplate(AtomicString name, size_t argumentCount, bool
     , m_argumentCount(argumentCount)
     , m_isStrict(isStrict)
     , m_isConstructor(isConstructor)
-    , m_prototypeTemplate(new ObjectTemplate())
-    , m_instanceTemplate(new ObjectTemplate(this))
 {
     auto fnData = new CallTemplateFunctionData(this, [](ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget) -> Value {
         ExtendedNativeFunctionObject* activeFunction = state.resolveCallee()->asExtendedNativeFunctionObject();
@@ -120,6 +118,22 @@ FunctionTemplate::FunctionTemplate(AtomicString name, size_t argumentCount, bool
     m_nativeFunctionData = fnData;
 }
 
+ObjectTemplate* FunctionTemplate::prototypeTemplate()
+{
+    if (!m_prototypeTemplate) {
+        m_prototypeTemplate = new ObjectTemplate();
+    }
+    return m_prototypeTemplate.value();
+}
+
+ObjectTemplate* FunctionTemplate::instanceTemplate()
+{
+    if (!m_instanceTemplate) {
+        m_instanceTemplate = new ObjectTemplate(this);
+    }
+    return m_instanceTemplate.value();
+}
+
 void FunctionTemplate::updateCallbackFunction(FunctionTemplateRef::NativeFunctionPointer fn)
 {
     m_nativeFunctionData->m_publicCallback = fn;
@@ -128,7 +142,9 @@ void FunctionTemplate::updateCallbackFunction(FunctionTemplateRef::NativeFunctio
 void FunctionTemplate::setName(AtomicString name)
 {
     ASSERT(m_cachedObjectStructure.m_objectStructure == nullptr);
-    m_name = name;
+    if (!m_hasInferredName) {
+        m_name = name;
+    }
 }
 
 void FunctionTemplate::setLength(size_t length)
@@ -153,9 +169,9 @@ Object* FunctionTemplate::instantiate(Context* ctx, bool addToContextCache)
         }
     }
 
-    const size_t functionDefaultPropertyCount = m_isConstructor ? ctx->defaultStructureForFunctionObject()->propertyCount() : ctx->defaultStructureForNotConstructorFunctionObject()->propertyCount();
+    const size_t functionDefaultPropertyCount = isConstructor() ? ctx->defaultStructureForFunctionObject()->propertyCount() : ctx->defaultStructureForNotConstructorFunctionObject()->propertyCount();
     if (!m_cachedObjectStructure.m_objectStructure) {
-        if (m_isConstructor) {
+        if (isConstructor()) {
             // [length, name, prototype]
             ASSERT(functionDefaultPropertyCount == 3);
             ObjectStructureItem structureItemVector[3] = {
@@ -164,8 +180,7 @@ Object* FunctionTemplate::instantiate(Context* ctx, bool addToContextCache)
                 ObjectStructureItem(ctx->staticStrings().name,
                                     ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::ConfigurablePresent)),
                 ObjectStructureItem(ctx->staticStrings().prototype,
-                                    ObjectStructurePropertyDescriptor::createDataDescriptor(ObjectStructurePropertyDescriptor::WritablePresent))
-
+                                    ObjectStructurePropertyDescriptor::createDataDescriptor(m_readOnlyPrototype ? static_cast<ObjectStructurePropertyDescriptor::PresentAttribute>(0) : ObjectStructurePropertyDescriptor::WritablePresent))
             };
             m_cachedObjectStructure = constructObjectStructure(ctx, structureItemVector, 3);
         } else {
@@ -185,16 +200,19 @@ Object* FunctionTemplate::instantiate(Context* ctx, bool addToContextCache)
 
     ObjectPropertyValueVector objectPropertyValues;
     Object* functionPrototype = nullptr;
-    if (m_isConstructor) {
+    if (isConstructor()) {
         // [length, name, prototype]
-        if (!m_prototypeTemplate->has(ctx->staticStrings().constructor.string())) {
-            m_prototypeTemplate->set(ctx->staticStrings().constructor.string(), Value(), true, false, true);
+        if (!m_useIntrinsicErrorPrototype
+            && !prototypeTemplate()->has(ctx->staticStrings().constructor.string())) {
+            prototypeTemplate()->set(ctx->staticStrings().constructor.string(), Value(), true, false, true);
         }
 
         BasePropertyValue baseValues[3];
         baseValues[0] = Value(m_argumentCount);
         baseValues[1] = m_name.string();
-        baseValues[2] = functionPrototype = m_prototypeTemplate->instantiate(ctx);
+        baseValues[2] = functionPrototype = m_useIntrinsicErrorPrototype
+            ? ctx->globalObject()->errorPrototype()
+            : prototypeTemplate()->instantiate(ctx);
         constructObjectPropertyValues(ctx, baseValues, 3, objectPropertyValues);
     } else {
         // [length, name]
@@ -206,15 +224,15 @@ Object* FunctionTemplate::instantiate(Context* ctx, bool addToContextCache)
 
     int flags = 0;
     flags |= m_isStrict ? NativeFunctionInfo::Strict : 0;
-    flags |= m_isConstructor ? NativeFunctionInfo::Constructor : 0;
+    flags |= isConstructor() ? NativeFunctionInfo::Constructor : 0;
 
     FunctionTemplateNativeFunctionObject* result = new FunctionTemplateNativeFunctionObject(ctx,
                                                                                             m_cachedObjectStructure.m_objectStructure, std::move(objectPropertyValues), NativeFunctionInfo(m_name, m_nativeFunctionData->m_nativeFunction, m_argumentCount, flags));
     result->setInternalSlotAsPointer(FunctionTemplate::BuiltinFunctionSlot::CallTemplateFunctionDataIndex, m_nativeFunctionData);
 
-    if (m_isConstructor) {
+    if (isConstructor() && !m_useIntrinsicErrorPrototype) {
         // set `constructor` property in prototype object
-        auto idx = m_prototypeTemplate->cachedObjectStructure()->findProperty(ctx->staticStrings().constructor).first;
+        auto idx = prototypeTemplate()->cachedObjectStructure()->findProperty(ctx->staticStrings().constructor).first;
         functionPrototype->uncheckedSetOwnDataProperty(idx, result);
 
         struct Sender {
