@@ -1515,11 +1515,28 @@ TEST(EvalScript, CodeBlockMetadataSurvivesLazyCompilationAndCollection)
     }
     source += "function compactCodeBlockOuter(a, b) { arguments[0] = a + 1; let captured = a + b; "
               "class Box { #value = captured; read() { return this.#value; } } ";
-    source += nestedSource + " return {nested, Box}; } 'ready';";
+    source += nestedSource + " return {nested, Box}; } globalThis.compactScopeFunctions = [";
+    for (size_t i = 0; i < 24; ++i) {
+        source += "function(a,b) { var local=a+b; return function(change) {"
+                  "if(change) eval('local += 1; arguments[0] = false'); return local; }; },"
+                  "function(a,b) { var local=a-b; return function(change) {"
+                  "if(change) eval('local -= 1; arguments[0] = false'); return local; }; },"
+                  "function(a,b) { let local=a+b; return function(change) {"
+                  "if(change) eval('local += 1; arguments[0] = false'); return local; }; },"
+                  "function(a,b) { let local=a-b; return function(change) {"
+                  "if(change) eval('local -= 1; arguments[0] = false'); return local; }; },";
+    }
+    source += "]; 'ready';";
     EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromUTF8(source.data(), source.size()),
                          StringRef::createFromASCII("compact-code-block.js"), false),
               "ready");
     Memory::gc();
+    Memory::gc();
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("compactScopeFunctions.every(function(f) { return f.length === 2 && "
+                                                                     "f.toString().indexOf('function(a,b)') === 0; }) && "
+                                                                     "compactCodeBlockOuter.name === 'compactCodeBlockOuter';"),
+                         StringRef::createFromASCII("compact-cold-reflection.js"), false),
+              "true");
     Memory::gc();
     EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("globalThis.compactCodeBlockKeep = compactCodeBlockOuter(10, 20); 'ready';"),
                          StringRef::createFromASCII("compact-code-block-call.js"), false),
@@ -1532,7 +1549,48 @@ TEST(EvalScript, CodeBlockMetadataSurvivesLazyCompilationAndCollection)
     EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("compactCodeBlockKeep.nested.toString();"),
                          StringRef::createFromASCII("compact-code-block-source.js"), false),
               nestedSource);
-    evalScript(g_context.get(), StringRef::createFromASCII("delete globalThis.compactCodeBlockKeep; delete globalThis.compactCodeBlockOuter;"),
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("globalThis.compactScopeClosures = compactScopeFunctions.map(function(f) { return f(10, 3); }); 'ready';"),
+                         StringRef::createFromASCII("compact-scope-call.js"), false),
+              "ready");
+    Memory::gc();
+    Memory::gc();
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("compactScopeClosures.every(function(f,i) { return f(true) === (i % 2 ? 6 : 14); }) && "
+                                                                     "compactScopeClosures.every(function(f,i) { return f(false) === (i % 2 ? 6 : 14); }) && "
+                                                                     "compactScopeFunctions.every(function(f,i) { return f(20, 5)(false) === (i % 2 ? 15 : 25); });"),
+                         StringRef::createFromASCII("compact-scope-eval.js"), false),
+              "true");
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("globalThis.compactTag = function(strings) { return strings; }; "
+                                                                     "globalThis.compactTagged = function compactTagged(value) { return compactTag`value:${value}`; }; "
+                                                                     "globalThis.compactTagKeep = compactTagged(1); 'ready';"),
+                         StringRef::createFromASCII("compact-tag-cache.js"), false),
+              "ready");
+    Memory::gc();
+    Memory::gc();
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("[compactTagged(2) === compactTagKeep, compactTagKeep.raw[0], "
+                                                                     "compactTagged.name, compactTagged.length, Math.max.name, Math.max.length, "
+                                                                     "Function('a', 'b', 'return a+b').name].join('|');"),
+                         StringRef::createFromASCII("compact-tag-cache-read.js"), false),
+              "true|value:|compactTagged|1|max|2|anonymous");
+    std::string largeScope = "globalThis.compactLargeScope = function(seed) {";
+    for (size_t i = 128; i > 0; --i) {
+        largeScope += "var compactLocal" + std::to_string(i - 1) + " = seed + " + std::to_string(i - 1) + ";";
+    }
+    largeScope += "return {read:function(delta) { eval('compactLocal0 += delta'); return compactLocal0 + compactLocal127; },"
+                  "argument:()=>arguments[0], missing:()=>typeof compactAbsentName}; }; 'ready';";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromUTF8(largeScope.data(), largeScope.size()),
+                         StringRef::createFromASCII("compact-large-scope.js"), false),
+              "ready");
+    Memory::gc();
+    Memory::gc();
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("globalThis.compactLargeScopeKeep = compactLargeScope(10); 'ready';"),
+                         StringRef::createFromASCII("compact-large-scope-call.js"), false),
+              "ready");
+    Memory::gc();
+    Memory::gc();
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("[compactLargeScopeKeep.read(3), compactLargeScopeKeep.argument(), compactLargeScopeKeep.missing()].join('|');"),
+                         StringRef::createFromASCII("compact-large-scope-read.js"), false),
+              "150|10|undefined");
+    evalScript(g_context.get(), StringRef::createFromASCII("delete globalThis.compactTagKeep; delete globalThis.compactTagged; delete globalThis.compactTag; delete globalThis.compactLargeScopeKeep; delete globalThis.compactLargeScope; delete globalThis.compactScopeClosures; delete globalThis.compactScopeFunctions; delete globalThis.compactCodeBlockKeep; delete globalThis.compactCodeBlockOuter;"),
                StringRef::createFromASCII("compact-code-block-cleanup.js"), false);
 }
 
@@ -6141,6 +6199,38 @@ TEST(GCLeak, IntlNativeCleanupSurvivesObjectFinalizers)
 }
 #endif
 
+TEST(GCLeak, PrunedPackedScopesKeepCapturedParameters)
+{
+    PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
+    instance->setConfig(instance->config() | static_cast<size_t>(VMInstanceRef::ConfigFlag::OptimizeForSize));
+    instance->setMaxCompiledByteCodeSize(1);
+    auto context = createEscargotContext(instance.get());
+
+    // Use enough distinct functions for the parser to pack their scopes.
+    std::string source = "var saved = [];\n";
+    for (size_t i = 0; i < 80; ++i) {
+        const auto name = "make" + std::to_string(i);
+        source += "function " + name + "(a) { var args = arguments; return function (b) {"
+                                       "a += b; return [a, args[0], eval('a')]; }; }\n"
+                                       "saved.push("
+            + name + "(" + std::to_string(i) + "));\n";
+    }
+    auto script = parseAndRunScript(context.get(), source, "packed-scopes.js");
+    for (size_t round = 1; round <= 3; ++round) {
+        collectEverythingUnreachable();
+        // Size mode must preserve the embedder's configured budget.
+        EXPECT_EQ(instance->maxCompiledByteCodeSize(), 1u);
+        instance->enterIdleMode();
+        EXPECT_EQ(instance->maxCompiledByteCodeSize(), 1u);
+        auto check = parseAndRunScript(context.get(),
+                                       "saved.forEach(function (fn, i) { var expected = i + " + std::to_string(round) + ";"
+                                                                                                                        "  if (!fn(1).every(function (v) { return v === expected; })) throw new Error('lost binding');"
+                                                                                                                        "});"
+                                                                                                                        "if (make79(5)(3).join(',') !== '8,8,8') throw new Error('failed to recompile');",
+                                       "check-packed-scopes.js");
+    }
+}
+
 TEST(GCLeak, PrunedByteCodeOfLiveFunctionIsRecompiled)
 {
     PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
@@ -6155,8 +6245,16 @@ TEST(GCLeak, PrunedByteCodeOfLiveFunctionIsRecompiled)
     // disconnect itself from its owner CodeBlock, the next call would run through a
     // pointer to reclaimed memory
     PersistentRefHolder<ScriptRef> script = parseAndRunScript(context.get(),
-                                                              "var keepMe = function (a) { var s = 0; for (var j = 0; j < 4; j++) { s += a + j; } return s; };\n"
-                                                              "if (keepMe(1) !== 10) { throw new Error('unexpected result'); }\n",
+                                                              "var keepMe = function (a) { function child(x) { return function grandchild() { return x; }; } var s = 0; for (var j = 0; j < 4; j++) { s += child(a + j)(); } return s; };\n"
+                                                              "if (keepMe(1) !== 10) { throw new Error('unexpected result'); }\n"
+                                                              "var mixedPoolKeep = [];\n"
+                                                              "for (let i = 0; i < 256; ++i) {\n"
+                                                              "  let captured = {value: i}, key = {}, map = new Map(), set = new Set(), weak = new WeakMap();\n"
+                                                              "  let fn = function () { return captured.value; };\n"
+                                                              "  let arrow = () => map.get(fn).value;\n"
+                                                              "  map.set(fn, captured); set.add(captured); weak.set(key, fn);\n"
+                                                              "  if (!(i % 2)) mixedPoolKeep.push([fn, map, set, arrow.bind(null), weak, key]);\n"
+                                                              "}\n",
                                                               "gcLeakTestKeepMe.js");
 
     for (size_t round = 0; round < 3; round++) {
@@ -6164,8 +6262,45 @@ TEST(GCLeak, PrunedByteCodeOfLiveFunctionIsRecompiled)
         instance->enterIdleMode();
 
         PersistentRefHolder<ScriptRef> check = parseAndRunScript(context.get(),
-                                                                 "if (keepMe(1) !== 10) { throw new Error('unexpected result after pruning'); }\n",
+                                                                 "if (keepMe(1) !== 10) { throw new Error('unexpected result after pruning'); }\n"
+                                                                 "mixedPoolKeep.forEach(function (entry, index) {\n"
+                                                                 "  let fn = entry[0], captured = entry[1].get(fn);\n"
+                                                                 "  if (fn() !== index * 2 || captured.value !== index * 2 || !entry[2].has(captured)\n"
+                                                                 "      || entry[3]() !== index * 2 || entry[4].get(entry[5]) !== fn)\n"
+                                                                 "    throw new Error('mixed pool storage lost after collection');\n"
+                                                                 "});\n",
                                                                  "gcLeakTestCheck.js");
+    }
+
+    // Reexecuting a Script replaces its top-level block. Functions from its
+    // previous execution must still compile and run in their original realm.
+    PersistentRefHolder<ContextRef> otherContext = createEscargotContext(instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("globalThis.realmTag = 'first';"), StringRef::emptyString(), false), "first");
+    EXPECT_EQ(evalScript(otherContext.get(), StringRef::createFromASCII("globalThis.realmTag = 'second';"), StringRef::emptyString(), false), "second");
+    auto parsed = context->scriptParser()->initializeScript(
+        StringRef::createFromASCII("(function outer() { return function retainedRealm() { return globalThis.realmTag; }; })();"),
+        StringRef::createFromASCII("reexecute-realms.js"), false);
+    ASSERT_TRUE(parsed.isSuccessful());
+    PersistentRefHolder<ScriptRef> reusedScript(parsed.script.value());
+    auto first = Evaluator::execute(context.get(), [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, reusedScript.get());
+    ASSERT_TRUE(first.isSuccessful());
+    PersistentRefHolder<FunctionObjectRef> firstFunction(first.result->asFunctionObject());
+    auto second = Evaluator::execute(otherContext.get(), [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, reusedScript.get());
+    ASSERT_TRUE(second.isSuccessful());
+    PersistentRefHolder<FunctionObjectRef> secondFunction(second.result->asFunctionObject());
+    EXPECT_EQ(reusedScript->context(), otherContext.get());
+    for (size_t round = 0; round < 3; ++round) {
+        collectEverythingUnreachable();
+        instance->enterIdleMode();
+        auto call = [](ExecutionStateRef* state, FunctionObjectRef* function) -> ValueRef* {
+            return function->call(state, ValueRef::createUndefined(), 0, nullptr);
+        };
+        auto firstResult = Evaluator::execute(otherContext.get(), call, firstFunction.get());
+        auto secondResult = Evaluator::execute(context.get(), call, secondFunction.get());
+        ASSERT_TRUE(firstResult.isSuccessful());
+        ASSERT_TRUE(secondResult.isSuccessful());
+        EXPECT_EQ(firstResult.result->asString()->toStdUTF8String(), "first");
+        EXPECT_EQ(secondResult.result->asString()->toStdUTF8String(), "second");
     }
 
     context.release();

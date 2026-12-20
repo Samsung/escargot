@@ -312,8 +312,7 @@ void ByteCodeBlock::clearByteCodeBlock(void* obj, void* cd)
             // clear the field if it really still points at us
             if (codeBlock->byteCodeBlock() == self) {
                 codeBlock->incrementPruningCount();
-                codeBlock->resetSurvivalCount();
-                codeBlock->setByteCodeBlock(nullptr);
+                codeBlock->discardByteCode();
             }
         }
 

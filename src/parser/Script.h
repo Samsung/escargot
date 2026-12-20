@@ -27,12 +27,14 @@
 namespace Escargot {
 
 class InterpretedCodeBlock;
+class CodeBlockScopeCache;
 class Context;
 class ModuleEnvironmentRecord;
 class ModuleNamespaceObject;
 
 class Script : public gc {
     friend class ScriptParser;
+    friend class InterpretedCodeBlock;
     friend class GlobalObject;
     friend class ModuleNamespaceObject;
 #if defined(ENABLE_CODE_CACHE)
@@ -181,6 +183,8 @@ public:
 #endif
         , m_srcName(srcName)
         , m_source(source)
+        , m_packedFunctionBodies(nullptr)
+        , m_scopeSharingCache(nullptr)
         , m_topCodeBlock(nullptr)
         , m_moduleData(moduleData)
         , m_originSourceLineOffset(originLineOffset)
@@ -333,6 +337,8 @@ private:
 #endif
     String* m_srcName;
     ScriptSource* m_source;
+    Optional<String*> m_packedFunctionBodies;
+    Optional<CodeBlockScopeCache*> m_scopeSharingCache;
     InterpretedCodeBlock* m_topCodeBlock;
     ModuleData* m_moduleData;
 

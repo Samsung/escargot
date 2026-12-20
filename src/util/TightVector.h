@@ -575,7 +575,7 @@ public:
 
         size_t c = end - start;
         if (currentSize - c) {
-            T* newBuffer = GCAllocator().allocate((currentSize - c) * sizeof(T));
+            T* newBuffer = GCAllocator().allocate(currentSize - c);
             VectorCopier<T>::copy(newBuffer, m_buffer, start);
             VectorCopier<T>::copy(&newBuffer[end - c], &m_buffer[end], currentSize - end);
 
@@ -628,8 +628,12 @@ protected:
 
 // Heap-member vectors share their operations in both pointer modes. Compressed
 // buffers use the member's address to restore the cage's upper address bits.
-template <typename T, typename Allocator>
+template <typename T, typename Allocator, bool EnableSharing = false>
 class CompressibleHeapTightVector {
+    using SizeType = typename CompressibleHeapPointer<T>::StorageType;
+    static constexpr SizeType SharedBit = EnableSharing ? SizeType(1) << (sizeof(SizeType) * 8 - 1) : 0;
+    static constexpr SizeType MaximumSize = std::numeric_limits<SizeType>::max() & ~SharedBit;
+
 public:
     CompressibleHeapTightVector()
         : m_buffer(nullptr)
@@ -650,25 +654,62 @@ public:
 
     ~CompressibleHeapTightVector()
     {
-        if (m_buffer) {
-            Allocator().deallocate(m_buffer.raw(), m_size);
-        }
+        releasePrivateBuffer();
     }
 
-    T* data() { return m_buffer.raw(); }
+    T* data()
+    {
+        ensureUnique();
+        return m_buffer.raw();
+    }
     const T* data() const { return m_buffer.raw(); }
-    size_t size() const { return m_size; }
-    T& operator[](size_t index) { return m_buffer.value()[index]; }
+    size_t size() const { return m_size & ~SharedBit; }
+    T& operator[](size_t index)
+    {
+        ensureUnique();
+        return m_buffer.value()[index];
+    }
     const T& operator[](size_t index) const { return m_buffer.value()[index]; }
     const T& at(size_t index) const { return m_buffer.value()[index]; }
-    T* begin() { return m_buffer.raw(); }
-    T* end() { return m_size ? m_buffer.value() + m_size : m_buffer.raw(); }
+    T* begin() { return data(); }
+    T* end()
+    {
+        ensureUnique();
+        return size() ? m_buffer.value() + size() : m_buffer.raw();
+    }
     const T* begin() const { return m_buffer.raw(); }
-    const T* end() const { return m_size ? m_buffer.value() + m_size : m_buffer.raw(); }
+    const T* end() const { return size() ? m_buffer.value() + size() : m_buffer.raw(); }
+
+    // Both owners keep a GC edge to the buffer. Shared storage is reclaimed
+    // by the collector; a writer first takes its own copy. No native table
+    // or reference count keeps an otherwise unreachable list alive.
+    void shareBufferWith(CompressibleHeapTightVector& other)
+    {
+        static_assert(EnableSharing, "sharing must be enabled for this vector");
+        ASSERT(size() == other.size());
+        if (this == &other || !size()) {
+            return;
+        }
+        if (m_buffer.raw() != other.m_buffer.raw()) {
+            releasePrivateBuffer();
+            m_buffer = other.m_buffer.get();
+        }
+        other.m_size |= SharedBit;
+        m_size = other.m_size;
+    }
 
     void pushBack(const T& value)
     {
-        RELEASE_ASSERT(m_size < std::numeric_limits<typename CompressibleHeapPointer<T>::StorageType>::max());
+        RELEASE_ASSERT(size() < MaximumSize);
+        if (isShared()) {
+            size_t oldSize = size();
+            T* buffer = Allocator().allocate(oldSize + 1);
+            VectorCopier<T>::copy(buffer, m_buffer.value(), oldSize);
+            buffer[oldSize] = value;
+            m_buffer = buffer;
+            m_size = oldSize + 1;
+            return;
+        }
         T* buffer = m_buffer
             ? static_cast<T*>(GC_REALLOC_NO_SHRINK(m_buffer.raw(), (size() + 1) * sizeof(T)))
             : Allocator().allocate(size() + 1);
@@ -679,14 +720,12 @@ public:
 
     void resizeWithUninitializedValues(size_t newSize)
     {
-        RELEASE_ASSERT(newSize <= std::numeric_limits<typename CompressibleHeapPointer<T>::StorageType>::max());
+        RELEASE_ASSERT(newSize <= MaximumSize);
         Optional<T*> buffer = newSize ? Allocator().allocate(newSize) : nullptr;
         if (buffer && m_buffer) {
             VectorCopier<T>::copy(buffer.value(), m_buffer.value(), std::min(size(), newSize));
         }
-        if (m_buffer) {
-            Allocator().deallocate(m_buffer.value(), size());
-        }
+        releasePrivateBuffer();
         m_buffer = buffer;
         m_size = newSize;
     }
@@ -702,20 +741,191 @@ public:
 
     void erase(size_t index)
     {
-        ASSERT(index < size());
-        Optional<T*> buffer = m_size > 1 ? Allocator().allocate(m_size - 1) : nullptr;
+        size_t oldSize = size();
+        ASSERT(index < oldSize);
+        Optional<T*> buffer = oldSize > 1 ? Allocator().allocate(oldSize - 1) : nullptr;
         if (buffer) {
             VectorCopier<T>::copy(buffer.value(), m_buffer.value(), index);
-            VectorCopier<T>::copy(buffer.value() + index, m_buffer.value() + index + 1, m_size - index - 1);
+            VectorCopier<T>::copy(buffer.value() + index, m_buffer.value() + index + 1, oldSize - index - 1);
         }
-        Allocator().deallocate(m_buffer.value(), size());
+        releasePrivateBuffer();
         m_buffer = buffer;
-        m_size--;
+        m_size = oldSize - 1;
     }
 
 private:
+    bool isShared() const { return m_size & SharedBit; }
+
+    void releasePrivateBuffer()
+    {
+        if (m_buffer && !isShared()) {
+            Allocator().deallocate(m_buffer.value(), size());
+        }
+    }
+
+    void ensureUnique()
+    {
+        if (!isShared()) {
+            return;
+        }
+        size_t count = size();
+        T* buffer = Allocator().allocate(count);
+        VectorCopier<T>::copy(buffer, m_buffer.value(), count);
+        m_buffer = buffer;
+        m_size = count;
+    }
+
     CompressibleHeapPointer<T> m_buffer;
-    typename CompressibleHeapPointer<T>::StorageType m_size;
+    SizeType m_size;
+};
+
+// Shared scope lists are often empty or owned by many CodeBlocks. Keep their
+// count and copy-on-write flag with the allocation, so each owner stores only
+// a pointer. The pointer names the allocation base, including for GC tracing.
+template <typename T, typename Allocator>
+class CompressibleHeapTightVector<T, Allocator, true> {
+    using SizeType = typename CompressibleHeapPointer<T>::StorageType;
+    static constexpr SizeType SharedBit = SizeType(1) << (sizeof(SizeType) * 8 - 1);
+    static constexpr size_t BufferAlignment = alignof(T) > alignof(SizeType) ? alignof(T) : alignof(SizeType);
+    struct alignas(BufferAlignment) Buffer {
+        SizeType sizeAndShared;
+
+        T* data() { return reinterpret_cast<T*>(this + 1); }
+        const T* data() const { return reinterpret_cast<const T*>(this + 1); }
+    };
+    using ByteAllocator = typename Allocator::template rebind<unsigned char>::other;
+    static constexpr size_t AllocationLimit = (SIZE_MAX - sizeof(Buffer)) / sizeof(T);
+    static constexpr size_t MaximumSize = SharedBit - 1 < AllocationLimit ? SharedBit - 1 : AllocationLimit;
+
+public:
+    CompressibleHeapTightVector() = default;
+    CompressibleHeapTightVector(const CompressibleHeapTightVector&) = delete;
+    CompressibleHeapTightVector& operator=(const CompressibleHeapTightVector&) = delete;
+
+    ~CompressibleHeapTightVector() { releasePrivateBuffer(); }
+
+    T* data()
+    {
+        ensureUnique();
+        Optional<T*> elements = m_buffer ? m_buffer.value()->data() : nullptr;
+        return elements.unwrap();
+    }
+    const T* data() const
+    {
+        Optional<const T*> elements = m_buffer ? m_buffer.value()->data() : nullptr;
+        return elements.unwrap();
+    }
+    Optional<const void*> allocatedBuffer() const
+    {
+        return m_buffer ? static_cast<const void*>(m_buffer.value()) : nullptr;
+    }
+    size_t size() const { return m_buffer ? m_buffer.value()->sizeAndShared & ~SharedBit : 0; }
+    T& operator[](size_t index)
+    {
+        ensureUnique();
+        return m_buffer.value()->data()[index];
+    }
+    const T& operator[](size_t index) const { return m_buffer.value()->data()[index]; }
+    T* begin() { return data(); }
+    T* end()
+    {
+        ensureUnique();
+        return m_buffer ? m_buffer.value()->data() + size() : nullptr;
+    }
+    const T* begin() const { return data(); }
+    const T* end() const { return m_buffer ? m_buffer.value()->data() + size() : nullptr; }
+
+    // Shared buffers are collected after the last owner dies. Mutating any
+    // owner copies the data; no reference count or native table retains it.
+    void shareBufferWith(CompressibleHeapTightVector& other)
+    {
+        ASSERT(size() == other.size());
+        if (this == &other || !m_buffer) {
+            return;
+        }
+        if (m_buffer.raw() != other.m_buffer.raw()) {
+            releasePrivateBuffer();
+            m_buffer = other.m_buffer.get();
+        }
+        m_buffer.value()->sizeAndShared |= SharedBit;
+    }
+
+    void pushBack(const T& value)
+    {
+        size_t oldSize = size();
+        RELEASE_ASSERT(oldSize < MaximumSize);
+        Buffer* buffer = allocate(oldSize + 1);
+        if (m_buffer) {
+            VectorCopier<T>::copy(buffer->data(), m_buffer.value()->data(), oldSize);
+        }
+        buffer->data()[oldSize] = value;
+        releasePrivateBuffer();
+        m_buffer = buffer;
+    }
+
+    void resizeWithUninitializedValues(size_t newSize)
+    {
+        RELEASE_ASSERT(newSize <= MaximumSize);
+        Optional<Buffer*> buffer = newSize ? allocate(newSize) : nullptr;
+        if (buffer && m_buffer) {
+            VectorCopier<T>::copy(buffer.value()->data(), m_buffer.value()->data(), std::min(size(), newSize));
+        }
+        releasePrivateBuffer();
+        m_buffer = buffer;
+    }
+
+    void resize(size_t newSize, const T& value = T())
+    {
+        size_t oldSize = size();
+        resizeWithUninitializedValues(newSize);
+        for (size_t i = oldSize; i < newSize; i++) {
+            m_buffer.value()->data()[i] = value;
+        }
+    }
+
+    void erase(size_t index)
+    {
+        size_t oldSize = size();
+        ASSERT(index < oldSize);
+        Optional<Buffer*> buffer = oldSize > 1 ? allocate(oldSize - 1) : nullptr;
+        if (buffer) {
+            VectorCopier<T>::copy(buffer.value()->data(), m_buffer.value()->data(), index);
+            VectorCopier<T>::copy(buffer.value()->data() + index, m_buffer.value()->data() + index + 1, oldSize - index - 1);
+        }
+        releasePrivateBuffer();
+        m_buffer = buffer;
+    }
+
+private:
+    static size_t allocationSize(size_t count) { return sizeof(Buffer) + count * sizeof(T); }
+
+    static Buffer* allocate(size_t count)
+    {
+        RELEASE_ASSERT(count && count <= MaximumSize);
+        return new (ByteAllocator().allocate(allocationSize(count))) Buffer{ static_cast<SizeType>(count) };
+    }
+
+    bool isShared() const { return m_buffer && (m_buffer.value()->sizeAndShared & SharedBit); }
+
+    void releasePrivateBuffer()
+    {
+        if (m_buffer && !isShared()) {
+            ByteAllocator().deallocate(reinterpret_cast<unsigned char*>(m_buffer.value()), allocationSize(size()));
+        }
+    }
+
+    void ensureUnique()
+    {
+        if (!isShared()) {
+            return;
+        }
+        size_t count = size();
+        Buffer* buffer = allocate(count);
+        VectorCopier<T>::copy(buffer->data(), m_buffer.value()->data(), count);
+        m_buffer = buffer;
+    }
+
+    CompressibleHeapPointer<Buffer> m_buffer;
 };
 
 template <typename T, typename Allocator>
@@ -822,6 +1032,8 @@ static_assert(sizeof(CompressibleHeapVectorOwner<Vector<void*, GCUtil::gc_malloc
               "compressed vector owner must be four bytes");
 static_assert(sizeof(CompressibleHeapTightVector<void*, GCUtil::gc_malloc_allocator<void*>>) == 8,
               "compressed heap vector should be eight bytes");
+static_assert(sizeof(CompressibleHeapTightVector<void*, GCUtil::gc_malloc_allocator<void*>, true>) == 4,
+              "compressed shared heap vector must be four bytes");
 #endif
 } // namespace Escargot
 

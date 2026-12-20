@@ -49,6 +49,8 @@ void* Script::operator new(size_t size)
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_srcName));
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_source));
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_topCodeBlock));
+        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_packedFunctionBodies));
+        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_scopeSharingCache));
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_moduleData));
         descr = GC_make_descriptor(obj_bitmap, GC_WORD_LEN(Script));
         typeInited = true;
@@ -503,7 +505,7 @@ Value Script::execute(ExecutionState& state, bool isExecuteOnEvalFunction, bool 
         clearStack<512>();
 
         // we give up program bytecodeblock after first excution for reducing memory usage
-        m_topCodeBlock->setByteCodeBlock(nullptr);
+        m_topCodeBlock->discardByteCode();
     } else {
         ScriptAsyncFunctionObject* fakeFunctionObject = new ScriptAsyncFunctionObject(state, state.context()->globalObject()->asyncFunctionPrototype(), m_topCodeBlock, nullptr);
         auto ep = new ExecutionPauser(state, fakeFunctionObject, newState, registerFile, m_topCodeBlock->byteCodeBlock());
@@ -1173,7 +1175,7 @@ Script::ModuleExecutionResult Script::moduleExecute(ExecutionState& state, Optio
         clearStack<512>();
 
         // we give up program bytecodeblock after first excution for reducing memory usage
-        m_topCodeBlock->setByteCodeBlock(nullptr);
+        m_topCodeBlock->discardByteCode();
     } else {
         ASSERT(capability);
         ScriptAsyncFunctionObject* fakeFunctionObject = new ScriptAsyncFunctionObject(state, state.context()->globalObject()->asyncFunctionPrototype(), m_topCodeBlock, nullptr);

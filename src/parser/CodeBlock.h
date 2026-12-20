@@ -96,19 +96,12 @@ public:
     void* operator new(size_t size) = delete;
     void* operator new[](size_t size) = delete;
 
-    virtual uint16_t functionLength() const = 0;
-    virtual AtomicString functionName() const = 0;
-    virtual void setFunctionName(AtomicString name) = 0;
+    uint16_t functionLength() const;
+    AtomicString functionName() const;
+    void setFunctionName(AtomicString name);
 
-    virtual bool isNativeCodeBlock() const
-    {
-        return false;
-    }
-
-    virtual bool isInterpretedCodeBlock() const
-    {
-        return false;
-    }
+    bool isNativeCodeBlock() const { return m_kind == Kind::Native; }
+    bool isInterpretedCodeBlock() const { return m_kind != Kind::Native; }
 
     NativeCodeBlock* asNativeCodeBlock()
     {
@@ -122,23 +115,33 @@ public:
         return (InterpretedCodeBlock*)this;
     }
 
-    Context* context()
-    {
-        return m_context;
-    }
+    Context* context() const;
 
 protected:
-    CodeBlock()
-        : m_context(nullptr)
+    // The three layouts have distinct allocation paths and GC descriptors.
+    // An explicit kind avoids a native-width vtable pointer in every record.
+    enum class Kind : uint8_t {
+        Native,
+        Interpreted,
+        InterpretedWithRareData,
+    };
+
+    explicit CodeBlock(Kind kind)
+        : m_kind(kind)
+        , m_metadataShared(false)
+        , m_hasParentScope(false)
+        , m_constructedObjectPropertyCount(0)
+        , m_pruningCount(0)
     {
     }
 
-    CodeBlock(Context* ctx)
-        : m_context(ctx)
-    {
-    }
-
-    Context* m_context;
+    Kind m_kind : 2;
+    bool m_metadataShared : 1;
+    bool m_hasParentScope : 1;
+    // The common header fits in four bytes. A top-level interpreted block
+    // stores its Context in the slot used for the parent of nested functions.
+    uint8_t m_constructedObjectPropertyCount;
+    uint16_t m_pruningCount;
 };
 
 class NativeCodeBlock : public CodeBlock {
@@ -149,7 +152,8 @@ public:
     void* operator new[](size_t size) = delete;
 
     NativeCodeBlock(Context* ctx, const NativeFunctionInfo& info)
-        : CodeBlock(ctx)
+        : CodeBlock(Kind::Native)
+        , m_context(ctx)
         , m_isNativeConstructor(info.m_isConstructor)
         , m_isStrict(info.m_isStrict)
         , m_functionLength(info.m_argumentCount)
@@ -158,22 +162,17 @@ public:
     {
     }
 
-    virtual bool isNativeCodeBlock() const override
-    {
-        return true;
-    }
-
-    virtual uint16_t functionLength() const override
+    uint16_t functionLength() const
     {
         return m_functionLength;
     }
 
-    virtual AtomicString functionName() const override
+    AtomicString functionName() const
     {
         return m_functionName;
     }
 
-    virtual void setFunctionName(AtomicString name) override
+    void setFunctionName(AtomicString name)
     {
         m_functionName = name;
     }
@@ -193,7 +192,10 @@ public:
         return m_nativeFunction;
     }
 
+    Context* context() const { return m_context; }
+
 private:
+    CompressibleHeapPointer<Context> m_context;
     bool m_isNativeConstructor : 1;
     bool m_isStrict : 1;
     uint16_t m_functionLength;
@@ -201,8 +203,73 @@ private:
     NativeFunctionPointer m_nativeFunction;
 };
 
+// Parsing still uses a hash map while declarations are inserted. A retained
+// code block only needs name lookup and, occasionally, an added arguments
+// binding. Keep those entries sorted without the hash map's spare buckets.
+class FunctionContextNameIndex : public gc {
+public:
+    using Entry = std::pair<FunctionContextVarMap::key_type, FunctionContextVarMap::mapped_type>;
+    using Entries = TightVector<Entry, GCUtil::gc_malloc_atomic_allocator<Entry>>;
+
+    explicit FunctionContextNameIndex(const FunctionContextVarMap& map)
+        : m_entries(map.size())
+    {
+        size_t i = 0;
+        for (const auto& entry : map) {
+            m_entries[i++] = entry;
+        }
+        if (m_entries.size() > 1) {
+            std::sort(m_entries.begin(), m_entries.end(), [](const Entry& a, const Entry& b) {
+                return reinterpret_cast<uintptr_t>(a.first.string()) < reinterpret_cast<uintptr_t>(b.first.string());
+            });
+        }
+    }
+
+    const Entries& entries() const { return m_entries; }
+    size_t size() const { return m_entries.size(); }
+
+    Optional<size_t> find(const AtomicString& name) const
+    {
+        size_t index = lowerBound(name);
+        if (index < m_entries.size() && m_entries[index].first == name) {
+            return static_cast<size_t>(m_entries[index].second);
+        }
+        return NullOption;
+    }
+
+    void insert(const AtomicString& name, size_t value)
+    {
+        size_t index = lowerBound(name);
+        if (index == m_entries.size() || m_entries[index].first != name) {
+            m_entries.insert(index, Entry(name, value));
+        }
+    }
+
+private:
+    size_t lowerBound(const AtomicString& name) const
+    {
+        const uintptr_t address = reinterpret_cast<uintptr_t>(name.string());
+        size_t low = 0, high = m_entries.size();
+        while (low < high) {
+            size_t middle = low + (high - low) / 2;
+            if (reinterpret_cast<uintptr_t>(m_entries[middle].first.string()) < address) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        return low;
+    }
+
+    // Canonical names remain owned by AtomicStringMap, as in identifier arrays.
+    Entries m_entries;
+};
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+static_assert(sizeof(FunctionContextNameIndex::Entry) == 8, "Name lookup entries must retain compact keys and indexes");
+#endif
+
 struct InterpretedCodeBlockRareData : public gc {
-    Optional<FunctionContextVarMap*> m_identifierInfoMap;
+    Optional<FunctionContextNameIndex*> m_identifierInfoMap;
     TightVector<Optional<ArrayObject*>, GCUtil::gc_malloc_allocator<Optional<ArrayObject*>>> m_taggedTemplateLiteralCache;
     Optional<AtomicStringTightVector*> m_classPrivateNames;
     // location of the parameter list of a method with a computed key (index is SIZE_MAX otherwise)
@@ -222,7 +289,7 @@ struct InterpretedCodeBlockRareData : public gc {
     }
 
     InterpretedCodeBlockRareData(Optional<FunctionContextVarMap*> map, Optional<AtomicStringTightVector*> classPrivateNames)
-        : m_identifierInfoMap(map)
+        : m_identifierInfoMap(map ? new FunctionContextNameIndex(*map.value()) : nullptr)
         , m_classPrivateNames(classPrivateNames)
         , m_paramsStartLOC(SIZE_MAX, SIZE_MAX, SIZE_MAX)
 #ifdef ESCARGOT_DEBUGGER
@@ -232,9 +299,67 @@ struct InterpretedCodeBlockRareData : public gc {
     }
 };
 
-typedef TightVector<InterpretedCodeBlock*, GCUtil::gc_malloc_allocator<InterpretedCodeBlock*>> InterpretedCodeBlockVector;
+// A function's children are fixed after parsing. Keep the count and child
+// references in one GC allocation, without a separately allocated vector.
+class InterpretedCodeBlockVector {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    using Storage = uint32_t;
+#else
+    using Storage = uintptr_t;
+#endif
+public:
+    static InterpretedCodeBlockVector* create(size_t count);
+    static size_t maximumSize() { return std::numeric_limits<Storage>::max() >> 1; }
+    size_t size() const { return m_size >> 1; }
+    const void* data() const { return slots(); }
+
+    InterpretedCodeBlock* operator[](size_t index) const
+    {
+        ASSERT(index < size());
+        const uintptr_t bits = slots()[index];
+        ASSERT(bits && !(bits & 1));
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        return reinterpret_cast<InterpretedCodeBlock*>((reinterpret_cast<uintptr_t>(this) & ~uintptr_t(UINT32_MAX)) + bits);
+#else
+        return reinterpret_cast<InterpretedCodeBlock*>(bits);
+#endif
+    }
+    void set(size_t index, InterpretedCodeBlock* child)
+    {
+        ASSERT(index < size());
+        uintptr_t address = reinterpret_cast<uintptr_t>(child);
+        ASSERT(address && !(address & 1));
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        ASSERT((address & ~uintptr_t(UINT32_MAX)) == (reinterpret_cast<uintptr_t>(this) & ~uintptr_t(UINT32_MAX)));
+#endif
+        slots()[index] = static_cast<Storage>(address);
+    }
+
+    // Cache relocation indexes are not pointers. Tag them until the reader
+    // resolves them, so even an intervening GC cannot trace an index as a child.
+    void setSerializedIndex(size_t index, size_t childIndex)
+    {
+        ASSERT(index < size() && childIndex <= maximumSize());
+        slots()[index] = (static_cast<Storage>(childIndex) << 1) | 1;
+    }
+    size_t serializedIndex(size_t index) const
+    {
+        ASSERT(index < size() && (slots()[index] & 1));
+        return slots()[index] >> 1;
+    }
+
+private:
+    explicit InterpretedCodeBlockVector(size_t count)
+        : m_size((static_cast<Storage>(count) << 1) | 1)
+    {
+    }
+    Storage* slots() { return reinterpret_cast<Storage*>(this + 1); }
+    const Storage* slots() const { return reinterpret_cast<const Storage*>(this + 1); }
+    Storage m_size;
+};
 
 class InterpretedCodeBlock : public CodeBlock {
+    friend class CodeBlockScopeCache;
     friend class ScriptParser;
     friend int getValidValueInInterpretedCodeBlock(void* ptr, GC_mark_pair* arr);
     friend void initializeCustomAllocators();
@@ -280,38 +405,96 @@ public:
         }
     };
 
-    // Keep the existing SIZE_MAX sentinel at call sites while storing four bytes.
+    // These records are allocated atomically: AtomicStringMap owns their names.
+    // Byte-aligned fields remove padding without narrowing indexes or assuming
+    // that the target supports unaligned integer/pointer loads.
     class CompressibleIdentifierIndex {
     public:
         CompressibleIdentifierIndex()
-            : m_index(UINT32_MAX)
         {
+            *this = SIZE_MAX;
         }
 
         CompressibleIdentifierIndex& operator=(size_t index)
         {
             RELEASE_ASSERT(index == SIZE_MAX || index < UINT32_MAX);
-            m_index = index == SIZE_MAX ? UINT32_MAX : static_cast<uint32_t>(index);
+            uint32_t value = index == SIZE_MAX ? UINT32_MAX : static_cast<uint32_t>(index);
+            memcpy(m_index, &value, sizeof(value));
             return *this;
         }
 
         operator size_t() const
         {
-            return m_index == UINT32_MAX ? SIZE_MAX : m_index;
+            uint32_t value;
+            memcpy(&value, m_index, sizeof(value));
+            return value == UINT32_MAX ? SIZE_MAX : value;
         }
 
     private:
-        uint32_t m_index;
+        unsigned char m_index[sizeof(uint32_t)];
     };
 
     COMPILE_ASSERT(sizeof(CompressibleIdentifierIndex) == sizeof(uint32_t), "");
+    COMPILE_ASSERT(alignof(CompressibleIdentifierIndex) == 1, "");
+
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+    class IdentifierName {
+    public:
+        IdentifierName()
+        {
+            *this = AtomicString();
+        }
+
+        IdentifierName& operator=(AtomicString name)
+        {
+            CompressibleAtomicString value(name);
+            memcpy(m_name, &value, sizeof(value));
+            return *this;
+        }
+
+        String* string() const
+        {
+            return get().string();
+        }
+
+        operator AtomicString() const
+        {
+            return get();
+        }
+
+        friend bool operator==(IdentifierName left, AtomicString right)
+        {
+            return left.get() == right;
+        }
+
+        friend bool operator==(IdentifierName left, CompressibleAtomicString right)
+        {
+            return left.get() == right;
+        }
+
+    private:
+        CompressibleAtomicString get() const
+        {
+            CompressibleAtomicString value;
+            memcpy(&value, m_name, sizeof(value));
+            return value;
+        }
+
+        unsigned char m_name[sizeof(CompressibleAtomicString)];
+    };
+    COMPILE_ASSERT(sizeof(IdentifierName) == sizeof(uint32_t), "");
+    COMPILE_ASSERT(alignof(IdentifierName) == 1, "");
+    COMPILE_ASSERT(std::is_trivially_copyable<CompressibleAtomicString>::value, "");
+#else
+    using IdentifierName = CompressibleAtomicString;
+#endif
 
     struct BlockIdentifierInfo {
         bool m_needToAllocateOnStack : 1;
         bool m_isMutable : 1;
         bool m_isUsing : 1;
         CompressibleIdentifierIndex m_indexForIndexedStorage;
-        CompressibleAtomicString m_name;
+        IdentifierName m_name;
     };
 
     typedef TightVector<BlockIdentifierInfo, GCUtil::gc_malloc_atomic_allocator<BlockIdentifierInfo>> BlockIdentifierInfoVector;
@@ -325,6 +508,7 @@ public:
                   LexicalBlockIndex parentBlockIndex = LEXICAL_BLOCK_INDEX_MAX,
                   LexicalBlockIndex blockIndex = LEXICAL_BLOCK_INDEX_MAX)
             : m_isGenericBlockInfo(isGenericBlockInfo)
+            , m_isShared(false)
             , m_canAllocateEnvironmentOnStack(canAllocateEnvironmentOnStack)
             , m_shouldAllocateEnvironment(shouldAllocateEnvironment)
             , m_fromCatchClauseNode(fromCatchClauseNode)
@@ -392,6 +576,18 @@ public:
             return m_isGenericBlockInfo;
         }
 
+        bool isShared() const { return m_isShared; }
+        void markShared() { m_isShared = true; }
+        BlockInfo* copyForWrite() const
+        {
+            ASSERT(!isGenericBlockInfo());
+            auto* copy = new BlockInfo(false, m_canAllocateEnvironmentOnStack,
+                                       m_shouldAllocateEnvironment, m_fromCatchClauseNode,
+                                       m_parentBlockIndex, m_blockIndex);
+            copy->m_identifiers = m_identifiers;
+            return copy;
+        }
+
         bool canAllocateEnvironmentOnStack() const
         {
             return m_canAllocateEnvironmentOnStack;
@@ -456,12 +652,70 @@ public:
         void* operator new[](size_t size) = delete;
 
         bool m_isGenericBlockInfo : 1;
+        bool m_isShared : 1;
         bool m_canAllocateEnvironmentOnStack : 1;
         bool m_shouldAllocateEnvironment : 1;
         bool m_fromCatchClauseNode : 1;
         LexicalBlockIndex m_parentBlockIndex;
         LexicalBlockIndex m_blockIndex;
         BlockIdentifierInfoVector m_identifiers;
+    };
+
+    // Four tagged values select the immutable generic block arrays. Other
+    // values point to a GC allocation whose header holds the element count.
+    // This keeps a native static address and a count out of every CodeBlock.
+    class BlockInfoStorage {
+        using Storage = CompressibleHeapPointer<BlockInfo>::StorageType;
+
+    public:
+        BlockInfoStorage()
+            : m_bits(0)
+        {
+        }
+        BlockInfoStorage(const BlockInfoStorage&) = delete;
+        BlockInfoStorage& operator=(const BlockInfoStorage&) = delete;
+
+        void setGeneric(bool canAllocateEnvironmentOnStack, bool shouldAllocateEnvironment)
+        {
+            m_bits = (BlockInfo::genericBlockInfoIndex(canAllocateEnvironmentOnStack, shouldAllocateEnvironment) << 1) | 1;
+        }
+
+        Optional<BlockInfo**> allocate(size_t count);
+
+        Optional<size_t*> allocatedBuffer() const
+        {
+            if (!m_bits || (m_bits & 1)) {
+                return nullptr;
+            }
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+            return reinterpret_cast<size_t*>((reinterpret_cast<uintptr_t>(this) & ~uintptr_t(UINT32_MAX)) + m_bits);
+#else
+            return reinterpret_cast<size_t*>(m_bits);
+#endif
+        }
+
+        Optional<BlockInfo**> data() const
+        {
+            if (m_bits & 1) {
+                size_t index = m_bits >> 1;
+                ASSERT(index < 4);
+                return BlockInfo::genericBlockInfoArray(index & 2, index & 1);
+            }
+            auto buffer = allocatedBuffer();
+            return buffer ? reinterpret_cast<BlockInfo**>(buffer.value() + 1) : Optional<BlockInfo**>(nullptr);
+        }
+
+        size_t size() const
+        {
+            if (m_bits & 1) {
+                return 1;
+            }
+            auto buffer = allocatedBuffer();
+            return buffer ? *buffer.value() >> 1 : 0;
+        }
+
+    private:
+        Storage m_bits;
     };
 
     struct IdentifierInfo {
@@ -471,79 +725,148 @@ public:
         bool m_isExplicitlyDeclaredOrParameterName : 1;
         bool m_isVarDeclaration : 1;
         CompressibleIdentifierIndex m_indexForIndexedStorage;
-        CompressibleAtomicString m_name;
+        IdentifierName m_name;
     };
 
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
-    COMPILE_ASSERT(sizeof(BlockIdentifierInfo) == 12, "");
-    COMPILE_ASSERT(sizeof(IdentifierInfo) == 12, "");
+    COMPILE_ASSERT(sizeof(BlockIdentifierInfo) == 9, "");
+    COMPILE_ASSERT(sizeof(IdentifierInfo) == 9, "");
 #endif
 
-    typedef CompressibleHeapTightVector<IdentifierInfo, GCUtil::gc_malloc_atomic_allocator<IdentifierInfo>> IdentifierInfoVector;
-    typedef CompressibleHeapTightVector<CompressibleAtomicString, GCUtil::gc_malloc_atomic_allocator<CompressibleAtomicString>> ParameterNameVector;
+protected:
+    struct Metadata {
+        explicit Metadata(Context* context);
+        size_t hash() const;
+        bool equals(const Metadata& other) const;
+        uint64_t flags() const;
+        void* operator new(size_t size) { return GC_MALLOC_ATOMIC(size); }
+#ifndef ESCARGOT_DEBUGGER
+        uint16_t m_parameterUsed : 16; // 0xFFFF means all parameters are used or parameter is more than 16
+#endif
+
+        uint16_t m_functionLength : 16;
+        uint16_t m_parameterCount : 16; // number of parameter elements
+
+        uint16_t m_identifierOnStackCount : 16; // this member variable only count `var`
+        uint16_t m_identifierOnHeapCount : 16; // this member variable only count `var`
+        uint16_t m_lexicalBlockStackAllocatedIdentifierMaximumDepth : 16; // this member variable only count `let`
+
+        LexicalBlockIndex m_functionBodyBlockIndex : 16;
+        LexicalBlockIndex m_lexicalBlockIndexFunctionLocatedIn : 16;
+
+        bool m_isFunctionNameUsedBySelf : 1;
+        bool m_isFunctionNameSaveOnHeap : 1;
+        bool m_isFunctionNameExplicitlyDeclared : 1;
+        bool m_canUseIndexedVariableStorage : 1;
+        bool m_canAllocateVariablesOnStack : 1;
+        bool m_canAllocateEnvironmentOnStack : 1;
+        bool m_hasDescendantUsesNonIndexedVariableStorage : 1;
+        bool m_hasEval : 1;
+        bool m_hasEvalInParameter : 1;
+        bool m_hasWith : 1;
+        bool m_isStrict : 1;
+        bool m_inWith : 1;
+        bool m_isEvalCode : 1;
+        bool m_isEvalCodeInFunction : 1;
+        bool m_isEvalCodeInParameterScope : 1;
+        bool m_usesArgumentsObject : 1;
+        bool m_isFunctionExpression : 1;
+        bool m_isFunctionDeclaration : 1;
+        bool m_copiesAnnexBFunctionBinding : 1;
+        bool m_isArrowFunctionExpression : 1;
+        // one expression only arrow function only contains one expression in body(no param, no placeholder, no brace)
+        bool m_isOneExpressionOnlyVirtualArrowFunctionExpression : 1;
+        // one function body only arrow function only contains one code block(no param, no placeholder, starts with brace)
+        bool m_isFunctionBodyOnlyVirtualArrowFunctionExpression : 1;
+        bool m_isClassConstructor : 1;
+        bool m_isDerivedClassConstructor : 1;
+        // The synthesized `constructor(...args) { super(...args); }` forwards the
+        // incoming argument List directly. It must not observe Array iteration.
+        bool m_isImplicitDerivedClassConstructor : 1;
+        bool m_isObjectMethod : 1;
+        bool m_isClassMethod : 1;
+        bool m_isClassStaticMethod : 1;
+        bool m_isGenerator : 1;
+        bool m_isAsync : 1;
+        bool m_needsVirtualIDOperation : 1;
+        bool m_hasArrowParameterPlaceHolder : 1;
+        bool m_hasParameterOtherThanIdentifier : 1;
+        bool m_allowSuperCall : 1;
+        bool m_allowSuperProperty : 1;
+        bool m_allowArguments : 1;
+        bool m_hasExplicitArgumentsDeclaration : 1;
+        // represent if its source code is created dynamically by createDynamicFunctionScript
+        bool m_hasDynamicSourceCode : 1;
+#if defined(ENABLE_TCO)
+        bool m_isTailRecursionDisabled : 1;
+#endif
+#ifdef ESCARGOT_DEBUGGER
+        // mark that this InterpretedCodeBlock should generate debugging bytecode (breakpoint)
+        bool m_markDebugging : 1;
+#endif
+    };
+
+    const Metadata& metadata() const { return *m_metadata.value(); }
+    Metadata& mutableMetadata();
+
+public:
+    // The parser disables GC while this temporary canonicalization table is
+    // active. It owns no metadata after parsing completes.
+    class MetadataSharingScope {
+    public:
+        MetadataSharingScope();
+        ~MetadataSharingScope();
+        MetadataSharingScope(const MetadataSharingScope&) = delete;
+        MetadataSharingScope& operator=(const MetadataSharingScope&) = delete;
+
+    private:
+        friend class InterpretedCodeBlock;
+        struct Impl;
+        std::unique_ptr<Impl> m_impl;
+        static MAY_THREAD_LOCAL Optional<Impl*> s_current;
+    };
+    void shareMetadata();
+
+    typedef CompressibleHeapTightVector<IdentifierInfo, GCUtil::gc_malloc_atomic_allocator<IdentifierInfo>, true> IdentifierInfoVector;
+    typedef CompressibleHeapTightVector<CompressibleAtomicString, GCUtil::gc_malloc_atomic_allocator<CompressibleAtomicString>, true> ParameterNameVector;
 
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
 
-    virtual bool isInterpretedCodeBlock() const override
+    uint16_t functionLength() const
     {
-        return true;
+        return metadata().m_functionLength;
     }
 
-    virtual uint16_t functionLength() const override
-    {
-        return m_functionLength;
-    }
-
-    virtual AtomicString functionName() const override
+    AtomicString functionName() const
     {
         return m_functionName;
     }
 
-    virtual void setFunctionName(AtomicString name) override
+    void setFunctionName(AtomicString name)
     {
         // set function name is allowed only for dynamically created function except class constructor
-        ASSERT(m_hasDynamicSourceCode && !m_isClassConstructor);
+        ASSERT(metadata().m_hasDynamicSourceCode && !metadata().m_isClassConstructor);
         m_functionName = name;
     }
 
-    virtual bool hasRareData() const
-    {
-        return false;
-    }
-
-    virtual InterpretedCodeBlockRareData* rareData() const
-    {
-        ASSERT_UNREACHABLE();
-        return nullptr;
-    }
-
-    virtual TightVector<Optional<ArrayObject*>, GCUtil::gc_malloc_allocator<Optional<ArrayObject*>>>& taggedTemplateLiteralCache()
-    {
-        ASSERT_UNREACHABLE();
-        TightVector<Optional<ArrayObject*>, GCUtil::gc_malloc_allocator<Optional<ArrayObject*>>>* tempVector;
-        return *tempVector;
-    }
-
-    virtual Optional<FunctionContextVarMap*> identifierInfoMap()
-    {
-        return nullptr;
-    }
-
-    virtual Optional<AtomicStringTightVector*> classPrivateNames()
-    {
-        return nullptr;
-    }
+    bool hasRareData() const { return m_kind == Kind::InterpretedWithRareData; }
+    InterpretedCodeBlockRareData* rareData() const;
+    TightVector<Optional<ArrayObject*>, GCUtil::gc_malloc_allocator<Optional<ArrayObject*>>>& taggedTemplateLiteralCache();
+    Optional<FunctionContextNameIndex*> identifierInfoMap();
+    Optional<AtomicStringTightVector*> classPrivateNames();
 
     bool isKindOfFunction() const
     {
-        return m_isFunctionDeclaration || m_isFunctionExpression || m_isArrowFunctionExpression || m_isClassConstructor || m_isObjectMethod || m_isClassMethod || m_isClassStaticMethod;
+        return metadata().m_isFunctionDeclaration || metadata().m_isFunctionExpression || metadata().m_isArrowFunctionExpression || metadata().m_isClassConstructor || metadata().m_isObjectMethod || metadata().m_isClassMethod || metadata().m_isClassStaticMethod;
     }
 
     Script* script()
     {
         return m_script;
     }
+
+    Context* context() const;
 
     // function source including parameters
     SourceRange src() const;
@@ -558,15 +881,7 @@ public:
         return m_byteCodeBlock.getWithBase(base);
     }
 
-    void setByteCodeBlock(ByteCodeBlock* block)
-    {
-#ifndef NDEBUG
-        if (!!m_byteCodeBlock) {
-            ASSERT(!block);
-        }
-#endif
-        m_byteCodeBlock = block;
-    }
+    void discardByteCode();
 
     uint32_t pruningCount() const
     {
@@ -578,24 +893,9 @@ public:
         m_pruningCount++;
     }
 
-    uint32_t survivalCount() const
-    {
-        return m_survivalCount;
-    }
-
-    void incrementSurvivalCount()
-    {
-        m_survivalCount++;
-    }
-
-    void resetSurvivalCount()
-    {
-        m_survivalCount = 0;
-    }
-
     InterpretedCodeBlock* parent()
     {
-        return m_parent.get().unwrap();
+        return m_hasParentScope ? static_cast<InterpretedCodeBlock*>(m_parentOrContext.value()) : nullptr;
     }
 
     bool hasChildren() const
@@ -613,10 +913,7 @@ public:
         return *m_children.value();
     }
 
-    void setParent(InterpretedCodeBlock* parentCodeBlock)
-    {
-        m_parent = parentCodeBlock;
-    }
+    void setParent(Optional<InterpretedCodeBlock*> parentCodeBlock);
 
     void setChildren(InterpretedCodeBlockVector* codeBlockVector)
     {
@@ -630,38 +927,39 @@ public:
         return (*m_children.value())[idx];
     }
 
+    void shareScopeLists();
+    void packFunctionBodies();
+    bool hasPackedBody() const { return m_bodyStorage & 1; }
+
     const ParameterNameVector& parameterNames() const
     {
         // return all parameter names vector including targets of patterns and rest element
-        return m_parameterNames;
+        return body().m_parameterNames;
     }
 
 #ifndef ESCARGOT_DEBUGGER
     uint16_t parameterUsed() const
     {
-        return m_parameterUsed;
+        return metadata().m_parameterUsed;
     }
 #endif
 
     const IdentifierInfoVector& identifierInfos() const
     {
-        return m_identifierInfos;
+        return body().m_identifierInfos;
     }
 
     BlockInfo** blockInfos() const
     {
-        return m_blockInfos.unwrap();
+        return body().m_blockInfos.data().unwrap();
     }
 
     size_t blockInfosLength() const
     {
-        return m_blockInfosLength;
+        return body().m_blockInfos.size();
     }
 
-    ExtendedNodeLOC functionStart() const
-    {
-        return ExtendedNodeLOC(m_functionStartLine, m_functionStartColumn, m_sourceStart);
-    }
+    ExtendedNodeLOC functionStart() const;
 
 #if !(defined NDEBUG) || defined ESCARGOT_DEBUGGER
     ExtendedNodeLOC bodyEndLOC()
@@ -673,38 +971,38 @@ public:
     size_t parameterNamesCount() const
     {
         // return the number of all parameter names including targets of patterns and rest element
-        return m_parameterNames.size();
+        return body().m_parameterNames.size();
     }
 
     size_t parameterCount() const
     {
         // return the number of parameter elements
-        return m_parameterCount;
+        return metadata().m_parameterCount;
     }
 
     size_t identifierOnStackCount() const // var
     {
-        return m_identifierOnStackCount;
+        return metadata().m_identifierOnStackCount;
     }
 
     size_t identifierOnHeapCount() const // var
     {
-        return m_identifierOnHeapCount;
+        return metadata().m_identifierOnHeapCount;
     }
 
     size_t lexicalBlockStackAllocatedIdentifierMaximumDepth() const // let
     {
-        return m_lexicalBlockStackAllocatedIdentifierMaximumDepth;
+        return metadata().m_lexicalBlockStackAllocatedIdentifierMaximumDepth;
     }
 
     LexicalBlockIndex functionBodyBlockIndex() const
     {
-        return m_functionBodyBlockIndex;
+        return metadata().m_functionBodyBlockIndex;
     }
 
     LexicalBlockIndex lexicalBlockIndexFunctionLocatedIn() const
     {
-        return m_lexicalBlockIndexFunctionLocatedIn;
+        return metadata().m_lexicalBlockIndexFunctionLocatedIn;
     }
 
     /*
@@ -720,29 +1018,29 @@ public:
 
     void setHasEval()
     {
-        m_hasEval = true;
-        m_canUseIndexedVariableStorage = false;
+        mutableMetadata().m_hasEval = true;
+        mutableMetadata().m_canUseIndexedVariableStorage = false;
     }
 
     void setAsClassConstructor()
     {
-        m_isClassConstructor = true;
+        mutableMetadata().m_isClassConstructor = true;
     }
 
     void setAsDerivedClassConstructor()
     {
-        m_isDerivedClassConstructor = true;
+        mutableMetadata().m_isDerivedClassConstructor = true;
     }
 
     void setAsImplicitDerivedClassConstructor()
     {
-        m_isImplicitDerivedClassConstructor = true;
+        mutableMetadata().m_isImplicitDerivedClassConstructor = true;
     }
 
     void setNeedsVirtualIDOperation()
     {
         ASSERT(isInterpretedCodeBlock());
-        m_needsVirtualIDOperation = true;
+        mutableMetadata().m_needsVirtualIDOperation = true;
     }
 
     bool shouldHaveMappedArguments() const
@@ -752,67 +1050,67 @@ public:
 
     bool inWith()
     {
-        return m_inWith;
+        return metadata().m_inWith;
     }
 
     bool hasEval() const
     {
-        return m_hasEval;
+        return metadata().m_hasEval;
     }
 
     bool hasEvalInParameter() const
     {
-        return m_hasEvalInParameter;
+        return metadata().m_hasEvalInParameter;
     }
 
     bool hasWith() const
     {
-        return m_hasWith;
+        return metadata().m_hasWith;
     }
 
     bool isStrict() const
     {
-        return m_isStrict;
+        return metadata().m_isStrict;
     }
 
     bool canUseIndexedVariableStorage() const
     {
-        return m_canUseIndexedVariableStorage;
+        return metadata().m_canUseIndexedVariableStorage;
     }
 
     bool canAllocateVariablesOnStack() const
     {
-        return m_canAllocateVariablesOnStack;
+        return metadata().m_canAllocateVariablesOnStack;
     }
 
     bool canAllocateEnvironmentOnStack() const
     {
-        return m_canAllocateEnvironmentOnStack;
+        return metadata().m_canAllocateEnvironmentOnStack;
     }
 
     bool isFunctionDeclaration() const
     {
-        return m_isFunctionDeclaration;
+        return metadata().m_isFunctionDeclaration;
     }
 
     bool copiesAnnexBFunctionBinding() const
     {
-        return m_copiesAnnexBFunctionBinding;
+        return metadata().m_copiesAnnexBFunctionBinding;
     }
 
     bool isFunctionExpression() const
     {
-        return m_isFunctionExpression;
+        return metadata().m_isFunctionExpression;
     }
 
     bool isArrowFunctionExpression() const
     {
-        return m_isArrowFunctionExpression;
+        return metadata().m_isArrowFunctionExpression;
     }
 
     bool isOneExpressionOnlyVirtualArrowFunctionExpression() const
     {
-        return m_isOneExpressionOnlyVirtualArrowFunctionExpression;
+        return metadata().m_isOneExpressionOnlyVirtualArrowFunctionExpression;
     }
 
     bool needsClassFieldKey() const
@@ -830,52 +1128,52 @@ public:
 
     bool isFunctionBodyOnlyVirtualArrowFunctionExpression() const
     {
-        return m_isFunctionBodyOnlyVirtualArrowFunctionExpression;
+        return metadata().m_isFunctionBodyOnlyVirtualArrowFunctionExpression;
     }
 
     bool isClassConstructor() const
     {
-        return m_isClassConstructor;
+        return metadata().m_isClassConstructor;
     }
 
     bool isDerivedClassConstructor() const
     {
-        return m_isDerivedClassConstructor;
+        return metadata().m_isDerivedClassConstructor;
     }
 
     bool isImplicitDerivedClassConstructor() const
     {
-        return m_isImplicitDerivedClassConstructor;
+        return metadata().m_isImplicitDerivedClassConstructor;
     }
 
     bool isObjectMethod() const
     {
-        return m_isObjectMethod;
+        return metadata().m_isObjectMethod;
     }
 
     bool isClassMethod() const
     {
-        return m_isClassMethod;
+        return metadata().m_isClassMethod;
     }
 
     bool isClassStaticMethod() const
     {
-        return m_isClassStaticMethod;
+        return metadata().m_isClassStaticMethod;
     }
 
     bool isGenerator() const
     {
-        return m_isGenerator;
+        return metadata().m_isGenerator;
     }
 
     bool isAsync() const
     {
-        return m_isAsync;
+        return metadata().m_isAsync;
     }
 
     bool isAsyncOrGenerator() const
     {
-        return m_isGenerator || m_isAsync;
+        return metadata().m_isGenerator || metadata().m_isAsync;
     }
 
     // for TCO
@@ -889,106 +1187,106 @@ public:
         }
 
         // skip arrow functions because arrow functions are rarely invoked in tail call
-        return m_canAllocateVariablesOnStack && !m_isArrowFunctionExpression && !m_isClassConstructor && !m_isDerivedClassConstructor && !m_isClassMethod && !m_isClassStaticMethod && !m_isGenerator && !m_isAsync && !m_usesArgumentsObject;
+        return metadata().m_canAllocateVariablesOnStack && !metadata().m_isArrowFunctionExpression && !metadata().m_isClassConstructor && !metadata().m_isDerivedClassConstructor && !metadata().m_isClassMethod && !metadata().m_isClassStaticMethod && !metadata().m_isGenerator && !metadata().m_isAsync && !metadata().m_usesArgumentsObject;
     }
 
     bool usesArgumentsObject() const
     {
-        return m_usesArgumentsObject;
+        return metadata().m_usesArgumentsObject;
     }
 
     bool hasArrowParameterPlaceHolder() const
     {
-        return m_hasArrowParameterPlaceHolder;
+        return metadata().m_hasArrowParameterPlaceHolder;
     }
 
     bool hasParameterOtherThanIdentifier() const
     {
-        return m_hasParameterOtherThanIdentifier;
+        return metadata().m_hasParameterOtherThanIdentifier;
     }
 
     bool allowSuperCall() const
     {
-        return m_allowSuperCall;
+        return metadata().m_allowSuperCall;
     }
 
     bool allowSuperProperty() const
     {
-        return m_allowSuperProperty;
+        return metadata().m_allowSuperProperty;
     }
 
     bool allowArguments() const
     {
-        return m_allowArguments;
+        return metadata().m_allowArguments;
     }
 
     bool hasExplicitArgumentsDeclaration() const
     {
-        return m_hasExplicitArgumentsDeclaration;
+        return metadata().m_hasExplicitArgumentsDeclaration;
     }
 
     bool hasDynamicSourceCode() const
     {
-        return m_hasDynamicSourceCode;
+        return metadata().m_hasDynamicSourceCode;
     }
 
     void setDynamicSourceCode()
     {
-        m_hasDynamicSourceCode = true;
+        mutableMetadata().m_hasDynamicSourceCode = true;
     }
 
 #if defined(ENABLE_TCO)
     bool isTailRecursionDisabled() const
     {
-        return m_isTailRecursionDisabled;
+        return metadata().m_isTailRecursionDisabled;
     }
 
     void disableTailRecursion()
     {
-        m_isTailRecursionDisabled = true;
+        mutableMetadata().m_isTailRecursionDisabled = true;
     }
 #endif
 
 #ifdef ESCARGOT_DEBUGGER
     bool markDebugging() const
     {
-        return m_markDebugging;
+        return metadata().m_markDebugging;
     }
 #endif
 
     bool isFunctionNameUsedBySelf() const
     {
-        return m_isFunctionNameUsedBySelf;
+        return metadata().m_isFunctionNameUsedBySelf;
     }
 
     bool isFunctionNameSaveOnHeap() const
     {
-        return m_isFunctionNameSaveOnHeap;
+        return metadata().m_isFunctionNameSaveOnHeap;
     }
 
     bool isFunctionNameExplicitlyDeclared() const
     {
-        return m_isFunctionNameExplicitlyDeclared;
+        return metadata().m_isFunctionNameExplicitlyDeclared;
     }
 
     bool isEvalCode() const
     {
-        return m_isEvalCode;
+        return metadata().m_isEvalCode;
     }
 
     bool isEvalCodeInFunction() const
     {
-        return m_isEvalCodeInFunction;
+        return metadata().m_isEvalCodeInFunction;
     }
 
     bool isEvalCodeInParameterScope() const
     {
-        return m_isEvalCodeInParameterScope;
+        return metadata().m_isEvalCodeInParameterScope;
     }
 
     void setIsEvalCodeInParameterScope(bool isEvalCodeInParameterScope)
     {
-        m_isEvalCodeInParameterScope = isEvalCodeInParameterScope;
+        mutableMetadata().m_isEvalCodeInParameterScope = isEvalCodeInParameterScope;
     }
 
     // whether the code is in the parameters of an enclosing function, or in a function or eval located there
@@ -1004,7 +1302,7 @@ public:
 
     bool needsVirtualIDOperation()
     {
-        return m_needsVirtualIDOperation;
+        return metadata().m_needsVirtualIDOperation;
     }
 
     // You can use this function on ScriptParser only
@@ -1018,7 +1316,7 @@ public:
 
     BlockInfo* blockInfo(LexicalBlockIndex blockIndex)
     {
-        for (size_t i = 0; i < m_blockInfosLength; i++) {
+        for (size_t i = 0; i < blockInfosLength(); i++) {
             if (blockInfos()[i]->blockIndex() == blockIndex) {
                 return blockInfos()[i];
             }
@@ -1037,19 +1335,19 @@ public:
 
     bool isGlobalCodeBlock() const
     {
-        return m_parent == nullptr;
+        return !m_hasParentScope;
     }
 
     bool isGlobalScope() const
     {
         // For eval code which is not called inside a function
         // it is handled in the global scope
-        return m_isEvalCode ? !m_isEvalCodeInFunction : isGlobalCodeBlock();
+        return metadata().m_isEvalCode ? !metadata().m_isEvalCodeInFunction : isGlobalCodeBlock();
     }
 
     bool hasAncestorUsesNonIndexedVariableStorage()
     {
-        auto ptr = m_parent.get();
+        Optional<InterpretedCodeBlock*> ptr = parent();
 
         while (ptr) {
             if (!ptr->canUseIndexedVariableStorage()) {
@@ -1071,7 +1369,7 @@ public:
             return true;
         }
 
-        if (blockIndex < m_functionBodyBlockIndex) {
+        if (blockIndex < metadata().m_functionBodyBlockIndex) {
             return isParameterName(name);
         }
 
@@ -1090,10 +1388,10 @@ public:
     // here.)
     bool hasExplicitArgumentsBinding(LexicalBlockIndex blockIndex);
 
-    bool isParameterName(const AtomicString& name)
+    bool isParameterName(const AtomicString& name) const
     {
         for (size_t i = 0; i < parameterNamesCount(); i++) {
-            if (m_parameterNames[i] == name) {
+            if (parameterNames()[i] == name) {
                 return true;
             }
         }
@@ -1127,96 +1425,98 @@ public:
 protected:
     CompressibleHeapPointer<Script> m_script;
     CompressibleHeapPointer<ByteCodeBlock> m_byteCodeBlock;
-    CompressibleHeapPointer<InterpretedCodeBlock> m_parent;
+    // Always owns a parent CodeBlock or, for the root, its Context. Context
+    // ownership follows the immutable scope tree even when a Script is rerun.
+    CompressibleHeapPointer<void> m_parentOrContext;
     CompressibleHeapPointer<InterpretedCodeBlockVector> m_children;
+    CompressibleHeapPointer<Metadata> m_metadata;
 
-    // The Script owns the source; functionStart().index is this same offset.
-    size_t m_sourceStart;
-    size_t m_sourceEnd;
+    // Compressed builds cap flat strings below 2^30 code units and raw UTF-8
+    // sources at INT32_MAX bytes. Relative offsets, lines and columns therefore
+    // fit in 32 bits. Script keeps any external origin-line offset separately.
+    // Preserve SIZE_MAX for an uninitialized location without widening storage.
+    class SourcePosition {
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        using Storage = uint32_t;
+#else
+        using Storage = size_t;
+#endif
+    public:
+        SourcePosition(size_t value)
+        {
+            *this = value;
+        }
 
-    // all parameter names including targets of patterns and rest element
-    ParameterNameVector m_parameterNames;
-    IdentifierInfoVector m_identifierInfos;
-    // Generic block arrays are static and cannot be stored as cage offsets.
-    Optional<BlockInfo**> m_blockInfos;
+        static bool isRepresentable(size_t value)
+        {
+            return value == SIZE_MAX || value < std::numeric_limits<Storage>::max();
+        }
+
+        SourcePosition& operator=(size_t value)
+        {
+            RELEASE_ASSERT(isRepresentable(value));
+            m_value = value == SIZE_MAX ? std::numeric_limits<Storage>::max() : static_cast<Storage>(value);
+            return *this;
+        }
+
+        operator size_t() const
+        {
+            return m_value == std::numeric_limits<Storage>::max() ? SIZE_MAX : m_value;
+        }
+
+    private:
+        Storage m_value;
+    };
+
+    struct Body : public gc {
+        Body()
+            : m_sourceStart(0)
+            , m_sourceEnd(0)
+            , m_functionStartLine(SIZE_MAX)
+            , m_functionStartColumn(SIZE_MAX)
+        {
+        }
+        void* operator new(size_t size);
+        static int getPointers(void* pointer, GC_mark_pair* pairs);
+        SourcePosition m_sourceStart;
+        SourcePosition m_sourceEnd;
+        SourcePosition m_functionStartLine;
+        SourcePosition m_functionStartColumn;
+        ParameterNameVector m_parameterNames;
+        IdentifierInfoVector m_identifierInfos;
+        BlockInfoStorage m_blockInfos;
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        // Fits in the same 32-byte allocation as the seven compressed fields.
+        // Zero indicates that this body has no reusable serialized form.
+        uint32_t m_packedStorage{ 0 };
+#endif
+    };
+
+    // Even values identify a materialized GC Body. Odd values encode an
+    // offset into the immutable byte stream owned by this block's Script.
+    mutable CompressibleHeapPointer<Body>::StorageType m_bodyStorage;
+    Optional<Body*> materializedBody() const;
+    Body& body() const;
+    Body& mutableBody()
+    {
+        auto& data = body();
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        // A later capture can change how a binding is stored. The original
+        // stream no longer describes this scope once it has been modified.
+        data.m_packedStorage = 0;
+#endif
+        return data;
+    }
+    void setBody(Body* body) const;
+    struct SourcePositions {
+        size_t start, end, line, column;
+    };
+    SourcePositions sourcePositions() const;
     static constexpr size_t maxBlockInfosLength = ((1 << 24) - 1);
-    uint32_t m_blockInfosLength : 24;
-    uint16_t m_constructedObjectPropertyCount : 8;
-
     CompressibleAtomicString m_functionName;
 
-    size_t m_functionStartLine;
-    size_t m_functionStartColumn;
 #if !(defined NDEBUG) || defined ESCARGOT_DEBUGGER
     ExtendedNodeLOC m_bodyEndLOC;
-#endif
-
-#ifndef ESCARGOT_DEBUGGER
-    uint16_t m_parameterUsed : 16; // 0xFFFF means all parameters are used or parameter is more than 16
-#endif
-
-    uint16_t m_functionLength : 16;
-    uint16_t m_parameterCount : 16; // number of parameter elements
-
-    uint16_t m_identifierOnStackCount : 16; // this member variable only count `var`
-    uint16_t m_identifierOnHeapCount : 16; // this member variable only count `var`
-    uint16_t m_lexicalBlockStackAllocatedIdentifierMaximumDepth : 16; // this member variable only count `let`
-
-    LexicalBlockIndex m_functionBodyBlockIndex : 16;
-    LexicalBlockIndex m_lexicalBlockIndexFunctionLocatedIn : 16;
-
-    uint16_t m_pruningCount : 16;
-    uint16_t m_survivalCount : 16;
-
-    bool m_isFunctionNameUsedBySelf : 1;
-    bool m_isFunctionNameSaveOnHeap : 1;
-    bool m_isFunctionNameExplicitlyDeclared : 1;
-    bool m_canUseIndexedVariableStorage : 1;
-    bool m_canAllocateVariablesOnStack : 1;
-    bool m_canAllocateEnvironmentOnStack : 1;
-    bool m_hasDescendantUsesNonIndexedVariableStorage : 1;
-    bool m_hasEval : 1;
-    bool m_hasEvalInParameter : 1;
-    bool m_hasWith : 1;
-    bool m_isStrict : 1;
-    bool m_inWith : 1;
-    bool m_isEvalCode : 1;
-    bool m_isEvalCodeInFunction : 1;
-    bool m_isEvalCodeInParameterScope : 1;
-    bool m_usesArgumentsObject : 1;
-    bool m_isFunctionExpression : 1;
-    bool m_isFunctionDeclaration : 1;
-    bool m_copiesAnnexBFunctionBinding : 1;
-    bool m_isArrowFunctionExpression : 1;
-    // one expression only arrow function only contains one expression in body(no param, no placeholder, no brace)
-    bool m_isOneExpressionOnlyVirtualArrowFunctionExpression : 1;
-    // one function body only arrow function only contains one code block(no param, no placeholder, starts with brace)
-    bool m_isFunctionBodyOnlyVirtualArrowFunctionExpression : 1;
-    bool m_isClassConstructor : 1;
-    bool m_isDerivedClassConstructor : 1;
-    // The synthesized `constructor(...args) { super(...args); }` forwards the
-    // incoming argument List directly. It must not observe Array iteration.
-    bool m_isImplicitDerivedClassConstructor : 1;
-    bool m_isObjectMethod : 1;
-    bool m_isClassMethod : 1;
-    bool m_isClassStaticMethod : 1;
-    bool m_isGenerator : 1;
-    bool m_isAsync : 1;
-    bool m_needsVirtualIDOperation : 1;
-    bool m_hasArrowParameterPlaceHolder : 1;
-    bool m_hasParameterOtherThanIdentifier : 1;
-    bool m_allowSuperCall : 1;
-    bool m_allowSuperProperty : 1;
-    bool m_allowArguments : 1;
-    bool m_hasExplicitArgumentsDeclaration : 1;
-    // represent if its source code is created dynamically by createDynamicFunctionScript
-    bool m_hasDynamicSourceCode : 1;
-#if defined(ENABLE_TCO)
-    bool m_isTailRecursionDisabled : 1;
-#endif
-#ifdef ESCARGOT_DEBUGGER
-    // mark that this InterpretedCodeBlock should generate debugging bytecode (breakpoint)
-    bool m_markDebugging : 1;
 #endif
 
 #ifndef NDEBUG
@@ -1239,11 +1539,12 @@ protected:
 
     bool needsParameterEnvironment(LexicalBlockIndex blockIndex) const
     {
-        return (m_hasEvalInParameter && isArrowFunctionExpression() && blockIndex == 0)
-            || (m_hasEval && m_functionBodyBlockIndex && blockIndex == m_functionBodyBlockIndex);
+        return (metadata().m_hasEvalInParameter && isArrowFunctionExpression() && blockIndex == 0)
+            || (hasEval() && functionBodyBlockIndex() && blockIndex == functionBodyBlockIndex());
     }
 
     void computeBlockVariables(LexicalBlockIndex currentBlockIndex, size_t currentStackAllocatedVariableIndex, size_t& maxStackAllocatedVariableDepth);
+    BlockInfo* mutableBlockInfo(size_t index);
     void initBlockScopeInformation(ASTScopeContext* scopeCtx);
 
     // You can use this function on ScriptParser only
@@ -1251,7 +1552,7 @@ protected:
     {
         BlockInfo* b = nullptr;
         size_t blockVectorIndex = SIZE_MAX;
-        size_t blockInfoSize = m_blockInfosLength;
+        size_t blockInfoSize = blockInfosLength();
         for (size_t i = 0; i < blockInfoSize; i++) {
             if (blockInfos()[i]->blockIndex() == blockIndex) {
                 b = blockInfos()[i];
@@ -1303,33 +1604,10 @@ public:
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
 
-    virtual bool hasRareData() const override
-    {
-        return true;
-    }
-
-    virtual InterpretedCodeBlockRareData* rareData() const override
+    InterpretedCodeBlockRareData* rareData() const
     {
         ASSERT(!!m_rareData);
         return m_rareData.value();
-    }
-
-    virtual TightVector<Optional<ArrayObject*>, GCUtil::gc_malloc_allocator<Optional<ArrayObject*>>>& taggedTemplateLiteralCache() override
-    {
-        ASSERT(!!m_rareData);
-        return m_rareData->m_taggedTemplateLiteralCache;
-    }
-
-    virtual Optional<FunctionContextVarMap*> identifierInfoMap() override
-    {
-        ASSERT(!!m_rareData);
-        return m_rareData->m_identifierInfoMap;
-    }
-
-    virtual Optional<AtomicStringTightVector*> classPrivateNames() override
-    {
-        ASSERT(!!m_rareData);
-        return m_rareData->m_classPrivateNames;
     }
 
 private:
@@ -1341,13 +1619,66 @@ private:
         : InterpretedCodeBlock(ctx, script)
         , m_rareData(new InterpretedCodeBlockRareData())
     {
+        m_kind = Kind::InterpretedWithRareData;
     }
 
     CompressibleHeapPointer<InterpretedCodeBlockRareData> m_rareData;
 };
 
+inline uint16_t CodeBlock::functionLength() const
+{
+    return isNativeCodeBlock() ? static_cast<const NativeCodeBlock*>(this)->functionLength()
+                               : static_cast<const InterpretedCodeBlock*>(this)->functionLength();
+}
+
+inline Context* CodeBlock::context() const
+{
+    return isNativeCodeBlock() ? static_cast<const NativeCodeBlock*>(this)->context()
+                               : static_cast<const InterpretedCodeBlock*>(this)->context();
+}
+
+inline AtomicString CodeBlock::functionName() const
+{
+    return isNativeCodeBlock() ? static_cast<const NativeCodeBlock*>(this)->functionName()
+                               : static_cast<const InterpretedCodeBlock*>(this)->functionName();
+}
+
+inline void CodeBlock::setFunctionName(AtomicString name)
+{
+    if (isNativeCodeBlock()) {
+        static_cast<NativeCodeBlock*>(this)->setFunctionName(name);
+    } else {
+        static_cast<InterpretedCodeBlock*>(this)->setFunctionName(name);
+    }
+}
+
+inline InterpretedCodeBlockRareData* InterpretedCodeBlock::rareData() const
+{
+    ASSERT(hasRareData());
+    return static_cast<const InterpretedCodeBlockWithRareData*>(this)->rareData();
+}
+
+inline TightVector<Optional<ArrayObject*>, GCUtil::gc_malloc_allocator<Optional<ArrayObject*>>>& InterpretedCodeBlock::taggedTemplateLiteralCache()
+{
+    return rareData()->m_taggedTemplateLiteralCache;
+}
+
+inline Optional<FunctionContextNameIndex*> InterpretedCodeBlock::identifierInfoMap()
+{
+    return hasRareData() ? rareData()->m_identifierInfoMap : Optional<FunctionContextNameIndex*>(nullptr);
+}
+
+inline Optional<AtomicStringTightVector*> InterpretedCodeBlock::classPrivateNames()
+{
+    return hasRareData() ? rareData()->m_classPrivateNames : Optional<AtomicStringTightVector*>(nullptr);
+}
+
+static_assert(!std::is_polymorphic<CodeBlock>::value && !std::is_polymorphic<InterpretedCodeBlock>::value,
+              "Code-block dispatch must not add a vtable pointer");
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT) && defined(NDEBUG) && !defined(ESCARGOT_DEBUGGER)
-static_assert(sizeof(InterpretedCodeBlock) == 128, "Code-block metadata must retain its compact layout");
+static_assert(sizeof(InterpretedCodeBlock) == 32, "Code-block metadata must retain its compact layout");
+static_assert(sizeof(InterpretedCodeBlockWithRareData) == 36, "Rare-data code blocks add one compressed reference");
+static_assert(sizeof(NativeCodeBlock) == 24, "Native code blocks must retain their compact layout");
 #endif
 } // namespace Escargot
 

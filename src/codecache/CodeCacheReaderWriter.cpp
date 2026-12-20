@@ -144,8 +144,8 @@ void CodeCacheWriter::storeInterpretedCodeBlock(InterpretedCodeBlock* codeBlock)
         m_buffer.put(childIndex);
     }
 
-    // InterpretedCodeBlock::m_parameterNames
-    const auto& atomicStringVector = codeBlock->m_parameterNames;
+    // InterpretedCodeBlock::Body::m_parameterNames
+    const auto& atomicStringVector = codeBlock->body().m_parameterNames;
     size = atomicStringVector.size();
     m_buffer.ensureSize((size + 1) * sizeof(size_t));
     m_buffer.put(size);
@@ -154,8 +154,8 @@ void CodeCacheWriter::storeInterpretedCodeBlock(InterpretedCodeBlock* codeBlock)
         m_buffer.put(stringIndex);
     }
 
-    // InterpretedCodeBlock::m_identifierInfos
-    const InterpretedCodeBlock::IdentifierInfoVector& identifierVector = codeBlock->m_identifierInfos;
+    // InterpretedCodeBlock::Body::m_identifierInfos
+    const InterpretedCodeBlock::IdentifierInfoVector& identifierVector = codeBlock->body().m_identifierInfos;
     size = identifierVector.size();
     m_buffer.ensureSize(sizeof(size_t) + size * (5 * sizeof(bool) + 2 * sizeof(size_t)));
     m_buffer.put(size);
@@ -170,9 +170,9 @@ void CodeCacheWriter::storeInterpretedCodeBlock(InterpretedCodeBlock* codeBlock)
         m_buffer.put(m_stringTable->add(info.m_name));
     }
 
-    // InterpretedCodeBlock::m_blockInfos
+    // InterpretedCodeBlock::Body::m_blockInfos
     InterpretedCodeBlock::BlockInfo** blockInfoVector = codeBlock->blockInfos();
-    size = codeBlock->m_blockInfosLength;
+    size = codeBlock->blockInfosLength();
     m_buffer.ensureSize(sizeof(size_t));
     m_buffer.put(size);
     for (size_t i = 0; i < size; i++) {
@@ -216,54 +216,54 @@ void CodeCacheWriter::storeInterpretedCodeBlock(InterpretedCodeBlock* codeBlock)
 #ifndef ESCARGOT_DEBUGGER
     // InterpretedCodeBlock::m_parameterUsed
     m_buffer.ensureSize(sizeof(uint16_t));
-    m_buffer.put(codeBlock->m_parameterUsed);
+    m_buffer.put(codeBlock->metadata().m_parameterUsed);
 #endif
 
     m_buffer.ensureSize(5 * sizeof(uint16_t));
-    m_buffer.put(codeBlock->m_functionLength);
-    m_buffer.put(codeBlock->m_parameterCount);
-    m_buffer.put(codeBlock->m_identifierOnStackCount);
-    m_buffer.put(codeBlock->m_identifierOnHeapCount);
-    m_buffer.put(codeBlock->m_lexicalBlockStackAllocatedIdentifierMaximumDepth);
+    m_buffer.put(codeBlock->metadata().m_functionLength);
+    m_buffer.put(codeBlock->metadata().m_parameterCount);
+    m_buffer.put(codeBlock->metadata().m_identifierOnStackCount);
+    m_buffer.put(codeBlock->metadata().m_identifierOnHeapCount);
+    m_buffer.put(codeBlock->metadata().m_lexicalBlockStackAllocatedIdentifierMaximumDepth);
 
     m_buffer.ensureSize(2 * sizeof(LexicalBlockIndex));
-    m_buffer.put(codeBlock->m_functionBodyBlockIndex);
-    m_buffer.put(codeBlock->m_lexicalBlockIndexFunctionLocatedIn);
+    m_buffer.put(codeBlock->metadata().m_functionBodyBlockIndex);
+    m_buffer.put(codeBlock->metadata().m_lexicalBlockIndexFunctionLocatedIn);
 
     m_buffer.ensureSize(33 * sizeof(bool));
-    m_buffer.put(codeBlock->m_isFunctionNameUsedBySelf);
-    m_buffer.put(codeBlock->m_isFunctionNameSaveOnHeap);
-    m_buffer.put(codeBlock->m_isFunctionNameExplicitlyDeclared);
-    m_buffer.put(codeBlock->m_canUseIndexedVariableStorage);
-    m_buffer.put(codeBlock->m_canAllocateVariablesOnStack);
-    m_buffer.put(codeBlock->m_canAllocateEnvironmentOnStack);
-    m_buffer.put(codeBlock->m_hasDescendantUsesNonIndexedVariableStorage);
-    m_buffer.put(codeBlock->m_hasEval);
-    m_buffer.put(codeBlock->m_hasWith);
-    m_buffer.put(codeBlock->m_isStrict);
-    m_buffer.put(codeBlock->m_inWith);
-    m_buffer.put(codeBlock->m_isEvalCode);
-    m_buffer.put(codeBlock->m_isEvalCodeInFunction);
-    m_buffer.put(codeBlock->m_usesArgumentsObject);
-    m_buffer.put(codeBlock->m_isFunctionExpression);
-    m_buffer.put(codeBlock->m_isFunctionDeclaration);
-    m_buffer.put(codeBlock->m_copiesAnnexBFunctionBinding);
-    m_buffer.put(codeBlock->m_isArrowFunctionExpression);
-    m_buffer.put(codeBlock->m_isOneExpressionOnlyVirtualArrowFunctionExpression);
-    m_buffer.put(codeBlock->m_isFunctionBodyOnlyVirtualArrowFunctionExpression);
-    m_buffer.put(codeBlock->m_isClassConstructor);
-    m_buffer.put(codeBlock->m_isDerivedClassConstructor);
-    m_buffer.put(codeBlock->m_isObjectMethod);
-    m_buffer.put(codeBlock->m_isClassMethod);
-    m_buffer.put(codeBlock->m_isClassStaticMethod);
-    m_buffer.put(codeBlock->m_isGenerator);
-    m_buffer.put(codeBlock->m_isAsync);
-    m_buffer.put(codeBlock->m_needsVirtualIDOperation);
-    m_buffer.put(codeBlock->m_hasArrowParameterPlaceHolder);
-    m_buffer.put(codeBlock->m_hasParameterOtherThanIdentifier);
-    m_buffer.put(codeBlock->m_allowSuperCall);
-    m_buffer.put(codeBlock->m_allowSuperProperty);
-    m_buffer.put(codeBlock->m_allowArguments);
+    m_buffer.put(codeBlock->metadata().m_isFunctionNameUsedBySelf);
+    m_buffer.put(codeBlock->metadata().m_isFunctionNameSaveOnHeap);
+    m_buffer.put(codeBlock->metadata().m_isFunctionNameExplicitlyDeclared);
+    m_buffer.put(codeBlock->metadata().m_canUseIndexedVariableStorage);
+    m_buffer.put(codeBlock->metadata().m_canAllocateVariablesOnStack);
+    m_buffer.put(codeBlock->metadata().m_canAllocateEnvironmentOnStack);
+    m_buffer.put(codeBlock->metadata().m_hasDescendantUsesNonIndexedVariableStorage);
+    m_buffer.put(codeBlock->metadata().m_hasEval);
+    m_buffer.put(codeBlock->metadata().m_hasWith);
+    m_buffer.put(codeBlock->metadata().m_isStrict);
+    m_buffer.put(codeBlock->metadata().m_inWith);
+    m_buffer.put(codeBlock->metadata().m_isEvalCode);
+    m_buffer.put(codeBlock->metadata().m_isEvalCodeInFunction);
+    m_buffer.put(codeBlock->metadata().m_usesArgumentsObject);
+    m_buffer.put(codeBlock->metadata().m_isFunctionExpression);
+    m_buffer.put(codeBlock->metadata().m_isFunctionDeclaration);
+    m_buffer.put(codeBlock->metadata().m_copiesAnnexBFunctionBinding);
+    m_buffer.put(codeBlock->metadata().m_isArrowFunctionExpression);
+    m_buffer.put(codeBlock->metadata().m_isOneExpressionOnlyVirtualArrowFunctionExpression);
+    m_buffer.put(codeBlock->metadata().m_isFunctionBodyOnlyVirtualArrowFunctionExpression);
+    m_buffer.put(codeBlock->metadata().m_isClassConstructor);
+    m_buffer.put(codeBlock->metadata().m_isDerivedClassConstructor);
+    m_buffer.put(codeBlock->metadata().m_isObjectMethod);
+    m_buffer.put(codeBlock->metadata().m_isClassMethod);
+    m_buffer.put(codeBlock->metadata().m_isClassStaticMethod);
+    m_buffer.put(codeBlock->metadata().m_isGenerator);
+    m_buffer.put(codeBlock->metadata().m_isAsync);
+    m_buffer.put(codeBlock->metadata().m_needsVirtualIDOperation);
+    m_buffer.put(codeBlock->metadata().m_hasArrowParameterPlaceHolder);
+    m_buffer.put(codeBlock->metadata().m_hasParameterOtherThanIdentifier);
+    m_buffer.put(codeBlock->metadata().m_allowSuperCall);
+    m_buffer.put(codeBlock->metadata().m_allowSuperProperty);
+    m_buffer.put(codeBlock->metadata().m_allowArguments);
 
     // InterpretedCodeBlockWithRareData
     if (UNLIKELY(hasRareData)) {
@@ -273,9 +273,9 @@ void CodeCacheWriter::storeInterpretedCodeBlock(InterpretedCodeBlock* codeBlock)
             size_t mapSize = varMap->size();
             m_buffer.ensureSize((1 + mapSize * 2) * sizeof(size_t));
             m_buffer.put(mapSize);
-            for (auto iter = varMap->begin(); iter != varMap->end(); iter++) {
-                size_t stringIndex = m_stringTable->add(iter->first);
-                size_t index = iter->second;
+            for (const auto& entry : varMap->entries()) {
+                size_t stringIndex = m_stringTable->add(entry.first);
+                size_t index = entry.second;
                 m_buffer.put(stringIndex);
                 m_buffer.put(index);
             }
@@ -613,7 +613,7 @@ void CodeCacheWriter::storeByteCodeStream(ByteCodeBlock* block, ByteCodeStringLi
             case BlockOperationOpcode: {
                 BlockOperation* bc = static_cast<BlockOperation*>(currentCode);
                 InterpretedCodeBlock::BlockInfo* info = reinterpret_cast<InterpretedCodeBlock::BlockInfo*>(bc->m_blockInfo);
-                size_t infoIndex = ArrayUtil::findInArray(block->codeBlock()->blockInfos(), block->codeBlock()->m_blockInfosLength, info);
+                size_t infoIndex = ArrayUtil::findInArray(block->codeBlock()->blockInfos(), block->codeBlock()->blockInfosLength(), info);
                 ASSERT(infoIndex != ArrayUtil::invalidIndex);
                 relocInfoVector.push_back(ByteCodeRelocInfo(ByteCodeRelocType::RELOC_BLOCKINFO, (size_t)currentCode - codeBase, infoIndex));
                 break;
@@ -621,7 +621,7 @@ void CodeCacheWriter::storeByteCodeStream(ByteCodeBlock* block, ByteCodeStringLi
             case ReplaceBlockLexicalEnvironmentOperationOpcode: {
                 ReplaceBlockLexicalEnvironmentOperation* bc = static_cast<ReplaceBlockLexicalEnvironmentOperation*>(currentCode);
                 InterpretedCodeBlock::BlockInfo* info = reinterpret_cast<InterpretedCodeBlock::BlockInfo*>(bc->m_blockInfo);
-                size_t infoIndex = ArrayUtil::findInArray(block->codeBlock()->blockInfos(), block->codeBlock()->m_blockInfosLength, info);
+                size_t infoIndex = ArrayUtil::findInArray(block->codeBlock()->blockInfos(), block->codeBlock()->blockInfosLength(), info);
                 ASSERT(infoIndex != ArrayUtil::invalidIndex);
                 relocInfoVector.push_back(ByteCodeRelocInfo(ByteCodeRelocType::RELOC_BLOCKINFO, (size_t)currentCode - codeBase, infoIndex));
                 break;
@@ -792,8 +792,13 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
         // InterpretedCodeBlock::m_src
         size_t start = m_buffer.get<size_t>();
         size_t end = m_buffer.get<size_t>();
-        codeBlock->m_sourceStart = start;
-        codeBlock->m_sourceEnd = end;
+        if (start > end || end > script->source()->length()
+            || !InterpretedCodeBlock::SourcePosition::isRepresentable(start)
+            || !InterpretedCodeBlock::SourcePosition::isRepresentable(end)) {
+            throw CodeCacheReader::Error("invalid function source range");
+        }
+        codeBlock->body().m_sourceStart = start;
+        codeBlock->body().m_sourceEnd = end;
     }
 
     // InterpretedCodeBlock::m_parent
@@ -805,17 +810,22 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
     if (size) {
         size_t vectorSize = size;
         m_buffer.requireData(vectorSize, sizeof(size_t));
-        InterpretedCodeBlockVector* codeBlockVector = new InterpretedCodeBlockVector();
-        codeBlockVector->resizeWithUninitializedValues(vectorSize);
+        if (vectorSize > InterpretedCodeBlockVector::maximumSize()) {
+            throw CodeCacheReader::Error("too many child code blocks");
+        }
+        InterpretedCodeBlockVector* codeBlockVector = InterpretedCodeBlockVector::create(vectorSize);
         for (size_t i = 0; i < vectorSize; i++) {
             size_t childIndex = m_buffer.get<size_t>();
-            (*codeBlockVector)[i] = reinterpret_cast<InterpretedCodeBlock*>(childIndex);
+            if (childIndex > InterpretedCodeBlockVector::maximumSize()) {
+                throw CodeCacheReader::Error("child code-block index out of range");
+            }
+            codeBlockVector->setSerializedIndex(i, childIndex);
         }
         codeBlock->setChildren(codeBlockVector);
     }
 
-    // InterpretedCodeBlock::m_parameterNames
-    auto& atomicStringVector = codeBlock->m_parameterNames;
+    // InterpretedCodeBlock::Body::m_parameterNames
+    auto& atomicStringVector = codeBlock->body().m_parameterNames;
     size = m_buffer.get<size_t>();
     m_buffer.requireData(size, sizeof(size_t));
     atomicStringVector.resizeWithUninitializedValues(size);
@@ -824,8 +834,8 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
         atomicStringVector[i] = m_stringTable->get(stringIndex);
     }
 
-    // InterpretedCodeBlock::m_identifierInfos
-    InterpretedCodeBlock::IdentifierInfoVector& identifierVector = codeBlock->m_identifierInfos;
+    // InterpretedCodeBlock::Body::m_identifierInfos
+    InterpretedCodeBlock::IdentifierInfoVector& identifierVector = codeBlock->body().m_identifierInfos;
     size = m_buffer.get<size_t>();
     m_buffer.requireData(size, 5 * sizeof(bool) + 2 * sizeof(size_t));
     identifierVector.resizeWithUninitializedValues(size);
@@ -847,9 +857,10 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
 
     size = m_buffer.get<size_t>();
     m_buffer.requireData(size, 3 * sizeof(bool) + 2 * sizeof(uint16_t) + sizeof(size_t));
-    Optional<InterpretedCodeBlock::BlockInfo**> blockInfoVector = size ? (InterpretedCodeBlock::BlockInfo**)GC_MALLOC(sizeof(InterpretedCodeBlock::BlockInfo*) * size) : nullptr;
-    codeBlock->m_blockInfos = blockInfoVector;
-    codeBlock->m_blockInfosLength = size;
+    if (size > InterpretedCodeBlock::maxBlockInfosLength) {
+        throw CodeCacheReader::Error("too many block scopes");
+    }
+    auto blockInfoVector = codeBlock->body().m_blockInfos.allocate(size);
     for (size_t i = 0; i < size; i++) {
         bool canAllocateEnvironmentOnStack = m_buffer.get<bool>();
         bool shouldAllocateEnvironment = m_buffer.get<bool>();
@@ -892,11 +903,15 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
 
     // InterpretedCodeBlock::m_functionStart
     ExtendedNodeLOC functionStart = m_buffer.get<ExtendedNodeLOC>();
-    if (functionStart.index != codeBlock->m_sourceStart) {
+    if (functionStart.index != codeBlock->body().m_sourceStart) {
         throw CodeCacheReader::Error("inconsistent function source position");
     }
-    codeBlock->m_functionStartLine = functionStart.line;
-    codeBlock->m_functionStartColumn = functionStart.column;
+    if (!InterpretedCodeBlock::SourcePosition::isRepresentable(functionStart.line)
+        || !InterpretedCodeBlock::SourcePosition::isRepresentable(functionStart.column)) {
+        throw CodeCacheReader::Error("function source position out of range");
+    }
+    codeBlock->body().m_functionStartLine = functionStart.line;
+    codeBlock->body().m_functionStartColumn = functionStart.column;
 
 #ifndef NDEBUG
     // InterpretedCodeBlock::m_bodyEndLOC
@@ -905,51 +920,51 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
 
 #ifndef ESCARGOT_DEBUGGER
     // InterpretedCodeBlock::m_parameterUsed
-    codeBlock->m_parameterUsed = m_buffer.get<uint16_t>();
+    codeBlock->mutableMetadata().m_parameterUsed = m_buffer.get<uint16_t>();
 #endif
 
-    codeBlock->m_functionLength = m_buffer.get<uint16_t>();
-    codeBlock->m_parameterCount = m_buffer.get<uint16_t>();
-    codeBlock->m_identifierOnStackCount = m_buffer.get<uint16_t>();
-    codeBlock->m_identifierOnHeapCount = m_buffer.get<uint16_t>();
-    codeBlock->m_lexicalBlockStackAllocatedIdentifierMaximumDepth = m_buffer.get<uint16_t>();
+    codeBlock->mutableMetadata().m_functionLength = m_buffer.get<uint16_t>();
+    codeBlock->mutableMetadata().m_parameterCount = m_buffer.get<uint16_t>();
+    codeBlock->mutableMetadata().m_identifierOnStackCount = m_buffer.get<uint16_t>();
+    codeBlock->mutableMetadata().m_identifierOnHeapCount = m_buffer.get<uint16_t>();
+    codeBlock->mutableMetadata().m_lexicalBlockStackAllocatedIdentifierMaximumDepth = m_buffer.get<uint16_t>();
 
-    codeBlock->m_functionBodyBlockIndex = m_buffer.get<LexicalBlockIndex>();
-    codeBlock->m_lexicalBlockIndexFunctionLocatedIn = m_buffer.get<LexicalBlockIndex>();
+    codeBlock->mutableMetadata().m_functionBodyBlockIndex = m_buffer.get<LexicalBlockIndex>();
+    codeBlock->mutableMetadata().m_lexicalBlockIndexFunctionLocatedIn = m_buffer.get<LexicalBlockIndex>();
 
-    codeBlock->m_isFunctionNameUsedBySelf = m_buffer.get<bool>();
-    codeBlock->m_isFunctionNameSaveOnHeap = m_buffer.get<bool>();
-    codeBlock->m_isFunctionNameExplicitlyDeclared = m_buffer.get<bool>();
-    codeBlock->m_canUseIndexedVariableStorage = m_buffer.get<bool>();
-    codeBlock->m_canAllocateVariablesOnStack = m_buffer.get<bool>();
-    codeBlock->m_canAllocateEnvironmentOnStack = m_buffer.get<bool>();
-    codeBlock->m_hasDescendantUsesNonIndexedVariableStorage = m_buffer.get<bool>();
-    codeBlock->m_hasEval = m_buffer.get<bool>();
-    codeBlock->m_hasWith = m_buffer.get<bool>();
-    codeBlock->m_isStrict = m_buffer.get<bool>();
-    codeBlock->m_inWith = m_buffer.get<bool>();
-    codeBlock->m_isEvalCode = m_buffer.get<bool>();
-    codeBlock->m_isEvalCodeInFunction = m_buffer.get<bool>();
-    codeBlock->m_usesArgumentsObject = m_buffer.get<bool>();
-    codeBlock->m_isFunctionExpression = m_buffer.get<bool>();
-    codeBlock->m_isFunctionDeclaration = m_buffer.get<bool>();
-    codeBlock->m_copiesAnnexBFunctionBinding = m_buffer.get<bool>();
-    codeBlock->m_isArrowFunctionExpression = m_buffer.get<bool>();
-    codeBlock->m_isOneExpressionOnlyVirtualArrowFunctionExpression = m_buffer.get<bool>();
-    codeBlock->m_isFunctionBodyOnlyVirtualArrowFunctionExpression = m_buffer.get<bool>();
-    codeBlock->m_isClassConstructor = m_buffer.get<bool>();
-    codeBlock->m_isDerivedClassConstructor = m_buffer.get<bool>();
-    codeBlock->m_isObjectMethod = m_buffer.get<bool>();
-    codeBlock->m_isClassMethod = m_buffer.get<bool>();
-    codeBlock->m_isClassStaticMethod = m_buffer.get<bool>();
-    codeBlock->m_isGenerator = m_buffer.get<bool>();
-    codeBlock->m_isAsync = m_buffer.get<bool>();
-    codeBlock->m_needsVirtualIDOperation = m_buffer.get<bool>();
-    codeBlock->m_hasArrowParameterPlaceHolder = m_buffer.get<bool>();
-    codeBlock->m_hasParameterOtherThanIdentifier = m_buffer.get<bool>();
-    codeBlock->m_allowSuperCall = m_buffer.get<bool>();
-    codeBlock->m_allowSuperProperty = m_buffer.get<bool>();
-    codeBlock->m_allowArguments = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isFunctionNameUsedBySelf = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isFunctionNameSaveOnHeap = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isFunctionNameExplicitlyDeclared = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_canUseIndexedVariableStorage = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_canAllocateVariablesOnStack = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_canAllocateEnvironmentOnStack = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_hasDescendantUsesNonIndexedVariableStorage = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_hasEval = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_hasWith = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isStrict = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_inWith = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isEvalCode = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isEvalCodeInFunction = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_usesArgumentsObject = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isFunctionExpression = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isFunctionDeclaration = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_copiesAnnexBFunctionBinding = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isArrowFunctionExpression = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isOneExpressionOnlyVirtualArrowFunctionExpression = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isFunctionBodyOnlyVirtualArrowFunctionExpression = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isClassConstructor = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isDerivedClassConstructor = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isObjectMethod = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isClassMethod = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isClassStaticMethod = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isGenerator = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_isAsync = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_needsVirtualIDOperation = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_hasArrowParameterPlaceHolder = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_hasParameterOtherThanIdentifier = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_allowSuperCall = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_allowSuperProperty = m_buffer.get<bool>();
+    codeBlock->mutableMetadata().m_allowArguments = m_buffer.get<bool>();
 
     // InterpretedCodeBlockWithRareData
     if (UNLIKELY(hasRareData)) {
@@ -965,7 +980,7 @@ InterpretedCodeBlock* CodeCacheReader::loadInterpretedCodeBlock(Context* context
                 size_t index = m_buffer.get<size_t>();
                 varMap->insert(std::make_pair(m_stringTable->get(stringIndex), index));
             }
-            codeBlock->rareData()->m_identifierInfoMap = varMap;
+            codeBlock->rareData()->m_identifierInfoMap = new FunctionContextNameIndex(*varMap);
         }
 
         if (size_t privateNameSize = m_buffer.get<size_t>()) {
@@ -1317,14 +1332,14 @@ void CodeCacheReader::loadByteCodeStream(Context* context, ByteCodeBlock* block)
             case BlockOperationOpcode: {
                 BlockOperation* bc = static_cast<BlockOperation*>(currentCode);
                 size_t blockIndex = info.dataOffset;
-                ASSERT(blockIndex < codeBlock->m_blockInfosLength);
+                ASSERT(blockIndex < codeBlock->blockInfosLength());
                 bc->m_blockInfo = codeBlock->blockInfos()[blockIndex];
                 break;
             }
             case ReplaceBlockLexicalEnvironmentOperationOpcode: {
                 ReplaceBlockLexicalEnvironmentOperation* bc = static_cast<ReplaceBlockLexicalEnvironmentOperation*>(currentCode);
                 size_t blockIndex = info.dataOffset;
-                ASSERT(blockIndex < codeBlock->m_blockInfosLength);
+                ASSERT(blockIndex < codeBlock->blockInfosLength());
                 bc->m_blockInfo = codeBlock->blockInfos()[blockIndex];
                 break;
             }

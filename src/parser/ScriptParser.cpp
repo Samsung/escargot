@@ -191,7 +191,7 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
         if (!codeBlock->canUseIndexedVariableStorage()) {
             InterpretedCodeBlock* c = codeBlock;
             while (c) {
-                c->m_hasDescendantUsesNonIndexedVariableStorage = true;
+                c->mutableMetadata().m_hasDescendantUsesNonIndexedVariableStorage = true;
                 c = c->parent();
             }
         }
@@ -209,7 +209,7 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
                         if (c != codeBlock && c->isFunctionBodyOnlyVirtualArrowFunctionExpression()
                             && scopeCtx->m_hasClassPrivateNameExpression) {
                             // The static block's environment owns the class home object.
-                            c->m_canAllocateEnvironmentOnStack = false;
+                            c->mutableMetadata().m_canAllocateEnvironmentOnStack = false;
                             break;
                         }
                         if (c != codeBlock && c->isOneExpressionOnlyVirtualArrowFunctionExpression()
@@ -223,7 +223,7 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
                             // same-named declaration. Preserve the existing
                             // allocation for that nested-class edge case.
                             if (!hasShadowedPrivateNameInClassChain(c)) {
-                                c->m_canAllocateEnvironmentOnStack = false;
+                                c->mutableMetadata().m_canAllocateEnvironmentOnStack = false;
                                 break;
                             }
                             if (!scopeCtx->m_hasThisExpression) {
@@ -235,7 +235,7 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
                         // pass
                     } else if (c->isClassConstructor()) {
                         if (scopeCtx->m_hasThisExpression || !hasShadowedPrivateNameInClassChain(c)) {
-                            c->m_canAllocateEnvironmentOnStack = false;
+                            c->mutableMetadata().m_canAllocateEnvironmentOnStack = false;
                         }
                         break;
                     } else if ((c->isClassMethod() || c->isClassStaticMethod()) && scopeCtx->m_hasClassPrivateNameExpression) {
@@ -257,7 +257,7 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
                         // same shadow suppression as field initializers; a
                         // `this` arrow keeps the historical allocation.
                         if (scopeCtx->m_hasThisExpression || !hasShadowedPrivateNameInClassChain(c)) {
-                            c->m_canAllocateEnvironmentOnStack = false;
+                            c->mutableMetadata().m_canAllocateEnvironmentOnStack = false;
                         }
                         break;
                     } else {
@@ -272,7 +272,7 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
             InterpretedCodeBlock* c = codeBlock;
             while (c) {
                 if (c->isKindOfFunction() && (!c->isArrowFunctionExpression() || c->isOneExpressionOnlyVirtualArrowFunctionExpression())) { // ThisEnvironment
-                    c->m_canAllocateEnvironmentOnStack = false;
+                    c->mutableMetadata().m_canAllocateEnvironmentOnStack = false;
                     break;
                 }
                 c = c->parent();
@@ -313,7 +313,7 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
                             InterpretedCodeBlock* p = codeBlock;
                             while (p != argumentsObjectHolder) {
                                 // mark all eval code or arrow function located to the target argumentsObjectHolder to use ArgumentsObject
-                                p->m_usesArgumentsObject = true;
+                                p->mutableMetadata().m_usesArgumentsObject = true;
                                 p = p->parent();
                             }
                             ASSERT(p == argumentsObjectHolder);
@@ -351,7 +351,7 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
                 }
 
                 if (uname == codeBlock->functionName()) {
-                    codeBlock->m_isFunctionNameUsedBySelf = true;
+                    codeBlock->mutableMetadata().m_isFunctionNameUsedBySelf = true;
                 }
             }
         }
@@ -359,14 +359,13 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
 
     size_t childCount = scopeCtx->childCount();
     if (childCount > 0) {
-        InterpretedCodeBlockVector* codeBlockVector = new InterpretedCodeBlockVector();
-        codeBlockVector->resizeWithUninitializedValues(childCount);
+        InterpretedCodeBlockVector* codeBlockVector = InterpretedCodeBlockVector::create(childCount);
 
         ASTScopeContext* childScope = scopeCtx->firstChild();
         for (size_t i = 0; i < childCount; i++) {
             ASSERT(!!childScope);
             InterpretedCodeBlock* newBlock = generateCodeBlockTreeFromASTWalker(ctx, script, childScope, codeBlock, isEvalCode, isEvalCodeInFunction);
-            (*codeBlockVector)[i] = newBlock;
+            codeBlockVector->set(i, newBlock);
             childScope = childScope->nextSibling();
         }
 
@@ -374,6 +373,7 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
         codeBlock->setChildren(codeBlockVector);
     }
 
+    codeBlock->shareMetadata();
     return codeBlock;
 }
 
@@ -394,7 +394,7 @@ void ScriptParser::generateCodeBlockTreeFromASTWalkerPostProcess(InterpretedCode
     }
 
     cb->computeVariables();
-    if (cb->m_identifierOnStackCount > VARIABLE_LIMIT || cb->m_identifierOnHeapCount > VARIABLE_LIMIT || cb->m_lexicalBlockStackAllocatedIdentifierMaximumDepth > VARIABLE_LIMIT
+    if (cb->metadata().m_identifierOnStackCount > VARIABLE_LIMIT || cb->metadata().m_identifierOnHeapCount > VARIABLE_LIMIT || cb->metadata().m_lexicalBlockStackAllocatedIdentifierMaximumDepth > VARIABLE_LIMIT
         || cb->totalStackAllocatedVariableSize() > VARIABLE_LIMIT) {
         auto err = new esprima::Error(new ASCIIStringFromExternalMemory("variable limit exceeded"));
         err->errorCode = ErrorCode::SyntaxError;
@@ -403,6 +403,7 @@ void ScriptParser::generateCodeBlockTreeFromASTWalkerPostProcess(InterpretedCode
         err->index = cb->functionStart().index;
         throw err;
     }
+    cb->shareMetadata();
 }
 
 #if defined(ENABLE_CODE_CACHE)
@@ -451,6 +452,8 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(Optional<Str
             CodeCacheEntry& entry = result.second;
 
             bool loadingDone = codeCache->loadGlobalCache(m_context, cacheIndex, entry, script);
+            if (loadingDone)
+                script->topCodeBlock()->packFunctionBodies();
 
             GC_enable();
 
@@ -492,6 +495,7 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(Optional<Str
 
     // Parsing
     try {
+        InterpretedCodeBlock::MetadataSharingScope metadataSharing;
         ASTClassInfo* outerClassInfo = esprima::generateClassInfoFrom(m_context, parentCodeBlock.unwrap());
 
         programNode = esprima::parseProgram(m_context, sourceView, outerClassInfo,
@@ -521,6 +525,7 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(Optional<Str
         }
 
         generateCodeBlockTreeFromASTWalkerPostProcess(topCodeBlock);
+        topCodeBlock->shareScopeLists();
     } catch (esprima::Error* orgError) {
         // reset ASTAllocator
         m_context->astAllocator().reset();
@@ -568,6 +573,8 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(Optional<Str
             return result;
         }
     }
+
+    topCodeBlock->packFunctionBodies();
 
     // reset ASTAllocator
     m_context->astAllocator().reset();
@@ -736,6 +743,7 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScriptWithDebugger(
 
     // Parsing
     try {
+        InterpretedCodeBlock::MetadataSharingScope metadataSharing;
         ASTClassInfo* outerClassInfo = esprima::generateClassInfoFrom(m_context, parentCodeBlock.unwrap());
 
         programNode = esprima::parseProgram(m_context, sourceView, outerClassInfo, isModule, strictFromOutside, inWith, allowSC, allowSP, allowNewTarget, allowArguments,
@@ -757,6 +765,7 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScriptWithDebugger(
         }
 
         generateCodeBlockTreeFromASTWalkerPostProcess(topCodeBlock);
+        topCodeBlock->shareScopeLists();
     } catch (esprima::Error* orgError) {
         // reset ASTAllocator
         m_context->astAllocator().reset();
@@ -849,33 +858,33 @@ void ScriptParser::dumpCodeBlockTree(InterpretedCodeBlock* topCodeBlock)
     printf(" ");
         PRINT_TAB()
         printf("CodeBlock %p %s %s%s%s(%d:%d -> %d:%d, block %d, body %d)(%s, %s) (E:%d, W:%d, A:%d)\n", cb, cb->m_functionName.string()->toUTF8StringData().data(),
-               cb->m_isStrict ? "Strict " : "",
-               cb->m_isGenerator ? "Generator " : "",
-               cb->m_isAsync ? "Async" : "",
+               cb->metadata().m_isStrict ? "Strict " : "",
+               cb->metadata().m_isGenerator ? "Generator " : "",
+               cb->metadata().m_isAsync ? "Async" : "",
                (int)cb->functionStart().line,
                (int)cb->functionStart().column,
                (int)cb->m_bodyEndLOC.line,
                (int)cb->m_bodyEndLOC.column,
                (int)cb->lexicalBlockIndexFunctionLocatedIn(),
                (int)cb->functionBodyBlockIndex(),
-               cb->m_canAllocateEnvironmentOnStack ? "Stack" : "Heap",
-               cb->m_canUseIndexedVariableStorage ? "Indexed" : "Named",
-               (int)cb->m_hasEval, (int)cb->m_hasWith, (int)cb->m_usesArgumentsObject);
+               cb->metadata().m_canAllocateEnvironmentOnStack ? "Stack" : "Heap",
+               cb->metadata().m_canUseIndexedVariableStorage ? "Indexed" : "Named",
+               (int)cb->metadata().m_hasEval, (int)cb->metadata().m_hasWith, (int)cb->metadata().m_usesArgumentsObject);
 
         PRINT_TAB()
         printf("Names(var): ");
-        for (size_t i = 0; i < cb->m_identifierInfos.size(); i++) {
-            printf("%s(%s, %s, %d), ", cb->m_identifierInfos[i].m_name.string()->toUTF8StringData().data(),
-                   cb->m_identifierInfos[i].m_needToAllocateOnStack ? "Stack" : "Heap",
-                   cb->m_identifierInfos[i].m_isMutable ? "Mutable" : "Inmmutable",
-                   (int)cb->m_identifierInfos[i].m_indexForIndexedStorage);
+        for (size_t i = 0; i < cb->body().m_identifierInfos.size(); i++) {
+            printf("%s(%s, %s, %d), ", cb->identifierInfos()[i].m_name.string()->toUTF8StringData().data(),
+                   cb->identifierInfos()[i].m_needToAllocateOnStack ? "Stack" : "Heap",
+                   cb->identifierInfos()[i].m_isMutable ? "Mutable" : "Inmmutable",
+                   (int)cb->identifierInfos()[i].m_indexForIndexedStorage);
         }
         puts("");
 
         PRINT_TAB_BLOCK()
         printf("Block information: ");
-        ASSERT(cb->scopeContext()->m_childBlockScopes.size() == cb->m_blockInfosLength);
-        for (size_t i = 0; i < cb->m_blockInfosLength; i++) {
+        ASSERT(cb->scopeContext()->m_childBlockScopes.size() == cb->blockInfosLength());
+        for (size_t i = 0; i < cb->blockInfosLength(); i++) {
             puts("");
             PRINT_TAB_BLOCK()
             printf("Block %p %d:%d [%d parent(%d)]: %s, %s", cb->blockInfos()[i], (int)cb->scopeContext()->m_childBlockScopes[i]->m_loc.line, (int)cb->scopeContext()->m_childBlockScopes[i]->m_loc.column, (int)cb->blockInfos()[i]->blockIndex(), (int)cb->blockInfos()[i]->parentBlockIndex(), cb->blockInfos()[i]->canAllocateEnvironmentOnStack() ? "Stack" : "Heap", cb->blockInfos()[i]->shouldAllocateEnvironment() ? "Allocated" : "Skipped");
