@@ -628,7 +628,7 @@ public:
 
     void* operator new(size_t size)
     {
-        constexpr static GC_finalizer_closure data = { bytecodePatternClear, nullptr };
+        constexpr static GC_finalizer_closure data = { bytecodePatternClear };
         return GC_finalized_atomic_malloc(size, &data);
     }
 

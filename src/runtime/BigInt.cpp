@@ -327,7 +327,7 @@ void BigInt::clear(void* obj, void* cd)
 
 void* BigInt::operator new(size_t size)
 {
-    constexpr static GC_finalizer_closure data = { BigInt::clear, nullptr };
+    constexpr static GC_finalizer_closure data = { BigInt::clear };
     return GC_finalized_atomic_malloc(size, &data);
 }
 

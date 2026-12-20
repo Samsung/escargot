@@ -108,7 +108,7 @@ void* IntlDurationFormatObject::operator new(size_t size)
     }
     return Heap::mallocCompressedFinalized(Heap::CompressedType::IntlDurationFormatObject, size, intlDurationFormatClear);
 #else
-    constexpr static GC_finalizer_closure data = { intlDurationFormatClear, nullptr };
+    constexpr static GC_finalizer_closure data = { intlDurationFormatClear };
     return GC_finalized_malloc(size, &data);
 #endif
 }

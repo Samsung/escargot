@@ -5985,7 +5985,7 @@ TEST(GCLeak, SymbolFinalizersCollectCallbackDataSelfCycles)
 
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT) && defined(ENABLE_ICU) && defined(ENABLE_INTL)
 struct NativeFinalizerCounter {
-    GC_finalizer_closure cleanup = { nullptr, nullptr };
+    GC_finalizer_closure cleanup = {};
     size_t nativeCount = 0;
     size_t objectCount = 0;
 };
@@ -5994,7 +5994,7 @@ static void countedNativeFinalizer(void* object, void* data)
 {
     auto* counter = static_cast<NativeFinalizerCounter*>(data);
     ++counter->nativeCount;
-    counter->cleanup.proc(object, counter->cleanup.cd);
+    counter->cleanup.proc(object, nullptr);
 }
 
 #if defined(__GNUC__)
@@ -6010,8 +6010,9 @@ createIntlFinalizerTargets(ContextRef* context, NativeFinalizerCounter* counter)
             ObjectRef* target = constructor->construct(state, 0, nullptr)->asObject();
             // Observe the actual Intl resource cleanup, rather than substituting
             // an unrelated finalizer or inferring cleanup from RSS.
-            GC_REGISTER_FINALIZER_NO_ORDER(target, countedNativeFinalizer, counter,
-                                           &counter->cleanup.proc, &counter->cleanup.cd);
+            void* cleanupData;
+            GC_REGISTER_FINALIZER_NO_ORDER(target, countedNativeFinalizer, counter, &counter->cleanup.proc, &cleanupData);
+            EXPECT_EQ(cleanupData, nullptr);
             EXPECT_NE(counter->cleanup.proc, nullptr);
             Memory::gcRegisterFinalizer(target, finalizerTester, &counter->objectCount);
             Memory::gcUnregisterFinalizer(target, finalizerTester, &counter->objectCount);

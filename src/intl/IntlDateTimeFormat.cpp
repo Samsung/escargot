@@ -549,7 +549,7 @@ void* IntlDateTimeFormatObject::operator new(size_t size)
     }
     return Heap::mallocCompressedFinalized(Heap::CompressedType::IntlDateTimeFormatObject, size, intlDateTimeFormatClear);
 #else
-    constexpr static GC_finalizer_closure data = { intlDateTimeFormatClear, nullptr };
+    constexpr static GC_finalizer_closure data = { intlDateTimeFormatClear };
     return GC_finalized_malloc(size, &data);
 #endif
 }
