@@ -83,6 +83,7 @@ FILE (GLOB_RECURSE ESCARGOT_SRC ${ESCARGOT_ROOT}/src/*.cpp)
 FILE (GLOB YARR_SRC ${ESCARGOT_THIRD_PARTY_ROOT}/yarr/*.cpp)
 FILE (GLOB DOUBLE_CONVERSION_SRC ${ESCARGOT_THIRD_PARTY_ROOT}/double_conversion/*.cc)
 IF (ESCARGOT_V8_COMPAT)
+    LIST(APPEND ESCARGOT_DEFINITIONS -DESCARGOT_V8_COMPAT)
     # Keep runtime-only operations out of the public embedding API.
     LIST(APPEND ESCARGOT_SRC ${ESCARGOT_ROOT}/compat/v8/V8Operations.cpp)
     # Cobalt includes a different copy of double-conversion. Keep Escargot's

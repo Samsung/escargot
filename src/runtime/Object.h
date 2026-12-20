@@ -169,6 +169,11 @@ struct ObjectExtendedExtraData : public gc {
 #endif
     Optional<ObjectPrivateMemberDataChain*> m_privateMemberChain;
     Optional<FunctionObject*> m_meaningfulConstructor;
+#if defined(ESCARGOT_V8_COMPAT)
+    Value m_arrayBufferDetachKey;
+    size_t m_detachedMaxByteLength = 0;
+    bool m_isExternalArrayBuffer = false;
+#endif
     ObjectExtendedExtraData(Optional<void*> e)
         : m_extraData(e)
         , m_removedFinalizerCount(0)

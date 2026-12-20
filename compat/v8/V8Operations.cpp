@@ -14,6 +14,7 @@
 #include "runtime/VMInstance.h"
 #include "runtime/ProxyObject.h"
 #include "runtime/ArrayObject.h"
+#include "runtime/ArrayBufferObject.h"
 #include "runtime/KeyedCollectionHashIndex.h"
 #include "runtime/MapObject.h"
 #include "runtime/SetObject.h"
@@ -323,6 +324,61 @@ ValueRef* V8Operations::toPrimitive(ExecutionStateRef* state, ValueRef* value)
 ValueRef* V8Operations::toNumeric(ExecutionStateRef* state, ValueRef* value)
 {
     return toRef(toImpl(value).toNumeric(*toImpl(state)).first);
+}
+
+BackingStoreRef* V8Operations::resizableStore(size_t size, size_t maximum)
+{
+    return toRef(BackingStore::createDefaultResizableNonSharedBackingStore(size, maximum));
+}
+
+#if defined(ENABLE_THREADING)
+BackingStoreRef* V8Operations::sharedStore(void* data, size_t size, BackingStoreRef::BackingStoreRefDeleterCallback deleter, void* owner)
+{
+    return toRef(BackingStore::createSharedBackingStore(new SharedDataBlockInfo(data, size, deleter, owner)));
+}
+#endif
+
+size_t V8Operations::maxByteLength(BackingStoreRef* store)
+{
+    auto* backing = toImpl(store);
+    return backing->isResizable() ? backing->maxByteLength() : backing->byteLength();
+}
+
+bool V8Operations::isResizable(BackingStoreRef* store)
+{
+    return toImpl(store)->isResizable();
+}
+
+size_t V8Operations::maxByteLength(ArrayBufferRef* buffer)
+{
+    return toImpl(buffer)->maxByteLengthForEmbedder();
+}
+
+bool V8Operations::isExternal(ArrayBufferRef* buffer)
+{
+    return toImpl(buffer)->isExternal();
+}
+
+void V8Operations::markExternal(ArrayBufferRef* buffer)
+{
+    toImpl(buffer)->markExternal();
+}
+
+void V8Operations::setDetachKey(ArrayBufferObjectRef* buffer, ValueRef* key)
+{
+    toImpl(buffer)->setDetachKey(toImpl(key));
+}
+
+void V8Operations::detach(ExecutionStateRef* state, ArrayBufferObjectRef* buffer, ValueRef* key)
+{
+    toImpl(buffer)->checkDetachKey(*toImpl(state), toImpl(key));
+    toImpl(buffer)->detachArrayBuffer();
+}
+
+size_t V8Operations::viewOffset(ArrayBufferViewRef* view)
+{
+    auto* native = toImpl(view);
+    return native->buffer()->isDetachedBuffer() ? 0 : native->originalByteOffset();
 }
 
 } // namespace Escargot

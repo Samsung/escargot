@@ -17,6 +17,16 @@ namespace Escargot {
 // cross this boundary. Both sides use the same public Ref representation.
 class ESCARGOT_EXPORT V8Operations {
 public:
+    static BackingStoreRef* resizableStore(size_t size, size_t maximum);
+    static BackingStoreRef* sharedStore(void* data, size_t size, BackingStoreRef::BackingStoreRefDeleterCallback deleter, void* owner);
+    static size_t maxByteLength(BackingStoreRef* store);
+    static bool isResizable(BackingStoreRef* store);
+    static size_t maxByteLength(ArrayBufferRef* buffer);
+    static bool isExternal(ArrayBufferRef* buffer);
+    static void markExternal(ArrayBufferRef* buffer);
+    static void setDetachKey(ArrayBufferObjectRef* buffer, ValueRef* key);
+    static void detach(ExecutionStateRef* state, ArrayBufferObjectRef* buffer, ValueRef* key);
+    static size_t viewOffset(ArrayBufferViewRef* view);
     static bool canReplaceBuffer(StringRef* string);
     static bool replaceBuffer(StringRef* string, const void* data, size_t size, bool oneByte);
     static StringRef* concat(StringRef* left, StringRef* right);

@@ -151,7 +151,7 @@ static Value builtinArrayBufferTransfer(ExecutionState& state, Value thisValue, 
         }
     }
 
-    obj->throwTypeErrorIfDetached(state);
+    obj->checkTransfer(state);
     Optional<uint64_t> maxLength;
     if (obj->isResizableArrayBuffer()) {
         maxLength = obj->maxByteLength();
@@ -186,7 +186,7 @@ static Value builtinArrayBufferTransferToFixedLength(ExecutionState& state, Valu
         }
     }
 
-    obj->throwTypeErrorIfDetached(state);
+    obj->checkTransfer(state);
     ArrayBuffer* newValue = ArrayBufferObject::allocateArrayBuffer(state, state.context()->globalObject()->arrayBuffer(), newByteLength, newByteLength, false);
     // Let copyLength be min(newByteLength, O.[[ArrayBufferByteLength]]).
     // Perform CopyDataBlockBytes(toBlock, 0, fromBlock, 0, copyLength).

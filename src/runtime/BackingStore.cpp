@@ -182,7 +182,7 @@ void SharedDataBlockInfo::deref()
         if (isGrowable()) {
             m_deleter(m_data, maxByteLength(), nullptr);
         } else {
-            m_deleter(m_data, m_byteLength, nullptr);
+            m_deleter(m_data, m_byteLength, m_deleterData.unwrap());
         }
 
         m_data = nullptr;

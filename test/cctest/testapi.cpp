@@ -7755,6 +7755,17 @@ TEST_F(V8Compat, SharedArrayBuffersShareBackingStoreAcrossLocalScopes)
     EXPECT_EQ(first->ByteLength(), 16u);
     EXPECT_EQ(first->GetBackingStore()->Data(), second->GetBackingStore()->Data());
     EXPECT_TRUE(second->GetBackingStore()->IsShared());
+    auto view = v8::Uint32Array::New(second, 4, 2);
+    ASSERT_FALSE(view.IsEmpty());
+    EXPECT_TRUE(view->Buffer() == second);
+    EXPECT_TRUE(view->Buffer()->IsSharedArrayBuffer());
+    EXPECT_FALSE(view->Buffer()->IsDetachable());
+    EXPECT_EQ(view->GetContents({}).data(), static_cast<uint8_t*>(first->Data()) + 4);
+    auto bytes = v8::DataView::New(first, 3, 6);
+    ASSERT_FALSE(bytes.IsEmpty());
+    EXPECT_TRUE(bytes->Buffer() == first);
+    EXPECT_EQ(bytes->ByteLength(), 6u);
+    EXPECT_TRUE(v8::ArrayBuffer::New(isolate(), store).IsEmpty());
     expose("sharedFirst", first);
     expose("sharedSecond", second);
     store.reset();
@@ -9883,6 +9894,107 @@ TEST_F(V8CompatSafety, Utf8ScriptOwnsInputAndPreservesSourceAfterCollection)
     ASSERT_TRUE(caught.HasCaught());
     EXPECT_EQ(text(caught.Message()->GetScriptResourceName()), "utf8-source.js");
 }
+
+TEST_F(V8CompatSafety, KeyedDetachAndResizableViewsPreserveBackingStoreSemantics)
+{
+    auto store = v8::ArrayBuffer::NewResizableBackingStore(8, 16);
+    ASSERT_TRUE(store);
+    EXPECT_TRUE(store->IsResizableByUserJavaScript());
+    EXPECT_EQ(store->MaxByteLength(), 16u);
+    auto buffer = v8::ArrayBuffer::New(isolate(), std::move(store));
+    ASSERT_FALSE(buffer.IsEmpty());
+    expose("bytes", buffer);
+    auto view = v8::Uint16Array::New(buffer, 2, 3);
+    ASSERT_FALSE(view.IsEmpty());
+    EXPECT_EQ(view->GetContents({}).data(), static_cast<uint8_t*>(buffer->Data()) + 2);
+    eval("bytes.resize(3)");
+    EXPECT_EQ(view->ByteOffset(), 2u);
+    EXPECT_EQ(view->Length(), 0u);
+    EXPECT_TRUE(view->GetContents({}).empty());
+    eval("bytes.resize(10)");
+    EXPECT_EQ(view->Length(), 3u);
+    EXPECT_EQ(view->ByteLength(), 6u);
+    EXPECT_EQ(buffer->ByteLength(), 10u);
+    auto key = v8::Object::New(isolate());
+    buffer->SetDetachKey(key);
+    collectV8WeakObjects(isolate());
+    EXPECT_TRUE(eval("try { bytes.transfer(); false } catch(e) { e instanceof TypeError }")->BooleanValue(isolate()));
+    EXPECT_TRUE(eval("try { bytes.transferToFixedLength(); false } catch(e) { e instanceof TypeError }")->BooleanValue(isolate()));
+    {
+        v8::TryCatch caught(isolate());
+        EXPECT_TRUE(buffer->Detach(v8::Object::New(isolate())).IsNothing());
+        EXPECT_TRUE(caught.HasCaught());
+    }
+    EXPECT_FALSE(buffer->WasDetached());
+    EXPECT_TRUE(buffer->Detach(key).FromJust());
+    EXPECT_TRUE(buffer->WasDetached());
+    EXPECT_EQ(buffer->ByteLength(), 0u);
+    EXPECT_EQ(buffer->MaxByteLength(), 16u);
+    EXPECT_EQ(buffer->GetBackingStore()->MaxByteLength(), 0u);
+    EXPECT_EQ(view->ByteOffset(), 0u);
+    EXPECT_TRUE(v8::DataView::New(buffer, 0, 0).IsEmpty());
+}
+
+TEST_F(V8CompatSafety, BackingStoreAllocationFailureAndLegacyOwnership)
+{
+    using Init = v8::BackingStoreInitializationMode;
+    using Failure = v8::BackingStoreOnFailureMode;
+    size_t tooLarge = v8::ArrayBuffer::kMaxByteLength + 1;
+    EXPECT_TRUE(v8::ArrayBuffer::MaybeNew(isolate(), tooLarge).IsEmpty());
+    EXPECT_FALSE(v8::ArrayBuffer::NewBackingStore(isolate(), tooLarge, Init::kUninitialized, Failure::kReturnNull));
+    EXPECT_FALSE(v8::ArrayBuffer::NewResizableBackingStore(2, 1));
+    auto store = v8::ArrayBuffer::NewBackingStore(isolate(), 4, Init::kUninitialized);
+    ASSERT_TRUE(store);
+    std::memset(store->Data(), 42, 4);
+    store = v8::BackingStore::Reallocate(isolate(), std::move(store), 8);
+    ASSERT_TRUE(store);
+    EXPECT_EQ(static_cast<uint8_t*>(store->Data())[3], 42);
+    EXPECT_EQ(static_cast<uint8_t*>(store->Data())[4], 0);
+    auto buffer = v8::ArrayBuffer::New(isolate(), std::move(store));
+    EXPECT_FALSE(buffer->IsExternal());
+    auto contents = buffer->Externalize();
+    EXPECT_TRUE(buffer->IsExternal());
+    EXPECT_EQ(contents.AllocationBase(), buffer->Data());
+    EXPECT_EQ(contents.AllocationLength(), 8u);
+    buffer->Detach();
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(static_cast<uint8_t*>(contents.Data())[0], 42);
+    contents.Deleter()(contents.Data(), contents.ByteLength(), contents.DeleterData());
+}
+
+#if defined(ENABLE_THREADING)
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void retainSharedBytes(v8::Isolate* isolate, const std::shared_ptr<int>& releases)
+{
+    v8::HandleScope handles(isolate);
+    auto store = v8::SharedArrayBuffer::NewBackingStore(
+        new uint8_t[8](), 8,
+        [](void* data, size_t, void* owner) {
+            std::unique_ptr<std::shared_ptr<int>> count(static_cast<std::shared_ptr<int>*>(owner));
+            ++**count;
+            delete[] static_cast<uint8_t*>(data);
+        },
+        new std::shared_ptr<int>(releases));
+    auto buffer = v8::SharedArrayBuffer::New(isolate, std::move(store));
+    ASSERT_FALSE(buffer.IsEmpty());
+    auto view = v8::Uint8Array::New(buffer, 0, 8);
+    collectV8WeakObjects(isolate);
+    EXPECT_EQ(*releases, 0);
+    EXPECT_EQ(view->GetContents({}).size(), 8u);
+}
+
+TEST_F(V8CompatSafety, SharedBufferReleasesExternalOwnerOnce)
+{
+    auto releases = std::make_shared<int>(0);
+    retainSharedBytes(isolate(), releases);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(*releases, 1);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(*releases, 1);
+}
+#endif
 
 TEST_F(V8CompatSafety, DefaultArrayBufferAllocatorClearsReusedStorage)
 {

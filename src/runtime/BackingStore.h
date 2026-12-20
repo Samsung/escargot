@@ -238,14 +238,17 @@ private:
 #if defined(ENABLE_THREADING)
 class SharedDataBlockInfo {
 public:
-    SharedDataBlockInfo(void* data, size_t byteLength, BackingStoreDeleterCallback deleter)
+    SharedDataBlockInfo(void* data, size_t byteLength, BackingStoreDeleterCallback deleter, Optional<void*> deleterData = nullptr)
         : m_data(data)
         , m_byteLength(byteLength)
         , m_refCount(0)
         , m_deleter(deleter)
+        , m_deleterData(deleterData)
     {
         ASSERT(!!deleter);
     }
+
+    Optional<void*> deleterData() const { return m_deleterData; }
 
     virtual ~SharedDataBlockInfo() {}
 
@@ -302,6 +305,7 @@ protected:
     std::atomic<size_t> m_byteLength;
     std::atomic<size_t> m_refCount;
     BackingStoreDeleterCallback m_deleter;
+    Optional<void*> m_deleterData;
 };
 
 class GrowableSharedDataBlockInfo : public SharedDataBlockInfo {
@@ -363,8 +367,7 @@ public:
 
     virtual void* deleterData() const override
     {
-        ASSERT_NOT_REACHED();
-        return nullptr;
+        return m_sharedDataBlockInfo->deleterData().unwrap();
     }
 
     virtual SharedDataBlockInfo* sharedDataBlockInfo() const override

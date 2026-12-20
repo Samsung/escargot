@@ -58,6 +58,7 @@ class Array;
 class ArrayBuffer;
 class SharedArrayBuffer;
 class BackingStore;
+class PageAllocator;
 class ArrayBufferView;
 class TypedArray;
 class DataView;
@@ -860,59 +861,149 @@ public:
     MaybeLocal<Object> Exec(Local<Context> context, Local<String> subject);
 };
 
-class ArrayBuffer : public Object {
-public:
-    static ArrayBuffer* Cast(v8::Value* value) { return static_cast<ArrayBuffer*>(value); }
-    class Allocator {
-    public:
-        virtual ~Allocator() = default;
-        virtual void* Allocate(size_t length) = 0;
-        virtual void* AllocateUninitialized(size_t length) = 0;
-        virtual void Free(void* data, size_t length) = 0;
-        static Allocator* NewDefaultAllocator();
-    };
-    struct Contents {
-        void* Data() const { return data.value_or(nullptr); }
-        size_t ByteLength() const { return byteLength; }
-        Optional<void*> data;
-        size_t byteLength = 0;
-    };
-
-    explicit ArrayBuffer(Escargot::ArrayBufferObjectRef* value);
-    Data* clone() const override;
-    static Local<ArrayBuffer> New(Isolate* isolate, size_t byteLength);
-    static Local<ArrayBuffer> New(Isolate* isolate, std::shared_ptr<BackingStore> backingStore);
-    static Local<ArrayBuffer> New(Isolate* isolate, void* data,
-                                  size_t byteLength, ArrayBufferCreationMode mode);
-    size_t ByteLength() const;
-    Contents GetContents() const;
-    std::shared_ptr<BackingStore> GetBackingStore() const;
-    bool IsDetachable() const { return true; }
-    void Detach();
-};
+enum class BackingStoreInitializationMode { kZeroInitialized, kUninitialized };
+enum class BackingStoreOnFailureMode { kReturnNull, kOutOfMemory };
 
 class BackingStore {
 public:
+    using DeleterCallback = void (*)(void*, size_t, void*);
     explicit BackingStore(Escargot::BackingStoreRef* value);
     void* Data() const;
     size_t ByteLength() const;
+    size_t MaxByteLength() const;
     bool IsShared() const;
+    bool IsResizableByUserJavaScript() const;
+    static void EmptyDeleter(void*, size_t, void*) {}
+    static std::unique_ptr<BackingStore> Reallocate(Isolate* isolate,
+                                                    std::unique_ptr<BackingStore> store,
+                                                    size_t byteLength);
     Escargot::BackingStoreRef* escargotBackingStore() const { return m_value.get(); }
 
 private:
     mutable Escargot::PersistentRefHolder<Escargot::BackingStoreRef> m_value;
 };
 
-class SharedArrayBuffer : public Object {
+using BackingStoreDeleterCallback = BackingStore::DeleterCallback;
+
+class ArrayBuffer : public Object {
+public:
+    static ArrayBuffer* Cast(v8::Value* value) { return static_cast<ArrayBuffer*>(value); }
+    static constexpr size_t kMaxByteLength = Escargot::ArrayBufferRef::MaxByteLength;
+    class Allocator {
+    public:
+        enum class AllocationMode { kNormal, kReservation };
+        virtual ~Allocator() = default;
+        virtual void* Allocate(size_t length) = 0;
+        virtual void* AllocateUninitialized(size_t length) = 0;
+        virtual void Free(void* data, size_t length) = 0;
+        virtual void* Reallocate(void* data, size_t oldLength, size_t newLength);
+        virtual size_t MaxAllocationSize() const { return kMaxByteLength; }
+        virtual PageAllocator* GetPageAllocator() { return nullptr; }
+        static Allocator* NewDefaultAllocator();
+    };
+    class Contents {
+    public:
+        using DeleterCallback = BackingStore::DeleterCallback;
+        void* Data() const { return m_data.value_or(nullptr); }
+        size_t ByteLength() const { return m_byteLength; }
+        void* AllocationBase() const { return Data(); }
+        size_t AllocationLength() const { return m_allocationLength; }
+        Allocator::AllocationMode AllocationMode() const { return Allocator::AllocationMode::kNormal; }
+        DeleterCallback Deleter() const;
+        void* DeleterData() const { return m_owner.value_or(nullptr); }
+
+    private:
+        friend class ArrayBuffer;
+        Optional<void*> m_data;
+        size_t m_byteLength = 0;
+        size_t m_allocationLength = 0;
+        Optional<std::shared_ptr<BackingStore>*> m_owner;
+    };
+
+    explicit ArrayBuffer(Escargot::ArrayBufferRef* value);
+    v8::Data* clone() const override;
+    static Local<ArrayBuffer> New(Isolate* isolate, size_t byteLength,
+                                  BackingStoreInitializationMode mode = BackingStoreInitializationMode::kZeroInitialized);
+    static MaybeLocal<ArrayBuffer> MaybeNew(Isolate* isolate, size_t byteLength,
+                                            BackingStoreInitializationMode mode = BackingStoreInitializationMode::kZeroInitialized);
+    static Local<ArrayBuffer> New(Isolate* isolate, std::shared_ptr<BackingStore> backingStore);
+    static Local<ArrayBuffer> New(Isolate* isolate, void* data, size_t byteLength,
+                                  ArrayBufferCreationMode mode = ArrayBufferCreationMode::kExternalized);
+    static std::unique_ptr<BackingStore> NewBackingStore(
+        Isolate* isolate, size_t byteLength,
+        BackingStoreInitializationMode mode = BackingStoreInitializationMode::kZeroInitialized,
+        BackingStoreOnFailureMode onFailure = BackingStoreOnFailureMode::kOutOfMemory);
+    static std::unique_ptr<BackingStore> NewBackingStore(void* data, size_t byteLength,
+                                                         BackingStore::DeleterCallback deleter, void* deleterData);
+    static std::unique_ptr<BackingStore> NewResizableBackingStore(size_t byteLength, size_t maxByteLength);
+    size_t ByteLength() const;
+    size_t MaxByteLength() const;
+    void* Data() const;
+    Contents GetContents() const;
+    bool IsExternal() const;
+    Contents Externalize();
+    void Externalize(const std::shared_ptr<BackingStore>& store);
+    std::shared_ptr<BackingStore> GetBackingStore() const;
+    bool IsDetachable() const { return !IsSharedArrayBuffer(); }
+    bool WasDetached() const;
+    bool IsResizableByUserJavaScript() const;
+    void SetDetachKey(Local<Value> key);
+    Maybe<bool> Detach(Local<Value> key);
+    void Detach();
+
+    Escargot::ArrayBufferRef* escargotBuffer() const { return static_cast<Escargot::ArrayBufferRef*>(escargotValue()); }
+};
+
+// V8 exposes both kinds of buffers through ArrayBufferView::Buffer().
+class SharedArrayBuffer : public ArrayBuffer {
 public:
     static SharedArrayBuffer* Cast(v8::Value* value) { return static_cast<SharedArrayBuffer*>(value); }
     explicit SharedArrayBuffer(Escargot::SharedArrayBufferObjectRef* value);
-    Data* clone() const override;
-    static Local<SharedArrayBuffer> New(Isolate* isolate, size_t byteLength);
-    static Local<SharedArrayBuffer> New(Isolate* isolate,
-                                        std::shared_ptr<BackingStore> backingStore);
-    std::shared_ptr<BackingStore> GetBackingStore() const;
-    size_t ByteLength() const;
+    v8::Data* clone() const override;
+    static Local<SharedArrayBuffer> New(Isolate* isolate, size_t byteLength,
+                                        BackingStoreInitializationMode mode = BackingStoreInitializationMode::kZeroInitialized);
+    static MaybeLocal<SharedArrayBuffer> MaybeNew(Isolate* isolate, size_t byteLength,
+                                                  BackingStoreInitializationMode mode = BackingStoreInitializationMode::kZeroInitialized);
+    static Local<SharedArrayBuffer> New(Isolate* isolate, std::shared_ptr<BackingStore> backingStore);
+    static Local<SharedArrayBuffer> New(Isolate* isolate, void* data, size_t byteLength,
+                                        ArrayBufferCreationMode mode = ArrayBufferCreationMode::kExternalized);
+    static std::unique_ptr<BackingStore> NewBackingStore(
+        Isolate* isolate, size_t byteLength,
+        BackingStoreInitializationMode mode = BackingStoreInitializationMode::kZeroInitialized,
+        BackingStoreOnFailureMode onFailure = BackingStoreOnFailureMode::kOutOfMemory);
+    static std::unique_ptr<BackingStore> NewBackingStore(void* data, size_t byteLength,
+                                                         BackingStore::DeleterCallback deleter, void* deleterData);
+};
+
+template <typename T>
+class MemorySpan {
+public:
+    constexpr MemorySpan() = default;
+    constexpr MemorySpan(T* data, size_t length)
+        : m_data(data ? Optional<T*>(data) : std::nullopt)
+        , m_size(length)
+    {
+    }
+    template <size_t N>
+    constexpr MemorySpan(T (&items)[N])
+        : MemorySpan(items, N)
+    {
+    }
+    template <size_t N>
+    constexpr MemorySpan(std::array<T, N>& items)
+        : MemorySpan(items.data(), N)
+    {
+    }
+    constexpr T* data() const { return m_data.value_or(nullptr); }
+    constexpr size_t size() const { return m_size; }
+    constexpr bool empty() const { return !m_size; }
+    constexpr T* begin() const { return data(); }
+    constexpr T* end() const { return empty() ? data() : data() + m_size; }
+    constexpr T& operator[](size_t index) const { return data()[index]; }
+
+private:
+    Optional<T*> m_data;
+    size_t m_size = 0;
 };
 
 class ArrayBufferView : public Object {
@@ -925,6 +1016,7 @@ public:
     size_t ByteOffset() const;
     size_t ByteLength() const;
     size_t CopyContents(void* destination, size_t byteLength) const;
+    MemorySpan<uint8_t> GetContents(MemorySpan<uint8_t> storage);
 };
 
 class TypedArray : public ArrayBufferView {
@@ -1509,6 +1601,7 @@ private:
     Data* escapeHandle(Data* value, size_t& boundary);
     friend class HandleScope;
     friend class ArrayBuffer;
+    friend class SharedArrayBuffer;
     friend class EscapableHandleScope;
     friend class Context;
     friend class Script;

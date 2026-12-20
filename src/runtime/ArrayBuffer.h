@@ -107,6 +107,42 @@ public:
         return m_isResizable;
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    bool isExternal() { return hasExtendedExtraData() && extendedExtraData()->m_isExternalArrayBuffer; }
+    void markExternal() { ensureExtendedExtraData()->m_isExternalArrayBuffer = true; }
+
+    size_t maxByteLengthForEmbedder()
+    {
+        if (isDetachedBuffer()) {
+            return hasExtendedExtraData() ? extendedExtraData()->m_detachedMaxByteLength : 0;
+        }
+        return isResizableArrayBuffer() ? maxByteLength() : byteLength();
+    }
+
+    void setDetachKey(const Value& key)
+    {
+        if (!key.isUndefined() || hasExtendedExtraData()) {
+            ensureExtendedExtraData()->m_arrayBufferDetachKey = key;
+        }
+    }
+
+    void checkDetachKey(ExecutionState& state, const Value& key)
+    {
+        const Value expected = hasExtendedExtraData() ? extendedExtraData()->m_arrayBufferDetachKey : Value();
+        if (UNLIKELY(!expected.equalsTo(state, key))) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "ArrayBuffer detach key mismatch");
+        }
+    }
+#endif
+
+    void checkTransfer(ExecutionState& state)
+    {
+        throwTypeErrorIfDetached(state);
+#if defined(ESCARGOT_V8_COMPAT)
+        checkDetachKey(state, Value());
+#endif
+    }
+
     ALWAYS_INLINE void throwTypeErrorIfDetached(ExecutionState& state)
     {
         if (UNLIKELY(isDetachedBuffer())) {

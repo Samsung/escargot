@@ -145,6 +145,12 @@ void ArrayBufferObject::attachBuffer(BackingStore* backingStore)
 
 void ArrayBufferObject::detachArrayBuffer()
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    // The C++ API retains the maximum after detachment, unlike the JS getter.
+    if (!isDetachedBuffer() && maxByteLengthForEmbedder()) {
+        ensureExtendedExtraData()->m_detachedMaxByteLength = maxByteLengthForEmbedder();
+    }
+#endif
     updateBackingStore(nullptr);
 }
 
