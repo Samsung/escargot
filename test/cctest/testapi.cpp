@@ -3228,6 +3228,17 @@ TEST(ObjectPropertyDescriptor, Basic1)
 TEST(RegExp, Basic1)
 {
     Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        auto checkSource = [&](const char* pattern, const char* expected) {
+            auto* expression = RegExpObjectRef::create(state, StringRef::createFromASCII(pattern, strlen(pattern)));
+            EXPECT_TRUE(expression->source()->equalsWithASCIIString(expected, strlen(expected)));
+        };
+        checkSource("//", "\\/\\/");
+        checkSource("/a//", "\\/a\\/\\/");
+        checkSource("[a/]", "[a/]");
+        checkSource("[a\\]/]", "[a\\]/]");
+        checkSource("\\\n", "\\n");
+        checkSource("a\rb\n", "a\\rb\\n");
+
         auto re = RegExpObjectRef::create(state, StringRef::createFromASCII("foo"),
                                           RegExpObjectRef::RegExpObjectOption::None);
         EXPECT_TRUE(re->isRegExpObject());
