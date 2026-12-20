@@ -111,6 +111,12 @@ ObjectRareData::ObjectRareData(Optional<Object*> obj)
     , m_isInlineCacheable(true)
     , m_hasExtendedExtraData(false)
     , m_isHTMLDDA(false)
+#if defined(ESCARGOT_V8_COMPAT)
+    , m_isImmutablePrototype(false)
+    , m_isCodeLike(false)
+    , m_hasNamedInterceptor(false)
+    , m_hasIndexedInterceptor(false)
+#endif
     , m_arrayObjectFastModeBufferExpandCount(0)
     , m_extraData(nullptr)
     , m_prototype(obj ? obj->m_prototype.get() : nullptr)
@@ -745,6 +751,11 @@ bool Object::setPrototype(ExecutionState& state, const Value& proto)
     if (proto == lastPrototype) {
         return true;
     }
+#if defined(ESCARGOT_V8_COMPAT)
+    if (hasRareData() && rareData()->m_isImmutablePrototype) {
+        return false;
+    }
+#endif
 
     // 2. Let extensible be the value of the [[Extensible]] internal slot of O.
     // 5. If extensible is false, return false.
@@ -927,7 +938,10 @@ bool Object::defineOwnPropertyMethod(ExecutionState& state, const ObjectProperty
         }
 
         bool shouldDelete = false;
-        Value v = current.isNativeAccessorProperty() ? this->get(state, P).value(state, this) : Value(m_values[idx]);
+        // A native property's slot holds callback data. A write must not
+        // invoke its getter, which may itself redefine the property. The
+        // non-configurable, read-only check below reads the value if needed.
+        Value v = current.isNativeAccessorProperty() ? Value() : Value(m_values[idx]);
         ObjectPropertyDescriptor newDesc = ObjectPropertyDescriptor::fromObjectStructurePropertyDescriptor(current, v);
 
         // If IsGenericDescriptor(Desc) is true, then
@@ -969,8 +983,8 @@ bool Object::defineOwnPropertyMethod(ExecutionState& state, const ObjectProperty
                 }
                 // If the [[Writable]] field of current is false, then
                 // Reject, if the [[Value]] field of Desc is present and SameValue(Desc.[[Value]], current.[[Value]]) is false.
-                if (!item->isWritable() && desc.isValuePresent() && !desc.value().equalsToByTheSameValueAlgorithm(state, getOwnDataPropertyUtilForObject(state, idx, this))) {
-                    return false;
+                if (!item->isWritable()) {
+                    return !desc.isValuePresent() || desc.value().equalsToByTheSameValueAlgorithm(state, getOwnDataPropertyUtilForObject(state, idx, this));
                 }
             }
         }
@@ -1041,10 +1055,16 @@ bool Object::defineOwnPropertyMethod(ExecutionState& state, const ObjectProperty
             }
         } else {
             auto oldDesc = findResult.second.value();
-            if (newDesc.isDataDescriptor() && oldDesc->isNativeAccessorProperty() && !oldDesc->nativeGetterSetterData()->m_replaceOnWrite) {
-                auto newNative = new ObjectPropertyNativeGetterSetterData(newDesc.isWritable(), newDesc.isEnumerable(), newDesc.isConfigurable(),
-                                                                          oldDesc->nativeGetterSetterData()->m_getter, oldDesc->nativeGetterSetterData()->m_setter);
-                m_structure = m_structure->replacePropertyDescriptor(idx, ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(newNative));
+            if (newDesc.isDataDescriptor() && oldDesc->isNativeAccessorProperty()
+                && (!desc.isValuePresent() || !oldDesc->nativeGetterSetterData()->m_replaceOnWrite)) {
+                auto* native = oldDesc->nativeGetterSetterData();
+                auto* updated = new ObjectPropertyNativeGetterSetterData(newDesc.isWritable(), newDesc.isEnumerable(), newDesc.isConfigurable(),
+                                                                         native->m_getter, native->m_setter, native->m_actsLikeJSGetterSetter);
+                updated->m_replaceOnWrite = native->m_replaceOnWrite;
+                m_structure = m_structure->replacePropertyDescriptor(idx, ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(updated));
+                if (!desc.isValuePresent()) {
+                    return true;
+                }
             } else {
                 m_structure = m_structure->replacePropertyDescriptor(idx, newDesc.toObjectStructurePropertyDescriptor());
             }
@@ -2198,8 +2218,22 @@ bool Object::setOwnPropertyUtilForObjectAccCase(ExecutionState& state, size_t id
     return false;
 }
 
-bool Object::defineNativeDataAccessorProperty(ExecutionState& state, const ObjectPropertyName& P, ObjectPropertyNativeGetterSetterData* data, const Value& objectInternalData)
+bool Object::defineNativeDataAccessorProperty(ExecutionState& state, const ObjectPropertyName& P, ObjectPropertyNativeGetterSetterData* data, const Value& objectInternalData, bool replaceExisting)
 {
+    if (replaceExisting) {
+        auto existing = findPropertyInStructure(P);
+        if (existing.first != SIZE_MAX && existing.second.hasValue()) {
+            if (!existing.second->isConfigurable()) {
+                return false;
+            }
+            m_structure = m_structure->replacePropertyDescriptor(existing.first, ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(data));
+            m_values[existing.first] = objectInternalData;
+            if (data->m_actsLikeJSGetterSetter) {
+                markAsNonInlineCachable();
+            }
+            return true;
+        }
+    }
     if (hasOwnProperty(state, P))
         return false;
     if (!isExtensible(state))

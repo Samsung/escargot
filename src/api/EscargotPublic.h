@@ -1575,6 +1575,8 @@ public:
         bool m_replaceOnWrite : 1;
         // Place this accessor before properties already in the template.
         bool m_prependToTemplate : 1;
+        // Allow a configurable own property to be replaced in place.
+        bool m_replaceExisting : 1;
         NativeDataAccessorPropertyGetter m_getter;
         NativeDataAccessorPropertySetter m_setter;
 
@@ -1585,6 +1587,7 @@ public:
             , m_isConfigurable(isConfigurable)
             , m_replaceOnWrite(false)
             , m_prependToTemplate(false)
+            , m_replaceExisting(false)
             , m_getter(getter)
             , m_setter(setter)
         {
@@ -1594,7 +1597,7 @@ public:
         void* operator new[](size_t size) = delete;
     };
     // this function differ with defineDataPropety and defineAccessorPropety.
-    // !hasOwnProperty(state, P) is needed for success
+    // Requires an absent own property unless m_replaceExisting is enabled.
     bool defineNativeDataAccessorProperty(ExecutionStateRef* state, ValueRef* P, NativeDataAccessorPropertyData* data, bool actsLikeJSGetterSetter = false);
 
     bool deleteOwnProperty(ExecutionStateRef* state, ValueRef* propertyName);

@@ -269,6 +269,11 @@ uint64_t extraDataMagic(void* data)
     return magic;
 }
 
+bool usesBufferFields(Escargot::ObjectRef* object)
+{
+    return object->isArrayBufferObject() || object->isSharedArrayBufferObject() || object->isArrayBufferView();
+}
+
 int internalFieldCount(Escargot::ObjectRef* object)
 {
     void* data = object->extraData();
@@ -279,7 +284,7 @@ int internalFieldCount(Escargot::ObjectRef* object)
     if (magic == kObjectFieldsMagic) {
         return static_cast<ObjectFieldsData*>(data)->count;
     }
-    return 0;
+    return !data && usesBufferFields(object) ? ArrayBuffer::kInternalFieldCount : 0;
 }
 
 Optional<ObjectFieldsData*> ensureObjectFields(Escargot::ObjectRef* object)
@@ -287,6 +292,10 @@ Optional<ObjectFieldsData*> ensureObjectFields(Escargot::ObjectRef* object)
     void* data = object->extraData();
     if (extraDataMagic(data) == kObjectFieldsMagic) {
         return static_cast<ObjectFieldsData*>(data);
+    }
+    TemplateFieldsData bufferFields{ kTemplateFieldsMagic, ArrayBuffer::kInternalFieldCount, {} };
+    if (!data && usesBufferFields(object)) {
+        data = &bufferFields;
     }
     if (extraDataMagic(data) != kTemplateFieldsMagic) {
         return {};
@@ -1565,6 +1574,19 @@ Maybe<bool> Object::SetPrototype(Local<Context> context, Local<Value> prototype)
     return Just(result.result->asBoolean());
 }
 
+bool Object::IsApiWrapper() const
+{
+    auto* object = escargotValue()->asObject();
+    if (object->isGlobalObjectProxyObject() || object->isGlobalObject() || internalFieldCount(object))
+        return true;
+    auto* data = object->extraData();
+    if (extraDataMagic(data) == kTemplateFieldsMagic)
+        return static_cast<TemplateFieldsData*>(data)->constructor.has_value();
+    if (extraDataMagic(data) == kObjectFieldsMagic)
+        return static_cast<ObjectFieldsData*>(data)->constructor.has_value();
+    return false;
+}
+
 int Object::InternalFieldCount() const
 {
     return internalFieldCount(escargotValue()->asObject());
@@ -2141,6 +2163,7 @@ struct AccessorData : Escargot::ObjectRef::NativeDataAccessorPropertyData {
     Getter getter;
     Optional<Setter> setter;
     Optional<Escargot::ValueRef*> data;
+    bool lazy = false;
 
     // The base allocates atomic memory. Trace the callback name and data
     // as long as either the template or an instance retains this accessor.
@@ -2170,7 +2193,10 @@ struct AccessorData : Escargot::ObjectRef::NativeDataAccessorPropertyData {
         auto result = invokePropertyCallback<Value>(record->isolate, state, self, receiver, record->data, [&](const auto& info) {
             record->getter(record->isolate->wrapValue(record->name).template As<Key>(), info);
         });
-        return result.hasValue() ? result.value() : Escargot::ValueRef::createUndefined();
+        auto* value = result.hasValue() ? result.value() : Escargot::ValueRef::createUndefined();
+        if (record->lazy)
+            Escargot::V8Operations::cacheLazyProperty(state, self, record->name, record, value);
+        return value;
     }
 
     static bool write(Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
@@ -2339,16 +2365,91 @@ void ObjectTemplate::SetAccessor(Local<String> name, AccessorGetterCallback gett
     escargotTemplate()->setNativeDataAccessorProperty(record->name, record, true);
 }
 
-void ObjectTemplate::SetNativeDataProperty(Local<Name> name, AccessorNameGetterCallback getter,
+void Template::SetNativeDataProperty(Local<Name> name, AccessorNameGetterCallback getter,
                                            AccessorNameSetterCallback setter, Local<Value> data,
-                                           PropertyAttribute attributes)
+                                           PropertyAttribute attributes, SideEffectType, SideEffectType)
 {
     if (!getter || name.IsEmpty())
         return;
-    auto* record = new AccessorData<Name>(Isolate::GetCurrent(), name, getter, setter, data, attributes);
+    auto* record = new AccessorData<Name>(owner(), name, getter, setter, data, attributes);
     // A configurable read-only property can still be defined explicitly.
     record->m_replaceOnWrite = !setter;
     escargotTemplate()->setNativeDataAccessorProperty(record->name, record);
+}
+
+void Template::SetNativeDataProperty(Local<String> name, AccessorGetterCallback getter,
+                                           AccessorSetterCallback setter, Local<Value> data,
+                                           PropertyAttribute attributes, SideEffectType, SideEffectType)
+{
+    if (!getter || name.IsEmpty())
+        return;
+    auto* record = new AccessorData<String>(owner(), name, getter, setter, data, attributes);
+    // A configurable read-only property can still be defined explicitly.
+    record->m_replaceOnWrite = !setter;
+    escargotTemplate()->setNativeDataAccessorProperty(record->name, record);
+}
+
+void Template::SetLazyDataProperty(Local<Name> name, AccessorNameGetterCallback getter,
+                                   Local<Value> data, PropertyAttribute attributes, SideEffectType, SideEffectType)
+{
+    if (!getter || name.IsEmpty())
+        return;
+    auto* record = new AccessorData<Name>(owner(), name, getter, nullptr, data, attributes);
+    record->lazy = true;
+    record->m_replaceOnWrite = true;
+    escargotTemplate()->setNativeDataAccessorProperty(record->name, record);
+}
+
+void ObjectTemplate::SetAccessor(Local<Name> name, AccessorNameGetterCallback getter,
+                                 AccessorNameSetterCallback setter, Local<Value> data,
+                                 AccessControl, PropertyAttribute attributes)
+{
+    if (!getter || name.IsEmpty())
+        return;
+    if (!setter)
+        attributes = static_cast<PropertyAttribute>(attributes | ReadOnly);
+    auto* record = new AccessorData<Name>(owner(), name, getter, setter, data, attributes);
+    escargotTemplate()->setNativeDataAccessorProperty(record->name, record, true);
+}
+
+namespace {
+enum class AccessorKind { Accessor, Native, Lazy };
+
+Maybe<bool> installAccessor(Object* target, Local<Context> context, Local<Name> name, AccessorNameGetterCallback getter,
+                            AccessorNameSetterCallback setter, Local<Value> data, PropertyAttribute attributes, AccessorKind kind)
+{
+    if (!getter || name.IsEmpty())
+        return Just(false);
+    if (kind == AccessorKind::Accessor && !setter)
+        attributes = static_cast<PropertyAttribute>(attributes | ReadOnly);
+    auto* record = new AccessorData<Name>(target->GetIsolate(), name, getter, setter, data, attributes);
+    record->lazy = kind == AccessorKind::Lazy;
+    record->m_replaceOnWrite = kind != AccessorKind::Accessor && !setter;
+    record->m_replaceExisting = true;
+    return detail::evaluateBoolean(context, [&](Escargot::ExecutionStateRef* state) {
+        return target->escargotValue()->asObject()->defineNativeDataAccessorProperty(state, record->name, record, kind == AccessorKind::Accessor);
+    });
+}
+} // namespace
+
+Maybe<bool> Object::SetNativeDataProperty(Local<Context> context, Local<Name> name, AccessorNameGetterCallback getter,
+                                          AccessorNameSetterCallback setter, Local<Value> data,
+                                          PropertyAttribute attributes, SideEffectType, SideEffectType)
+{
+    return installAccessor(this, context, name, getter, setter, data, attributes, AccessorKind::Native);
+}
+
+Maybe<bool> Object::SetLazyDataProperty(Local<Context> context, Local<Name> name, AccessorNameGetterCallback getter,
+                                        Local<Value> data, PropertyAttribute attributes, SideEffectType, SideEffectType)
+{
+    return installAccessor(this, context, name, getter, nullptr, data, attributes, AccessorKind::Lazy);
+}
+
+Maybe<bool> Object::SetAccessor(Local<Context> context, Local<Name> name, AccessorNameGetterCallback getter,
+                                AccessorNameSetterCallback setter, MaybeLocal<Value> data, AccessControl,
+                                PropertyAttribute attributes, SideEffectType, SideEffectType)
+{
+    return installAccessor(this, context, name, getter, setter, data.FromMaybe({}), attributes, AccessorKind::Accessor);
 }
 
 void ObjectTemplate::SetHandler(const NamedPropertyHandlerConfiguration& configuration)

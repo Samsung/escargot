@@ -53,6 +53,14 @@ public:
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
 
+#if defined(ESCARGOT_V8_COMPAT)
+    void markAsUndetectable() { m_undetectable = true; }
+    void setImmutablePrototype() { m_immutablePrototype = true; }
+    void setCodeLike() { m_codeLike = true; }
+    bool isImmutablePrototype() const { return m_immutablePrototype; }
+    bool isCodeLike() const { return m_codeLike; }
+#endif
+
     void setNamedPropertyHandler(const ObjectTemplatePropertyHandlerConfiguration& data);
     void setIndexedPropertyHandler(const ObjectTemplatePropertyHandlerConfiguration& data);
     void removeNamedPropertyHandler();
@@ -62,6 +70,11 @@ private:
     Optional<FunctionTemplate*> m_constructor;
     ObjectTemplatePropertyHandlerData* m_namedPropertyHandler;
     ObjectTemplatePropertyHandlerData* m_indexedPropertyHandler;
+#if defined(ESCARGOT_V8_COMPAT)
+    bool m_undetectable = false;
+    bool m_immutablePrototype = false;
+    bool m_codeLike = false;
+#endif
 };
 } // namespace Escargot
 

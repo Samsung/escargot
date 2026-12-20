@@ -10,14 +10,19 @@
 #include "V8Operations.h"
 #include "parser/CodeBlock.h"
 #include "runtime/Context.h"
+#include "runtime/DateObject.h"
 #include "runtime/GlobalObject.h"
+#include "runtime/GlobalObjectProxyObject.h"
 #include "runtime/VMInstance.h"
 #include "runtime/ProxyObject.h"
 #include "runtime/ArrayObject.h"
 #include "runtime/ArrayBufferObject.h"
+#include "runtime/ObjectTemplate.h"
 #include "runtime/KeyedCollectionHashIndex.h"
 #include "runtime/MapObject.h"
 #include "runtime/SetObject.h"
+#include "runtime/WeakMapObject.h"
+#include "runtime/WeakSetObject.h"
 #include "runtime/RopeString.h"
 #include "runtime/RegExpObject.h"
 #include "runtime/TypedArrayObject.h"
@@ -379,6 +384,251 @@ size_t V8Operations::viewOffset(ArrayBufferViewRef* view)
 {
     auto* native = toImpl(view);
     return native->buffer()->isDetachedBuffer() ? 0 : native->originalByteOffset();
+}
+
+void V8Operations::setTemplateFlag(ObjectTemplateRef* object, TemplateFlag flag)
+{
+    auto* native = toImpl(object);
+    switch (flag) {
+    case TemplateFlag::ImmutablePrototype:
+        native->setImmutablePrototype();
+        break;
+    case TemplateFlag::Undetectable:
+        native->markAsUndetectable();
+        break;
+    case TemplateFlag::CodeLike:
+        native->setCodeLike();
+        break;
+    default:
+        ASSERT_NOT_REACHED();
+    }
+}
+
+bool V8Operations::hasTemplateFlag(ObjectTemplateRef* object, TemplateFlag flag)
+{
+    return flag == TemplateFlag::ImmutablePrototype ? toImpl(object)->isImmutablePrototype() : toImpl(object)->isCodeLike();
+}
+
+bool V8Operations::hasFlag(ObjectRef* object, TemplateFlag flag)
+{
+    auto* native = toImpl(object);
+    if (!native->hasRareData()) {
+        return false;
+    }
+    auto* flags = native->rareData();
+    switch (flag) {
+    case TemplateFlag::NamedInterceptor:
+        return flags->m_hasNamedInterceptor;
+    case TemplateFlag::IndexedInterceptor:
+        return flags->m_hasIndexedInterceptor;
+    case TemplateFlag::CodeLike:
+        return flags->m_isCodeLike;
+    case TemplateFlag::Undetectable:
+        return flags->m_isHTMLDDA;
+    case TemplateFlag::ImmutablePrototype:
+        return flags->m_isImmutablePrototype;
+    }
+    return false;
+}
+
+StringRef* V8Operations::constructorName(ExecutionStateRef* state, ObjectRef* object)
+{
+    auto& exec = *toImpl(state);
+    auto* native = toImpl(object);
+    if (native->isGlobalObjectProxyObject() || native->isGlobalObject()) {
+        return toRef(String::fromASCII("global"));
+    }
+    if (native->isProxyObject()) {
+        return toRef(native->isCallable() ? String::fromASCII("Function") : String::fromASCII("Object"));
+    }
+    auto* name = native->constructorName(exec, false);
+    if (!name->length() || name->equals("Object")) {
+        return toRef(objectTag(exec, native));
+    }
+    return toRef(name);
+}
+
+StringRef* V8Operations::objectToString(ExecutionStateRef* state, ObjectRef* object)
+{
+    auto& exec = *toImpl(state);
+    auto* intrinsic = exec.context()->globalObject()->objectPrototypeToString();
+    return toRef(Object::call(exec, intrinsic, toImpl(object), 0, nullptr).asString());
+}
+
+bool V8Operations::defineProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* key, int attributes,
+                                   OptionalRef<ValueRef> value, OptionalRef<ValueRef> get, OptionalRef<ValueRef> set)
+{
+    auto& exec = *toImpl(state);
+    ObjectPropertyName name(exec, toImpl(key));
+    auto flags = static_cast<ObjectPropertyDescriptor::PresentAttribute>(attributes);
+    if (value.hasValue()) {
+        return toImpl(object)->defineOwnProperty(exec, name, ObjectPropertyDescriptor(toImpl(value.value()), flags));
+    }
+    if (get.hasValue() || set.hasValue()) {
+        JSGetterSetter accessor(get.hasValue() ? toImpl(get.value()) : Value(Value::EmptyValue),
+                                set.hasValue() ? toImpl(set.value()) : Value(Value::EmptyValue));
+        return toImpl(object)->defineOwnProperty(exec, name, ObjectPropertyDescriptor(accessor, flags));
+    }
+    // A generic descriptor has no value and no accessors. Passing false
+    // here would install an empty accessor pair and lose an existing value.
+    return toImpl(object)->defineOwnProperty(exec, name, ObjectPropertyDescriptor(flags, true));
+}
+
+ValueRef* V8Operations::realProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* key,
+                                     PropertySearch search, bool read, PropertyInfo& info)
+{
+    auto& exec = *toImpl(state);
+    auto* receiver = toImpl(object);
+    ObjectPropertyName name(exec, toImpl(key));
+    Optional<Object*> current = receiver->isGlobalObjectProxyObject()
+        ? static_cast<Object*>(receiver->asGlobalObjectProxyObject()->target()) : receiver;
+    if (search == PropertySearch::Prototype) {
+        current = current->rawInternalPrototypeObject();
+    }
+    while (current) {
+        auto* holder = current.value();
+        if (holder->isProxyObject() && search == PropertySearch::Own) {
+            break;
+        }
+        // Skip API interceptors, but retain exotic own-property rules for
+        // arrays, typed arrays and other built-ins.
+        bool intercepts = holder->hasRareData() && (holder->rareData()->m_hasNamedInterceptor
+                                                   || holder->rareData()->m_hasIndexedInterceptor);
+        auto property = intercepts ? holder->Object::getOwnProperty(exec, name) : holder->getOwnProperty(exec, name);
+        if (property.hasValue()) {
+            info.present = true;
+            info.callback = !property.isDataProperty() || property.isDataAccessorProperty();
+            info.readOnly = property.isDataProperty() && !property.isWritable();
+            info.dontEnum = !property.isEnumerable();
+            info.dontDelete = !property.isConfigurable();
+            if (read) {
+                if (holder->isProxyObject()) {
+                    return toRef(holder->get(exec, name, receiver).value(exec, receiver));
+                }
+                return toRef(property.value(exec, receiver));
+            }
+            break;
+        }
+        if (search == PropertySearch::Own) {
+            break;
+        }
+        current = holder->rawInternalPrototypeObject();
+    }
+    return ValueRef::createUndefined();
+}
+
+void V8Operations::cacheLazyProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* name,
+                                      ObjectRef::NativeDataAccessorPropertyData* expected, ValueRef* value)
+{
+    auto& exec = *toImpl(state);
+    auto* holder = toImpl(object);
+    // The getter may delete or redefine the property. Only replace the
+    // accessor that actually initiated this read.
+    auto found = holder->findPropertyInStructure(ObjectPropertyName(exec, toImpl(name)));
+    if (found.first == SIZE_MAX || !found.second.hasValue() || !found.second->isNativeAccessorProperty()) {
+        return;
+    }
+    if (holder->uncheckedGetOwnDataProperty(found.first).asOpaquePointer() == expected
+        && found.second->nativeGetterSetterData()->m_replaceOnWrite) {
+        holder->setOwnDataPropertyUtilForObjectInner(exec, found.first, *found.second.value(), toImpl(value), holder);
+    }
+}
+
+StringRef* V8Operations::isoString(ExecutionStateRef* state, DateObjectRef* date)
+{
+    return toRef(toImpl(date)->toISOString(*toImpl(state)));
+}
+
+ArrayObjectRef* V8Operations::previewEntries(ExecutionStateRef* state, ObjectRef* collection, bool& pairs)
+{
+    auto& exec = *toImpl(state);
+    auto* object = toImpl(collection);
+    if (object->isSetObject() || object->isMapObject()) {
+        pairs = object->isMapObject();
+        return collectionEntries(state, collection);
+    }
+
+    ValueVector entries;
+    if (object->isMapIteratorObject()) {
+        auto* cursor = static_cast<MapIteratorObject*>(object);
+        pairs = cursor->type() == MapIteratorObject::TypeKeyValue;
+        if (cursor->map()) {
+            const auto& data = cursor->map()->storage();
+            for (size_t i = cursor->iteratorIndex(); i < data.size(); ++i) {
+                Value key = data[i].first;
+                if (key.isEmpty()) {
+                    continue;
+                }
+                if (cursor->type() != MapIteratorObject::TypeValue) {
+                    entries.pushBack(key);
+                }
+                if (cursor->type() != MapIteratorObject::TypeKey) {
+                    entries.pushBack(data[i].second);
+                }
+            }
+        }
+    } else if (object->isSetIteratorObject()) {
+        auto* cursor = static_cast<SetIteratorObject*>(object);
+        pairs = cursor->type() == SetIteratorObject::TypeKeyValue;
+        if (cursor->set()) {
+            const auto& data = cursor->set()->storage();
+            for (size_t i = cursor->iteratorIndex(); i < data.size(); ++i) {
+                Value key = data[i];
+                if (!key.isEmpty()) {
+                    entries.pushBack(key);
+                    if (pairs) {
+                        entries.pushBack(key);
+                    }
+                }
+            }
+        }
+    } else if (object->isWeakMapObject()) {
+        pairs = true;
+        for (auto* entry : object->asWeakMapObject()->storage()) {
+            if (entry->key) {
+                entries.pushBack(Value(entry->key.value()));
+                entries.pushBack(entry->data);
+            }
+        }
+    } else {
+        pairs = false;
+        for (auto* entry : object->asWeakSetObject()->storage()) {
+            if (entry->key) {
+                entries.pushBack(Value(entry->key.value()));
+            }
+        }
+    }
+    return toRef(new ArrayObject(exec, entries.data(), entries.size()));
+}
+
+ObjectRef* V8Operations::cloneObject(ExecutionStateRef* state, ObjectRef* source)
+{
+    auto& exec = *toImpl(state);
+    auto* object = toImpl(source);
+    Object* copy = object->isArrayObject() ? static_cast<Object*>(new ArrayObject(exec)) : new Object(exec);
+    auto proto = object->rawInternalPrototypeObject();
+    copy->setPrototype(exec, proto ? Value(proto.value()) : Value(Value::Null));
+    auto keys = object->ownPropertyKeys(exec);
+    for (const auto& key : keys) {
+        ObjectPropertyName name(exec, key);
+        auto own = object->getOwnProperty(exec, name);
+        if (!own.hasValue()) {
+            continue;
+        }
+        if (own.isDataProperty() && own.isDataAccessorProperty()) {
+            auto found = object->findPropertyInStructure(name);
+            if (found.first != SIZE_MAX) {
+                copy->defineNativeDataAccessorProperty(exec, name, own.nativeGetterSetterData(),
+                                                       object->uncheckedGetOwnDataProperty(found.first));
+            }
+        } else {
+            copy->defineOwnProperty(exec, name, own.convertToPropertyDescriptor(exec, object));
+        }
+    }
+    if (!object->isExtensible(exec)) {
+        copy->preventExtensions(exec);
+    }
+    return toRef(copy);
 }
 
 } // namespace Escargot

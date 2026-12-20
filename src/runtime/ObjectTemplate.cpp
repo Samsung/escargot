@@ -395,6 +395,16 @@ Object* ObjectTemplate::instantiate(Context* ctx)
         result = new Object(m_cachedObjectStructure.m_objectStructure, std::move(objectPropertyValues), proto);
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    if (m_undetectable || m_immutablePrototype || m_codeLike || m_namedPropertyHandler || m_indexedPropertyHandler) {
+        auto* metadata = result->ensureRareData();
+        metadata->m_isHTMLDDA = m_undetectable;
+        metadata->m_isImmutablePrototype = m_immutablePrototype;
+        metadata->m_isCodeLike = m_codeLike;
+        metadata->m_hasNamedInterceptor = m_namedPropertyHandler != nullptr;
+        metadata->m_hasIndexedInterceptor = m_indexedPropertyHandler != nullptr;
+    }
+#endif
     postProcessing(result);
     return result;
 }

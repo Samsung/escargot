@@ -251,6 +251,32 @@ private:
     Optional<T> m_value;
 };
 
+template <>
+class Maybe<void> {
+public:
+    Maybe() = default;
+    bool IsNothing() const { return !m_valid; }
+    bool IsJust() const { return m_valid; }
+    bool operator==(const Maybe& other) const { return m_valid == other.m_valid; }
+    bool operator!=(const Maybe& other) const { return !(*this == other); }
+    void Check() const
+    {
+        if (!m_valid)
+            std::abort();
+    }
+
+private:
+    friend Maybe<void> JustVoid();
+    bool m_valid = false;
+};
+
+inline Maybe<void> JustVoid()
+{
+    Maybe<void> result;
+    result.m_valid = true;
+    return result;
+}
+
 template <typename T>
 Maybe<T> Nothing()
 {
@@ -691,6 +717,17 @@ enum class KeyCollectionMode { kOwnOnly, kIncludePrototypes };
 enum class IndexFilter { kIncludeIndices, kSkipIndices };
 enum class KeyConversionMode { kConvertToString, kKeepNumbers, kNoNumbers };
 
+enum class SideEffectType { kHasSideEffect, kHasNoSideEffect, kHasSideEffectToReceiver };
+template <typename T>
+class PropertyCallbackInfo;
+using AccessorGetterCallback = void (*)(Local<String>, const PropertyCallbackInfo<Value>&);
+using AccessorSetterCallback = void (*)(Local<String>, Local<Value>, const PropertyCallbackInfo<void>&);
+using AccessorNameGetterCallback = void (*)(Local<Name>, const PropertyCallbackInfo<Value>&);
+using AccessorNameSetterCallback = void (*)(Local<Name>, Local<Value>, const PropertyCallbackInfo<void>&);
+
+class PropertyDescriptor;
+enum class IntegrityLevel { kFrozen, kSealed };
+
 class Object : public Value {
 public:
     int GetIdentityHash() const { return static_cast<int>(GetHash()); }
@@ -702,6 +739,53 @@ public:
                              Local<Name>* names, Local<Value>* values, size_t length);
     Isolate* GetIsolate() const { return owner(); }
     MaybeLocal<Context> GetCreationContext();
+    MaybeLocal<Context> GetCreationContext(Isolate* isolate);
+    Local<Context> GetCreationContextChecked();
+    Local<Context> GetCreationContextChecked(Isolate* isolate);
+    Local<Context> CreationContext();
+    bool IsCallable() const { return escargotValue()->isCallable(); }
+    bool IsConstructor() const { return escargotValue()->isConstructible(); }
+    bool IsApiWrapper() const;
+    bool IsUndetectable() const;
+    bool IsCodeLike(Isolate* isolate) const;
+    bool HasNamedLookupInterceptor() const;
+    bool HasIndexedLookupInterceptor() const;
+    Local<String> GetConstructorName();
+    Local<Object> Clone();
+    Local<Object> Clone(Isolate* isolate) { return owner() == isolate ? Clone() : Local<Object>(); }
+    MaybeLocal<Array> PreviewEntries(bool* isKeyValue);
+    MaybeLocal<String> ObjectProtoToString(Local<Context> context);
+    Maybe<bool> CreateDataProperty(Local<Context> context, Local<Name> key, Local<Value> value);
+    Maybe<bool> CreateDataProperty(Local<Context> context, uint32_t index, Local<Value> value);
+    Maybe<bool> DefineProperty(Local<Context> context, Local<Name> key, PropertyDescriptor& descriptor);
+    Maybe<bool> SetAccessor(Local<Context> context, Local<Name> name, AccessorNameGetterCallback getter,
+                            AccessorNameSetterCallback setter = nullptr, MaybeLocal<Value> data = {},
+                            AccessControl settings = DEFAULT, PropertyAttribute attributes = None,
+                            SideEffectType getterEffect = SideEffectType::kHasSideEffect,
+                               SideEffectType setterEffect = SideEffectType::kHasSideEffect);
+    void SetAccessorProperty(Local<Name> name, Local<Function> getter, Local<Function> setter = {},
+                             PropertyAttribute attributes = None, AccessControl settings = DEFAULT);
+    Maybe<bool> SetNativeDataProperty(Local<Context> context, Local<Name> name, AccessorNameGetterCallback getter,
+                                      AccessorNameSetterCallback setter = nullptr, Local<Value> data = {},
+                                      PropertyAttribute attributes = None, SideEffectType getterEffect = SideEffectType::kHasSideEffect,
+                               SideEffectType setterEffect = SideEffectType::kHasSideEffect);
+    Maybe<bool> SetLazyDataProperty(Local<Context> context, Local<Name> name, AccessorNameGetterCallback getter,
+                                    Local<Value> data = {}, PropertyAttribute attributes = None,
+                                    SideEffectType getterEffect = SideEffectType::kHasSideEffect,
+                               SideEffectType setterEffect = SideEffectType::kHasSideEffect);
+    Maybe<bool> SetIntegrityLevel(Local<Context> context, IntegrityLevel level);
+    Maybe<bool> HasRealNamedProperty(Local<Context> context, Local<Name> key);
+    Maybe<bool> HasRealNamedCallbackProperty(Local<Context> context, Local<Name> key);
+    Maybe<bool> HasRealIndexedProperty(Local<Context> context, uint32_t index);
+    MaybeLocal<Value> GetRealNamedProperty(Local<Context> context, Local<Name> key);
+    MaybeLocal<Value> GetRealNamedPropertyInPrototypeChain(Local<Context> context, Local<Name> key);
+    Maybe<PropertyAttribute> GetRealNamedPropertyAttributes(Local<Context> context, Local<Name> key);
+    Maybe<PropertyAttribute> GetRealNamedPropertyAttributesInPrototypeChain(Local<Context> context, Local<Name> key);
+    MaybeLocal<Value> CallAsConstructor(Local<Context> context, int argc, Local<Value> argv[]);
+    Local<Object> FindInstanceInPrototypeChain(Local<FunctionTemplate> type);
+    Local<Value> GetPrototypeV2();
+    Maybe<bool> SetPrototypeV2(Local<Context> context, Local<Value> prototype);
+    void SetAlignedPointerInInternalFields(int count, int indices[], void* values[]);
     Maybe<bool> Delete(Local<Context> context, Local<Value> key);
     Maybe<bool> Delete(Local<Context> context, uint32_t index);
     Maybe<bool> DefineOwnProperty(Local<Context> context, Local<Name> key, Local<Value> value,
@@ -791,6 +875,11 @@ public:
     Data* clone() const override;
     static Local<Array> New(Isolate* isolate, int length = 0);
     static Local<Array> New(Isolate* isolate, Local<Value>* elements, size_t length);
+    static MaybeLocal<Array> New(Local<Context> context, size_t length,
+                                 std::function<MaybeLocal<Value>()> nextValue);
+    enum class CallbackResult { kException, kBreak, kContinue };
+    using IterationCallback = CallbackResult (*)(uint32_t index, Local<Value> element, void* data);
+    Maybe<void> Iterate(Local<Context> context, IterationCallback callback, void* data);
     uint32_t Length() const;
 };
 
@@ -888,6 +977,8 @@ using BackingStoreDeleterCallback = BackingStore::DeleterCallback;
 class ArrayBuffer : public Object {
 public:
     static ArrayBuffer* Cast(v8::Value* value) { return static_cast<ArrayBuffer*>(value); }
+    static constexpr int kInternalFieldCount = 2;
+    static constexpr int kEmbedderFieldCount = kInternalFieldCount;
     static constexpr size_t kMaxByteLength = Escargot::ArrayBufferRef::MaxByteLength;
     class Allocator {
     public:
@@ -1009,6 +1100,8 @@ private:
 class ArrayBufferView : public Object {
 public:
     static ArrayBufferView* Cast(v8::Value* value) { return static_cast<ArrayBufferView*>(value); }
+    static constexpr int kInternalFieldCount = 2;
+    static constexpr int kEmbedderFieldCount = kInternalFieldCount;
     explicit ArrayBufferView(Escargot::ArrayBufferViewRef* value);
     Data* clone() const override;
     Local<ArrayBuffer> Buffer() const;
@@ -1056,6 +1149,9 @@ public:
     explicit Date(Escargot::DateObjectRef* value);
     Data* clone() const override;
     static MaybeLocal<Value> New(Local<Context> context, double time);
+    static MaybeLocal<Value> Parse(Local<Context> context, Local<String> date);
+    Local<String> ToISOString() const;
+    Local<String> ToUTCString() const;
     double ValueOf() const;
 };
 
@@ -1323,6 +1419,20 @@ public:
         Set(String::NewFromUtf8(isolate, name, NewStringType::kInternalized).ToLocalChecked(), value);
     }
     void Set(Local<Name> name, Local<Data> value, PropertyAttribute attributes = None);
+    void SetNativeDataProperty(Local<Name> name, AccessorNameGetterCallback getter,
+                               AccessorNameSetterCallback setter = nullptr, Local<Value> data = {},
+                               PropertyAttribute attributes = None,
+                               SideEffectType getterEffect = SideEffectType::kHasSideEffect,
+                               SideEffectType setterEffect = SideEffectType::kHasSideEffect);
+    void SetNativeDataProperty(Local<String> name, AccessorGetterCallback getter,
+                               AccessorSetterCallback setter = nullptr, Local<Value> data = {},
+                               PropertyAttribute attributes = None,
+                               SideEffectType getterEffect = SideEffectType::kHasSideEffect,
+                               SideEffectType setterEffect = SideEffectType::kHasSideEffect);
+    void SetLazyDataProperty(Local<Name> name, AccessorNameGetterCallback getter,
+                             Local<Value> data = {}, PropertyAttribute attributes = None,
+                             SideEffectType getterEffect = SideEffectType::kHasSideEffect,
+                               SideEffectType setterEffect = SideEffectType::kHasSideEffect);
     void SetAccessorProperty(Local<Name> name, Local<FunctionTemplate> getter,
                              Local<FunctionTemplate> setter = Local<FunctionTemplate>(),
                              PropertyAttribute attributes = None);
@@ -1332,11 +1442,6 @@ protected:
     mutable Escargot::PersistentRefHolder<Escargot::TemplateRef> m_template;
 };
 
-using AccessorGetterCallback = void (*)(Local<String>, const PropertyCallbackInfo<Value>&);
-using AccessorSetterCallback = void (*)(Local<String>, Local<Value>, const PropertyCallbackInfo<void>&);
-using AccessorNameGetterCallback = void (*)(Local<Name>, const PropertyCallbackInfo<Value>&);
-using AccessorNameSetterCallback = void (*)(Local<Name>, Local<Value>, const PropertyCallbackInfo<void>&);
-
 class ObjectTemplate : public Template {
 public:
     static ObjectTemplate* Cast(v8::Data* value) { return static_cast<ObjectTemplate*>(value); }
@@ -1345,13 +1450,18 @@ public:
     Data* clone() const override;
     const void* identity() const override { return escargotTemplate(); }
     static Local<ObjectTemplate> New(Isolate* isolate);
+    void MarkAsUndetectable();
+    void SetImmutableProto();
+    bool IsImmutableProto() const;
+    void SetCodeLike();
+    bool IsCodeLike() const;
     MaybeLocal<Object> NewInstance(Local<Context> context);
     void SetAccessor(Local<String> name, AccessorGetterCallback getter,
                      AccessorSetterCallback setter = nullptr, Local<Value> data = {},
                      AccessControl settings = DEFAULT, PropertyAttribute attributes = None);
-    void SetNativeDataProperty(Local<Name> name, AccessorNameGetterCallback getter,
-                               AccessorNameSetterCallback setter = nullptr, Local<Value> data = {},
-                               PropertyAttribute attributes = None);
+    void SetAccessor(Local<Name> name, AccessorNameGetterCallback getter,
+                     AccessorNameSetterCallback setter = nullptr, Local<Value> data = {},
+                     AccessControl settings = DEFAULT, PropertyAttribute attributes = None);
     void SetHandler(const NamedPropertyHandlerConfiguration& configuration);
     void SetHandler(const IndexedPropertyHandlerConfiguration& configuration);
     void SetInternalFieldCount(int count);

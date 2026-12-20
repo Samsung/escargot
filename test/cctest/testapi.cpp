@@ -9529,6 +9529,138 @@ TEST_F(V8CompatSafety, KeyFiltersRespectSymbolsShadowingAndNativeAccessors)
     EXPECT_EQ(instance->Get(context, str("count")).ToLocalChecked()->Int32Value(context).FromJust(), 1);
 }
 
+TEST_F(V8CompatSafety, CollectionPreviewsKeepIteratorPositionAndClonePreservesDescriptors)
+{
+    auto it = eval("globalThis.it = new Map([[1,2], [3,4], [5,6]]).entries(); it.next(); it").As<v8::Object>();
+    bool pairs = false;
+    auto preview = it->PreviewEntries(&pairs).ToLocalChecked();
+    EXPECT_TRUE(pairs);
+    EXPECT_EQ(text(preview), "3,4,5,6");
+    EXPECT_EQ(text(eval("it.next().value")), "3,4");
+    auto entries = eval("new Set([7, 8]).entries()").As<v8::Object>();
+    EXPECT_EQ(text(entries->PreviewEntries(&pairs).ToLocalChecked()), "7,7,8,8");
+    EXPECT_TRUE(pairs);
+    auto original = eval("globalThis.reads=0; Object.freeze({nested:{},get x(){return ++reads}})").As<v8::Object>();
+    auto copy = original->Clone(isolate());
+    ASSERT_FALSE(copy.IsEmpty());
+    EXPECT_FALSE(copy == original);
+    EXPECT_TRUE(copy->Get(context, str("nested")).ToLocalChecked() == original->Get(context, str("nested")).ToLocalChecked());
+    EXPECT_EQ(text(eval("reads")), "0");
+    EXPECT_EQ(text(copy->Get(context, str("x")).ToLocalChecked()), "1");
+    EXPECT_FALSE(copy->CreateDataProperty(context, str("added"), preview).FromJust());
+}
+
+TEST_F(V8CompatSafety, ArraysAndDatesUseNativeOperations)
+{
+    int index = 0;
+    auto values = v8::Array::New(context, 3, [&]() -> v8::MaybeLocal<v8::Value> {
+        return v8::Integer::New(isolate(), index++);
+    }).ToLocalChecked();
+    EXPECT_EQ(text(values), "0,1,2");
+    auto sparse = eval("Object.setPrototypeOf([3,,5], {1:7})").As<v8::Array>();
+    int sum = 0;
+    auto takeTwo = [](uint32_t i, v8::Local<v8::Value> value, void* data) {
+        *static_cast<int*>(data) += value.As<v8::Int32>()->Value();
+        return i == 1 ? v8::Array::CallbackResult::kBreak : v8::Array::CallbackResult::kContinue;
+    };
+    EXPECT_TRUE(sparse->Iterate(context, takeTwo, &sum).IsJust());
+    EXPECT_EQ(sum, 10);
+    auto date = v8::Date::Parse(context, str("2025-12-13T23:45:52.004+01:30")).ToLocalChecked().As<v8::Date>();
+    EXPECT_EQ(text(date->ToISOString()), "2025-12-13T22:15:52.004Z");
+    EXPECT_EQ(text(date->ToUTCString()), "Sat, 13 Dec 2025 22:15:52 GMT");
+    auto invalid = v8::Date::Parse(context, str("not a date")).ToLocalChecked().As<v8::Date>();
+    EXPECT_EQ(text(invalid->ToISOString()), "Invalid Date");
+}
+
+TEST_F(V8CompatSafety, ObjectTemplateFlagsAffectJavaScriptInstances)
+{
+    auto shape = v8::ObjectTemplate::New(isolate());
+    shape->SetImmutableProto();
+    shape->SetCodeLike();
+    shape->MarkAsUndetectable();
+    ASSERT_TRUE(shape->IsCodeLike());
+    ASSERT_TRUE(shape->IsImmutableProto());
+    auto object = shape->NewInstance(context).ToLocalChecked();
+    EXPECT_TRUE(object->IsUndetectable());
+    EXPECT_TRUE(object->IsCodeLike(isolate()));
+    expose("host", object);
+    EXPECT_TRUE(eval("typeof host === 'undefined' && !host && host == null && host !== undefined")->BooleanValue(isolate()));
+    EXPECT_TRUE(eval("!Reflect.setPrototypeOf(host, null) && Reflect.setPrototypeOf(host, Object.getPrototypeOf(host))")->BooleanValue(isolate()));
+}
+
+TEST_F(V8CompatSafety, ObjectOperationsPreservePropertyKindsAndReceivers)
+{
+    auto root = eval("({get answer(){return this.n}, get constructor(){throw 1}})").As<v8::Object>();
+    auto key = str("answer");
+    auto child = eval("({n:42})").As<v8::Object>();
+    EXPECT_TRUE(child->SetPrototypeV2(context, root).FromJust());
+    EXPECT_TRUE(child->GetPrototypeV2() == root);
+    EXPECT_TRUE(root->HasRealNamedCallbackProperty(context, key).FromJust());
+    EXPECT_FALSE(child->HasRealNamedProperty(context, key).FromJust());
+    EXPECT_EQ(text(child->GetRealNamedPropertyInPrototypeChain(context, key).ToLocalChecked()), "42");
+    EXPECT_TRUE(child->GetRealNamedProperty(context, str("missing")).IsEmpty());
+    EXPECT_TRUE(child->GetRealNamedPropertyAttributes(context, str("missing")).IsNothing());
+    EXPECT_EQ(text(child->GetConstructorName()), "Object");
+    EXPECT_EQ(text(child->ObjectProtoToString(context).ToLocalChecked()), "[object Object]");
+    v8::PropertyDescriptor data(eval("12"), false);
+    data.set_configurable(true);
+    EXPECT_TRUE(child->DefineProperty(context, key, data).FromJust());
+    v8::PropertyDescriptor change;
+    change.set_enumerable(true);
+    EXPECT_TRUE(child->DefineProperty(context, key, change).FromJust());
+    EXPECT_EQ(child->GetRealNamedPropertyAttributes(context, key).FromJust(), v8::ReadOnly);
+    EXPECT_EQ(text(child->GetRealNamedProperty(context, key).ToLocalChecked()), "12");
+    EXPECT_TRUE(child->CreateDataProperty(context, 2, root).FromJust());
+    EXPECT_TRUE(child->HasRealIndexedProperty(context, 2).FromJust());
+    EXPECT_TRUE(child->SetIntegrityLevel(context, v8::IntegrityLevel::kFrozen).FromJust());
+    EXPECT_FALSE(child->CreateDataProperty(context, str("other"), key).FromJust());
+
+    auto ctor = eval("(class Point {constructor(n){this.n=n}})").As<v8::Object>();
+    ASSERT_TRUE(ctor->IsCallable());
+    ASSERT_TRUE(ctor->IsConstructor());
+    v8::Local<v8::Value> args[]{ eval("17") };
+    auto instance = ctor->CallAsConstructor(context, 1, args).ToLocalChecked().As<v8::Object>();
+    EXPECT_EQ(text(instance->GetConstructorName()), "Point");
+    EXPECT_EQ(text(instance->Get(context, str("n")).ToLocalChecked()), "17");
+}
+
+TEST_F(V8CompatSafety, LazyDataPropertiesReplaceTheOriginalAccessorOnly)
+{
+    auto shape = v8::ObjectTemplate::New(isolate());
+    auto key = str("n");
+    auto counter = eval("({n:0})");
+    auto compute = [](v8::Local<v8::Name> key, const v8::PropertyCallbackInfo<v8::Value>& info) {
+        auto context = info.GetIsolate()->GetCurrentContext();
+        auto state = info.Data().As<v8::Object>();
+        auto next = state->Get(context, key).ToLocalChecked()->Int32Value(context).FromJust() + 1;
+        state->Set(context, key, v8::Integer::New(info.GetIsolate(), next)).Check();
+        info.GetReturnValue().Set(next);
+    };
+    shape->SetLazyDataProperty(key, compute, counter, v8::DontEnum);
+    auto first = shape->NewInstance(context).ToLocalChecked();
+    auto second = shape->NewInstance(context).ToLocalChecked();
+    collectV8WeakObjects(isolate());
+    EXPECT_TRUE(first->HasRealNamedCallbackProperty(context, key).FromJust());
+    EXPECT_EQ(text(first->Get(context, key).ToLocalChecked()), "1");
+    EXPECT_EQ(text(first->Get(context, key).ToLocalChecked()), "1");
+    EXPECT_FALSE(first->HasRealNamedCallbackProperty(context, key).FromJust());
+    EXPECT_EQ(first->GetRealNamedPropertyAttributes(context, key).FromJust(), v8::DontEnum);
+    EXPECT_EQ(text(second->Get(context, key).ToLocalChecked()), "2");
+    EXPECT_TRUE(first->SetNativeDataProperty(context, key, compute, nullptr, counter).FromJust());
+    EXPECT_EQ(text(first->Get(context, key).ToLocalChecked()), "3");
+    EXPECT_EQ(text(first->Get(context, key).ToLocalChecked()), "4");
+    EXPECT_TRUE(first->Set(context, key, str("written")).FromJust());
+    EXPECT_EQ(text(first->Get(context, key).ToLocalChecked()), "written");
+    auto replace = [](v8::Local<v8::Name> key, const v8::PropertyCallbackInfo<v8::Value>& info) {
+        auto context = info.GetIsolate()->GetCurrentContext();
+        info.This()->Set(context, key, v8::Integer::New(info.GetIsolate(), 9)).Check();
+        info.GetReturnValue().Set(5);
+    };
+    EXPECT_TRUE(second->SetLazyDataProperty(context, key, replace).FromJust());
+    EXPECT_EQ(text(second->Get(context, key).ToLocalChecked()), "5");
+    EXPECT_EQ(text(second->Get(context, key).ToLocalChecked()), "9");
+}
+
 TEST_F(V8CompatSafety, NativeAccessorPreservesReceiverAndCallbackData)
 {
     auto objectTemplate = v8::ObjectTemplate::New(isolate());

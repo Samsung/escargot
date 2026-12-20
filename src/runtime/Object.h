@@ -191,6 +191,12 @@ struct ObjectRareData : public PointerValue {
     bool m_isInlineCacheable : 1;
     bool m_hasExtendedExtraData : 1;
     bool m_isHTMLDDA : 1;
+#if defined(ESCARGOT_V8_COMPAT)
+    bool m_isImmutablePrototype : 1;
+    bool m_isCodeLike : 1;
+    bool m_hasNamedInterceptor : 1;
+    bool m_hasIndexedInterceptor : 1;
+#endif
     uint8_t m_arrayObjectFastModeBufferExpandCount : 8;
     union {
         Optional<void*> m_extraData;
@@ -878,6 +884,9 @@ enum class ElementTypes : uint8_t {
 
 class Object : public PointerValue {
     friend class ObjectRef;
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+#endif
     friend class Global;
     friend class GlobalObject;
     friend class Interpreter;
@@ -1340,7 +1349,7 @@ public:
 
     // this function differ with defineOwnProperty.
     // !hasOwnProperty(state, P) is needed for success
-    bool defineNativeDataAccessorProperty(ExecutionState& state, const ObjectPropertyName& P, ObjectPropertyNativeGetterSetterData* data, const Value& objectInternalData);
+    bool defineNativeDataAccessorProperty(ExecutionState& state, const ObjectPropertyName& P, ObjectPropertyNativeGetterSetterData* data, const Value& objectInternalData, bool replaceExisting = false);
 
     IteratorObject* values(ExecutionState& state);
     IteratorObject* keys(ExecutionState& state);

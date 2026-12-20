@@ -17,6 +17,27 @@ namespace Escargot {
 // cross this boundary. Both sides use the same public Ref representation.
 class ESCARGOT_EXPORT V8Operations {
 public:
+    static StringRef* isoString(ExecutionStateRef* state, DateObjectRef* date);
+    static void cacheLazyProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* name,
+                                  ObjectRef::NativeDataAccessorPropertyData* expected, ValueRef* value);
+    enum class TemplateFlag { ImmutablePrototype, Undetectable, CodeLike, NamedInterceptor, IndexedInterceptor };
+    static void setTemplateFlag(ObjectTemplateRef* object, TemplateFlag flag);
+    static bool hasTemplateFlag(ObjectTemplateRef* object, TemplateFlag flag);
+    static bool hasFlag(ObjectRef* object, TemplateFlag flag);
+    static StringRef* constructorName(ExecutionStateRef* state, ObjectRef* object);
+    static StringRef* objectToString(ExecutionStateRef* state, ObjectRef* object);
+    static bool defineProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* key, int attributes,
+                               OptionalRef<ValueRef> value, OptionalRef<ValueRef> get, OptionalRef<ValueRef> set);
+    enum class PropertySearch { Own, Prototype, Chain };
+    struct PropertyInfo {
+        bool present = false;
+        bool callback = false;
+        bool readOnly = false;
+        bool dontEnum = false;
+        bool dontDelete = false;
+    };
+    static ValueRef* realProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* key,
+                                  PropertySearch search, bool read, PropertyInfo& info);
     static BackingStoreRef* resizableStore(size_t size, size_t maximum);
     static BackingStoreRef* sharedStore(void* data, size_t size, BackingStoreRef::BackingStoreRefDeleterCallback deleter, void* owner);
     static size_t maxByteLength(BackingStoreRef* store);
@@ -30,6 +51,8 @@ public:
     static bool canReplaceBuffer(StringRef* string);
     static bool replaceBuffer(StringRef* string, const void* data, size_t size, bool oneByte);
     static StringRef* concat(StringRef* left, StringRef* right);
+    static ObjectRef* cloneObject(ExecutionStateRef* state, ObjectRef* source);
+    static ArrayObjectRef* previewEntries(ExecutionStateRef* state, ObjectRef* collection, bool& isKeyValue);
     static ArrayObjectRef* collectionEntries(ExecutionStateRef* state, ObjectRef* collection);
     static ValueRef* regExpExec(ExecutionStateRef* state, RegExpObjectRef* regexp, StringRef* subject);
     static uint32_t hash(ValueRef* value);
