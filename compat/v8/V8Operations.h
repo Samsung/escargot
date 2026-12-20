@@ -1,0 +1,39 @@
+/*
+ * Copyright (c) 2026-present Samsung Electronics Co., Ltd
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License, version 2.1 or
+ * (at your option) any later version.
+ */
+
+#ifndef ESCARGOT_V8_OPERATIONS_H
+#define ESCARGOT_V8_OPERATIONS_H
+
+#include <EscargotPublic.h>
+
+namespace Escargot {
+
+// Adapter-only operations that need runtime types. No runtime or V8 objects
+// cross this boundary. Both sides use the same public Ref representation.
+class ESCARGOT_EXPORT V8Operations {
+public:
+    static bool canReplaceBuffer(StringRef* string);
+    static bool replaceBuffer(StringRef* string, const void* data, size_t size, bool oneByte);
+    static StringRef* concat(StringRef* left, StringRef* right);
+    static ArrayObjectRef* collectionEntries(ExecutionStateRef* state, ObjectRef* collection);
+    static ValueRef* regExpExec(ExecutionStateRef* state, RegExpObjectRef* regexp, StringRef* subject);
+    static uint32_t hash(ValueRef* value);
+    static ValueRef* toPrimitive(ExecutionStateRef* state, ValueRef* value);
+    static ValueRef* toNumeric(ExecutionStateRef* state, ValueRef* value);
+    static StringRef* detailString(ExecutionStateRef* state, ValueRef* value);
+    static StringRef* functionToString(ExecutionStateRef* state, ValueRef* function);
+    static bool isAsyncFunction(ValueRef* value);
+    static bool isGeneratorObject(ValueRef* value);
+    static BigIntRef* bigIntFromWords(ExecutionStateRef* state, int signBit, int wordCount, const uint64_t* words);
+    static int bigIntWordCount(BigIntRef* value);
+    static void bigIntToWords(BigIntRef* value, int* signBit, int* wordCount, uint64_t* words);
+    static BigIntRef* toBigInt(ExecutionStateRef* state, ValueRef* value);
+};
+
+} // namespace Escargot
+#endif

@@ -8985,6 +8985,285 @@ TEST_F(V8Compat, MessageTextIncludesUncaughtPrefix)
 #if defined(ESCARGOT_TEST_V8_COMPAT)
 class V8CompatSafety : public V8Compat {};
 
+TEST_F(V8CompatSafety, KeysAndPrivateSlotsDoNotLeakIntoJavaScript)
+{
+    auto key = str("key");
+    auto symbol = v8::Symbol::For(isolate(), key);
+    EXPECT_TRUE(symbol->StrictEquals(eval("Symbol.for('key')")));
+    EXPECT_TRUE(v8::Symbol::GetAsyncIterator(isolate())->StrictEquals(eval("Symbol.asyncIterator")));
+    auto api = v8::Symbol::ForApi(isolate(), key);
+    EXPECT_TRUE(api == v8::Symbol::ForApi(isolate(), str("key")));
+    EXPECT_FALSE(api == symbol);
+    EXPECT_EQ(text(api->Description(isolate())), "key");
+    auto hidden = v8::Private::ForApi(isolate(), key);
+    EXPECT_TRUE(hidden == v8::Private::ForApi(isolate(), str("key")));
+    EXPECT_FALSE(hidden == v8::Private::New(isolate(), key));
+    EXPECT_TRUE(hidden->IsPrivate());
+    EXPECT_EQ(text(hidden->Name()), "key");
+    auto receiver = eval("new Proxy(Object.freeze({}), {get(){throw 1}, set(){throw 2}})").As<v8::Object>();
+    expose("receiver", receiver);
+    EXPECT_TRUE(receiver->SetPrivate(context, hidden, v8::Undefined(isolate())).FromJust());
+    EXPECT_TRUE(receiver->HasPrivate(context, hidden).FromJust());
+    {
+        v8::HandleScope scope(isolate());
+        EXPECT_TRUE(receiver->SetPrivate(context, hidden, str("secret")).FromJust());
+    }
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(text(receiver->GetPrivate(context, hidden).ToLocalChecked()), "secret");
+    EXPECT_EQ(eval("Reflect.ownKeys(receiver).length")->Int32Value(context).FromJust(), 0);
+    EXPECT_FALSE(eval("Object.create(receiver)").As<v8::Object>()->HasPrivate(context, hidden).FromJust());
+    EXPECT_TRUE(receiver->DeletePrivate(context, hidden).FromJust());
+    EXPECT_FALSE(receiver->HasPrivate(context, hidden).FromJust());
+    EXPECT_TRUE(receiver->GetPrivate(context, hidden).ToLocalChecked()->IsUndefined());
+}
+
+TEST_F(V8CompatSafety, ExternalStringsRetainAndDisposeTheirResourceOnce)
+{
+    struct Resource : v8::String::ExternalOneByteStringResource {
+        Resource(int& disposals, const char* value)
+            : disposals(disposals)
+            , value(value)
+        {
+        }
+        ~Resource() override { ++disposals; }
+        size_t length() const override { return value.size(); }
+        const char* data() const override { return value.data(); }
+        int& disposals;
+        std::string value;
+    };
+    struct Visitor : v8::ExternalResourceVisitor {
+        int count = 0;
+        void VisitExternalString(v8::Local<v8::String> value) override
+        {
+            EXPECT_TRUE(value->IsExternalOneByte());
+            EXPECT_FALSE(value->IsExternalTwoByte());
+            ++count;
+        }
+    } visitor;
+
+    int disposed = 0;
+    std::unique_ptr<v8::Isolate, DisposeIsolate> child(v8::Isolate::New());
+    {
+        v8::Isolate::Scope entry(child.get());
+        v8::HandleScope handles(child.get());
+        auto realm = v8::Context::New(child.get());
+        v8::Context::Scope scope(realm);
+        auto empty = v8::String::NewExternalOneByte(child.get(), new Resource(disposed, "")).ToLocalChecked();
+        EXPECT_EQ(empty->Length(), 0);
+        EXPECT_EQ(disposed, 1);
+        auto* resource = new Resource(disposed, "retained external string");
+        auto key = v8::String::NewFromUtf8Literal(child.get(), "message");
+        {
+            v8::HandleScope inner(child.get());
+            auto string = v8::String::NewExternalOneByte(child.get(), resource).ToLocalChecked();
+            EXPECT_TRUE(realm->Global()->Set(realm, key, string).FromJust());
+        }
+        collectV8WeakObjects(child.get());
+        EXPECT_EQ(disposed, 1);
+        auto stored = realm->Global()->Get(realm, key).ToLocalChecked().As<v8::String>();
+        EXPECT_EQ(stored->GetExternalOneByteStringResource(), resource);
+        v8::String::Encoding encoding;
+        EXPECT_EQ(stored->GetExternalStringResourceBase(&encoding), resource);
+        EXPECT_EQ(encoding, v8::String::ONE_BYTE_ENCODING);
+        EXPECT_FALSE(stored->CanMakeExternal());
+        child->VisitExternalResources(&visitor);
+        EXPECT_EQ(visitor.count, 1);
+        EXPECT_EQ(std::string(*v8::String::Utf8Value(child.get(), stored)), resource->value);
+    }
+    child.reset();
+    EXPECT_EQ(disposed, 2);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(disposed, 2);
+}
+
+TEST_F(V8CompatSafety, StringWritesRespectCodeUnitsAndTermination)
+{
+    const uint16_t units[] = { 'A', 0xd83e, 0xdd8a, 0xdc00, 'Z' };
+    auto string = v8::String::NewFromTwoByte(isolate(), units, v8::NewStringType::kNormal, 5).ToLocalChecked();
+    EXPECT_FALSE(string->ContainsOnlyOneByte());
+    EXPECT_EQ(string->Utf8Length(isolate()), 9);
+    char output[12] = {};
+    memset(output, 'x', sizeof(output));
+    int consumed = -1;
+    EXPECT_EQ(string->WriteUtf8(isolate(), output, 4, &consumed, v8::String::REPLACE_INVALID_UTF8), 1);
+    EXPECT_EQ(consumed, 1);
+    EXPECT_EQ(output[1], 'x');
+    EXPECT_EQ(string->WriteUtf8(isolate(), output, -1, &consumed, v8::String::REPLACE_INVALID_UTF8), 10);
+    EXPECT_EQ(consumed, 5);
+    EXPECT_EQ(std::string(output), "A\xf0\x9f\xa6\x8a\xef\xbf\xbdZ");
+    size_t used = 0;
+    EXPECT_EQ(string->WriteUtf8V2(isolate(), output, 5, v8::String::WriteFlags::kNullTerminate, &used), 2u);
+    EXPECT_EQ(used, 1u);
+    EXPECT_EQ(output[1], 0);
+    uint16_t text[6] = {};
+    EXPECT_EQ(string->Write(isolate(), text, 1, 4, v8::String::NO_NULL_TERMINATION), 4);
+    EXPECT_TRUE(std::equal(text, text + 4, units + 1));
+    auto combined = v8::String::Concat(isolate(), str("a"), str("b"));
+    EXPECT_TRUE(combined->StringEquals(str("ab")));
+    v8::TryCatch outer(isolate());
+    v8::String::Utf8Value failed(isolate(), eval("Symbol()"));
+    EXPECT_EQ(*failed, nullptr);
+    EXPECT_FALSE(outer.HasCaught());
+    v8::String::Utf8Value empty(isolate(), str(""));
+    EXPECT_NE(*empty, nullptr);
+    EXPECT_EQ(empty.length(), 0);
+    EXPECT_TRUE(combined->InternalizeString(isolate()) == str("ab")->InternalizeString(isolate()));
+}
+
+TEST_F(V8CompatSafety, NumericConversionsAndTypePredicates)
+{
+    EXPECT_TRUE(eval("NaN")->SameValue(eval("NaN")));
+    EXPECT_FALSE(eval("0")->SameValue(eval("-0")));
+    EXPECT_FALSE(eval("-0")->IsUint32());
+    EXPECT_EQ(eval("-0")->ToArrayIndex(context).ToLocalChecked()->Value(), 0u);
+    auto max = eval("4294967295");
+    EXPECT_TRUE(max->IsUint32());
+    EXPECT_FALSE(max->IsInt32());
+    EXPECT_EQ(max.As<v8::Uint32>()->Value(), UINT32_MAX);
+    EXPECT_TRUE(max->ToArrayIndex(context).IsEmpty());
+    EXPECT_TRUE(str("01")->ToArrayIndex(context).IsEmpty());
+    EXPECT_EQ(str("4294967294")->ToArrayIndex(context).ToLocalChecked()->Value(), UINT32_MAX - 1);
+    EXPECT_EQ(eval("3.5")->ToInteger(context).ToLocalChecked()->Value(), 3);
+    EXPECT_EQ(max->ToInt32(context).ToLocalChecked()->Value(), -1);
+    EXPECT_EQ(eval("-1")->ToUint32(context).ToLocalChecked()->Value(), UINT32_MAX);
+    EXPECT_EQ(str("-1")->ToUint32(context).ToLocalChecked()->Value(), 0u);
+    EXPECT_TRUE(eval("({ [Symbol.toPrimitive](){return '31'} })")->ToBigInt(context).ToLocalChecked()->SameValue(eval("31n")));
+    EXPECT_TRUE(eval("(async function*(){})")->IsAsyncFunction());
+    EXPECT_TRUE(eval("(async function*(){})")->IsGeneratorFunction());
+    EXPECT_TRUE(eval("(async function*(){})()")->IsGeneratorObject());
+    EXPECT_TRUE(eval("(function(){return arguments})()")->IsArgumentsObject());
+    EXPECT_TRUE(eval("new Set().keys()")->IsSetIterator());
+    EXPECT_TRUE(eval("new WeakMap()")->IsWeakMap());
+    EXPECT_TRUE(eval("new Map().entries()")->IsMapIterator());
+    EXPECT_TRUE(eval("[]")->InstanceOf(context, eval("Array").As<v8::Object>()).FromJust());
+    EXPECT_TRUE(eval("42")->InstanceOf(context, eval("({[Symbol.hasInstance](n){return n === 42}})").As<v8::Object>()).FromJust());
+    v8::TryCatch handler(isolate());
+    EXPECT_TRUE(eval("1")->ToBigInt(context).IsEmpty());
+    EXPECT_TRUE(handler.HasCaught());
+    handler.Reset();
+    EXPECT_TRUE(eval("Symbol()")->ToArrayIndex(context).IsEmpty());
+    EXPECT_TRUE(handler.HasCaught());
+}
+
+TEST_F(V8CompatSafety, BoxedValuesAndDiagnosticFormatting)
+{
+    auto number = v8::NumberObject::New(isolate(), 3.25);
+    ASSERT_TRUE(number->IsNumberObject());
+    EXPECT_EQ(number.As<v8::NumberObject>()->ValueOf(), 3.25);
+    EXPECT_FALSE(v8::BooleanObject::New(isolate(), false).As<v8::BooleanObject>()->ValueOf());
+    EXPECT_EQ(text(v8::StringObject::New(isolate(), str("value")).As<v8::StringObject>()->ValueOf()), "value");
+    auto symbol = v8::Symbol::New(isolate(), str("s"));
+    EXPECT_TRUE(v8::SymbolObject::New(isolate(), symbol).As<v8::SymbolObject>()->ValueOf()->StrictEquals(symbol));
+    EXPECT_EQ(v8::BigIntObject::New(isolate(), -123).As<v8::BigIntObject>()->ValueOf()->Int64Value(), -123);
+
+    auto detail = [&](const char* source) {
+        return text(eval(source)->ToDetailString(context).ToLocalChecked());
+    };
+    EXPECT_EQ(detail("let reads = 0; ({get toString(){++reads}, get [Symbol.toStringTag](){++reads}})"), "[object Object]");
+    EXPECT_EQ(detail("new Proxy({},{get(){++reads; throw 1}})"), "#<Object>");
+    EXPECT_EQ(detail("new TypeError('invalid')"), "TypeError: invalid");
+    EXPECT_EQ(detail("Object.defineProperty(new Error(), 'message', {get(){++reads}})"), "Error");
+    EXPECT_EQ(detail("Symbol('ok')"), "Symbol(ok)");
+    EXPECT_EQ(detail("function f(x) { return x; } f.toString = () => ++reads; f"), "function f(x) { return x; }");
+    EXPECT_EQ(text(eval("f").As<v8::Function>()->FunctionProtoToString(context).ToLocalChecked()), "function f(x) { return x; }");
+    EXPECT_EQ(eval("reads")->Int32Value(context).FromJust(), 0);
+}
+
+TEST_F(V8CompatSafety, BigIntWordImportAndPartialExport)
+{
+    uint64_t input[] = { UINT64_MAX, 0, 5, 0 };
+    auto value = v8::BigInt::NewFromWords(context, 1, 4, input).ToLocalChecked();
+    EXPECT_EQ(value->WordCount(), 3);
+    EXPECT_TRUE(value->SameValue(eval("-((5n << 128n) + (1n << 64n) - 1n)")));
+    uint64_t output[] = { 0, 7, 8, 9 };
+    int sign = 0;
+    int size = 1;
+    value->ToWordsArray(&sign, &size, output);
+    EXPECT_EQ(sign, 1);
+    EXPECT_EQ(size, 3);
+    EXPECT_EQ(output[0], UINT64_MAX);
+    EXPECT_EQ(output[1], 7u);
+    size = 4;
+    eval("1n << 191n").As<v8::BigInt>()->ToWordsArray(&sign, &size, output);
+    EXPECT_EQ(sign, 0);
+    EXPECT_EQ(size, 3);
+    EXPECT_EQ(output[0], 0u);
+    EXPECT_EQ(output[1], 0u);
+    EXPECT_EQ(output[2], uint64_t(1) << 63);
+    EXPECT_EQ(output[3], 9u);
+    auto zero = v8::BigInt::NewFromWords(context, 1, 0, nullptr).ToLocalChecked();
+    EXPECT_EQ(zero->WordCount(), 0);
+    EXPECT_TRUE(zero->SameValue(eval("0n")));
+}
+
+TEST_F(V8CompatSafety, CollectionAccessUsesNativeStorageAndSkipsDeletedEntries)
+{
+    auto map = v8::Map::New(isolate());
+    auto set = v8::Set::New(isolate());
+    expose("map", map);
+    expose("set", set);
+    eval("map.set = set.add = map.entries = set.values = () => {throw 1};");
+    auto first = str("first");
+    auto key = eval("NaN");
+    EXPECT_TRUE(map == map->Set(context, first, str("old")).ToLocalChecked());
+    EXPECT_TRUE(set == set->Add(context, first).ToLocalChecked());
+    map->Set(context, key, str("value")).ToLocalChecked();
+    set->Add(context, key).ToLocalChecked();
+    EXPECT_TRUE(map->Delete(context, first).FromJust());
+    EXPECT_TRUE(set->Delete(context, first).FromJust());
+    EXPECT_TRUE(map->Get(context, first).ToLocalChecked()->IsUndefined());
+    EXPECT_FALSE(set->Has(context, first).FromJust());
+    EXPECT_TRUE(map->Has(context, eval("NaN")).FromJust());
+    map->Set(context, first, str("new")).ToLocalChecked();
+    set->Add(context, first).ToLocalChecked();
+    set->Add(context, eval("NaN")).ToLocalChecked();
+    EXPECT_EQ(map->Size(), 2u);
+    EXPECT_EQ(set->Size(), 2u);
+    EXPECT_EQ(text(map->AsArray()), "NaN,value,first,new");
+    EXPECT_EQ(text(set->AsArray()), "NaN,first");
+    map->Clear();
+    set->Clear();
+    EXPECT_EQ(map->Size(), 0u);
+    EXPECT_EQ(set->Size(), 0u);
+}
+
+TEST_F(V8CompatSafety, CallableProxyAndRegExpExec)
+{
+    auto target = eval("x => x + 2").As<v8::Object>();
+    auto handler = v8::Object::New(isolate());
+    auto proxy = v8::Proxy::New(context, target, handler).ToLocalChecked();
+    EXPECT_TRUE(proxy->IsFunction());
+    EXPECT_TRUE(proxy->IsProxy());
+    EXPECT_TRUE(proxy->GetTarget()->StrictEquals(target));
+    EXPECT_TRUE(proxy->GetHandler()->StrictEquals(handler));
+    v8::Local<v8::Value> args[] = { eval("40") };
+    auto function = proxy.As<v8::Function>();
+    EXPECT_EQ(text(function->Call(context, v8::Undefined(isolate()), 1, args).ToLocalChecked()), "42");
+    proxy->Revoke();
+    EXPECT_TRUE(proxy->IsRevoked());
+    EXPECT_TRUE(proxy->GetTarget()->IsNull());
+    EXPECT_TRUE(proxy->GetHandler()->IsNull());
+
+    auto flags = static_cast<v8::RegExp::Flags>(v8::RegExp::kGlobal | v8::RegExp::kIgnoreCase | v8::RegExp::kHasIndices);
+    auto regexp = v8::RegExp::New(context, str("a/b"), flags).ToLocalChecked();
+    EXPECT_EQ(regexp->GetFlags(), flags);
+    EXPECT_EQ(text(regexp->GetSource()), "a\\/b");
+    expose("rx", regexp);
+    expose("matches", regexp->Exec(context, str("A/b")).ToLocalChecked());
+    EXPECT_EQ(text(eval("[matches[0],matches.indices[0],rx.lastIndex].join()")), "A/b,0,3,3");
+    EXPECT_TRUE(regexp->Exec(context, str("A/b")).ToLocalChecked()->IsNull());
+    eval("rx.exec = () => ({length: 42})");
+    auto custom = regexp->Exec(context, str("")).ToLocalChecked();
+    EXPECT_EQ(text(custom->Get(context, str("length")).ToLocalChecked()), "42");
+    eval("rx.exec = () => 42");
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(regexp->Exec(context, str("")).IsEmpty());
+    EXPECT_TRUE(caught.HasCaught());
+    caught.Reset();
+    EXPECT_TRUE(v8::RegExp::New(context, str("["), flags).IsEmpty());
+    EXPECT_TRUE(caught.HasCaught());
+}
+
 TEST_F(V8CompatSafety, NestedConstructorPreservesAnOuterThrow)
 {
     auto nested = v8::FunctionTemplate::New(isolate())->GetFunction(context).ToLocalChecked();

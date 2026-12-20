@@ -65,6 +65,11 @@ static Value builtinFunctionConstructor(ExecutionState& state, Value thisValue, 
 // https://www.ecma-international.org/ecma-262/10.0/index.html#sec-function.prototype.tostring
 static Value builtinFunctionToString(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    return FunctionObject::functionToString(state, thisValue);
+}
+
+Value FunctionObject::functionToString(ExecutionState& state, Value thisValue)
+{
     if (LIKELY(thisValue.isObject())) {
         Object* func = thisValue.asObject();
 

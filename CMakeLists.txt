@@ -341,6 +341,9 @@ INCLUDE (${PROJECT_SOURCE_DIR}/build/escargot.cmake)
 IF (ESCARGOT_V8_COMPAT)
     SET (V8_COMPAT_SOURCES
         compat/v8/V8Compat.cpp
+        compat/v8/V8Values.cpp
+        compat/v8/V8Collections.cpp
+        compat/v8/V8Strings.cpp
         compat/v8/V8Platform.cpp
         compat/v8/V8Serialization.cpp)
     ADD_LIBRARY (escargot_v8 STATIC ${V8_COMPAT_SOURCES})

@@ -414,6 +414,26 @@ public:
         return false;
     }
 
+    // Only flat strings with private storage can switch to an embedder's
+    // immutable buffer. Views, interned strings and storage with its own
+    // lifetime protocol must keep their original representation.
+    bool canReplaceBuffer()
+    {
+        return length() && !hasSpecialImpl() && !hasExternalMemory()
+            && !isStringView() && !isRopeString() && !isAtomicStringSource()
+            && !isCompressibleString() && !isReloadableString();
+    }
+
+    bool replaceBuffer(const void* data, size_t size, bool oneByte)
+    {
+        if (!canReplaceBuffer() || has8BitContent() != oneByte || size != length()
+            || !data || memcmp(data, rawBuffer(), size * (oneByte ? 1 : sizeof(char16_t)))) {
+            return false;
+        }
+        m_bufferData.buffer = data;
+        return true;
+    }
+
     // initialize String::emptyString() value
     // its called only once by VMInstance constructor
     static String* emptyString()

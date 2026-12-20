@@ -31,17 +31,29 @@ using Optional = std::optional<T>;
 class Isolate;
 class CppHeap;
 class SnapshotCreator;
+class ExternalResourceVisitor;
 class PersistentHandleVisitor;
 class PromiseRejectMessage;
 struct OOMDetails;
 class Context;
 class Value;
+class Primitive;
+class Numeric;
+class Integer;
+class Int32;
+class Uint32;
+class BigInt;
 class Name;
 class String;
+class Private;
 class Symbol;
 class Boolean;
 class Number;
 class Object;
+class Map;
+class Set;
+class Proxy;
+class RegExp;
 class Array;
 class ArrayBuffer;
 class SharedArrayBuffer;
@@ -75,6 +87,9 @@ class TryCatch;
     F(Uint16Array, Uint16ArrayObject, uint16_t)            \
     F(Int32Array, Int32ArrayObject, int32_t)               \
     F(Uint32Array, Uint32ArrayObject, uint32_t)            \
+    F(BigInt64Array, BigInt64ArrayObject, int64_t)         \
+    F(BigUint64Array, BigUint64ArrayObject, uint64_t)      \
+    F(Float16Array, Float16ArrayObject, uint16_t)          \
     F(Float32Array, Float32ArrayObject, float)             \
     F(Float64Array, Float64ArrayObject, double)
 template <typename T>
@@ -112,7 +127,15 @@ public:
     template <typename U>
     Local<U> As() const
     {
-        return Local<U>(static_cast<U*>(get()));
+        // Some JS values have two independent API views, such as numeric
+        // handles in the signed/unsigned overlap and callable proxies.
+        if constexpr ((std::is_same_v<U, Int32> || std::is_same_v<U, Uint32>
+                       || std::is_same_v<U, Function> || std::is_same_v<U, Proxy>)
+                      && !std::is_same_v<T, U>) {
+            return IsEmpty() ? Local<U>() : Local<U>(U::Cast(static_cast<Value*>(get())));
+        } else {
+            return Local<U>(static_cast<U*>(get()));
+        }
     }
 
     template <typename U>
@@ -133,7 +156,7 @@ public:
     template <typename U>
     static Local<T> Cast(Local<U> other)
     {
-        return Local<T>(static_cast<T*>(other.get()));
+        return other.template As<T>();
     }
 
     template <typename U>
@@ -162,6 +185,16 @@ public:
     MaybeLocal() = default;
     MaybeLocal(Local<T> value)
         : m_value(value)
+    {
+    }
+    template <typename U, typename = std::enable_if_t<std::is_convertible_v<U*, T*>>>
+    MaybeLocal(Local<U> value)
+        : m_value(value)
+    {
+    }
+    template <typename U, typename = std::enable_if_t<std::is_convertible_v<U*, T*>>>
+    MaybeLocal(MaybeLocal<U> value)
+        : m_value(value.FromMaybe(Local<U>()))
     {
     }
     bool IsEmpty() const { return m_value.IsEmpty(); }
@@ -236,6 +269,7 @@ public:
     virtual bool IsContext() const { return false; }
     virtual bool IsFunctionTemplate() const { return false; }
     virtual bool IsObjectTemplate() const { return false; }
+    virtual bool IsPrivate() const { return false; }
     virtual Data* clone() const = 0;
     virtual const void* identity() const = 0;
     virtual Optional<Escargot::ValueRef*> nativeValue() const { return {}; }
@@ -255,6 +289,7 @@ private:
 
 class Value : public Data {
 public:
+    static Value* Cast(v8::Data* value) { return static_cast<Value*>(value); }
     bool IsValue() const override { return true; }
     explicit Value(Escargot::ValueRef* value);
     Escargot::ValueRef* escargotValue() const { return m_value.get(); }
@@ -271,6 +306,17 @@ public:
 
     Maybe<bool> Equals(Local<Context> context, Local<Value> other) const;
     bool StrictEquals(Local<Value> other) const;
+    bool SameValue(Local<Value> other) const;
+    Maybe<bool> InstanceOf(Local<Context> context, Local<Object> object) const;
+    bool IsName() const { return IsString() || IsSymbol(); }
+    bool IsPrimitive() const { return !IsObject(); }
+    bool IsWeakRef() const { return escargotValue()->isWeakRefObject(); }
+    uint32_t GetHash() const;
+    MaybeLocal<Primitive> ToPrimitive(Local<Context> context) const;
+    MaybeLocal<Numeric> ToNumeric(Local<Context> context) const;
+    bool IsUint32() const;
+    bool IsAsyncFunction() const;
+    bool IsGeneratorObject() const;
     bool IsUndefined() const;
     bool IsNull() const;
     bool IsNullOrUndefined() const { return IsNull() || IsUndefined(); }
@@ -298,6 +344,22 @@ public:
     bool IsPromise() const;
     bool IsExternal() const;
     bool IsDate() const;
+    bool IsArgumentsObject() const { return escargotValue()->isArgumentsObject(); }
+    bool IsGeneratorFunction() const { return escargotValue()->isGeneratorFunctionObject(); }
+    bool IsMap() const { return escargotValue()->isMapObject(); }
+    bool IsMapIterator() const { return escargotValue()->isMapIteratorObject(); }
+    bool IsSet() const { return escargotValue()->isSetObject(); }
+    bool IsSetIterator() const { return escargotValue()->isSetIteratorObject(); }
+    bool IsModuleNamespaceObject() const { return escargotValue()->isModuleNamespaceObject(); }
+    bool IsProxy() const { return escargotValue()->isProxyObject(); }
+    bool IsWeakMap() const { return escargotValue()->isWeakMapObject(); }
+    bool IsWeakSet() const { return escargotValue()->isWeakSetObject(); }
+    bool IsRegExp() const { return escargotValue()->isRegExpObject(); }
+    bool IsBooleanObject() const { return escargotValue()->isBooleanObject(); }
+    bool IsBigIntObject() const { return escargotValue()->isBigIntObject(); }
+    bool IsNumberObject() const { return escargotValue()->isNumberObject(); }
+    bool IsStringObject() const { return escargotValue()->isStringObject(); }
+    bool IsSymbolObject() const { return escargotValue()->isSymbolObject(); }
     bool IsNativeError() const { return escargotValue()->isErrorObject(); }
     Maybe<double> NumberValue(Local<Context> context) const;
     Maybe<int32_t> Int32Value(Local<Context> context) const;
@@ -305,8 +367,14 @@ public:
     Maybe<int64_t> IntegerValue(Local<Context> context) const;
     bool BooleanValue(Isolate* isolate) const;
     Maybe<bool> BooleanValue(Local<Context> context) const;
-    MaybeLocal<Boolean> ToBoolean(Isolate* isolate) const;
+    Local<Boolean> ToBoolean(Isolate* isolate) const;
     MaybeLocal<Number> ToNumber(Local<Context> context) const;
+    MaybeLocal<Integer> ToInteger(Local<Context> context) const;
+    MaybeLocal<Int32> ToInt32(Local<Context> context) const;
+    MaybeLocal<Uint32> ToUint32(Local<Context> context) const;
+    MaybeLocal<Uint32> ToArrayIndex(Local<Context> context) const;
+    MaybeLocal<BigInt> ToBigInt(Local<Context> context) const;
+    MaybeLocal<String> ToDetailString(Local<Context> context) const;
     MaybeLocal<Object> ToObject(Local<Context> context) const;
     MaybeLocal<String> ToString(Local<Context> context) const;
 
@@ -317,22 +385,94 @@ private:
 enum class NewStringType { kNormal,
                            kInternalized };
 
-class Name : public Value {
+class Primitive : public Value {
 public:
+    static Primitive* Cast(v8::Value* value) { return static_cast<Primitive*>(value); }
+    using Value::Value;
+    Data* clone() const override { return new Primitive(escargotValue()); }
+};
+
+class Name : public Primitive {
+public:
+    int GetIdentityHash() const { return static_cast<int>(GetHash()); }
+    static Name* Cast(v8::Value* value) { return static_cast<Name*>(value); }
     explicit Name(Escargot::ValueRef* value);
     Data* clone() const override;
 };
 
 class String : public Name {
 public:
+    static String* Cast(v8::Value* value) { return static_cast<String*>(value); }
     static constexpr int kMaxLength = sizeof(void*) == 4 ? (1 << 28) - 16 : (1 << 29) - 24;
+
+    enum Encoding { TWO_BYTE_ENCODING = 0, UNKNOWN_ENCODING = 1, ONE_BYTE_ENCODING = 8 };
+
+    class ExternalStringResourceBase {
+    public:
+        virtual ~ExternalStringResourceBase() = default;
+        virtual bool IsCacheable() const { return true; }
+        virtual void Unaccount(Isolate*) {}
+        static constexpr size_t kDefaultMemoryEstimate = static_cast<size_t>(-1);
+        virtual size_t EstimateMemoryUsage() const { return kDefaultMemoryEstimate; }
+        class SharedMemoryUsageRecorder {
+        public:
+            virtual ~SharedMemoryUsageRecorder() = default;
+            virtual void RecordSharedMemoryUsage(const void* location, size_t size) = 0;
+        };
+        virtual void EstimateSharedMemoryUsage(SharedMemoryUsageRecorder*) const {}
+
+    protected:
+        ExternalStringResourceBase() = default;
+        ExternalStringResourceBase(const ExternalStringResourceBase&) = delete;
+        ExternalStringResourceBase& operator=(const ExternalStringResourceBase&) = delete;
+        virtual void Dispose() { delete this; }
+        virtual void Lock() const {}
+        virtual void Unlock() const {}
+        friend class String;
+        friend class Isolate;
+    };
+
+    class ExternalStringResource : public ExternalStringResourceBase {
+    public:
+        virtual const uint16_t* data() const = 0;
+        virtual size_t length() const = 0;
+        const uint16_t* cached_data() const { return m_cached.value_or(nullptr); }
+        void UpdateDataCache() { m_cached = data(); }
+
+    private:
+        Optional<const uint16_t*> m_cached;
+    };
+
+    class ExternalOneByteStringResource : public ExternalStringResourceBase {
+    public:
+        virtual const char* data() const = 0;
+        virtual size_t length() const = 0;
+        const char* cached_data() const { return m_cached.value_or(nullptr); }
+        void UpdateDataCache() { m_cached = data(); }
+
+    private:
+        Optional<const char*> m_cached;
+    };
 
     enum WriteOptions {
         NO_OPTIONS = 0,
-        NO_NULL_TERMINATION = 1,
+        HINT_MANY_WRITES_EXPECTED = 1,
+        NO_NULL_TERMINATION = 2,
+        PRESERVE_ONE_BYTE_NULL = 4,
         REPLACE_INVALID_UTF8 = 1 << 3,
     };
 
+    struct WriteFlags {
+        enum { kNone = 0, kNullTerminate = 1, kReplaceInvalidUtf8 = 2 };
+    };
+
+private:
+    template <typename Resource>
+    static MaybeLocal<String> newExternal(Isolate* isolate, Resource* resource);
+    template <typename Resource>
+    bool makeExternal(Resource* resource);
+
+public:
     explicit String(Escargot::StringRef* value);
     Data* clone() const override;
     static MaybeLocal<String> NewFromUtf8(Isolate* isolate, const char* data,
@@ -352,6 +492,35 @@ public:
                                              NewStringType type = NewStringType::kNormal,
                                              int length = -1);
     static Local<String> Empty(Isolate* isolate);
+    static MaybeLocal<String> NewExternalOneByte(Isolate* isolate, ExternalOneByteStringResource* resource);
+    static MaybeLocal<String> NewExternalTwoByte(Isolate* isolate, ExternalStringResource* resource);
+    bool IsExternal() const;
+    bool IsExternalOneByte() const;
+    bool IsExternalTwoByte() const;
+    ExternalStringResource* GetExternalStringResource() const;
+    ExternalOneByteStringResource* GetExternalOneByteStringResource() const;
+    ExternalStringResourceBase* GetExternalStringResourceBase(Encoding* encoding) const;
+    ExternalStringResourceBase* GetExternalStringResourceBase(Isolate*, Encoding* encoding) const
+    {
+        return GetExternalStringResourceBase(encoding);
+    }
+    bool CanMakeExternal() const;
+    bool CanMakeExternal(Encoding encoding) const;
+    bool MakeExternal(ExternalOneByteStringResource* resource);
+    bool MakeExternal(ExternalStringResource* resource);
+    bool MakeExternal(Isolate*, ExternalOneByteStringResource* resource) { return MakeExternal(resource); }
+    bool MakeExternal(Isolate*, ExternalStringResource* resource) { return MakeExternal(resource); }
+    static Local<String> Concat(Isolate* isolate, Local<String> left, Local<String> right);
+    Local<String> InternalizeString(Isolate* isolate);
+    bool IsOneByte() const;
+    bool ContainsOnlyOneByte() const;
+    bool StringEquals(Local<String> other) const;
+    size_t Utf8LengthV2(Isolate* isolate) const;
+    int Write(Isolate* isolate, uint16_t* buffer, int start = 0, int length = -1, int options = NO_OPTIONS) const;
+    void WriteV2(Isolate* isolate, uint32_t offset, uint32_t length, uint16_t* buffer, int flags = WriteFlags::kNone) const;
+    void WriteOneByteV2(Isolate* isolate, uint32_t offset, uint32_t length, uint8_t* buffer, int flags = WriteFlags::kNone) const;
+    size_t WriteUtf8V2(Isolate* isolate, char* buffer, size_t capacity, int flags = WriteFlags::kNone,
+                       size_t* processed = nullptr) const;
     int Length() const;
     int Utf8Length(Isolate* isolate) const;
     int WriteUtf8(Isolate* isolate, char* buffer, int length = -1,
@@ -373,26 +542,77 @@ public:
     class Utf8Value {
     public:
         Utf8Value(Isolate* isolate, Local<v8::Value> value);
-        const char* operator*() const { return m_text.c_str(); }
-        int length() const { return static_cast<int>(m_text.size()); }
+        const char* operator*() const { return m_text ? m_text->c_str() : nullptr; }
+        int length() const { return m_text ? static_cast<int>(m_text->size()) : 0; }
 
     private:
-        std::string m_text;
+        Optional<std::string> m_text;
     };
+};
+
+class ExternalResourceVisitor {
+public:
+    virtual ~ExternalResourceVisitor() = default;
+    virtual void VisitExternalString(Local<String>) {}
+};
+
+class Private : public Data {
+public:
+    static Private* Cast(v8::Data* value) { return static_cast<Private*>(value); }
+    explicit Private(Escargot::SymbolRef* key)
+        : m_key(key)
+    {
+    }
+
+    static Local<Private> New(Isolate* isolate, Local<String> name = {});
+    static Local<Private> ForApi(Isolate* isolate, Local<String> name);
+    Local<Value> Name() const;
+    bool IsPrivate() const override { return true; }
+    Data* clone() const override { return new Private(m_key.get()); }
+    const void* identity() const override { return m_key.get(); }
+
+private:
+    friend class Object;
+    mutable Escargot::PersistentRefHolder<Escargot::SymbolRef> m_key;
 };
 
 class Symbol : public Name {
 public:
+    static Symbol* Cast(v8::Value* value) { return static_cast<Symbol*>(value); }
     explicit Symbol(Escargot::SymbolRef* value);
     Data* clone() const override;
     static Local<Symbol> New(Isolate* isolate, Local<String> description = Local<String>());
+    static Local<Symbol> For(Isolate* isolate, Local<String> name);
+    static Local<Symbol> ForApi(Isolate* isolate, Local<String> name);
+    static Local<Symbol> GetAsyncIterator(Isolate* isolate);
+    static Local<Symbol> GetAsyncDispose(Isolate* isolate);
+    static Local<Symbol> GetDispose(Isolate* isolate);
+    static Local<Symbol> GetHasInstance(Isolate* isolate);
+    static Local<Symbol> GetIsConcatSpreadable(Isolate* isolate);
     static Local<Symbol> GetIterator(Isolate* isolate);
+    static Local<Symbol> GetMatch(Isolate* isolate);
+    static Local<Symbol> GetMatchAll(Isolate* isolate);
+    static Local<Symbol> GetReplace(Isolate* isolate);
+    static Local<Symbol> GetSearch(Isolate* isolate);
+    static Local<Symbol> GetSpecies(Isolate* isolate);
+    static Local<Symbol> GetSplit(Isolate* isolate);
+    static Local<Symbol> GetToPrimitive(Isolate* isolate);
     static Local<Symbol> GetToStringTag(Isolate* isolate);
+    static Local<Symbol> GetUnscopables(Isolate* isolate);
+    Local<Value> Description() const { return Name(); }
+    Local<Value> Description(Isolate*) const { return Name(); }
     Local<Value> Name() const;
 };
 
-class Number : public Value {
+class Numeric : public Primitive {
 public:
+    using Primitive::Primitive;
+    Data* clone() const override { return new Numeric(escargotValue()); }
+};
+
+class Number : public Numeric {
+public:
+    static Number* Cast(v8::Value* value) { return static_cast<Number*>(value); }
     explicit Number(Escargot::ValueRef* value);
     Data* clone() const override;
     static Local<Number> New(Isolate* isolate, double value);
@@ -401,31 +621,47 @@ public:
 
 class Integer : public Number {
 public:
+    static Integer* Cast(v8::Value* value) { return static_cast<Integer*>(value); }
     explicit Integer(Escargot::ValueRef* value);
     Data* clone() const override;
     static Local<Integer> New(Isolate* isolate, int32_t value);
     static Local<Integer> NewFromUnsigned(Isolate* isolate, uint32_t value);
+    int64_t Value() const;
 };
 
 class Int32 : public Integer {
 public:
+    static Int32* Cast(v8::Value* value);
     explicit Int32(Escargot::ValueRef* value);
     Data* clone() const override;
     int32_t Value() const;
 };
 
-class BigInt : public Value {
+class Uint32 : public Integer {
 public:
+    static Uint32* Cast(v8::Value* value);
+    using Integer::Integer;
+    Data* clone() const override { return new Uint32(escargotValue()); }
+    uint32_t Value() const { return static_cast<uint32_t>(static_cast<int64_t>(escargotValue()->asNumber())); }
+};
+
+class BigInt : public Numeric {
+public:
+    static BigInt* Cast(v8::Value* value) { return static_cast<BigInt*>(value); }
     explicit BigInt(Escargot::BigIntRef* value);
     Data* clone() const override;
     static Local<BigInt> New(Isolate* isolate, int64_t value);
     static Local<BigInt> NewFromUnsigned(Isolate* isolate, uint64_t value);
+    static MaybeLocal<BigInt> NewFromWords(Local<Context> context, int signBit, int wordCount, const uint64_t* words);
+    int WordCount() const;
+    void ToWordsArray(int* signBit, int* wordCount, uint64_t* words) const;
     int64_t Int64Value(bool* lossless = nullptr) const;
     uint64_t Uint64Value(bool* lossless = nullptr) const;
 };
 
-class Boolean : public Value {
+class Boolean : public Primitive {
 public:
+    static Boolean* Cast(v8::Value* value) { return static_cast<Boolean*>(value); }
     explicit Boolean(Escargot::ValueRef* value);
     Data* clone() const override;
     static Local<Boolean> New(Isolate* isolate, bool value);
@@ -456,7 +692,9 @@ enum class KeyConversionMode { kConvertToString, kKeepNumbers, kNoNumbers };
 
 class Object : public Value {
 public:
-    explicit Object(Escargot::ObjectRef* value);
+    int GetIdentityHash() const { return static_cast<int>(GetHash()); }
+    static Object* Cast(v8::Value* value) { return static_cast<Object*>(value); }
+    explicit Object(Escargot::ValueRef* value);
     Data* clone() const override;
     static Local<Object> New(Isolate* isolate);
     static Local<Object> New(Isolate* isolate, Local<Value> prototypeOrNull,
@@ -480,6 +718,10 @@ public:
     Maybe<PropertyAttribute> GetPropertyAttributes(Local<Context> context, Local<Value> key);
     Maybe<bool> Has(Local<Context> context, Local<Value> key);
     Maybe<bool> Has(Local<Context> context, uint32_t index);
+    Maybe<bool> SetPrivate(Local<Context> context, Local<Private> key, Local<Value> value);
+    MaybeLocal<Value> GetPrivate(Local<Context> context, Local<Private> key);
+    Maybe<bool> DeletePrivate(Local<Context> context, Local<Private> key);
+    Maybe<bool> HasPrivate(Local<Context> context, Local<Private> key);
     Maybe<bool> HasOwnProperty(Local<Context> context, Local<Name> key);
     Maybe<bool> HasOwnProperty(Local<Context> context, uint32_t index);
     Maybe<bool> Set(Local<Context> context, Local<Value> key, Local<Value> value);
@@ -496,8 +738,54 @@ public:
     Local<Value> GetInternalField(int index) const;
 };
 
+class BooleanObject : public Object {
+public:
+    static BooleanObject* Cast(v8::Value* value) { return static_cast<BooleanObject*>(value); }
+    using Object::Object;
+    Data* clone() const override { return new BooleanObject(escargotValue()->asObject()); }
+    static Local<Value> New(Isolate* isolate, bool value);
+    bool ValueOf() const;
+};
+
+class NumberObject : public Object {
+public:
+    static NumberObject* Cast(v8::Value* value) { return static_cast<NumberObject*>(value); }
+    using Object::Object;
+    Data* clone() const override { return new NumberObject(escargotValue()->asObject()); }
+    static Local<Value> New(Isolate* isolate, double value);
+    double ValueOf() const;
+};
+
+class BigIntObject : public Object {
+public:
+    static BigIntObject* Cast(v8::Value* value) { return static_cast<BigIntObject*>(value); }
+    using Object::Object;
+    Data* clone() const override { return new BigIntObject(escargotValue()->asObject()); }
+    static Local<Value> New(Isolate* isolate, int64_t value);
+    Local<BigInt> ValueOf() const;
+};
+
+class StringObject : public Object {
+public:
+    static StringObject* Cast(v8::Value* value) { return static_cast<StringObject*>(value); }
+    using Object::Object;
+    Data* clone() const override { return new StringObject(escargotValue()->asObject()); }
+    static Local<Value> New(Isolate* isolate, Local<String> value);
+    Local<String> ValueOf() const;
+};
+
+class SymbolObject : public Object {
+public:
+    static SymbolObject* Cast(v8::Value* value) { return static_cast<SymbolObject*>(value); }
+    using Object::Object;
+    Data* clone() const override { return new SymbolObject(escargotValue()->asObject()); }
+    static Local<Value> New(Isolate* isolate, Local<Symbol> value);
+    Local<Symbol> ValueOf() const;
+};
+
 class Array : public Object {
 public:
+    static Array* Cast(v8::Value* value) { return static_cast<Array*>(value); }
     explicit Array(Escargot::ArrayObjectRef* value);
     Data* clone() const override;
     static Local<Array> New(Isolate* isolate, int length = 0);
@@ -508,8 +796,73 @@ public:
 enum class ArrayBufferCreationMode { kInternalized,
                                      kExternalized };
 
+class Map : public Object {
+public:
+    static Map* Cast(v8::Value* value) { return static_cast<Map*>(value); }
+    using Object::Object;
+    Data* clone() const override { return new Map(escargotValue()); }
+    static Local<Map> New(Isolate* isolate);
+    size_t Size() const;
+    void Clear();
+    MaybeLocal<Value> Get(Local<Context> context, Local<Value> key);
+    MaybeLocal<Map> Set(Local<Context> context, Local<Value> key, Local<Value> value);
+    Maybe<bool> Has(Local<Context> context, Local<Value> key);
+    Maybe<bool> Delete(Local<Context> context, Local<Value> key);
+    Local<Array> AsArray() const;
+};
+
+class Set : public Object {
+public:
+    static Set* Cast(v8::Value* value) { return static_cast<Set*>(value); }
+    using Object::Object;
+    Data* clone() const override { return new Set(escargotValue()); }
+    static Local<Set> New(Isolate* isolate);
+    size_t Size() const;
+    void Clear();
+    MaybeLocal<Set> Add(Local<Context> context, Local<Value> key);
+    Maybe<bool> Has(Local<Context> context, Local<Value> key);
+    Maybe<bool> Delete(Local<Context> context, Local<Value> key);
+    Local<Array> AsArray() const;
+};
+
+class Proxy : public Object {
+public:
+    static Proxy* Cast(v8::Value* value);
+    using Object::Object;
+    Data* clone() const override { return new Proxy(escargotValue()); }
+    static MaybeLocal<Proxy> New(Local<Context> context, Local<Object> target, Local<Object> handler);
+    Local<Value> GetTarget();
+    Local<Value> GetHandler();
+    bool IsRevoked() const;
+    void Revoke();
+};
+
+class RegExp : public Object {
+public:
+    static RegExp* Cast(v8::Value* value) { return static_cast<RegExp*>(value); }
+    using Object::Object;
+    Data* clone() const override { return new RegExp(escargotValue()); }
+    enum Flags {
+        kNone = 0,
+        kGlobal = 1 << 0,
+        kIgnoreCase = 1 << 1,
+        kMultiline = 1 << 2,
+        kSticky = 1 << 3,
+        kUnicode = 1 << 4,
+        kDotAll = 1 << 5,
+        kHasIndices = 1 << 7,
+        kUnicodeSets = 1 << 8,
+    };
+
+    static MaybeLocal<RegExp> New(Local<Context> context, Local<String> pattern, Flags flags);
+    Local<String> GetSource() const;
+    Flags GetFlags() const;
+    MaybeLocal<Object> Exec(Local<Context> context, Local<String> subject);
+};
+
 class ArrayBuffer : public Object {
 public:
+    static ArrayBuffer* Cast(v8::Value* value) { return static_cast<ArrayBuffer*>(value); }
     class Allocator {
     public:
         virtual ~Allocator() = default;
@@ -552,6 +905,7 @@ private:
 
 class SharedArrayBuffer : public Object {
 public:
+    static SharedArrayBuffer* Cast(v8::Value* value) { return static_cast<SharedArrayBuffer*>(value); }
     explicit SharedArrayBuffer(Escargot::SharedArrayBufferObjectRef* value);
     Data* clone() const override;
     static Local<SharedArrayBuffer> New(Isolate* isolate, size_t byteLength);
@@ -563,6 +917,7 @@ public:
 
 class ArrayBufferView : public Object {
 public:
+    static ArrayBufferView* Cast(v8::Value* value) { return static_cast<ArrayBufferView*>(value); }
     explicit ArrayBufferView(Escargot::ArrayBufferViewRef* value);
     Data* clone() const override;
     Local<ArrayBuffer> Buffer() const;
@@ -574,6 +929,7 @@ public:
 
 class TypedArray : public ArrayBufferView {
 public:
+    static TypedArray* Cast(v8::Value* value) { return static_cast<TypedArray*>(value); }
     static constexpr size_t kMaxByteLength = Escargot::ArrayBufferRef::MaxByteLength;
     explicit TypedArray(Escargot::ArrayBufferViewRef* value);
     Data* clone() const override;
@@ -583,6 +939,7 @@ public:
 #define ESCARGOT_V8_DECLARE_TYPED_ARRAY(Name, EscargotName, Element)           \
     class Name : public TypedArray {                                           \
     public:                                                                    \
+        static Name* Cast(v8::Value* value) { return static_cast<Name*>(value); } \
         static constexpr size_t kMaxLength = kMaxByteLength / sizeof(Element); \
         explicit Name(Escargot::EscargotName##Ref* value);                     \
         Data* clone() const override;                                          \
@@ -594,6 +951,7 @@ ESCARGOT_V8_TYPED_ARRAY_LIST(ESCARGOT_V8_DECLARE_TYPED_ARRAY)
 
 class DataView : public ArrayBufferView {
 public:
+    static DataView* Cast(v8::Value* value) { return static_cast<DataView*>(value); }
     explicit DataView(Escargot::DataViewObjectRef* value);
     Data* clone() const override;
     static Local<DataView> New(Local<ArrayBuffer> buffer,
@@ -602,14 +960,16 @@ public:
 
 class Date : public Object {
 public:
+    static Date* Cast(v8::Value* value) { return static_cast<Date*>(value); }
     explicit Date(Escargot::DateObjectRef* value);
     Data* clone() const override;
     static MaybeLocal<Value> New(Local<Context> context, double time);
     double ValueOf() const;
 };
 
-class External : public Value {
+class External : public Object {
 public:
+    static External* Cast(v8::Value* value) { return static_cast<External*>(value); }
     explicit External(Escargot::ObjectRef* value);
     Data* clone() const override;
     static Local<External> New(Isolate* isolate, void* value);
@@ -618,6 +978,7 @@ public:
 
 class Promise : public Object {
 public:
+    static Promise* Cast(v8::Value* value) { return static_cast<Promise*>(value); }
     enum PromiseState { kPending,
                         kFulfilled,
                         kRejected };
@@ -721,9 +1082,11 @@ using FunctionCallback = void (*)(const FunctionCallbackInfo<Value>& info);
 
 class Function : public Object {
 public:
+    static Function* Cast(v8::Value* value);
     explicit Function(Escargot::ValueRef* value);
     Data* clone() const override;
     void SetName(Local<String> name);
+    MaybeLocal<String> FunctionProtoToString(Local<Context> context);
     static MaybeLocal<Function> New(Local<Context> context, FunctionCallback callback,
                                     Local<Value> data = Local<Value>(), int length = 0);
     MaybeLocal<Value> Call(Local<Context> context, Local<Value> receiver,
@@ -884,6 +1247,7 @@ using AccessorNameSetterCallback = void (*)(Local<Name>, Local<Value>, const Pro
 
 class ObjectTemplate : public Template {
 public:
+    static ObjectTemplate* Cast(v8::Data* value) { return static_cast<ObjectTemplate*>(value); }
     bool IsObjectTemplate() const override { return true; }
     explicit ObjectTemplate(Escargot::ObjectTemplateRef* value);
     Data* clone() const override;
@@ -905,6 +1269,7 @@ public:
 
 class FunctionTemplate : public Template {
 public:
+    static FunctionTemplate* Cast(v8::Data* value) { return static_cast<FunctionTemplate*>(value); }
     bool IsFunctionTemplate() const override { return true; }
     explicit FunctionTemplate(Escargot::FunctionTemplateRef* value);
     Data* clone() const override;
@@ -929,6 +1294,7 @@ public:
 
 class Signature : public Data {
 public:
+    static Signature* Cast(v8::Data* value) { return static_cast<Signature*>(value); }
     explicit Signature(Escargot::FunctionTemplateRef* receiver)
         : m_receiver(receiver)
     {
@@ -1081,6 +1447,7 @@ public:
     bool AddMessageListener(MessageCallback callback);
     bool AddMessageListenerWithErrorLevel(MessageCallback callback, int levels);
     void RemoveMessageListeners(MessageCallback callback);
+    void VisitExternalResources(ExternalResourceVisitor* visitor);
     void VisitHandlesWithClassIds(PersistentHandleVisitor* visitor);
     void VisitWeakHandles(PersistentHandleVisitor* visitor);
 
@@ -1121,6 +1488,16 @@ private:
     void track(Data* value);
     template <typename T>
     friend class Global;
+    friend class Object;
+    friend class Symbol;
+    friend class String;
+    void registerExternalString(Escargot::StringRef* string, String::ExternalStringResourceBase* resource);
+    Optional<String::ExternalStringResourceBase*> externalResource(Escargot::StringRef* string);
+    static void finalizeExternalString(void* target, void* data);
+    friend class Private;
+    Escargot::SymbolRef* apiSymbol(Local<String> name, bool isPrivate);
+    Escargot::OptionalRef<Escargot::MapObjectRef> privateProperties(Escargot::ExecutionStateRef* state,
+                                                                    Escargot::ValueRef* receiver, bool create);
     void setClassId(Value* handle, uint16_t id);
     void visitHandles(PersistentHandleVisitor* visitor, bool weakOnly);
     size_t handleCount() const;
@@ -1227,6 +1604,7 @@ private:
 
 class Context : public Data {
 public:
+    static Context* Cast(v8::Data* value) { return static_cast<Context*>(value); }
     bool IsContext() const override { return true; }
     explicit Context(Isolate* isolate, Escargot::ContextRef* context);
     Data* clone() const override;
@@ -2121,8 +2499,8 @@ public:
 
 inline Local<Boolean> True(Isolate* isolate) { return Boolean::New(isolate, true); }
 inline Local<Boolean> False(Isolate* isolate) { return Boolean::New(isolate, false); }
-Local<Value> Undefined(Isolate* isolate);
-Local<Value> Null(Isolate* isolate);
+Local<Primitive> Undefined(Isolate* isolate);
+Local<Primitive> Null(Isolate* isolate);
 
 } // namespace v8
 

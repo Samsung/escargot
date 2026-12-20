@@ -6,7 +6,7 @@
  * (at your option) any later version.
  */
 
-#include "v8.h"
+#include "V8CompatInternal.h"
 #include "internal/PlatformLifecycle.h"
 #include <libplatform/libplatform.h>
 
@@ -505,6 +505,17 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         uint64_t registration;
     };
     std::unordered_map<Value*, TaggedHandle> taggedHandles;
+    using SymbolRegistry = std::unordered_map<std::u16string, Escargot::PersistentRefHolder<Escargot::SymbolRef>>;
+    SymbolRegistry apiSymbols;
+    SymbolRegistry privateSymbols;
+    Escargot::PersistentRefHolder<Escargot::WeakMapObjectRef> privateData;
+    struct ExternalString {
+        Optional<Isolate*> owner;
+        String::ExternalStringResourceBase* resource;
+    };
+    // GC finalizers remove entries. The index does not root the strings.
+    std::unordered_map<Escargot::StringRef*, ExternalString*> externalStrings;
+    bool borrowedVM = false;
     uint64_t nextRegistration = 0;
     std::vector<std::pair<Isolate::MessageCallback, int>> messageListeners;
     Optional<TryCatch*> currentTryCatch;
@@ -592,30 +603,24 @@ private:
     Isolate* m_isolate;
 };
 
-namespace {
 // Execute with the requested realm even if the API is invoked from another
 // context. Keep exception capture and the outermost checkpoint in one place.
-template <typename F>
-Optional<Escargot::ValueRef*> evaluate(Local<Context> context, F action)
+Optional<Escargot::ValueRef*> detail::evaluateRaw(Local<Context> context, Operation action, void* data)
 {
     if (context.IsEmpty())
         return {};
     auto* isolate = context->GetIsolate();
     ApiCallScope callScope(isolate);
     ExecutionContextScope contextScope(isolate, context);
-    auto result = Escargot::Evaluator::executeWithDeferredSource(
-        context->escargotContext(),
-        [](Escargot::ExecutionStateRef* state, F* action) -> Escargot::ValueRef* {
-            return (*action)(state);
-        },
-        &action);
+    auto result = Escargot::Evaluator::executeWithDeferredSource(context->escargotContext(), action, data);
     if (!result.isSuccessful()) {
         isolate->setException(result);
         return {};
     }
     return result.result;
 }
-} // namespace
+
+using detail::evaluate;
 
 MaybeLocal<Value> JSON::Parse(Local<Context> context, Local<String> text)
 {
@@ -730,18 +735,20 @@ Maybe<int32_t> Value::Int32Value(Local<Context> context) const
 
 Maybe<uint32_t> Value::Uint32Value(Local<Context> context) const
 {
-    ApiCallScope callScope(context->GetIsolate());
-    auto result = Escargot::Evaluator::executeWithDeferredSource(
-        context->escargotContext(),
-        [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* value) {
-            return Escargot::ValueRef::create(value->toUint32(state));
-        },
-        escargotValue());
-    if (!result.isSuccessful()) {
-        context->GetIsolate()->setException(result);
+    auto result = evaluate(context, [&](Escargot::ExecutionStateRef* state) {
+        auto* value = escargotValue();
+        if (!value->isNumber()) {
+            // V8 clamps a negative small integer produced by coercion. A
+            // number passed directly instead uses the full unsigned range.
+            value = Escargot::ValueRef::create(value->toNumber(state));
+            if (value->isInt32() && value->asInt32() < 0)
+                return Escargot::ValueRef::create(0);
+        }
+        return Escargot::ValueRef::create(value->toUint32(state));
+    });
+    if (!result)
         return {};
-    }
-    return static_cast<uint32_t>(result.result->asNumber());
+    return static_cast<uint32_t>(result.value()->asNumber());
 }
 
 Maybe<int64_t> Value::IntegerValue(Local<Context> context) const
@@ -770,37 +777,22 @@ Maybe<int64_t> Value::IntegerValue(Local<Context> context) const
     return static_cast<int64_t>(wrapped);
 }
 
-MaybeLocal<Boolean> Value::ToBoolean(Isolate* isolate) const
+Local<Boolean> Value::ToBoolean(Isolate* isolate) const
 {
-    Local<Context> context = isolate->GetCurrentContext();
-    if (context.IsEmpty()) {
-        return {};
-    }
-    auto result = Escargot::Evaluator::executeWithDeferredSource(
-        context->escargotContext(),
-        [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* value) {
-            return Escargot::ValueRef::create(value->toBoolean(state));
-        },
-        escargotValue());
-    if (!result.isSuccessful()) {
-        isolate->setException(result);
-        return {};
-    }
-    return isolate->makeLocal<Boolean>(result.result);
+    return Boolean::New(isolate, BooleanValue(isolate));
 }
 
-bool Value::BooleanValue(Isolate* isolate) const
+bool Value::BooleanValue(Isolate*) const
 {
-    Local<Boolean> result;
-    return ToBoolean(isolate).ToLocal(&result) && result->Value();
+    // ECMAScript ToBoolean is independent of the current realm.
+    return escargotValue()->toBoolean(nullptr);
 }
 
 Maybe<bool> Value::BooleanValue(Local<Context> context) const
 {
     if (context.IsEmpty())
         return {};
-    Local<Boolean> result;
-    return ToBoolean(context->GetIsolate()).ToLocal(&result) ? Maybe<bool>(result->Value()) : Maybe<bool>();
+    return Just(BooleanValue(context->GetIsolate()));
 }
 
 Local<String> Value::TypeOf(Isolate* isolate) const
@@ -851,7 +843,7 @@ MaybeLocal<Object> Value::ToObject(Local<Context> context) const
         context->GetIsolate()->setException(result);
         return {};
     }
-    return context->GetIsolate()->makeLocal<Object>(result.result->asObject());
+    return context->GetIsolate()->wrapValue(result.result).As<Object>();
 }
 
 MaybeLocal<String> Value::ToString(Local<Context> context) const
@@ -871,183 +863,11 @@ MaybeLocal<String> Value::ToString(Local<Context> context) const
 }
 
 Name::Name(Escargot::ValueRef* value)
-    : Value(value)
+    : Primitive(value)
 {
 }
 
 Data* Name::clone() const { return new Name(escargotValue()); }
-
-String::String(Escargot::StringRef* value)
-    : Name(value)
-{
-}
-
-Data* String::clone() const { return new String(escargotValue()->asString()); }
-
-MaybeLocal<String> String::NewFromUtf8(Isolate* isolate, const char* data,
-                                       NewStringType, int length)
-{
-    if (length < -1 || (data == nullptr && length != 0)) {
-        return {};
-    }
-    if (length == 0) {
-        return Empty(isolate);
-    }
-    size_t actualLength = length < 0 ? std::strlen(data) : static_cast<size_t>(length);
-    if (actualLength > kMaxLength)
-        return {};
-    // Avoid creating a large GC-managed decoded buffer only to copy it again
-    // when a script is compiled. The VM can compress this backing store once
-    // it is cold, while StringRef preserves the usual string API semantics.
-    if (actualLength >= 128 * 1024 && Escargot::StringRef::isCompressibleStringEnabled()) {
-        return isolate->makeLocal<String>(Escargot::StringRef::createFromUTF8ToCompressibleString(
-            isolate->escargotVM(), data, actualLength));
-    }
-    return isolate->makeLocal<String>(Escargot::StringRef::createFromUTF8(data, actualLength));
-}
-
-MaybeLocal<String> String::NewFromOneByte(Isolate* isolate, const uint8_t* data,
-                                          NewStringType, int length)
-{
-    if (length < -1 || (data == nullptr && length != 0)) {
-        return {};
-    }
-    if (length == 0) {
-        return Empty(isolate);
-    }
-    size_t actualLength = length < 0
-        ? std::strlen(reinterpret_cast<const char*>(data))
-        : static_cast<size_t>(length);
-    if (actualLength > kMaxLength)
-        return {};
-    if (actualLength >= 128 * 1024 && Escargot::StringRef::isCompressibleStringEnabled()) {
-        return isolate->makeLocal<String>(Escargot::StringRef::createFromLatin1ToCompressibleString(
-            isolate->escargotVM(), data, actualLength));
-    }
-    return isolate->makeLocal<String>(Escargot::StringRef::createFromLatin1(data, actualLength));
-}
-
-MaybeLocal<String> String::NewFromTwoByte(Isolate* isolate, const uint16_t* data,
-                                          NewStringType, int length)
-{
-    if (length < -1 || (data == nullptr && length != 0))
-        return {};
-    if (!length)
-        return Empty(isolate);
-    size_t size = 0;
-    if (length < 0) {
-        while (data[size])
-            ++size;
-    } else {
-        size = static_cast<size_t>(length);
-    }
-    if (size > kMaxLength)
-        return {};
-    // Copy code units directly. A UTF-8 round trip would lose lone surrogates.
-    std::u16string text(data, data + size);
-    if (size >= 128 * 1024 && Escargot::StringRef::isCompressibleStringEnabled()) {
-        return isolate->makeLocal<String>(Escargot::StringRef::createFromUTF16ToCompressibleString(
-            isolate->escargotVM(), text.data(), size));
-    }
-    return isolate->makeLocal<String>(Escargot::StringRef::createFromUTF16(text.data(), size));
-}
-
-Local<String> String::Empty(Isolate* isolate)
-{
-    return isolate->makeLocal<String>(Escargot::StringRef::emptyString());
-}
-
-int String::Length() const
-{
-    return static_cast<int>(escargotValue()->asString()->length());
-}
-
-int String::Utf8Length(Isolate*) const
-{
-    return static_cast<int>(escargotValue()->asString()->toStdUTF8String(
-                                                           Escargot::StringRef::ReplaceInvalidUtf8)
-                                .size());
-}
-
-int String::WriteUtf8(Isolate*, char* buffer, int length, int* ncharsRef,
-                      int options) const
-{
-    if (buffer == nullptr || length < -1) {
-        return 0;
-    }
-    std::string text = escargotValue()->asString()->toStdUTF8String(
-        options & REPLACE_INVALID_UTF8 ? Escargot::StringRef::ReplaceInvalidUtf8
-                                       : Escargot::StringRef::NoOptions);
-    size_t capacity = length < 0 ? text.size() : static_cast<size_t>(length);
-    size_t written = std::min(text.size(), capacity);
-    std::memcpy(buffer, text.data(), written);
-    if (length >= 0 && written < capacity && !(options & NO_NULL_TERMINATION)) {
-        buffer[written] = '\0';
-    }
-    if (ncharsRef != nullptr) {
-        *ncharsRef = static_cast<int>(escargotValue()->asString()->length());
-    }
-    return static_cast<int>(written);
-}
-
-int String::WriteOneByte(Isolate*, uint8_t* buffer, int start, int length,
-                         int) const
-{
-    if (buffer == nullptr || start < 0 || length < -1) {
-        return 0;
-    }
-    Escargot::StringRef* string = escargotValue()->asString();
-    size_t offset = static_cast<size_t>(start);
-    if (offset >= string->length()) {
-        return 0;
-    }
-    size_t count = string->length() - offset;
-    if (length >= 0) {
-        count = std::min(count, static_cast<size_t>(length));
-    }
-    for (size_t i = 0; i < count; ++i) {
-        buffer[i] = static_cast<uint8_t>(string->charAt(offset + i));
-    }
-    return static_cast<int>(count);
-}
-
-String::Value::Value(Isolate* isolate, Local<v8::Value> value)
-{
-    if (value.IsEmpty())
-        return;
-    HandleScope handles(isolate);
-    TryCatch conversion(isolate);
-    Local<String> string;
-    if (value->IsString()) {
-        string = value.As<String>();
-    } else {
-        auto context = isolate->GetCurrentContext();
-        if (context.IsEmpty() || !value->ToString(context).ToLocal(&string))
-            return;
-    }
-    auto buffer = string->escargotValue()->asString()->stringBufferAccessData();
-    m_text.resize(buffer.length + 1);
-    for (size_t i = 0; i < buffer.length; ++i)
-        m_text[i] = buffer.charAt(i);
-}
-
-String::Utf8Value::Utf8Value(Isolate* isolate, Local<v8::Value> value)
-{
-    if (value.IsEmpty()) {
-        return;
-    }
-    if (value->IsString()) {
-        m_text = value->escargotValue()->asString()->toStdUTF8String();
-        return;
-    }
-    Local<Context> context = isolate->GetCurrentContext();
-    if (!context.IsEmpty()) {
-        Local<String> converted;
-        if (value->ToString(context).ToLocal(&converted)) {
-            m_text = converted->escargotValue()->asString()->toStdUTF8String();
-        }
-    }
-}
 
 Symbol::Symbol(Escargot::SymbolRef* value)
     : v8::Name(value)
@@ -1063,14 +883,179 @@ Local<Symbol> Symbol::New(Isolate* isolate, Local<String> description)
     return isolate->makeLocal<Symbol>(Escargot::SymbolRef::create(text));
 }
 
+Escargot::SymbolRef* Isolate::apiSymbol(Local<String> name, bool isPrivate)
+{
+    auto* string = name->escargotValue()->asString();
+    auto data = string->stringBufferAccessData();
+    std::u16string key;
+    key.reserve(data.length);
+    for (size_t i = 0; i < data.length; ++i)
+        key.push_back(data.charAt(i));
+    auto& symbols = isPrivate ? m_impl->privateSymbols : m_impl->apiSymbols;
+    auto& entry = symbols[std::move(key)];
+    if (!entry.get())
+        entry.reset(Escargot::SymbolRef::create(string));
+    return entry.get();
+}
+
+Local<Symbol> Symbol::For(Isolate* isolate, Local<String> name)
+{
+    return isolate->makeLocal<Symbol>(Escargot::SymbolRef::fromGlobalSymbolRegistry(
+        isolate->escargotVM(), name->escargotValue()->asString()));
+}
+
+Local<Symbol> Symbol::ForApi(Isolate* isolate, Local<String> name)
+{
+    return isolate->makeLocal<Symbol>(isolate->apiSymbol(name, false));
+}
+
+Local<Private> Private::New(Isolate* isolate, Local<String> name)
+{
+    return isolate->makeLocal<Private>(Escargot::SymbolRef::create(
+        name.IsEmpty() ? nullptr : name->escargotValue()->asString()));
+}
+
+Local<Private> Private::ForApi(Isolate* isolate, Local<String> name)
+{
+    return isolate->makeLocal<Private>(isolate->apiSymbol(name, true));
+}
+
+Local<Value> Private::Name() const
+{
+    return owner()->wrapValue(m_key.get()->descriptionValue());
+}
+
+Escargot::OptionalRef<Escargot::MapObjectRef> Isolate::privateProperties(
+    Escargot::ExecutionStateRef* state, Escargot::ValueRef* receiver, bool create)
+{
+    // A weak table keeps the hidden slots off JS objects, including proxies
+    // and frozen objects. A slot pointing back to its receiver forms no root.
+    auto& receivers = m_impl->privateData;
+    if (!receivers.get()) {
+        if (!create)
+            return {};
+        receivers.reset(Escargot::WeakMapObjectRef::create(state));
+    }
+    auto* entry = receivers.get()->get(state, receiver);
+    if (entry->isMapObject())
+        return entry->asMapObject();
+    if (!create)
+        return {};
+    auto* slots = Escargot::MapObjectRef::create(state);
+    receivers.get()->set(state, receiver, slots);
+    return slots;
+}
+
+Maybe<bool> Object::SetPrivate(Local<Context> context, Local<Private> key, Local<Value> value)
+{
+    return detail::evaluateBoolean(context, [&](Escargot::ExecutionStateRef* state) {
+        auto slots = owner()->privateProperties(state, escargotValue(), true);
+        if (!slots.hasValue())
+            return false;
+        slots.value()->set(state, key->m_key.get(), value->escargotValue());
+        return true;
+    });
+}
+
+MaybeLocal<Value> Object::GetPrivate(Local<Context> context, Local<Private> key)
+{
+    return detail::evaluateLocal<Value>(context, [&](Escargot::ExecutionStateRef* state) {
+        auto slots = owner()->privateProperties(state, escargotValue(), false);
+        return slots.hasValue() ? slots.value()->get(state, key->m_key.get()) : Escargot::ValueRef::createUndefined();
+    });
+}
+
+Maybe<bool> Object::HasPrivate(Local<Context> context, Local<Private> key)
+{
+    return detail::evaluateBoolean(context, [&](Escargot::ExecutionStateRef* state) {
+        auto slots = owner()->privateProperties(state, escargotValue(), false);
+        return slots.hasValue() && slots.value()->has(state, key->m_key.get());
+    });
+}
+
+Maybe<bool> Object::DeletePrivate(Local<Context> context, Local<Private> key)
+{
+    return detail::evaluateBoolean(context, [&](Escargot::ExecutionStateRef* state) {
+        auto slots = owner()->privateProperties(state, escargotValue(), false);
+        if (slots.hasValue())
+            slots.value()->deleteOperation(state, key->m_key.get());
+        return true;
+    });
+}
+
+Local<Symbol> Symbol::GetAsyncIterator(Isolate* isolate)
+{
+    return isolate->makeLocal<Symbol>(isolate->escargotVM()->asyncIteratorSymbol());
+}
+
+Local<Symbol> Symbol::GetAsyncDispose(Isolate* isolate)
+{
+    return isolate->makeLocal<Symbol>(isolate->escargotVM()->asyncDisposeSymbol());
+}
+
+Local<Symbol> Symbol::GetDispose(Isolate* isolate)
+{
+    return isolate->makeLocal<Symbol>(isolate->escargotVM()->disposeSymbol());
+}
+
+Local<Symbol> Symbol::GetHasInstance(Isolate* isolate)
+{
+    return isolate->makeLocal<Symbol>(isolate->escargotVM()->hasInstanceSymbol());
+}
+
+Local<Symbol> Symbol::GetIsConcatSpreadable(Isolate* isolate)
+{
+    return isolate->makeLocal<Symbol>(isolate->escargotVM()->isConcatSpreadableSymbol());
+}
+
 Local<Symbol> Symbol::GetIterator(Isolate* isolate)
 {
     return isolate->makeLocal<Symbol>(isolate->escargotVM()->iteratorSymbol());
 }
 
+Local<Symbol> Symbol::GetMatch(Isolate* isolate)
+{
+    return isolate->makeLocal<Symbol>(isolate->escargotVM()->matchSymbol());
+}
+
+Local<Symbol> Symbol::GetMatchAll(Isolate* isolate)
+{
+    return isolate->makeLocal<Symbol>(isolate->escargotVM()->matchAllSymbol());
+}
+
+Local<Symbol> Symbol::GetReplace(Isolate* isolate)
+{
+    return isolate->makeLocal<Symbol>(isolate->escargotVM()->replaceSymbol());
+}
+
+Local<Symbol> Symbol::GetSearch(Isolate* isolate)
+{
+    return isolate->makeLocal<Symbol>(isolate->escargotVM()->searchSymbol());
+}
+
+Local<Symbol> Symbol::GetSpecies(Isolate* isolate)
+{
+    return isolate->makeLocal<Symbol>(isolate->escargotVM()->speciesSymbol());
+}
+
+Local<Symbol> Symbol::GetSplit(Isolate* isolate)
+{
+    return isolate->makeLocal<Symbol>(isolate->escargotVM()->splitSymbol());
+}
+
+Local<Symbol> Symbol::GetToPrimitive(Isolate* isolate)
+{
+    return isolate->makeLocal<Symbol>(isolate->escargotVM()->toPrimitiveSymbol());
+}
+
 Local<Symbol> Symbol::GetToStringTag(Isolate* isolate)
 {
     return isolate->makeLocal<Symbol>(isolate->escargotVM()->toStringTagSymbol());
+}
+
+Local<Symbol> Symbol::GetUnscopables(Isolate* isolate)
+{
+    return isolate->makeLocal<Symbol>(isolate->escargotVM()->unscopablesSymbol());
 }
 
 Local<Value> Symbol::Name() const
@@ -1080,7 +1065,7 @@ Local<Value> Symbol::Name() const
 }
 
 Number::Number(Escargot::ValueRef* value)
-    : v8::Value(value)
+    : Numeric(value)
 {
 }
 
@@ -1112,7 +1097,7 @@ Local<Integer> Integer::NewFromUnsigned(Isolate* isolate, uint32_t value)
 {
     if (value <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))
         return New(isolate, static_cast<int32_t>(value));
-    return isolate->makeLocal<Integer>(Escargot::ValueRef::create(value));
+    return isolate->makeLocal<Uint32>(Escargot::ValueRef::create(value));
 }
 
 Int32::Int32(Escargot::ValueRef* value)
@@ -1121,10 +1106,10 @@ Int32::Int32(Escargot::ValueRef* value)
 }
 
 Data* Int32::clone() const { return new Int32(escargotValue()); }
-int32_t Int32::Value() const { return escargotValue()->asInt32(); }
+int32_t Int32::Value() const { return static_cast<int32_t>(escargotValue()->asNumber()); }
 
 BigInt::BigInt(Escargot::BigIntRef* value)
-    : v8::Value(value)
+    : Numeric(value)
 {
 }
 
@@ -1159,7 +1144,7 @@ uint64_t BigInt::Uint64Value(bool* lossless) const
 }
 
 Boolean::Boolean(Escargot::ValueRef* value)
-    : v8::Value(value)
+    : Primitive(value)
 {
 }
 
@@ -1175,12 +1160,12 @@ bool Boolean::Value() const
     return escargotValue()->asBoolean();
 }
 
-Object::Object(Escargot::ObjectRef* value)
+Object::Object(Escargot::ValueRef* value)
     : Value(value)
 {
 }
 
-Data* Object::clone() const { return new Object(escargotValue()->asObject()); }
+Data* Object::clone() const { return new Object(escargotValue()); }
 
 Local<Object> Object::New(Isolate* isolate)
 {
@@ -2154,7 +2139,7 @@ double Date::ValueOf() const
 }
 
 External::External(Escargot::ObjectRef* value)
-    : v8::Value(value)
+    : Object(value)
 {
 }
 
@@ -2907,6 +2892,7 @@ Isolate::Isolate(Optional<Escargot::VMInstanceRef*> vm)
     : m_impl(new Impl())
 {
     if (vm.has_value()) {
+        m_impl->borrowedVM = true;
         m_impl->vm.reset(vm.value());
     } else {
         m_impl->vm = Escargot::VMInstanceRef::create();
@@ -2936,7 +2922,25 @@ Isolate::~Isolate()
     m_impl->handles.clear();
     m_impl->enteredContexts.clear();
     m_impl->contextSettings.clear();
+    m_impl->apiSymbols.clear();
+    m_impl->privateSymbols.clear();
+    m_impl->privateData.reset(nullptr);
     m_impl->exception.reset(nullptr);
+    while (!m_impl->externalStrings.empty()) {
+        auto it = m_impl->externalStrings.begin();
+        auto* string = it->first;
+        auto* entry = it->second;
+        if (m_impl->borrowedVM) {
+            // A borrowed VM can still hold the string after isolate teardown.
+            // Leave disposal to the string's GC finalizer.
+            m_impl->externalStrings.erase(it);
+            entry->owner.reset();
+            entry->resource->Unaccount(this);
+        } else {
+            Escargot::Memory::gcUnregisterFinalizer(static_cast<void*>(string), finalizeExternalString, entry);
+            finalizeExternalString(string, entry);
+        }
+    }
     m_impl->vm.reset(nullptr);
     if (g_currentIsolate == this) {
         g_currentIsolate.reset();
@@ -3241,6 +3245,46 @@ void Isolate::RemoveMessageListeners(MessageCallback callback)
                     listeners.end());
 }
 
+void Isolate::registerExternalString(Escargot::StringRef* string, String::ExternalStringResourceBase* resource)
+{
+    auto* entry = new Impl::ExternalString{ this, resource };
+    m_impl->externalStrings.emplace(string, entry);
+    Escargot::Memory::gcRegisterFinalizer(static_cast<void*>(string), finalizeExternalString, entry);
+}
+
+Optional<String::ExternalStringResourceBase*> Isolate::externalResource(Escargot::StringRef* string)
+{
+    auto it = m_impl->externalStrings.find(string);
+    if (it == m_impl->externalStrings.end())
+        return {};
+    return it->second->resource;
+}
+
+void Isolate::finalizeExternalString(void* target, void* data)
+{
+    std::unique_ptr<Impl::ExternalString> entry(static_cast<Impl::ExternalString*>(data));
+    auto* resource = entry->resource;
+    if (entry->owner) {
+        auto* isolate = entry->owner.value();
+        isolate->m_impl->externalStrings.erase(static_cast<Escargot::StringRef*>(target));
+        resource->Unaccount(isolate);
+    }
+    if (!resource->IsCacheable())
+        resource->Unlock();
+    resource->Dispose();
+}
+
+void Isolate::VisitExternalResources(ExternalResourceVisitor* visitor)
+{
+    HandleScope handles(this);
+    const auto snapshot = m_impl->externalStrings;
+    for (const auto& item : snapshot) {
+        auto it = m_impl->externalStrings.find(item.first);
+        if (it != m_impl->externalStrings.end() && it->second == item.second)
+            visitor->VisitExternalString(makeLocal<String>(item.first));
+    }
+}
+
 void Isolate::setClassId(Value* handle, uint16_t id)
 {
     if (!id) {
@@ -3455,6 +3499,10 @@ Local<Value> Isolate::wrapValue(Escargot::ValueRef* value)
         if (value->isInt32()) {
             return makeLocal<Int32>(value);
         }
+        double number = value->asNumber();
+        if (number > std::numeric_limits<int32_t>::max() && number <= std::numeric_limits<uint32_t>::max()
+            && std::trunc(number) == number)
+            return makeLocal<Uint32>(value);
         return makeLocal<Number>(value);
     }
     if (value->isBoolean()) {
@@ -3470,8 +3518,10 @@ Local<Value> Isolate::wrapValue(Escargot::ValueRef* value)
         return makeLocal<BigInt>(value->asBigInt());
     }
     if (!value->isObject()) {
-        return makeLocal<Value>(value);
+        return makeLocal<Primitive>(value);
     }
+    if (value->isProxyObject())
+        return makeLocal<Proxy>(value);
     if (value->isCallable()) {
         return makeLocal<Function>(value);
     }
@@ -3491,7 +3541,9 @@ Local<Value> Isolate::wrapValue(Escargot::ValueRef* value)
     if (value->is##EscargotName()) {                              \
         return makeLocal<Name>(value->as##EscargotName());        \
     }
-    ESCARGOT_V8_TYPED_ARRAY_LIST(ESCARGOT_V8_WRAP_TYPED_ARRAY)
+    if (value->isTypedArrayObject()) {
+        ESCARGOT_V8_TYPED_ARRAY_LIST(ESCARGOT_V8_WRAP_TYPED_ARRAY)
+    }
 #undef ESCARGOT_V8_WRAP_TYPED_ARRAY
     if (value->isPromiseObject()) {
         return makeLocal<Promise>(value->asPromiseObject());
@@ -3499,6 +3551,22 @@ Local<Value> Isolate::wrapValue(Escargot::ValueRef* value)
     if (value->isDateObject()) {
         return makeLocal<Date>(value->asDateObject());
     }
+    if (value->isMapObject())
+        return makeLocal<Map>(value);
+    if (value->isSetObject())
+        return makeLocal<Set>(value);
+    if (value->isRegExpObject())
+        return makeLocal<RegExp>(value);
+    if (value->isBooleanObject())
+        return makeLocal<BooleanObject>(value->asObject());
+    if (value->isNumberObject())
+        return makeLocal<NumberObject>(value->asObject());
+    if (value->isBigIntObject())
+        return makeLocal<BigIntObject>(value->asObject());
+    if (value->isStringObject())
+        return makeLocal<StringObject>(value->asObject());
+    if (value->isSymbolObject())
+        return makeLocal<SymbolObject>(value->asObject());
     if (extraDataMagic(value->asObject()->extraData()) == kExternalMagic) {
         return makeLocal<External>(value->asObject());
     }
@@ -4398,14 +4466,14 @@ const char* V8::GetVersion()
     return Escargot::Globals::version();
 }
 
-Local<Value> Undefined(Isolate* isolate)
+Local<Primitive> Undefined(Isolate* isolate)
 {
-    return isolate->wrapValue(Escargot::ValueRef::createUndefined());
+    return isolate->makeLocal<Primitive>(Escargot::ValueRef::createUndefined());
 }
 
-Local<Value> Null(Isolate* isolate)
+Local<Primitive> Null(Isolate* isolate)
 {
-    return isolate->wrapValue(Escargot::ValueRef::createNull());
+    return isolate->makeLocal<Primitive>(Escargot::ValueRef::createNull());
 }
 
 } // namespace v8

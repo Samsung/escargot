@@ -1,0 +1,51 @@
+/*
+ * Copyright (c) 2026-present Samsung Electronics Co., Ltd
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License, version 2.1 or
+ * (at your option) any later version.
+ */
+
+#ifndef ESCARGOT_V8_COMPAT_INTERNAL_H
+#define ESCARGOT_V8_COMPAT_INTERNAL_H
+
+#include "v8.h"
+#include "V8Operations.h"
+
+namespace v8 {
+namespace detail {
+
+using Operation = Escargot::ValueRef* (*)(Escargot::ExecutionStateRef*, void*);
+Optional<Escargot::ValueRef*> evaluateRaw(Local<Context> context, Operation action, void* data);
+
+template <typename F>
+Optional<Escargot::ValueRef*> evaluate(Local<Context> context, F action)
+{
+    return evaluateRaw(context, [](Escargot::ExecutionStateRef* state, void* data) -> Escargot::ValueRef* {
+        return (*static_cast<F*>(data))(state);
+    }, &action);
+}
+
+template <typename T, typename F>
+MaybeLocal<T> evaluateLocal(Local<Context> context, F action)
+{
+    auto result = evaluate(context, action);
+    if (!result)
+        return {};
+    return context->GetIsolate()->wrapValue(result.value()).template As<T>();
+}
+
+template <typename F>
+Maybe<bool> evaluateBoolean(Local<Context> context, F action)
+{
+    auto result = evaluate(context, [&](Escargot::ExecutionStateRef* state) {
+        return Escargot::ValueRef::create(action(state));
+    });
+    if (!result)
+        return {};
+    return Just(result.value()->asBoolean());
+}
+
+} // namespace detail
+} // namespace v8
+#endif
