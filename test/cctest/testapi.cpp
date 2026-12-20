@@ -1139,6 +1139,28 @@ TEST(EvalScript, Run)
     EXPECT_EQ(s, "2");
 }
 
+TEST(EvalScript, ForOfIterableKeepsCoverGrammarIsolated)
+{
+    const char source[] = R"JS(
+        (function () {
+            function iterable() { return [1, 2]; }
+            function run(first) {
+                var value, sum = 0;
+                if (first) for (let item of iterable()) sum += item;
+                else if (!first) for (value of iterable()) sum += value * 2;
+                return sum;
+            }
+            var rejected = false;
+            try { Function('for (let item of [{value = 1}]) {}'); }
+            catch (error) { rejected = error instanceof SyntaxError; }
+            return run(true) === 3 && run(false) === 6 && rejected;
+        })();
+    )JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("for-of-cover-grammar.js"), false),
+              "true");
+}
+
 TEST(AtomicString, InternTableRehashKeepsCanonicalStrings)
 {
     constexpr size_t count = 2048;
@@ -1405,6 +1427,28 @@ TEST(EvalScript, ScriptSourceInvalidUTF8)
     auto execution = Evaluator::execute(g_context.get(), [](ExecutionStateRef* state, ScriptRef* script) -> ValueRef* { return script->execute(state); }, parseResult.script.get());
     ASSERT_TRUE(execution.isSuccessful());
     EXPECT_EQ(execution.result->asString()->toStdUTF8String(), "\xEF\xBF\xBD");
+}
+
+TEST(EvalScript, ObjectDestructuringPreservesSourceAndAssignmentResult)
+{
+    const char source[] = R"JS((function () {
+        function assigned(a) { var b; ({ x: a, y: b } = a); return b; }
+        function declared(a) { var { x: a, y: b } = a; return b; }
+        function computed(a) { var b; ({ [(a = null, 'y')]: b } = a); return b; }
+        function getter() {
+            var a = { get x() { a = undefined; return 1; }, y: 3 }, b, c;
+            ({ x: b, y: c } = a); return b + c;
+        }
+        function rest(a) { var b; ({ x: a, ...b } = a); return b.y; }
+        function result(a) { var b; b = ({ x: b } = a); return b === a; }
+        function arrayResult(a) { var b; b = ([b] = a); return b === a; }
+        var value = { x: undefined, y: 3 };
+        return JSON.stringify([assigned(value), declared(value), computed(value),
+            getter(), rest(value), result(value), arrayResult([1])]);
+    })())JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source),
+                         StringRef::createFromASCII("destructuring-source.js"), false),
+              "[3,3,3,4,3,true,true]");
 }
 
 TEST(EvalScript, ScriptSourceUTF16LoneSurrogate)

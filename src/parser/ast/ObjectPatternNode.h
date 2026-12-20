@@ -60,6 +60,17 @@ public:
     {
         bool isLexicallyDeclaredBindingInitialization = context->m_isLexicallyDeclaredBindingInitialization;
 
+        // A source identifier can share its stack slot with a pattern target.
+        // Preserve its value before defaults, computed keys or assignments can
+        // change that binding, e.g. ({ first: source, second } = source).
+        bool copiedSource = srcRegister >= REGULAR_REGISTER_LIMIT
+            && srcRegister < REGULAR_REGISTER_LIMIT + VARIABLE_LIMIT;
+        if (copiedSource) {
+            auto savedSource = context->getRegister();
+            codeBlock->pushCode(Move(ByteCodeLOC(m_loc.index), srcRegister, savedSource), context, m_loc.index);
+            srcRegister = savedSource;
+        }
+
         // set m_isLexicallyDeclaredBindingInitialization to false for the case of empty object pattern
         context->m_isLexicallyDeclaredBindingInitialization = false;
         if (m_properties.size() > 0) {
@@ -97,6 +108,9 @@ public:
         }
         ASSERT(!context->m_isLexicallyDeclaredBindingInitialization);
 
+        if (copiedSource) {
+            context->giveUpRegister();
+        }
         codeBlock->m_shouldClearStack = true;
     }
 

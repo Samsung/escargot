@@ -4567,7 +4567,7 @@ public:
             if (type == statementTypeForIn) {
                 right = this->parseExpression(builder);
             } else {
-                right = this->parseAssignmentExpression<ASTBuilder, false>(builder);
+                right = this->isolateCoverGrammar(builder, &Parser::parseAssignmentExpression<ASTBuilder, false>);
             }
             if (isLexicalDeclaration) {
                 closeBlock(headRightBlockContext);
