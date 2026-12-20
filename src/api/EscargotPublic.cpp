@@ -4763,6 +4763,9 @@ void BackingStoreRef::reallocate(size_t newByteLength)
     toImpl(this)->reallocate(newByteLength);
 }
 
+static_assert(ArrayBufferRef::MaxByteLength + 1 == ArrayBuffer::maxArrayBufferSize,
+              "ArrayBufferRef must expose the inclusive allocation limit");
+
 OptionalRef<BackingStoreRef> ArrayBufferRef::backingStore()
 {
     if (toImpl(this)->backingStore()) {

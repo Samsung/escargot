@@ -2050,6 +2050,9 @@ public:
 
 class ESCARGOT_EXPORT ArrayBufferRef : public ObjectRef {
 public:
+    // Maximum byte length for engine-owned storage. External backing stores
+    // are governed by their owners.
+    static constexpr size_t MaxByteLength = 209999999;
     OptionalRef<BackingStoreRef> backingStore();
     uint8_t* rawBuffer();
     size_t byteLength();

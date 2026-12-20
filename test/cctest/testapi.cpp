@@ -8896,6 +8896,90 @@ TEST_F(V8Compat, MessageTextIncludesUncaughtPrefix)
 #if defined(ESCARGOT_TEST_V8_COMPAT)
 class V8CompatSafety : public V8Compat {};
 
+TEST_F(V8CompatSafety, ContextEntryRestoresTheCaller)
+{
+    v8::Persistent<v8::Context> second;
+    {
+        v8::HandleScope handles(isolate());
+        auto local = v8::Context::New(isolate());
+        second.Reset(isolate(), local);
+        local->Enter();
+    }
+    isolate()->LowMemoryNotification();
+    auto entered = isolate()->GetCurrentContext();
+    ASSERT_EQ(entered, second.Get(isolate()));
+    EXPECT_EQ(isolate()->GetEnteredOrMicrotaskContext(), entered);
+    auto proxy = entered->Global();
+    auto object = run("({ field: 7 })", entered).ToLocalChecked().As<v8::Object>();
+    auto original = eval("({ field: 1 })").As<v8::Object>();
+    {
+        v8::Context::Scope scope(context);
+        EXPECT_EQ(isolate()->GetCurrentContext(), context);
+        EXPECT_EQ(proxy->GetCreationContext().ToLocalChecked(), entered);
+        EXPECT_EQ(object->GetCreationContext().ToLocalChecked(), entered);
+        EXPECT_EQ(original->GetCreationContext().ToLocalChecked(), context);
+        auto current = isolate()->GetCurrentContext();
+        current->Exit();
+        EXPECT_EQ(isolate()->GetCurrentContext(), entered);
+        current->Enter();
+    }
+    entered->Exit();
+    EXPECT_EQ(entered, second.Get(isolate()));
+    EXPECT_EQ(isolate()->GetCurrentContext(), context);
+    EXPECT_EQ(isolate()->GetEnteredOrMicrotaskContext(), context);
+}
+
+TEST_F(V8CompatSafety, NativeIntegersAndBigIntRoundTrip)
+{
+    EXPECT_TRUE(eval("-2147483648")->IsInt32());
+    EXPECT_TRUE(v8::Number::New(isolate(), 7)->IsInt32());
+    EXPECT_EQ(v8::Integer::New(isolate(), -23).As<v8::Int32>()->Value(), -23);
+    EXPECT_FALSE(eval("2147483648")->IsInt32());
+    EXPECT_FALSE(eval("-0")->IsInt32());
+    EXPECT_FALSE(eval("3.5")->IsInt32());
+    EXPECT_FALSE(eval("'1'")->IsInt32());
+    auto signedMin = v8::BigInt::New(isolate(), std::numeric_limits<int64_t>::min());
+    auto unsignedMax = v8::BigInt::NewFromUnsigned(isolate(), std::numeric_limits<uint64_t>::max());
+    bool lossless = false;
+    EXPECT_EQ(signedMin->Int64Value(&lossless), std::numeric_limits<int64_t>::min());
+    EXPECT_TRUE(lossless);
+    EXPECT_EQ(unsignedMax->Uint64Value(&lossless), std::numeric_limits<uint64_t>::max());
+    EXPECT_TRUE(lossless);
+    EXPECT_EQ(unsignedMax->Int64Value(&lossless), -1);
+    EXPECT_FALSE(lossless);
+    EXPECT_EQ(eval("2n ** 64n + 17n").As<v8::BigInt>()->Uint64Value(&lossless), 17u);
+    EXPECT_FALSE(lossless);
+    EXPECT_EQ(eval("-1n").As<v8::BigInt>()->Uint64Value(&lossless), std::numeric_limits<uint64_t>::max());
+    EXPECT_FALSE(lossless);
+}
+
+TEST_F(V8CompatSafety, NativeLocalCollectionsAndPersistentHandles)
+{
+    EXPECT_EQ(v8::Uint8Array::kMaxLength, ArrayBufferRef::MaxByteLength);
+    EXPECT_EQ(v8::Float64Array::kMaxLength, ArrayBufferRef::MaxByteLength / sizeof(double));
+    auto callback = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& args) {
+                        v8::LocalVector<v8::Value> values(args.GetIsolate());
+                        for (int i = 0; i < args.Length(); ++i)
+                            values.push_back(args[i]);
+                        if (values.empty()) {
+                            args.GetReturnValue().SetUndefined();
+                            return;
+                        }
+                        args.GetReturnValue().Set(v8::Array::New(args.GetIsolate(), values.data(), values.size()));
+                    }).ToLocalChecked();
+    expose("gather", callback);
+    EXPECT_TRUE(eval("gather()")->IsUndefined());
+    EXPECT_EQ(text(eval("gather(7, 'x', false).join()")), "7,x,false");
+    v8::Persistent<v8::Object> holder;
+    {
+        v8::SealHandleScope sealed(isolate());
+        v8::HandleScope handles(isolate());
+        holder.Reset(isolate(), eval("({ n: 42 })").As<v8::Object>());
+    }
+    isolate()->RequestGarbageCollectionForTesting(v8::Isolate::kFullGarbageCollection);
+    EXPECT_EQ(holder.Get(isolate())->Get(context, str("n")).ToLocalChecked()->Int32Value(context).FromJust(), 42);
+}
+
 TEST_F(V8CompatSafety, StringConversionsPreserveCodeUnits)
 {
     auto literal = v8::String::NewFromUtf8Literal(isolate(), "a\0b");

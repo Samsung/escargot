@@ -79,6 +79,8 @@ class TryCatch;
 template <typename T>
 class Global;
 template <typename T>
+using Persistent = Global<T>;
+template <typename T>
 using PersistentBase = Global<T>;
 template <typename T>
 class TracedGlobal;
@@ -140,6 +142,16 @@ public:
 
 private:
     Optional<T*> m_value;
+};
+
+// Local handles are already rooted by the surrounding HandleScope.
+template <typename T>
+class LocalVector : public std::vector<Local<T>> {
+public:
+    explicit LocalVector(Isolate*, size_t size = 0)
+        : std::vector<Local<T>>(size)
+    {
+    }
 };
 
 template <typename T>
@@ -253,6 +265,7 @@ public:
     bool IsNullOrUndefined() const { return IsNull() || IsUndefined(); }
     bool IsBoolean() const;
     bool IsNumber() const;
+    bool IsInt32() const;
     bool IsBigInt() const;
     Local<String> TypeOf(Isolate* isolate) const;
     bool IsString() const;
@@ -378,6 +391,23 @@ public:
     static Local<Integer> NewFromUnsigned(Isolate* isolate, uint32_t value);
 };
 
+class Int32 : public Integer {
+public:
+    explicit Int32(Escargot::ValueRef* value);
+    Data* clone() const override;
+    int32_t Value() const;
+};
+
+class BigInt : public Value {
+public:
+    explicit BigInt(Escargot::BigIntRef* value);
+    Data* clone() const override;
+    static Local<BigInt> New(Isolate* isolate, int64_t value);
+    static Local<BigInt> NewFromUnsigned(Isolate* isolate, uint64_t value);
+    int64_t Int64Value(bool* lossless = nullptr) const;
+    uint64_t Uint64Value(bool* lossless = nullptr) const;
+};
+
 class Boolean : public Value {
 public:
     explicit Boolean(Escargot::ValueRef* value);
@@ -399,6 +429,7 @@ public:
     Data* clone() const override;
     static Local<Object> New(Isolate* isolate);
     Isolate* GetIsolate() const { return owner(); }
+    MaybeLocal<Context> GetCreationContext();
     Maybe<bool> Delete(Local<Context> context, Local<Value> key);
     Maybe<bool> Delete(Local<Context> context, uint32_t index);
     Maybe<bool> DefineOwnProperty(Local<Context> context, Local<Name> key, Local<Value> value,
@@ -499,18 +530,20 @@ public:
 
 class TypedArray : public ArrayBufferView {
 public:
+    static constexpr size_t kMaxByteLength = Escargot::ArrayBufferRef::MaxByteLength;
     explicit TypedArray(Escargot::ArrayBufferViewRef* value);
     Data* clone() const override;
     size_t Length() const;
 };
 
-#define ESCARGOT_V8_DECLARE_TYPED_ARRAY(Name, EscargotName, Element) \
-    class Name : public TypedArray {                                 \
-    public:                                                          \
-        explicit Name(Escargot::EscargotName##Ref* value);           \
-        Data* clone() const override;                                \
-        static Local<Name> New(Local<ArrayBuffer> buffer,            \
-                               size_t byteOffset, size_t length);    \
+#define ESCARGOT_V8_DECLARE_TYPED_ARRAY(Name, EscargotName, Element)           \
+    class Name : public TypedArray {                                           \
+    public:                                                                    \
+        static constexpr size_t kMaxLength = kMaxByteLength / sizeof(Element); \
+        explicit Name(Escargot::EscargotName##Ref* value);                     \
+        Data* clone() const override;                                          \
+        static Local<Name> New(Local<ArrayBuffer> buffer,                      \
+                               size_t byteOffset, size_t length);              \
     };
 ESCARGOT_V8_TYPED_ARRAY_LIST(ESCARGOT_V8_DECLARE_TYPED_ARRAY)
 #undef ESCARGOT_V8_DECLARE_TYPED_ARRAY
@@ -580,6 +613,7 @@ public:
                                   : Optional<Escargot::ValueRef*>(value->escargotValue());
     }
 
+    void SetUndefined() const { *m_slot = Escargot::ValueRef::createUndefined(); }
     void Set(bool value) const;
     void Set(int32_t value) const;
     void Set(uint32_t value) const;
@@ -959,6 +993,9 @@ public:
         ModifyCodeGenerationFromStringsCallback callback);
     void SetAllowWasmCodeGenerationCallback(
         AllowWasmCodeGenerationCallback callback);
+    enum GarbageCollectionType { kFullGarbageCollection,
+                                 kMinorGarbageCollection };
+    void RequestGarbageCollectionForTesting(GarbageCollectionType type);
     void LowMemoryNotification();
     void PerformMicrotaskCheckpoint();
     void SetMicrotasksPolicy(MicrotasksPolicy policy);
@@ -1011,7 +1048,7 @@ private:
     size_t handleCount() const;
     std::shared_ptr<ArrayBuffer::Allocator> arrayBufferAllocator() const;
     void closeHandles(size_t count);
-    void enterContext(Context* context);
+    void enterContext(Context* context, bool retain);
     void dispatchExceptionMessage();
     void captureException();
     Data* escapeHandle(Data* value, size_t& boundary);
@@ -1057,6 +1094,27 @@ private:
     size_t m_start;
 };
 
+class SealHandleScope {
+public:
+    explicit SealHandleScope(Isolate* isolate)
+        : m_isolate(isolate)
+        , m_start(HandleScope::NumberOfHandles(isolate))
+    {
+    }
+    ~SealHandleScope()
+    {
+        // A nested scope may allocate, but it must release all of its handles.
+        if (HandleScope::NumberOfHandles(m_isolate) != m_start)
+            std::abort();
+    }
+    SealHandleScope(const SealHandleScope&) = delete;
+    SealHandleScope& operator=(const SealHandleScope&) = delete;
+
+private:
+    Isolate* m_isolate;
+    int m_start;
+};
+
 class EscapableHandleScope {
 public:
     explicit EscapableHandleScope(Isolate* isolate);
@@ -1087,6 +1145,8 @@ public:
                               Local<ObjectTemplate> globalTemplate = {});
     Escargot::ContextRef* escargotContext() const { return m_context.get(); }
     Isolate* GetIsolate() const { return m_isolate; }
+    void Enter();
+    void Exit();
     Local<Object> Global();
     void AllowCodeGenerationFromStrings(bool allow);
     bool IsCodeGenerationFromStringsAllowed() const;

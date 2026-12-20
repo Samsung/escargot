@@ -482,6 +482,12 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     Escargot::PersistentRefHolder<Escargot::VMInstanceRef> vm;
     std::shared_ptr<ArrayBuffer::Allocator> arrayBufferAllocator;
     std::vector<std::unique_ptr<Data>> handles;
+    struct EnteredContext {
+        Optional<Context*> previous;
+        Optional<Context*> previousEntered;
+        std::unique_ptr<Context> retained;
+    };
+    std::vector<EnteredContext> enteredContexts;
     Optional<Context*> currentContext;
     Optional<Context*> enteredContext;
     Escargot::PersistentRefHolder<Escargot::ValueRef> exception;
@@ -583,6 +589,7 @@ bool Value::IsUndefined() const { return escargotValue()->isUndefined(); }
 bool Value::IsNull() const { return escargotValue()->isNull(); }
 bool Value::IsBoolean() const { return escargotValue()->isBoolean(); }
 bool Value::IsNumber() const { return escargotValue()->isNumber(); }
+bool Value::IsInt32() const { return escargotValue()->isInt32(); }
 bool Value::IsBigInt() const { return escargotValue()->isBigInt(); }
 bool Value::IsString() const { return escargotValue()->isString(); }
 bool Value::IsSymbol() const { return escargotValue()->isSymbol(); }
@@ -745,7 +752,7 @@ MaybeLocal<Number> Value::ToNumber(Local<Context> context) const
         context->GetIsolate()->setException(result);
         return {};
     }
-    return context->GetIsolate()->makeLocal<Number>(result.result);
+    return context->GetIsolate()->wrapValue(result.result).As<Number>();
 }
 
 MaybeLocal<Object> Value::ToObject(Local<Context> context) const
@@ -992,7 +999,7 @@ Data* Number::clone() const { return new Number(escargotValue()); }
 
 Local<Number> Number::New(Isolate* isolate, double value)
 {
-    return isolate->makeLocal<Number>(Escargot::ValueRef::create(value));
+    return isolate->wrapValue(Escargot::ValueRef::create(value)).As<Number>();
 }
 
 double Number::Value() const
@@ -1009,12 +1016,57 @@ Data* Integer::clone() const { return new Integer(escargotValue()); }
 
 Local<Integer> Integer::New(Isolate* isolate, int32_t value)
 {
-    return isolate->makeLocal<Integer>(Escargot::ValueRef::create(value));
+    return isolate->makeLocal<Int32>(Escargot::ValueRef::create(value));
 }
 
 Local<Integer> Integer::NewFromUnsigned(Isolate* isolate, uint32_t value)
 {
+    if (value <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))
+        return New(isolate, static_cast<int32_t>(value));
     return isolate->makeLocal<Integer>(Escargot::ValueRef::create(value));
+}
+
+Int32::Int32(Escargot::ValueRef* value)
+    : Integer(value)
+{
+}
+
+Data* Int32::clone() const { return new Int32(escargotValue()); }
+int32_t Int32::Value() const { return escargotValue()->asInt32(); }
+
+BigInt::BigInt(Escargot::BigIntRef* value)
+    : v8::Value(value)
+{
+}
+
+Data* BigInt::clone() const { return new BigInt(escargotValue()->asBigInt()); }
+
+Local<BigInt> BigInt::New(Isolate* isolate, int64_t value)
+{
+    return isolate->makeLocal<BigInt>(Escargot::BigIntRef::create(value));
+}
+
+Local<BigInt> BigInt::NewFromUnsigned(Isolate* isolate, uint64_t value)
+{
+    return isolate->makeLocal<BigInt>(Escargot::BigIntRef::create(value));
+}
+
+int64_t BigInt::Int64Value(bool* lossless) const
+{
+    auto* number = escargotValue()->asBigInt();
+    int64_t value = number->toInt64();
+    if (lossless)
+        *lossless = number->equals(Escargot::BigIntRef::create(value));
+    return value;
+}
+
+uint64_t BigInt::Uint64Value(bool* lossless) const
+{
+    auto* number = escargotValue()->asBigInt();
+    uint64_t value = number->toUint64();
+    if (lossless)
+        *lossless = number->equals(Escargot::BigIntRef::create(value));
+    return value;
 }
 
 Boolean::Boolean(Escargot::ValueRef* value)
@@ -1081,6 +1133,19 @@ Maybe<bool> Object::DefineOwnProperty(Local<Context> context, Local<Name> key,
         return {};
     }
     return Just(result.result->asBoolean());
+}
+
+MaybeLocal<Context> Object::GetCreationContext()
+{
+    auto* object = escargotValue()->asObject();
+    // Global proxies do not inherit from their target's Object prototype.
+    if (object->isGlobalObjectProxyObject())
+        object = object->asGlobalObjectProxyObject()->target()->object();
+    auto context = object->creationContext();
+    if (!context.hasValue())
+        return {};
+    auto* isolate = GetIsolate();
+    return isolate->makeLocal<Context>(isolate, context.value());
 }
 
 Maybe<bool> Object::Delete(Local<Context> context, Local<Value> key)
@@ -2625,6 +2690,7 @@ Isolate::~Isolate()
     m_impl->wrappers.clear();
     drainWeakSecondPasses();
     m_impl->handles.clear();
+    m_impl->enteredContexts.clear();
     m_impl->contextSettings.clear();
     m_impl->exception.reset(nullptr);
     m_impl->vm.reset(nullptr);
@@ -2743,6 +2809,12 @@ void Isolate::GetHeapStatistics(HeapStatistics* statistics) const
     statistics->m_totalHeapSize = Escargot::Memory::heapSize();
     statistics->m_usedHeapSize = Escargot::Memory::allocatedHeapSize();
     statistics->m_heapSizeLimit = std::numeric_limits<size_t>::max();
+}
+
+void Isolate::RequestGarbageCollectionForTesting(GarbageCollectionType)
+{
+    // The collector has no separate young generation.
+    LowMemoryNotification();
 }
 
 void Isolate::LowMemoryNotification()
@@ -3063,9 +3135,20 @@ void Isolate::closeHandles(size_t count)
     m_impl->handles.resize(count);
 }
 
-void Isolate::enterContext(Context* context)
+void Isolate::enterContext(Context* context, bool retain)
 {
+    auto& entry = m_impl->enteredContexts.emplace_back();
+    entry.previous = m_impl->currentContext;
+    entry.previousEntered = m_impl->enteredContext;
+    if (retain) {
+        // An explicit Enter may outlive the HandleScope used to create the
+        // context. A Context::Scope already has a live owner on the stack.
+        entry.retained.reset(new Context(this, context->escargotContext()));
+        entry.retained->setOwner(this);
+        context = entry.retained.get();
+    }
     m_impl->currentContext = context;
+    m_impl->enteredContext = context;
 }
 
 Data* Isolate::escapeHandle(Data* value, size_t& boundary)
@@ -3083,7 +3166,7 @@ Local<Value> Isolate::wrapValue(Escargot::ValueRef* value)
     // Primitive arguments need no object subtype checks.
     if (value->isNumber()) {
         if (value->isInt32()) {
-            return makeLocal<Integer>(value);
+            return makeLocal<Int32>(value);
         }
         return makeLocal<Number>(value);
     }
@@ -3095,6 +3178,9 @@ Local<Value> Isolate::wrapValue(Escargot::ValueRef* value)
     }
     if (value->isSymbol()) {
         return makeLocal<Symbol>(value->asSymbol());
+    }
+    if (value->isBigInt()) {
+        return makeLocal<BigInt>(value->asBigInt());
     }
     if (!value->isObject()) {
         return makeLocal<Value>(value);
@@ -3360,6 +3446,26 @@ Local<Context> Context::New(Isolate* isolate, void* extensions,
     return isolate->makeLocal<Context>(isolate, context.get());
 }
 
+void Context::Enter()
+{
+    m_isolate->enterContext(this, true);
+}
+
+void Context::Exit()
+{
+    auto& impl = *m_isolate->m_impl;
+    if (impl.enteredContexts.empty() || !impl.enteredContext
+        || impl.enteredContext.value()->escargotContext() != escargotContext())
+        std::abort();
+    auto& entry = impl.enteredContexts.back();
+    impl.currentContext = entry.previous;
+    impl.enteredContext = entry.previousEntered;
+    // Locals returned by GetCurrentContext remain usable until scope exit.
+    if (entry.retained)
+        impl.handles.emplace_back(std::move(entry.retained));
+    impl.enteredContexts.pop_back();
+}
+
 Local<Object> Context::Global()
 {
     return m_isolate->makeLocal<Object>(escargotContext()->globalObjectProxy());
@@ -3389,14 +3495,15 @@ Context::Scope::Scope(Local<Context> context)
     , m_previous(context->GetIsolate()->m_impl->currentContext)
     , m_previousEntered(context->GetIsolate()->m_impl->enteredContext)
 {
-    m_context->GetIsolate()->enterContext(m_context);
-    m_context->GetIsolate()->m_impl->enteredContext = m_context;
+    m_context->GetIsolate()->enterContext(m_context, false);
 }
 
 Context::Scope::~Scope()
 {
-    m_context->GetIsolate()->m_impl->currentContext = m_previous;
-    m_context->GetIsolate()->m_impl->enteredContext = m_previousEntered;
+    m_context->Exit();
+    auto& impl = *m_context->GetIsolate()->m_impl;
+    if (impl.currentContext != m_previous || impl.enteredContext != m_previousEntered)
+        std::abort();
 }
 
 ScriptOrigin::ScriptOrigin(Local<Value> resourceName, Local<Integer>,
