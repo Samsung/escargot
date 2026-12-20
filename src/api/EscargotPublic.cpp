@@ -5312,6 +5312,7 @@ void TemplateRef::setNativeDataAccessorProperty(ValueRef* propertyName, ObjectRe
                                                                                                    ObjectRef::NativeDataAccessorPropertyData* publicData = reinterpret_cast<ObjectRef::NativeDataAccessorPropertyData*>(privateDataFromObjectPrivateArea.toValue().asOpaquePointer());
                                                                                                    return toImpl(publicData->m_getter(toRef(&state), toRef(self), toRef(receiver), publicData)); }, nullptr);
     innerData->m_actsLikeJSGetterSetter = actsLikeJSGetterSetter;
+    innerData->m_replaceOnWrite = publicData->m_replaceOnWrite && !publicData->m_setter && !actsLikeJSGetterSetter;
     if (!publicData->m_isWritable) {
         innerData->m_setter = nullptr;
     } else if (publicData->m_isWritable && !publicData->m_setter) {

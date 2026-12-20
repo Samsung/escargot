@@ -28,8 +28,9 @@ typedef Value (*ObjectPropertyNativeGetter)(ExecutionState& state, Object* self,
 typedef bool (*ObjectPropertyNativeSetter)(ExecutionState& state, Object* self, const Value& receiver, EncodedValue& privateDataFromObjectPrivateArea, const Value& setterInputData);
 
 struct ObjectPropertyNativeGetterSetterData : public gc {
-    size_t m_presentAttributes : 31;
+    size_t m_presentAttributes : 30;
     bool m_actsLikeJSGetterSetter : 1;
+    bool m_replaceOnWrite : 1;
     ObjectPropertyNativeGetter m_getter;
     ObjectPropertyNativeSetter m_setter;
 
@@ -40,6 +41,7 @@ struct ObjectPropertyNativeGetterSetterData : public gc {
                                          ObjectPropertyNativeGetter getter, ObjectPropertyNativeSetter setter)
         : m_presentAttributes(presentAttributes)
         , m_actsLikeJSGetterSetter(false)
+        , m_replaceOnWrite(false)
         , m_getter(getter)
         , m_setter(setter)
     {
@@ -283,6 +285,7 @@ inline ObjectPropertyNativeGetterSetterData::ObjectPropertyNativeGetterSetterDat
                                                                                   bool actsLikeJSGetterSetter)
     : m_presentAttributes(0)
     , m_actsLikeJSGetterSetter(actsLikeJSGetterSetter)
+    , m_replaceOnWrite(false)
     , m_getter(getter)
     , m_setter(setter)
 {

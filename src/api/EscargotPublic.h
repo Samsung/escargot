@@ -1563,6 +1563,9 @@ public:
         bool m_isWritable : 1;
         bool m_isEnumerable : 1;
         bool m_isConfigurable : 1;
+        // For writable, getter-only template properties, store the first
+        // assigned value directly on the receiving instance.
+        bool m_replaceOnWrite : 1;
         NativeDataAccessorPropertyGetter m_getter;
         NativeDataAccessorPropertySetter m_setter;
 
@@ -1571,6 +1574,7 @@ public:
             : m_isWritable(isWritable)
             , m_isEnumerable(isEnumerable)
             , m_isConfigurable(isConfigurable)
+            , m_replaceOnWrite(false)
             , m_getter(getter)
             , m_setter(setter)
         {

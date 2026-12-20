@@ -1584,13 +1584,22 @@ protected:
             m_values[idx] = newValue;
             return true;
         } else {
+            auto* native = descriptor.nativeGetterSetterData();
+            if (UNLIKELY(native->m_replaceOnWrite)) {
+                // A native getter may supply an initial value until this
+                // instance receives its own ordinary data property.
+                auto attributes = static_cast<ObjectStructurePropertyDescriptor::PresentAttribute>(native->m_presentAttributes);
+                m_structure = m_structure->replacePropertyDescriptor(idx, ObjectStructurePropertyDescriptor::createDataDescriptor(attributes));
+                m_values[idx] = newValue;
+                return true;
+            }
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
             EncodedValue t = m_values[idx];
-            bool ret = descriptor.nativeGetterSetterData()->m_setter(state, this, receiver, t, newValue);
+            bool ret = native->m_setter(state, this, receiver, t, newValue);
             m_values[idx] = t;
             return ret;
 #else
-            return descriptor.nativeGetterSetterData()->m_setter(state, this, receiver, m_values[idx], newValue);
+            return native->m_setter(state, this, receiver, m_values[idx], newValue);
 #endif
         }
     }

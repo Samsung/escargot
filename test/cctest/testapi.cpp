@@ -7502,7 +7502,10 @@ TEST_F(V8Compat, PersistentCopiesResetIndependentlyAndCompareEmptyHandles)
         auto object = v8::Object::New(isolate());
         ASSERT_TRUE(object->Set(context, str("answer"), v8::Integer::New(isolate(), 42)).FromJust());
         first.Reset(isolate(), object);
-        second.Reset(isolate(), first.Get(isolate()));
+        v8::Global<v8::Object> copy(isolate(), first);
+        second.Reset(isolate(), copy);
+        second.Reset(isolate(), second);
+        copy.Reset();
         EXPECT_TRUE(first == object);
         first.Reset();
         EXPECT_TRUE(first == empty);
@@ -7519,6 +7522,14 @@ TEST_F(V8Compat, PersistentCopiesResetIndependentlyAndCompareEmptyHandles)
 
 TEST_F(V8Compat, LargeApiStringsKeepTheirEncodingAfterCollection)
 {
+    const int tooLong = v8::String::kMaxLength + 1;
+    auto type = v8::NewStringType::kNormal;
+    EXPECT_TRUE(v8::String::NewFromUtf8(isolate(), "x", type, tooLong).IsEmpty());
+    uint8_t single[] = { 'x' };
+    EXPECT_TRUE(v8::String::NewFromOneByte(isolate(), single, type, tooLong).IsEmpty());
+    uint16_t wide[] = { 'x' };
+    EXPECT_TRUE(v8::String::NewFromTwoByte(isolate(), wide, type, tooLong).IsEmpty());
+
     std::string expected(256 * 1024, 'a');
     expected[1024] = '\0';
     expected += "\xc3\xa9\xf0\x9f\x98\x80";
@@ -7625,6 +7636,8 @@ TEST_F(V8Compat, ArrayBufferViewsAliasDataAndReportOffsets)
     auto bytes = v8::Uint8Array::New(buffer, 4, 12);
     auto words = v8::Uint16Array::New(buffer, 8, 4);
     auto view = v8::DataView::New(buffer, 6, 10);
+    EXPECT_TRUE(bytes->HasBuffer());
+    EXPECT_TRUE(view->HasBuffer());
     EXPECT_TRUE(bytes->Buffer() == buffer);
     EXPECT_TRUE(words->Buffer() == buffer);
     EXPECT_TRUE(view->Buffer() == buffer);
@@ -8426,6 +8439,41 @@ TEST_F(V8Compat, FunctionCallbackArgumentsReceiverDataAndDefaultReturn)
     EXPECT_EQ(objectResult.As<v8::Object>()->Get(context, str("answer")).ToLocalChecked()->Int32Value(context).FromJust(), 42);
 }
 
+TEST_F(V8Compat, StrictEqualityAndOwnPropertiesOfNativeRows)
+{
+    EXPECT_TRUE(eval("true")->IsTrue());
+    EXPECT_TRUE(eval("false")->IsFalse());
+    EXPECT_FALSE(eval("1")->IsTrue());
+    EXPECT_FALSE(eval("0")->IsFalse());
+    auto nan = eval("NaN");
+    EXPECT_FALSE(nan->StrictEquals(nan));
+    EXPECT_TRUE(eval("-0")->StrictEquals(eval("0")));
+    EXPECT_TRUE(str("row")->StrictEquals(eval("'r' + 'ow'")));
+    EXPECT_TRUE(eval("9007199254740993n")->StrictEquals(eval("9007199254740993n")));
+    EXPECT_FALSE(eval("1")->StrictEquals(str("1")));
+    EXPECT_FALSE(eval("Symbol('a')")->StrictEquals(eval("Symbol('a')")));
+
+    auto base = eval("({set name(v){throw Error('setter')}, inherited: true})");
+    v8::Local<v8::Name> keys[] = { str("name"), str("name"), str("__proto__"), str("1") };
+    v8::Local<v8::Value> values[] = { str("old"), str("new"), eval("3"), eval("4") };
+    auto row = v8::Object::New(isolate(), base, keys, values, 4);
+    ASSERT_FALSE(row.IsEmpty());
+    EXPECT_TRUE(row->GetPrototype()->StrictEquals(base));
+    EXPECT_TRUE(row->Has(context, str("inherited")).FromJust());
+    EXPECT_FALSE(row->HasOwnProperty(context, str("inherited")).FromJust());
+    EXPECT_TRUE(row->HasOwnProperty(context, 1).FromJust());
+    EXPECT_TRUE(row->HasOwnProperty(context, str("__proto__")).FromJust());
+    EXPECT_TRUE(row->Get(context, str("name")).ToLocalChecked()->StrictEquals(str("new")));
+    auto bare = v8::Object::New(isolate(), v8::Null(isolate()), nullptr, nullptr, 0);
+    ASSERT_FALSE(bare.IsEmpty());
+    EXPECT_TRUE(bare->GetPrototype()->IsNull());
+
+    auto proxy = eval("new Proxy({}, {getOwnPropertyDescriptor(){throw new Error('lookup')}})").As<v8::Object>();
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(proxy->HasOwnProperty(context, str("a")).IsNothing());
+    EXPECT_TRUE(caught.HasCaught());
+}
+
 TEST_F(V8Compat, ObjectTemplateAttributesAndIndependentInternalFields)
 {
     auto objectTemplate = v8::ObjectTemplate::New(isolate());
@@ -8473,6 +8521,32 @@ TEST_F(V8Compat, ObjectTemplateAttributesAndIndependentInternalFields)
     auto interceptedObject = intercepted->NewInstance(context).ToLocalChecked();
     EXPECT_DOUBLE_EQ(interceptedObject->Get(context, str("scoped")).ToLocalChecked()->NumberValue(context).FromJust(), 37.25);
     EXPECT_EQ(interceptedObject->Get(context, str("ordinary")).ToLocalChecked()->Int32Value(context).FromJust(), 42);
+}
+
+TEST_F(V8Compat, NativeDataPropertiesAreReplacedPerInstance)
+{
+    auto shape = v8::ObjectTemplate::New(isolate());
+    auto getter = [](v8::Local<v8::Name> key, const v8::PropertyCallbackInfo<v8::Value>& info) {
+        EXPECT_TRUE(key->IsString() || key->IsSymbol());
+        info.GetReturnValue().Set(info.Data());
+    };
+    auto symbol = v8::Symbol::New(isolate());
+    shape->SetNativeDataProperty(str("count"), getter, nullptr, eval("7"));
+    shape->SetNativeDataProperty(symbol, getter, nullptr, eval("8"), v8::ReadOnly);
+    shape->SetNativeDataProperty(str("hidden"), getter, nullptr, eval("9"), v8::DontEnum);
+    auto first = shape->NewInstance(context).ToLocalChecked();
+    auto second = shape->NewInstance(context).ToLocalChecked();
+    expose("first", first);
+    expose("second", second);
+    expose("symbol", symbol);
+    EXPECT_TRUE(eval("first.count === 7 && first[symbol] === 8")->BooleanValue(isolate()));
+    EXPECT_TRUE(eval("!Reflect.set(first,symbol,1) && first[symbol] === 8")->BooleanValue(isolate()));
+    EXPECT_TRUE(eval("Object.defineProperty(first,symbol,{value:5}); first[symbol]===5 && second[symbol]===8")->BooleanValue(isolate()));
+    EXPECT_TRUE(eval("var child=Object.create(first); child.count=12; child.count===12 && first.count===7")->BooleanValue(isolate()));
+    EXPECT_TRUE(eval("first.count = 'assigned'; first.hidden = 10; first.count === 'assigned' && first.hidden === 10")->BooleanValue(isolate()));
+    isolate()->LowMemoryNotification();
+    EXPECT_TRUE(eval("second.count===7 && second.hidden===9 && Object.keys(first).join()==='count'")->BooleanValue(isolate()));
+    EXPECT_TRUE(eval("first.count==='assigned' && delete first.count && !('count' in first)")->BooleanValue(isolate()));
 }
 
 TEST_F(V8Compat, TemplateAccessorReceivesThisAndData)
@@ -8536,10 +8610,14 @@ TEST_F(V8Compat, ConstructorCallbackReceivesConstructFlagAndReceiver)
         auto ctx = info.GetIsolate()->GetCurrentContext();
         auto key = v8::String::NewFromUtf8(info.GetIsolate(), "constructed").ToLocalChecked();
         EXPECT_TRUE(info.This()->Set(ctx, key, v8::Boolean::New(info.GetIsolate(), info.IsConstructCall())).FromMaybe(false));
+        auto target = v8::String::NewFromUtf8Literal(info.GetIsolate(), "target");
+        EXPECT_TRUE(info.This()->Set(ctx, target, info.NewTarget()).FromMaybe(false));
         info.GetReturnValue().Set(info[0]);
     });
     expose("Ctor", constructor->GetFunction(context).ToLocalChecked());
     EXPECT_TRUE(eval("new Ctor(7).constructed === true && Ctor(7) === 7")->BooleanValue(isolate()));
+    EXPECT_TRUE(eval("target === undefined && new Ctor().target === Ctor")->BooleanValue(isolate()));
+    EXPECT_TRUE(eval("class Child extends Ctor {}; new Child().target === Child")->BooleanValue(isolate()));
     EXPECT_TRUE(eval("var replacement = {}; new Ctor(replacement) === replacement")->BooleanValue(isolate()));
 }
 

@@ -308,7 +308,8 @@ Optional<ObjectFieldsData*> ensureObjectFields(Escargot::ObjectRef* object)
 
 Escargot::ValueRef* runFunctionCallback(Escargot::ExecutionStateRef* state,
                                         Escargot::ValueRef* thisValue, size_t argc,
-                                        Escargot::ValueRef** argv, bool isConstructorCall)
+                                        Escargot::ValueRef** argv,
+                                        Escargot::OptionalRef<Escargot::ObjectRef> newTarget)
 {
     Escargot::FunctionObjectRef* callee = state->resolveCallee().value();
     CallbackData* callbackData = static_cast<CallbackData*>(callee->extraData());
@@ -339,7 +340,8 @@ Escargot::ValueRef* runFunctionCallback(Escargot::ExecutionStateRef* state,
     }
     auto undefined = isolate->wrapValue(Escargot::ValueRef::createUndefined());
     auto data = callbackData->data->isUndefined() ? undefined : isolate->wrapValue(callbackData->data);
-    FunctionCallbackInfo<Value> info(isolate, std::move(arguments), receiver, data, undefined, isConstructorCall);
+    auto target = newTarget.hasValue() ? isolate->wrapValue(newTarget.value()) : Local<Value>();
+    FunctionCallbackInfo<Value> info(isolate, std::move(arguments), receiver, data, undefined, target);
     if (callbackData->callback.has_value()) {
         callbackData->callback.value()(info);
     } else {
@@ -351,7 +353,7 @@ Escargot::ValueRef* runFunctionCallback(Escargot::ExecutionStateRef* state,
         return Escargot::ValueRef::createUndefined();
     }
     Escargot::ValueRef* result = info.result().value_or(Escargot::ValueRef::createUndefined());
-    return isConstructorCall && !result->isObject() ? thisValue : result;
+    return newTarget.hasValue() && !result->isObject() ? thisValue : result;
 }
 
 Escargot::ValueRef* runFunctionTemplateCallback(
@@ -366,7 +368,7 @@ Escargot::ValueRef* runFunctionTemplateCallback(
             thisValue->asObject()->setExtraData(instanceTemplate->instanceExtraData());
         }
     }
-    return runFunctionCallback(state, thisValue, argc, argv, newTarget.hasValue());
+    return runFunctionCallback(state, thisValue, argc, argv, newTarget);
 }
 
 } // namespace
@@ -811,6 +813,8 @@ MaybeLocal<String> String::NewFromUtf8(Isolate* isolate, const char* data,
         return Empty(isolate);
     }
     size_t actualLength = length < 0 ? std::strlen(data) : static_cast<size_t>(length);
+    if (actualLength > kMaxLength)
+        return {};
     // Avoid creating a large GC-managed decoded buffer only to copy it again
     // when a script is compiled. The VM can compress this backing store once
     // it is cold, while StringRef preserves the usual string API semantics.
@@ -833,6 +837,8 @@ MaybeLocal<String> String::NewFromOneByte(Isolate* isolate, const uint8_t* data,
     size_t actualLength = length < 0
         ? std::strlen(reinterpret_cast<const char*>(data))
         : static_cast<size_t>(length);
+    if (actualLength > kMaxLength)
+        return {};
     if (actualLength >= 128 * 1024 && Escargot::StringRef::isCompressibleStringEnabled()) {
         return isolate->makeLocal<String>(Escargot::StringRef::createFromLatin1ToCompressibleString(
             isolate->escargotVM(), data, actualLength));
@@ -854,6 +860,8 @@ MaybeLocal<String> String::NewFromTwoByte(Isolate* isolate, const uint16_t* data
     } else {
         size = static_cast<size_t>(length);
     }
+    if (size > kMaxLength)
+        return {};
     // Copy code units directly. A UTF-8 round trip would lose lone surrogates.
     std::u16string text(data, data + size);
     if (size >= 128 * 1024 && Escargot::StringRef::isCompressibleStringEnabled()) {
@@ -1111,6 +1119,57 @@ Local<Object> Object::New(Isolate* isolate)
     return isolate->makeLocal<Object>(result.result->asObject());
 }
 
+Local<Object> Object::New(Isolate* isolate, Local<Value> prototypeOrNull,
+                          Local<Name>* names, Local<Value>* values, size_t length)
+{
+    auto context = isolate->GetCurrentContext();
+    if (context.IsEmpty() || prototypeOrNull.IsEmpty() || !(prototypeOrNull->IsObject() || prototypeOrNull->IsNull()) || (length && (!names || !values))) {
+        return {};
+    }
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* prototype,
+           Local<Name>* keys, Local<Value>* entries, size_t count) -> Escargot::ValueRef* {
+            auto* object = Escargot::ObjectRef::create(state);
+            if (!object->setPrototype(state, prototype))
+                return Escargot::ValueRef::createUndefined();
+            for (size_t i = 0; i < count; ++i) {
+                // Defining a row must not run inherited setters, including __proto__.
+                if (!object->defineDataProperty(state, keys[i]->escargotValue(),
+                                                entries[i]->escargotValue(), true, true, true))
+                    return Escargot::ValueRef::createUndefined();
+            }
+            return object;
+        },
+        prototypeOrNull->escargotValue(), names, values, length);
+    if (!result.isSuccessful()) {
+        isolate->setException(result);
+        return {};
+    }
+    if (!result.result->isObject())
+        return {};
+    return isolate->makeLocal<Object>(result.result->asObject());
+}
+
+bool Value::StrictEquals(Local<Value> other) const
+{
+    if (other.IsEmpty())
+        return false;
+    auto* left = escargotValue();
+    auto* right = other->escargotValue();
+    // Strict equality needs no active context. Compare numbers before identity
+    // so NaN is unequal to itself and the two signed zeros compare equal.
+    if (left->isNumber())
+        return right->isNumber() && left->asNumber() == right->asNumber();
+    if (left == right)
+        return true;
+    if (left->isString())
+        return right->isString() && left->asString()->equals(right->asString());
+    if (left->isBigInt())
+        return right->isBigInt() && left->asBigInt()->equals(right->asBigInt());
+    return false;
+}
+
 Maybe<bool> Value::Equals(Local<Context> context, Local<Value> other) const
 {
     ApiCallScope callScope(context->GetIsolate());
@@ -1206,6 +1265,34 @@ Maybe<bool> Object::Has(Local<Context> context, Local<Value> key)
 Maybe<bool> Object::Has(Local<Context> context, uint32_t index)
 {
     return Has(context, context->GetIsolate()->wrapValue(Escargot::ValueRef::create(index)));
+}
+
+static Maybe<bool> hasOwnProperty(Local<Context> context, Escargot::ObjectRef* object,
+                                  Escargot::ValueRef* key)
+{
+    ApiCallScope callScope(context->GetIsolate());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* target,
+           Escargot::ValueRef* name) -> Escargot::ValueRef* {
+            return Escargot::ValueRef::create(target->hasOwnProperty(state, name));
+        },
+        object, key);
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return Just(result.result->asBoolean());
+}
+
+Maybe<bool> Object::HasOwnProperty(Local<Context> context, Local<Name> key)
+{
+    return hasOwnProperty(context, escargotValue()->asObject(), key->escargotValue());
+}
+
+Maybe<bool> Object::HasOwnProperty(Local<Context> context, uint32_t index)
+{
+    return hasOwnProperty(context, escargotValue()->asObject(), Escargot::ValueRef::create(index));
 }
 
 MaybeLocal<Array> Object::GetPropertyNames(Local<Context> context)
@@ -2282,18 +2369,23 @@ Escargot::OptionalRef<Escargot::ValueRef> invokePropertyCallback(
     return Escargot::OptionalRef<Escargot::ValueRef>(info.result().value_or(nullptr));
 }
 
+template <typename Key>
 struct AccessorData : Escargot::ObjectRef::NativeDataAccessorPropertyData {
+    using Getter = void (*)(Local<Key>, const PropertyCallbackInfo<Value>&);
+    using Setter = void (*)(Local<Key>, Local<Value>, const PropertyCallbackInfo<void>&);
+
     Isolate* isolate;
-    Escargot::StringRef* name;
-    AccessorGetterCallback getter;
-    Optional<AccessorSetterCallback> setter;
+    Escargot::ValueRef* name;
+    Getter getter;
+    Optional<Setter> setter;
     Optional<Escargot::ValueRef*> data;
 
-    AccessorData(Isolate* isolate, Local<String> name, AccessorGetterCallback getter,
-                 AccessorSetterCallback setter, Local<Value> data)
-        : NativeDataAccessorPropertyData(setter != nullptr, true, true, read, setter ? write : nullptr)
+    AccessorData(Isolate* isolate, Local<Key> name, Getter getter,
+                 Setter setter, Local<Value> data, PropertyAttribute attributes)
+        : NativeDataAccessorPropertyData(!(attributes & ReadOnly), !(attributes & DontEnum),
+                                         !(attributes & DontDelete), read, setter ? write : nullptr)
         , isolate(isolate)
-        , name(name->escargotValue()->asString())
+        , name(name->escargotValue())
         , getter(getter)
     {
         if (setter)
@@ -2308,7 +2400,7 @@ struct AccessorData : Escargot::ObjectRef::NativeDataAccessorPropertyData {
     {
         auto* record = static_cast<AccessorData*>(raw);
         auto result = invokePropertyCallback<Value>(record->isolate, state, self, receiver, record->data, [&](const auto& info) {
-            record->getter(record->isolate->wrapValue(record->name).As<String>(), info);
+            record->getter(record->isolate->wrapValue(record->name).template As<Key>(), info);
         });
         return result.hasValue() ? result.value() : Escargot::ValueRef::createUndefined();
     }
@@ -2321,7 +2413,7 @@ struct AccessorData : Escargot::ObjectRef::NativeDataAccessorPropertyData {
         if (!record->setter)
             return false;
         invokePropertyCallback<void>(record->isolate, state, self, receiver, record->data, [&](const auto& info) {
-            record->setter.value()(record->isolate->wrapValue(record->name).As<String>(),
+            record->setter.value()(record->isolate->wrapValue(record->name).template As<Key>(),
                                    record->isolate->wrapValue(input), info);
         });
         return true;
@@ -2473,8 +2565,20 @@ void ObjectTemplate::SetAccessor(Local<String> name, AccessorGetterCallback gett
 {
     if (!getter || name.IsEmpty())
         return;
-    auto* record = new AccessorData(Isolate::GetCurrent(), name, getter, setter, data);
+    auto* record = new AccessorData<String>(Isolate::GetCurrent(), name, getter, setter, data, setter ? None : ReadOnly);
     escargotTemplate()->setNativeDataAccessorProperty(record->name, record, true);
+}
+
+void ObjectTemplate::SetNativeDataProperty(Local<Name> name, AccessorNameGetterCallback getter,
+                                           AccessorNameSetterCallback setter, Local<Value> data,
+                                           PropertyAttribute attributes)
+{
+    if (!getter || name.IsEmpty())
+        return;
+    auto* record = new AccessorData<Name>(Isolate::GetCurrent(), name, getter, setter, data, attributes);
+    // A configurable read-only property can still be defined explicitly.
+    record->m_replaceOnWrite = !setter;
+    escargotTemplate()->setNativeDataAccessorProperty(record->name, record);
 }
 
 void ObjectTemplate::SetHandler(const NamedPropertyHandlerConfiguration& configuration)

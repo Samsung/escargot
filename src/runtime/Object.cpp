@@ -1036,7 +1036,7 @@ bool Object::defineOwnPropertyMethod(ExecutionState& state, const ObjectProperty
             }
         } else {
             auto oldDesc = findResult.second.value();
-            if (newDesc.isDataDescriptor() && oldDesc->isNativeAccessorProperty()) {
+            if (newDesc.isDataDescriptor() && oldDesc->isNativeAccessorProperty() && !oldDesc->nativeGetterSetterData()->m_replaceOnWrite) {
                 auto newNative = new ObjectPropertyNativeGetterSetterData(newDesc.isWritable(), newDesc.isEnumerable(), newDesc.isConfigurable(),
                                                                           oldDesc->nativeGetterSetterData()->m_getter, oldDesc->nativeGetterSetterData()->m_setter);
                 m_structure = m_structure->replacePropertyDescriptor(idx, ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(newNative));

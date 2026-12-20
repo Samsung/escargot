@@ -260,10 +260,13 @@ public:
     const void* identity() const override { return escargotValue(); }
 
     Maybe<bool> Equals(Local<Context> context, Local<Value> other) const;
+    bool StrictEquals(Local<Value> other) const;
     bool IsUndefined() const;
     bool IsNull() const;
     bool IsNullOrUndefined() const { return IsNull() || IsUndefined(); }
     bool IsBoolean() const;
+    bool IsTrue() const { return IsBoolean() && escargotValue()->asBoolean(); }
+    bool IsFalse() const { return IsBoolean() && !escargotValue()->asBoolean(); }
     bool IsNumber() const;
     bool IsInt32() const;
     bool IsBigInt() const;
@@ -311,6 +314,8 @@ public:
 
 class String : public Name {
 public:
+    static constexpr int kMaxLength = sizeof(void*) == 4 ? (1 << 28) - 16 : (1 << 29) - 24;
+
     enum WriteOptions {
         NO_OPTIONS = 0,
         NO_NULL_TERMINATION = 1,
@@ -326,7 +331,7 @@ public:
     static Local<String> NewFromUtf8Literal(Isolate* isolate, const char (&bytes)[N],
                                             NewStringType type = NewStringType::kNormal)
     {
-        static_assert(N - 1 <= 0x7fffffff, "String literal too long");
+        static_assert(N - 1 <= kMaxLength, "String literal too long");
         return NewFromUtf8(isolate, bytes, type, static_cast<int>(N - 1)).ToLocalChecked();
     }
     static MaybeLocal<String> NewFromOneByte(Isolate* isolate, const uint8_t* data,
@@ -428,6 +433,8 @@ public:
     explicit Object(Escargot::ObjectRef* value);
     Data* clone() const override;
     static Local<Object> New(Isolate* isolate);
+    static Local<Object> New(Isolate* isolate, Local<Value> prototypeOrNull,
+                             Local<Name>* names, Local<Value>* values, size_t length);
     Isolate* GetIsolate() const { return owner(); }
     MaybeLocal<Context> GetCreationContext();
     Maybe<bool> Delete(Local<Context> context, Local<Value> key);
@@ -439,6 +446,8 @@ public:
     MaybeLocal<Array> GetPropertyNames(Local<Context> context);
     Maybe<bool> Has(Local<Context> context, Local<Value> key);
     Maybe<bool> Has(Local<Context> context, uint32_t index);
+    Maybe<bool> HasOwnProperty(Local<Context> context, Local<Name> key);
+    Maybe<bool> HasOwnProperty(Local<Context> context, uint32_t index);
     Maybe<bool> Set(Local<Context> context, Local<Value> key, Local<Value> value);
     Maybe<bool> Set(Local<Context> context, uint32_t index, Local<Value> value);
     MaybeLocal<Value> CallAsFunction(Local<Context> context,
@@ -523,6 +532,7 @@ public:
     explicit ArrayBufferView(Escargot::ArrayBufferViewRef* value);
     Data* clone() const override;
     Local<ArrayBuffer> Buffer() const;
+    bool HasBuffer() const { return escargotValue()->asArrayBufferView()->buffer() != nullptr; }
     size_t ByteOffset() const;
     size_t ByteLength() const;
     size_t CopyContents(void* destination, size_t byteLength) const;
@@ -630,13 +640,14 @@ class FunctionCallbackInfo {
 public:
     FunctionCallbackInfo(Isolate* isolate, std::vector<Local<Value>> arguments,
                          Local<Object> receiver, Local<Value> data,
-                         Local<Value> undefinedValue, bool constructCall)
+                         Local<Value> undefinedValue, Local<Value> newTarget)
         : m_isolate(isolate)
         , m_arguments(std::move(arguments))
         , m_receiver(receiver)
         , m_data(data)
         , m_undefined(undefinedValue)
-        , m_constructCall(constructCall)
+        , m_constructCall(!newTarget.IsEmpty())
+        , m_newTarget(newTarget)
     {
     }
 
@@ -651,6 +662,7 @@ public:
     Local<Object> This() const { return m_receiver; }
     Local<Object> Holder() const { return m_receiver; }
     Local<Value> Data() const { return m_data; }
+    Local<Value> NewTarget() const { return m_constructCall ? m_newTarget : m_undefined; }
     bool IsConstructCall() const { return m_constructCall; }
     ReturnValue<T> GetReturnValue() const { return ReturnValue<T>(m_isolate, &m_returnValue); }
     Optional<Escargot::ValueRef*> result() const { return m_returnValue; }
@@ -663,6 +675,7 @@ private:
     Local<Value> m_undefined;
     bool m_constructCall;
     mutable Optional<Escargot::ValueRef*> m_returnValue;
+    Local<Value> m_newTarget;
 };
 
 using FunctionCallback = void (*)(const FunctionCallbackInfo<Value>& info);
@@ -829,6 +842,8 @@ protected:
 
 using AccessorGetterCallback = void (*)(Local<String>, const PropertyCallbackInfo<Value>&);
 using AccessorSetterCallback = void (*)(Local<String>, Local<Value>, const PropertyCallbackInfo<void>&);
+using AccessorNameGetterCallback = void (*)(Local<Name>, const PropertyCallbackInfo<Value>&);
+using AccessorNameSetterCallback = void (*)(Local<Name>, Local<Value>, const PropertyCallbackInfo<void>&);
 
 class ObjectTemplate : public Template {
 public:
@@ -839,6 +854,9 @@ public:
     MaybeLocal<Object> NewInstance(Local<Context> context);
     void SetAccessor(Local<String> name, AccessorGetterCallback getter,
                      AccessorSetterCallback setter = nullptr, Local<Value> data = {});
+    void SetNativeDataProperty(Local<Name> name, AccessorNameGetterCallback getter,
+                               AccessorNameSetterCallback setter = nullptr, Local<Value> data = {},
+                               PropertyAttribute attributes = None);
     void SetHandler(const NamedPropertyHandlerConfiguration& configuration);
     void SetHandler(const IndexedPropertyHandlerConfiguration& configuration);
     void SetInternalFieldCount(int count);
@@ -1382,6 +1400,11 @@ class Global {
 public:
     Global() = default;
     Global(Isolate* isolate, Local<T> value) { Reset(isolate, value); }
+    template <typename S>
+    Global(Isolate* isolate, const Global<S>& source)
+    {
+        Reset(isolate, source);
+    }
     ~Global() { Reset(); }
     Global(const Global&) = delete;
     Global& operator=(const Global&) = delete;
@@ -1410,6 +1433,12 @@ public:
             m_isolate = isolate;
             m_value.reset(static_cast<T*>(value->clone()));
         }
+    }
+    template <typename S>
+    void Reset(Isolate* isolate, const Global<S>& source)
+    {
+        // Materialize a strong handle before resetting a possibly aliased source.
+        Reset(isolate, source.Get(isolate));
     }
     Local<T> Get(Isolate* isolate) const
     {
