@@ -82,6 +82,17 @@ ENDIF()
 FILE (GLOB_RECURSE ESCARGOT_SRC ${ESCARGOT_ROOT}/src/*.cpp)
 FILE (GLOB YARR_SRC ${ESCARGOT_THIRD_PARTY_ROOT}/yarr/*.cpp)
 FILE (GLOB DOUBLE_CONVERSION_SRC ${ESCARGOT_THIRD_PARTY_ROOT}/double_conversion/*.cc)
+IF (ESCARGOT_V8_COMPAT)
+    # Cobalt includes a different copy of double-conversion. Keep Escargot's
+    # implementation private so linking both does not merge their symbols.
+    SET_PROPERTY (SOURCE ${DOUBLE_CONVERSION_SRC}
+        ${ESCARGOT_ROOT}/src/parser/Lexer.cpp
+        ${ESCARGOT_ROOT}/src/builtins/BuiltinNumber.cpp
+        ${ESCARGOT_ROOT}/src/runtime/GlobalObject.cpp
+        ${ESCARGOT_ROOT}/src/runtime/String.cpp
+        ${ESCARGOT_ROOT}/src/runtime/Value.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS double_conversion=escargot_double_conversion)
+ENDIF()
 FILE (GLOB LZ4_SRC ${ESCARGOT_THIRD_PARTY_ROOT}/lz4/*.cpp)
 
 # Compressed chunks stay inside CompressibleString; this does not change the

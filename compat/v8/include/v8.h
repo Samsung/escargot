@@ -1,0 +1,1855 @@
+/*
+ * Copyright (c) 2026-present Samsung Electronics Co., Ltd
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License, version 2.1 or
+ * (at your option) any later version.
+ */
+
+#ifndef ESCARGOT_V8_COMPAT_H
+#define ESCARGOT_V8_COMPAT_H
+
+#include <EscargotPublic.h>
+
+#include <array>
+#include <functional>
+#include <cstddef>
+#include <cstdlib>
+#include <memory>
+#include <optional>
+#include <string>
+#include <type_traits>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace v8 {
+
+template <typename T>
+using Optional = std::optional<T>;
+
+class Isolate;
+class Context;
+class Value;
+class Name;
+class String;
+class Symbol;
+class Boolean;
+class Number;
+class Object;
+class Array;
+class ArrayBuffer;
+class SharedArrayBuffer;
+class BackingStore;
+class ArrayBufferView;
+class TypedArray;
+class DataView;
+class Date;
+class ValueSerializer;
+class ValueDeserializer;
+class Promise;
+class External;
+class Script;
+class UnboundScript;
+class Function;
+class FunctionTemplate;
+class Signature;
+class ObjectTemplate;
+class Message;
+class Exception;
+class EmbedderHeapTracer;
+class TracedGlobalBase;
+class Platform;
+class MicrotasksScope;
+class TryCatch;
+#define ESCARGOT_V8_TYPED_ARRAY_LIST(F)                    \
+    F(Int8Array, Int8ArrayObject, int8_t)                  \
+    F(Uint8Array, Uint8ArrayObject, uint8_t)               \
+    F(Uint8ClampedArray, Uint8ClampedArrayObject, uint8_t) \
+    F(Int16Array, Int16ArrayObject, int16_t)               \
+    F(Uint16Array, Uint16ArrayObject, uint16_t)            \
+    F(Int32Array, Int32ArrayObject, int32_t)               \
+    F(Uint32Array, Uint32ArrayObject, uint32_t)            \
+    F(Float32Array, Float32ArrayObject, float)             \
+    F(Float64Array, Float64ArrayObject, double)
+template <typename T>
+class Global;
+template <typename T>
+class TracedGlobal;
+
+template <typename T>
+class Local {
+public:
+    Local() = default;
+    explicit Local(T* value)
+    {
+        if (value != nullptr) {
+            m_value = value;
+        }
+    }
+
+    template <typename U, typename = typename std::enable_if<std::is_convertible<U*, T*>::value>::type>
+    Local(Local<U> other)
+        : Local(other.get())
+    {
+    }
+
+    bool IsEmpty() const { return !m_value.has_value(); }
+    T* operator->() const { return m_value.value(); }
+    T* operator*() const { return m_value.value(); }
+    T* get() const { return m_value.value_or(nullptr); }
+
+    template <typename U>
+    Local<U> As() const
+    {
+        return Local<U>(static_cast<U*>(get()));
+    }
+
+    template <typename U>
+    bool operator==(Local<U> other) const
+    {
+        if (IsEmpty() || other.IsEmpty()) {
+            return IsEmpty() && other.IsEmpty();
+        }
+        return m_value.value()->identity() == other->identity();
+    }
+
+    template <typename U>
+    bool operator!=(Local<U> other) const
+    {
+        return !(*this == other);
+    }
+
+    template <typename U>
+    static Local<T> Cast(Local<U> other)
+    {
+        return Local<T>(static_cast<T*>(other.get()));
+    }
+
+    template <typename U>
+    static Local<T> New(Isolate* isolate, const Global<U>& global);
+    template <typename U>
+    static Local<T> New(Isolate* isolate, const TracedGlobal<U>& global);
+    static Local<T> New(Isolate* isolate, Local<T> value);
+
+private:
+    Optional<T*> m_value;
+};
+
+template <typename T>
+class MaybeLocal {
+public:
+    MaybeLocal() = default;
+    MaybeLocal(Local<T> value)
+        : m_value(value)
+    {
+    }
+    bool IsEmpty() const { return m_value.IsEmpty(); }
+    template <typename U, typename = typename std::enable_if<std::is_convertible<T*, U*>::value>::type>
+    bool ToLocal(Local<U>* out) const
+    {
+        if (IsEmpty()) {
+            *out = Local<U>();
+            return false;
+        }
+        *out = Local<U>(m_value);
+        return true;
+    }
+    Local<T> FromMaybe(Local<T> fallback) const { return IsEmpty() ? fallback : m_value; }
+    Local<T> ToLocalChecked() const
+    {
+        if (IsEmpty()) {
+            std::abort();
+        }
+        return m_value;
+    }
+
+private:
+    Local<T> m_value;
+};
+
+template <typename T>
+class Maybe {
+public:
+    Maybe() = default;
+    Maybe(T value)
+        : m_value(value)
+    {
+    }
+    bool IsNothing() const { return !m_value.has_value(); }
+    bool IsJust() const { return m_value.has_value(); }
+    bool To(T* out) const
+    {
+        if (!m_value.has_value()) {
+            return false;
+        }
+        *out = m_value.value();
+        return true;
+    }
+    T FromMaybe(T fallback) const { return m_value.value_or(fallback); }
+    T FromJust() const { return m_value.value(); }
+    T ToChecked() const { return FromJust(); }
+    void Check() const { (void)m_value.value(); }
+
+private:
+    Optional<T> m_value;
+};
+
+template <typename T>
+Maybe<T> Nothing()
+{
+    return {};
+}
+
+template <typename T>
+Maybe<T> Just(const T& value)
+{
+    return Maybe<T>(value);
+}
+
+class Data {
+public:
+    virtual ~Data() = default;
+    virtual Data* clone() const = 0;
+    virtual const void* identity() const = 0;
+    virtual Optional<Escargot::ValueRef*> nativeValue() const { return {}; }
+    virtual void setWeakReference() {}
+    virtual void clearWeakReference() {}
+    void setOwner(Isolate* isolate) { m_owner = isolate; }
+    Isolate* owner() const
+    {
+        if (!m_owner.has_value())
+            std::abort();
+        return m_owner.value();
+    }
+
+private:
+    Optional<Isolate*> m_owner;
+};
+
+class Value : public Data {
+public:
+    explicit Value(Escargot::ValueRef* value);
+    Escargot::ValueRef* escargotValue() const { return m_value.get(); }
+    Optional<Escargot::ValueRef*> nativeValue() const override
+    {
+        auto* value = escargotValue();
+        return value == nullptr ? Optional<Escargot::ValueRef*>() : Optional<Escargot::ValueRef*>(value);
+    }
+    void setWeakReference() override { m_value.setWeak(); }
+    void clearWeakReference() override { m_value.clearWeak(); }
+    Data* clone() const override;
+    const void* identity() const override { return escargotValue(); }
+
+    Maybe<bool> Equals(Local<Context> context, Local<Value> other) const;
+    bool IsUndefined() const;
+    bool IsNull() const;
+    bool IsNullOrUndefined() const { return IsNull() || IsUndefined(); }
+    bool IsBoolean() const;
+    bool IsNumber() const;
+    bool IsString() const;
+    bool IsSymbol() const;
+    bool IsObject() const;
+    bool IsFunction() const;
+    bool IsArray() const;
+    bool IsArrayBuffer() const;
+    bool IsSharedArrayBuffer() const;
+    bool IsArrayBufferView() const;
+    bool IsDataView() const;
+    bool IsTypedArray() const;
+#define ESCARGOT_V8_TYPED_ARRAY_IS(Name, EscargotName, Element) \
+    bool Is##Name() const;
+    ESCARGOT_V8_TYPED_ARRAY_LIST(ESCARGOT_V8_TYPED_ARRAY_IS)
+#undef ESCARGOT_V8_TYPED_ARRAY_IS
+    bool IsPromise() const;
+    bool IsExternal() const;
+    bool IsDate() const;
+    Maybe<double> NumberValue(Local<Context> context) const;
+    Maybe<int32_t> Int32Value(Local<Context> context) const;
+    Maybe<uint32_t> Uint32Value(Local<Context> context) const;
+    Maybe<int64_t> IntegerValue(Local<Context> context) const;
+    bool BooleanValue(Isolate* isolate) const;
+    MaybeLocal<Boolean> ToBoolean(Isolate* isolate) const;
+    MaybeLocal<Number> ToNumber(Local<Context> context) const;
+    MaybeLocal<Object> ToObject(Local<Context> context) const;
+    MaybeLocal<String> ToString(Local<Context> context) const;
+
+private:
+    mutable Escargot::PersistentRefHolder<Escargot::ValueRef> m_value;
+};
+
+enum class NewStringType { kNormal,
+                           kInternalized };
+
+class Name : public Value {
+public:
+    explicit Name(Escargot::ValueRef* value);
+    Data* clone() const override;
+};
+
+class String : public Name {
+public:
+    enum WriteOptions {
+        NO_OPTIONS = 0,
+        NO_NULL_TERMINATION = 1,
+        REPLACE_INVALID_UTF8 = 1 << 3,
+    };
+
+    explicit String(Escargot::StringRef* value);
+    Data* clone() const override;
+    static MaybeLocal<String> NewFromUtf8(Isolate* isolate, const char* data,
+                                          NewStringType type = NewStringType::kNormal,
+                                          int length = -1);
+    static MaybeLocal<String> NewFromOneByte(Isolate* isolate, const uint8_t* data,
+                                             NewStringType type = NewStringType::kNormal,
+                                             int length = -1);
+    static Local<String> Empty(Isolate* isolate);
+    int Length() const;
+    int Utf8Length(Isolate* isolate) const;
+    int WriteUtf8(Isolate* isolate, char* buffer, int length = -1,
+                  int* ncharsRef = nullptr, int options = NO_OPTIONS) const;
+    int WriteOneByte(Isolate* isolate, uint8_t* buffer,
+                     int start = 0, int length = -1,
+                     int options = NO_OPTIONS) const;
+
+    class Utf8Value {
+    public:
+        Utf8Value(Isolate* isolate, Local<Value> value);
+        const char* operator*() const { return m_text.c_str(); }
+        int length() const { return static_cast<int>(m_text.size()); }
+
+    private:
+        std::string m_text;
+    };
+};
+
+class Symbol : public Name {
+public:
+    explicit Symbol(Escargot::SymbolRef* value);
+    Data* clone() const override;
+    static Local<Symbol> New(Isolate* isolate, Local<String> description = Local<String>());
+    static Local<Symbol> GetIterator(Isolate* isolate);
+    static Local<Symbol> GetToStringTag(Isolate* isolate);
+    Local<Value> Name() const;
+};
+
+class Number : public Value {
+public:
+    explicit Number(Escargot::ValueRef* value);
+    Data* clone() const override;
+    static Local<Number> New(Isolate* isolate, double value);
+    double Value() const;
+};
+
+class Integer : public Number {
+public:
+    explicit Integer(Escargot::ValueRef* value);
+    Data* clone() const override;
+    static Local<Integer> New(Isolate* isolate, int32_t value);
+    static Local<Integer> NewFromUnsigned(Isolate* isolate, uint32_t value);
+};
+
+class Boolean : public Value {
+public:
+    explicit Boolean(Escargot::ValueRef* value);
+    Data* clone() const override;
+    static Local<Boolean> New(Isolate* isolate, bool value);
+    bool Value() const;
+};
+
+enum PropertyAttribute {
+    None = 0,
+    ReadOnly = 1 << 0,
+    DontEnum = 1 << 1,
+    DontDelete = 1 << 2,
+};
+
+class Object : public Value {
+public:
+    explicit Object(Escargot::ObjectRef* value);
+    Data* clone() const override;
+    static Local<Object> New(Isolate* isolate);
+    Isolate* GetIsolate() const { return owner(); }
+    Maybe<bool> Delete(Local<Context> context, Local<Value> key);
+    Maybe<bool> Delete(Local<Context> context, uint32_t index);
+    Maybe<bool> DefineOwnProperty(Local<Context> context, Local<Name> key, Local<Value> value,
+                                  PropertyAttribute attributes = None);
+    MaybeLocal<Value> Get(Local<Context> context, Local<Value> key);
+    MaybeLocal<Value> Get(Local<Context> context, uint32_t index);
+    MaybeLocal<Array> GetPropertyNames(Local<Context> context);
+    Maybe<bool> Set(Local<Context> context, Local<Value> key, Local<Value> value);
+    Maybe<bool> Set(Local<Context> context, uint32_t index, Local<Value> value);
+    MaybeLocal<Value> CallAsFunction(Local<Context> context,
+                                     Local<Value> receiver, int argc,
+                                     Local<Value> argv[]);
+    int InternalFieldCount() const;
+    Local<Value> GetPrototype();
+    Maybe<bool> SetPrototype(Local<Context> context, Local<Value> prototype);
+    void SetAlignedPointerInInternalField(int index, void* value);
+    void* GetAlignedPointerFromInternalField(int index) const;
+    void SetInternalField(int index, Local<Value> value);
+    Local<Value> GetInternalField(int index) const;
+};
+
+class Array : public Object {
+public:
+    explicit Array(Escargot::ArrayObjectRef* value);
+    Data* clone() const override;
+    static Local<Array> New(Isolate* isolate, int length = 0);
+    static Local<Array> New(Isolate* isolate, Local<Value>* elements, size_t length);
+    uint32_t Length() const;
+};
+
+enum class ArrayBufferCreationMode { kInternalized,
+                                     kExternalized };
+
+class ArrayBuffer : public Object {
+public:
+    class Allocator {
+    public:
+        virtual ~Allocator() = default;
+        virtual void* Allocate(size_t length) = 0;
+        virtual void* AllocateUninitialized(size_t length) = 0;
+        virtual void Free(void* data, size_t length) = 0;
+        static Allocator* NewDefaultAllocator();
+    };
+    struct Contents {
+        void* Data() const { return data.value_or(nullptr); }
+        size_t ByteLength() const { return byteLength; }
+        Optional<void*> data;
+        size_t byteLength = 0;
+    };
+
+    explicit ArrayBuffer(Escargot::ArrayBufferObjectRef* value);
+    Data* clone() const override;
+    static Local<ArrayBuffer> New(Isolate* isolate, size_t byteLength);
+    static Local<ArrayBuffer> New(Isolate* isolate, std::shared_ptr<BackingStore> backingStore);
+    static Local<ArrayBuffer> New(Isolate* isolate, void* data,
+                                  size_t byteLength, ArrayBufferCreationMode mode);
+    size_t ByteLength() const;
+    Contents GetContents() const;
+    std::shared_ptr<BackingStore> GetBackingStore() const;
+    bool IsDetachable() const { return true; }
+    void Detach();
+};
+
+class BackingStore {
+public:
+    explicit BackingStore(Escargot::BackingStoreRef* value);
+    void* Data() const;
+    size_t ByteLength() const;
+    bool IsShared() const;
+    Escargot::BackingStoreRef* escargotBackingStore() const { return m_value.get(); }
+
+private:
+    mutable Escargot::PersistentRefHolder<Escargot::BackingStoreRef> m_value;
+};
+
+class SharedArrayBuffer : public Object {
+public:
+    explicit SharedArrayBuffer(Escargot::SharedArrayBufferObjectRef* value);
+    Data* clone() const override;
+    static Local<SharedArrayBuffer> New(Isolate* isolate, size_t byteLength);
+    static Local<SharedArrayBuffer> New(Isolate* isolate,
+                                        std::shared_ptr<BackingStore> backingStore);
+    std::shared_ptr<BackingStore> GetBackingStore() const;
+    size_t ByteLength() const;
+};
+
+class ArrayBufferView : public Object {
+public:
+    explicit ArrayBufferView(Escargot::ArrayBufferViewRef* value);
+    Data* clone() const override;
+    Local<ArrayBuffer> Buffer() const;
+    size_t ByteOffset() const;
+    size_t ByteLength() const;
+    size_t CopyContents(void* destination, size_t byteLength) const;
+};
+
+class TypedArray : public ArrayBufferView {
+public:
+    explicit TypedArray(Escargot::ArrayBufferViewRef* value);
+    Data* clone() const override;
+    size_t Length() const;
+};
+
+#define ESCARGOT_V8_DECLARE_TYPED_ARRAY(Name, EscargotName, Element) \
+    class Name : public TypedArray {                                 \
+    public:                                                          \
+        explicit Name(Escargot::EscargotName##Ref* value);           \
+        Data* clone() const override;                                \
+        static Local<Name> New(Local<ArrayBuffer> buffer,            \
+                               size_t byteOffset, size_t length);    \
+    };
+ESCARGOT_V8_TYPED_ARRAY_LIST(ESCARGOT_V8_DECLARE_TYPED_ARRAY)
+#undef ESCARGOT_V8_DECLARE_TYPED_ARRAY
+
+class DataView : public ArrayBufferView {
+public:
+    explicit DataView(Escargot::DataViewObjectRef* value);
+    Data* clone() const override;
+    static Local<DataView> New(Local<ArrayBuffer> buffer,
+                               size_t byteOffset, size_t byteLength);
+};
+
+class Date : public Object {
+public:
+    explicit Date(Escargot::DateObjectRef* value);
+    Data* clone() const override;
+    static MaybeLocal<Value> New(Local<Context> context, double time);
+    double ValueOf() const;
+};
+
+class External : public Value {
+public:
+    explicit External(Escargot::ObjectRef* value);
+    Data* clone() const override;
+    static Local<External> New(Isolate* isolate, void* value);
+    void* Value() const;
+};
+
+class Promise : public Object {
+public:
+    enum PromiseState { kPending,
+                        kFulfilled,
+                        kRejected };
+
+    explicit Promise(Escargot::PromiseObjectRef* value);
+    Data* clone() const override;
+    PromiseState State() const;
+    Local<Value> Result() const;
+    MaybeLocal<Promise> Then(Local<Context> context, Local<Function> onFulfilled,
+                             Local<Function> onRejected = Local<Function>());
+
+    class Resolver : public Object {
+    public:
+        explicit Resolver(Escargot::PromiseObjectRef* value);
+        Data* clone() const override;
+        static MaybeLocal<Resolver> New(Local<Context> context);
+        Local<Promise> GetPromise() const;
+        Maybe<bool> Resolve(Local<Context> context, Local<Value> value);
+        Maybe<bool> Reject(Local<Context> context, Local<Value> value);
+    };
+};
+
+template <typename T>
+class ReturnValue {
+public:
+    ReturnValue(Isolate* isolate, Optional<Escargot::ValueRef*>* slot)
+        : m_isolate(isolate)
+        , m_slot(slot)
+    {
+    }
+    template <typename U>
+    void Set(Local<U> value) const
+    {
+        // The invocation's stack slot roots the encoded value independently of
+        // Local wrappers that a nested HandleScope may destroy.
+        *m_slot = value.IsEmpty() ? Optional<Escargot::ValueRef*>()
+                                  : Optional<Escargot::ValueRef*>(value->escargotValue());
+    }
+
+    void Set(bool value) const;
+    void Set(int32_t value) const;
+    void Set(uint32_t value) const;
+    void Set(double value) const;
+    Local<Value> Get() const;
+
+private:
+    Isolate* m_isolate;
+    Optional<Escargot::ValueRef*>* m_slot;
+};
+
+template <typename T>
+class FunctionCallbackInfo {
+public:
+    FunctionCallbackInfo(Isolate* isolate, std::vector<Local<Value>> arguments,
+                         Local<Object> receiver, Local<Value> data,
+                         Local<Value> undefinedValue, bool constructCall)
+        : m_isolate(isolate)
+        , m_arguments(std::move(arguments))
+        , m_receiver(receiver)
+        , m_data(data)
+        , m_undefined(undefinedValue)
+        , m_constructCall(constructCall)
+    {
+    }
+
+    int Length() const { return static_cast<int>(m_arguments.size()); }
+    Local<Value> operator[](int index) const
+    {
+        return index >= 0 && static_cast<size_t>(index) < m_arguments.size()
+            ? m_arguments[index]
+            : m_undefined;
+    }
+    Isolate* GetIsolate() const { return m_isolate; }
+    Local<Object> This() const { return m_receiver; }
+    Local<Object> Holder() const { return m_receiver; }
+    Local<Value> Data() const { return m_data; }
+    bool IsConstructCall() const { return m_constructCall; }
+    ReturnValue<T> GetReturnValue() const { return ReturnValue<T>(m_isolate, &m_returnValue); }
+    Optional<Escargot::ValueRef*> result() const { return m_returnValue; }
+
+private:
+    Isolate* m_isolate;
+    std::vector<Local<Value>> m_arguments;
+    Local<Object> m_receiver;
+    Local<Value> m_data;
+    Local<Value> m_undefined;
+    bool m_constructCall;
+    mutable Optional<Escargot::ValueRef*> m_returnValue;
+};
+
+using FunctionCallback = void (*)(const FunctionCallbackInfo<Value>& info);
+
+class Function : public Object {
+public:
+    explicit Function(Escargot::ValueRef* value);
+    Data* clone() const override;
+    static MaybeLocal<Function> New(Local<Context> context, FunctionCallback callback,
+                                    Local<Value> data = Local<Value>(), int length = 0);
+    MaybeLocal<Value> Call(Local<Context> context, Local<Value> receiver,
+                           int argc, Local<Value> argv[]);
+    MaybeLocal<Object> NewInstance(Local<Context> context, int argc = 0,
+                                   Local<Value> argv[] = nullptr);
+};
+
+
+template <typename T>
+class PropertyCallbackInfo {
+public:
+    PropertyCallbackInfo(Isolate* isolate, Local<Object> holder,
+                         Local<Object> receiver, Local<Value> data)
+        : m_isolate(isolate)
+        , m_holder(holder)
+        , m_receiver(receiver)
+        , m_data(data)
+    {
+    }
+    Isolate* GetIsolate() const { return m_isolate; }
+    Local<Object> Holder() const { return m_holder; }
+    Local<Object> This() const { return m_receiver; }
+    Local<Value> Data() const { return m_data; }
+    ReturnValue<T> GetReturnValue() const { return ReturnValue<T>(m_isolate, &m_result); }
+    Optional<Escargot::ValueRef*> result() const { return m_result; }
+
+private:
+    Isolate* m_isolate;
+    Local<Object> m_holder;
+    Local<Object> m_receiver;
+    Local<Value> m_data;
+    mutable Optional<Escargot::ValueRef*> m_result;
+};
+
+class PropertyDescriptor {
+public:
+    PropertyDescriptor() = default;
+    explicit PropertyDescriptor(Local<Value> value)
+        : m_value(value)
+    {
+    }
+    PropertyDescriptor(Local<Value> value, bool writable)
+        : m_value(value)
+        , m_writable(writable)
+    {
+    }
+    PropertyDescriptor(Local<Value> get, Local<Value> set)
+        : m_get(get)
+        , m_set(set)
+    {
+    }
+    PropertyDescriptor(Isolate* isolate, const Escargot::ObjectPropertyDescriptorRef& descriptor);
+    Local<Value> value() const { return m_value; }
+    Local<Value> get() const { return m_get; }
+    Local<Value> set() const { return m_set; }
+    bool has_value() const { return !m_value.IsEmpty(); }
+    bool has_get() const { return !m_get.IsEmpty(); }
+    bool has_set() const { return !m_set.IsEmpty(); }
+    bool has_writable() const { return m_writable.has_value(); }
+    bool writable() const { return m_writable.value_or(false); }
+    bool has_enumerable() const { return m_enumerable.has_value(); }
+    bool enumerable() const { return m_enumerable.value_or(false); }
+    bool has_configurable() const { return m_configurable.has_value(); }
+    bool configurable() const { return m_configurable.value_or(false); }
+    void set_enumerable(bool value) { m_enumerable = value; }
+    void set_configurable(bool value) { m_configurable = value; }
+
+private:
+    Local<Value> m_value, m_get, m_set;
+    Optional<bool> m_writable, m_enumerable, m_configurable;
+};
+
+enum class PropertyHandlerFlags {
+    kNone = 0,
+    kAllCanRead = 1,
+    kNonMasking = 2,
+    kOnlyInterceptStrings = 4,
+    kHasNoSideEffect = 8,
+};
+
+template <typename Key>
+struct PropertyHandlerConfiguration {
+    using Getter = void (*)(Key, const PropertyCallbackInfo<Value>&);
+    using Setter = void (*)(Key, Local<Value>, const PropertyCallbackInfo<Value>&);
+    using Query = void (*)(Key, const PropertyCallbackInfo<Integer>&);
+    using Deleter = void (*)(Key, const PropertyCallbackInfo<Boolean>&);
+    using Enumerator = void (*)(const PropertyCallbackInfo<Array>&);
+    using Definer = void (*)(Key, const PropertyDescriptor&, const PropertyCallbackInfo<Value>&);
+    using Descriptor = Getter;
+    PropertyHandlerConfiguration(Getter getter = nullptr, Setter setter = nullptr,
+                                 Query query = nullptr, Deleter deleter = nullptr,
+                                 Enumerator enumerator = nullptr, Local<Value> data = {},
+                                 PropertyHandlerFlags flags = PropertyHandlerFlags::kNone)
+        : PropertyHandlerConfiguration(getter, setter, query, deleter, enumerator,
+                                       nullptr, nullptr, data, flags)
+    {
+    }
+    PropertyHandlerConfiguration(Getter getter, Setter setter, Descriptor descriptor,
+                                 Deleter deleter, Enumerator enumerator, Definer definer,
+                                 Local<Value> data = {}, PropertyHandlerFlags flags = PropertyHandlerFlags::kNone)
+        : PropertyHandlerConfiguration(getter, setter, nullptr, deleter, enumerator,
+                                       definer, descriptor, data, flags)
+    {
+    }
+    PropertyHandlerConfiguration(Getter getter, Setter setter, Query query,
+                                 Deleter deleter, Enumerator enumerator, Definer definer,
+                                 Descriptor descriptor, Local<Value> data = {},
+                                 PropertyHandlerFlags flags = PropertyHandlerFlags::kNone)
+        : getter(getter)
+        , setter(setter)
+        , query(query)
+        , deleter(deleter)
+        , enumerator(enumerator)
+        , definer(definer)
+        , descriptor(descriptor)
+        , data(data)
+        , flags(flags)
+    {
+    }
+    Getter getter;
+    Setter setter;
+    Query query;
+    Deleter deleter;
+    Enumerator enumerator;
+    Definer definer;
+    Descriptor descriptor;
+    Local<Value> data;
+    PropertyHandlerFlags flags;
+};
+using NamedPropertyHandlerConfiguration = PropertyHandlerConfiguration<Local<Name>>;
+using IndexedPropertyHandlerConfiguration = PropertyHandlerConfiguration<uint32_t>;
+
+enum Intrinsic { kErrorPrototype };
+
+class Template : public Data {
+public:
+    Escargot::TemplateRef* escargotTemplate() const { return m_template.get(); }
+    void Set(Local<Name> name, Local<Value> value, PropertyAttribute attributes = None);
+    void Set(Local<Name> name, Local<FunctionTemplate> value,
+             PropertyAttribute attributes = None);
+    void SetAccessorProperty(Local<Name> name, Local<FunctionTemplate> getter,
+                             Local<FunctionTemplate> setter = Local<FunctionTemplate>(),
+                             PropertyAttribute attributes = None);
+
+protected:
+    explicit Template(Escargot::TemplateRef* value);
+    mutable Escargot::PersistentRefHolder<Escargot::TemplateRef> m_template;
+};
+
+class ObjectTemplate : public Template {
+public:
+    explicit ObjectTemplate(Escargot::ObjectTemplateRef* value);
+    Data* clone() const override;
+    const void* identity() const override { return escargotTemplate(); }
+    static Local<ObjectTemplate> New(Isolate* isolate);
+    MaybeLocal<Object> NewInstance(Local<Context> context);
+    void SetHandler(const NamedPropertyHandlerConfiguration& configuration);
+    void SetHandler(const IndexedPropertyHandlerConfiguration& configuration);
+    void SetInternalFieldCount(int count);
+    int InternalFieldCount() const;
+    Escargot::ObjectTemplateRef* escargotObjectTemplate() const;
+};
+
+class FunctionTemplate : public Template {
+public:
+    explicit FunctionTemplate(Escargot::FunctionTemplateRef* value);
+    Data* clone() const override;
+    const void* identity() const override { return escargotTemplate(); }
+    static Local<FunctionTemplate> New(Isolate* isolate,
+                                       FunctionCallback callback = nullptr,
+                                       Local<Value> data = Local<Value>(),
+                                       Local<Signature> signature = Local<Signature>(),
+                                       int length = 0);
+    MaybeLocal<Function> GetFunction(Local<Context> context);
+    Local<ObjectTemplate> InstanceTemplate();
+    Local<ObjectTemplate> PrototypeTemplate();
+    void SetClassName(Local<String> name);
+    void SetLength(int length);
+    void ReadOnlyPrototype();
+    void Inherit(Local<FunctionTemplate> parent);
+    void RemovePrototype();
+    void SetIntrinsicDataProperty(Local<Name> name, Intrinsic intrinsic);
+    bool HasInstance(Local<Value> value);
+    Escargot::FunctionTemplateRef* escargotFunctionTemplate() const;
+};
+
+class Signature : public Data {
+public:
+    explicit Signature(Escargot::FunctionTemplateRef* receiver)
+        : m_receiver(receiver)
+    {
+    }
+    static Local<Signature> New(Isolate* isolate, Local<FunctionTemplate> receiver = {});
+    Data* clone() const override { return new Signature(m_receiver.get()); }
+    const void* identity() const override { return m_receiver.get(); }
+    Escargot::FunctionTemplateRef* receiver() const { return m_receiver.get(); }
+
+private:
+    mutable Escargot::PersistentRefHolder<Escargot::FunctionTemplateRef> m_receiver;
+};
+
+class HeapStatistics {
+public:
+    size_t total_heap_size() const { return m_totalHeapSize; }
+    size_t used_heap_size() const { return m_usedHeapSize; }
+    size_t heap_size_limit() const { return m_heapSizeLimit; }
+
+private:
+    friend class Isolate;
+    size_t m_totalHeapSize = 0;
+    size_t m_usedHeapSize = 0;
+    size_t m_heapSizeLimit = 0;
+};
+
+struct ModifyCodeGenerationFromStringsResult {
+    bool codegen_allowed;
+    MaybeLocal<String> modified_source;
+};
+
+enum GCType {
+    kGCTypeScavenge = 1 << 0,
+    kGCTypeMarkSweepCompact = 1 << 1,
+    kGCTypeIncrementalMarking = 1 << 2,
+    kGCTypeProcessWeakCallbacks = 1 << 3,
+};
+enum GCCallbackFlags { kNoGCCallbackFlags = 0 };
+using GCCallback = void (*)(Isolate*, GCType, GCCallbackFlags);
+enum class MicrotasksPolicy { kExplicit,
+                              kScoped,
+                              kAuto };
+
+class Isolate {
+public:
+    using MessageCallback = void (*)(Local<Message>, Local<Value>);
+    using ModifyCodeGenerationFromStringsCallback = ModifyCodeGenerationFromStringsResult (*)(Local<Context>, Local<Value>, bool);
+    using AllowWasmCodeGenerationCallback = bool (*)(Local<Context>, Local<String>);
+    struct CreateParams {
+        Optional<ArrayBuffer::Allocator*> array_buffer_allocator;
+        std::shared_ptr<ArrayBuffer::Allocator> array_buffer_allocator_shared;
+    };
+    enum class TimeZoneDetection { kSkip,
+                                   kRedetect };
+    enum MessageErrorLevel {
+        kMessageError = 1,
+        kMessageWarning = 2,
+        kMessageInfo = 4,
+        kMessageDebug = 8,
+        kMessageLog = 16,
+    };
+    class Scope {
+    public:
+        explicit Scope(Isolate* isolate);
+        ~Scope();
+
+    private:
+        Optional<Isolate*> m_previous;
+    };
+
+    static Isolate* New(const CreateParams& params = CreateParams());
+    static Isolate* NewFromEscargot(Escargot::VMInstanceRef* vm);
+    static Isolate* GetCurrent();
+    void Dispose();
+
+    Escargot::VMInstanceRef* escargotVM() const;
+    std::thread::id ownerThread() const;
+    Local<Context> GetCurrentContext() const;
+    Local<Context> GetEnteredOrMicrotaskContext() const;
+    static int GetNumberOfDataSlots();
+    void SetData(uint32_t slot, void* data);
+    void* GetData(uint32_t slot) const;
+    void GetHeapStatistics(HeapStatistics* statistics) const;
+    void AddGCPrologueCallback(GCCallback callback);
+    void AddGCEpilogueCallback(GCCallback callback);
+    void RemoveGCPrologueCallback(GCCallback callback);
+    void RemoveGCEpilogueCallback(GCCallback callback);
+    int64_t AdjustAmountOfExternalAllocatedMemory(int64_t change);
+    void SetStackLimit(uintptr_t stackLimit);
+    void DateTimeConfigurationChangeNotification(TimeZoneDetection detection);
+    void SetModifyCodeGenerationFromStringsCallback(
+        ModifyCodeGenerationFromStringsCallback callback);
+    void SetAllowWasmCodeGenerationCallback(
+        AllowWasmCodeGenerationCallback callback);
+    void LowMemoryNotification();
+    void PerformMicrotaskCheckpoint();
+    void SetMicrotasksPolicy(MicrotasksPolicy policy);
+    MicrotasksPolicy GetMicrotasksPolicy() const;
+    Local<Value> ThrowException(Local<Value> exception);
+    void SetCaptureStackTraceForUncaughtExceptions(bool capture,
+                                                   int frameLimit = 10);
+    void SetEmbedderHeapTracer(EmbedderHeapTracer* tracer);
+    EmbedderHeapTracer* GetEmbedderHeapTracer() const;
+    bool InContext() const;
+    bool AddMessageListener(MessageCallback callback);
+    bool AddMessageListenerWithErrorLevel(MessageCallback callback, int levels);
+    void RemoveMessageListeners(MessageCallback callback);
+
+    template <typename T, typename... Args>
+    Local<T> makeLocal(Args&&... args)
+    {
+        T* value = new T(std::forward<Args>(args)...);
+        track(value);
+        return Local<T>(value);
+    }
+
+    template <typename T>
+    Local<T> adoptLocal(T* value)
+    {
+        track(value);
+        return Local<T>(value);
+    }
+
+    Local<Value> wrapValue(Escargot::ValueRef* value);
+    void setException(Escargot::ValueRef* value);
+    void recordHandledException(Escargot::ValueRef* value);
+    void setException(Escargot::Evaluator::EvaluatorResult& result);
+    Optional<Escargot::ValueRef*> peekException() const;
+    Optional<Escargot::ValueRef*> takeException();
+    Local<Message> exceptionMessage();
+    void enqueueWeakSecondPass(std::function<void()> callback);
+    void drainWeakSecondPasses();
+    void registerTracedGlobal(TracedGlobalBase* handle);
+    void unregisterTracedGlobal(TracedGlobalBase* handle);
+    void registerWrapper(Escargot::ObjectRef* object);
+    void registerContext(Escargot::ContextRef* context);
+    static Escargot::OptionalRef<Escargot::ValueRef> securityPolicyCheck(
+        Escargot::ExecutionStateRef* state, bool isEval);
+
+private:
+    explicit Isolate(Optional<Escargot::VMInstanceRef*> vm = {});
+    ~Isolate();
+    void track(Data* value);
+    size_t handleCount() const;
+    std::shared_ptr<ArrayBuffer::Allocator> arrayBufferAllocator() const;
+    void closeHandles(size_t count);
+    void enterContext(Context* context);
+    void dispatchExceptionMessage();
+    void captureException();
+    Data* escapeHandle(Data* value, size_t& boundary);
+    friend class HandleScope;
+    friend class ArrayBuffer;
+    friend class EscapableHandleScope;
+    friend class Context;
+    friend class Script;
+    friend class EmbedderHeapTracer;
+    friend class ApiCallScope;
+    friend class MicrotasksScope;
+    friend class TryCatch;
+    friend class ExecutionContextScope;
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
+template <typename T>
+void ReturnValue<T>::Set(bool value) const { *m_slot = Escargot::ValueRef::create(value); }
+template <typename T>
+void ReturnValue<T>::Set(int32_t value) const { *m_slot = Escargot::ValueRef::create(value); }
+template <typename T>
+void ReturnValue<T>::Set(uint32_t value) const { *m_slot = Escargot::ValueRef::create(value); }
+template <typename T>
+void ReturnValue<T>::Set(double value) const { *m_slot = Escargot::ValueRef::create(value); }
+template <typename T>
+Local<Value> ReturnValue<T>::Get() const
+{
+    return m_isolate->wrapValue(m_slot->value_or(Escargot::ValueRef::createUndefined()));
+}
+
+class HandleScope {
+public:
+    explicit HandleScope(Isolate* isolate);
+    ~HandleScope();
+    static int NumberOfHandles(Isolate* isolate)
+    {
+        return static_cast<int>(isolate->handleCount());
+    }
+
+private:
+    Isolate* m_isolate;
+    size_t m_start;
+};
+
+class EscapableHandleScope {
+public:
+    explicit EscapableHandleScope(Isolate* isolate);
+    ~EscapableHandleScope();
+
+    template <typename T>
+    Local<T> Escape(Local<T> value)
+    {
+        if (m_escaped || value.IsEmpty()) {
+            return {};
+        }
+        m_escaped = true;
+        return Local<T>(static_cast<T*>(m_isolate->escapeHandle(value.get(), m_start)));
+    }
+
+private:
+    Isolate* m_isolate;
+    size_t m_start;
+    bool m_escaped = false;
+};
+
+class Context : public Data {
+public:
+    explicit Context(Isolate* isolate, Escargot::ContextRef* context);
+    Data* clone() const override;
+    const void* identity() const override { return escargotContext(); }
+    static Local<Context> New(Isolate* isolate, void* extensions = nullptr,
+                              Local<ObjectTemplate> globalTemplate = {});
+    Escargot::ContextRef* escargotContext() const { return m_context.get(); }
+    Isolate* GetIsolate() const { return m_isolate; }
+    Local<Object> Global();
+    void AllowCodeGenerationFromStrings(bool allow);
+    bool IsCodeGenerationFromStringsAllowed() const;
+    void SetErrorMessageForCodeGenerationFromStrings(Local<String> message);
+
+    class Scope {
+    public:
+        explicit Scope(Local<Context> context);
+        ~Scope();
+
+    private:
+        Context* m_context;
+        Optional<Context*> m_previous;
+        Optional<Context*> m_previousEntered;
+    };
+
+private:
+    Isolate* m_isolate;
+    mutable Escargot::PersistentRefHolder<Escargot::ContextRef> m_context;
+};
+
+class ScriptOrigin {
+public:
+    ScriptOrigin(Local<Value> resourceName = Local<Value>(),
+                 Local<Integer> lineOffset = Local<Integer>(),
+                 Local<Integer> columnOffset = Local<Integer>(),
+                 Local<Boolean> isSharedCrossOrigin = Local<Boolean>());
+    const std::string& resourceName() const { return m_resourceName; }
+    Local<Value> ResourceName() const;
+
+private:
+    std::string m_resourceName;
+};
+
+class Script : public Data {
+public:
+    explicit Script(Escargot::ScriptRef* script);
+    Data* clone() const override;
+    const void* identity() const override { return m_script.get(); }
+    static MaybeLocal<Script> Compile(Local<Context> context, Local<String> source,
+                                      const ScriptOrigin* origin = nullptr);
+    // Escargot extension for embedders that already own UTF-8 source bytes.
+    // Copies the input and keeps the source in its original byte encoding.
+    static MaybeLocal<Script> CompileUtf8(Local<Context> context, const char* source,
+                                          size_t length, const ScriptOrigin* origin = nullptr);
+    // A synchronous embedder may prepare the source once and retain it with
+    // a PersistentRefHolder until compilation in the same isolate.
+    static Escargot::ScriptSourceRef* PrepareUtf8(Isolate* isolate, std::string&& source);
+    static Escargot::ScriptSourceRef* PrepareUtf8(Isolate* isolate, const char* source, size_t length);
+    static MaybeLocal<Script> CompileSource(Local<Context> context, Escargot::ScriptSourceRef* source,
+                                            const ScriptOrigin* origin = nullptr);
+    MaybeLocal<Value> Run(Local<Context> context);
+    Local<UnboundScript> GetUnboundScript();
+
+private:
+    mutable Escargot::PersistentRefHolder<Escargot::ScriptRef> m_script;
+};
+
+class UnboundScript : public Data {
+public:
+    explicit UnboundScript(Escargot::ScriptRef* script);
+    Data* clone() const override;
+    const void* identity() const override { return m_script.get(); }
+    Escargot::StringRef* sourceCode() const;
+
+private:
+    mutable Escargot::PersistentRefHolder<Escargot::ScriptRef> m_script;
+};
+
+class ScriptCompiler {
+public:
+    enum CompileOptions { kNoCompileOptions,
+                          kConsumeCodeCache };
+
+    class CachedData {
+    public:
+        enum BufferPolicy { BufferNotOwned,
+                            BufferOwned };
+        CachedData(const uint8_t* data, int length, BufferPolicy policy);
+        ~CachedData();
+        CachedData(const CachedData&) = delete;
+        CachedData& operator=(const CachedData&) = delete;
+
+        Optional<const uint8_t*> data;
+        int length;
+        bool rejected = false;
+
+    private:
+        BufferPolicy m_policy;
+    };
+
+    class Source {
+    public:
+        Source(Local<String> source, const ScriptOrigin& origin,
+               CachedData* cachedData = nullptr);
+        Local<String> source_string() const { return m_source; }
+        const ScriptOrigin& origin() const { return m_origin; }
+        CachedData* cached_data() const { return m_cachedData.get(); }
+
+    private:
+        Local<String> m_source;
+        ScriptOrigin m_origin;
+        std::unique_ptr<CachedData> m_cachedData;
+    };
+
+    static uint32_t CachedDataVersionTag();
+    static CachedData* CreateCodeCache(Local<UnboundScript> script);
+    static MaybeLocal<Script> Compile(Local<Context> context, Source* source,
+                                      CompileOptions options = kNoCompileOptions);
+};
+
+class StackFrame : public Data {
+public:
+    struct Frame {
+        std::string functionName;
+        std::string scriptName;
+        int line = 0;
+        int column = 0;
+    };
+
+    explicit StackFrame(Frame frame);
+    Data* clone() const override;
+    const void* identity() const override { return this; }
+    Local<String> GetFunctionName() const;
+    Local<String> GetScriptName() const;
+    int GetLineNumber() const { return m_frame.line; }
+    int GetColumn() const { return m_frame.column; }
+
+private:
+    Frame m_frame;
+};
+
+class StackTrace : public Data {
+public:
+    explicit StackTrace(std::vector<StackFrame::Frame> frames);
+    Data* clone() const override;
+    const void* identity() const override { return this; }
+    static Local<StackTrace> CurrentStackTrace(Isolate* isolate, int frameLimit);
+    int GetFrameCount() const { return static_cast<int>(m_frames.size()); }
+    Local<StackFrame> GetFrame(Isolate* isolate, int index) const;
+
+private:
+    std::vector<StackFrame::Frame> m_frames;
+};
+
+class Message : public Data {
+public:
+    struct Source {
+        std::shared_ptr<Escargot::PersistentRefHolder<Escargot::ScriptSourceRef>> script;
+        size_t index = 0;
+    };
+
+    Message(Isolate* isolate, std::string text, std::string sourceName,
+            Source source, int line, int column,
+            std::vector<StackFrame::Frame> frames);
+    Data* clone() const override;
+    const void* identity() const override { return this; }
+    Isolate* GetIsolate() const { return m_isolate; }
+    Local<String> Get() const;
+    ScriptOrigin GetScriptOrigin() const;
+    Local<Value> GetScriptResourceName() const;
+    Maybe<int> GetLineNumber(Local<Context> context) const;
+    int GetStartColumn() const { return m_column; }
+    Maybe<int> GetStartColumn(Local<Context> context) const;
+    MaybeLocal<String> GetSourceLine(Local<Context> context) const;
+    Local<StackTrace> GetStackTrace() const;
+    int ErrorLevel() const { return Isolate::kMessageError; }
+    bool IsSharedCrossOrigin() const { return false; }
+
+private:
+    Isolate* m_isolate;
+    std::string m_text;
+    std::string m_sourceName;
+    Source m_source;
+    int m_line;
+    int m_column;
+    std::vector<StackFrame::Frame> m_frames;
+};
+
+constexpr int kInternalFieldsInWeakCallback = 2;
+constexpr int kEmbedderFieldsInWeakCallback = 2;
+using WeakCallbackFields = std::array<Optional<void*>, kEmbedderFieldsInWeakCallback>;
+WeakCallbackFields weakCallbackFields(Escargot::ObjectRef* object);
+
+enum class WeakCallbackType { kParameter,
+                              kInternalFields,
+                              kFinalizer };
+
+template <typename T>
+class WeakCallbackInfo {
+public:
+    using Callback = void (*)(const WeakCallbackInfo<T>&);
+    WeakCallbackInfo(Isolate* isolate, T* parameter,
+                     WeakCallbackFields fields = {}, Callback* secondPass = nullptr)
+        : m_isolate(isolate)
+        , m_fields(std::move(fields))
+    {
+        if (parameter != nullptr) {
+            m_parameter = parameter;
+        }
+        if (secondPass != nullptr) {
+            m_secondPass = secondPass;
+        }
+    }
+    Isolate* GetIsolate() const { return m_isolate; }
+    T* GetParameter() const { return m_parameter.value_or(nullptr); }
+    void* GetInternalField(int index) const
+    {
+        if (index < 0 || index >= kEmbedderFieldsInWeakCallback) {
+            std::abort();
+        }
+        return m_fields[index].value_or(nullptr);
+    }
+    void SetSecondPassCallback(Callback callback) const
+    {
+        if (!m_secondPass.has_value()) {
+            std::abort();
+        }
+        *m_secondPass.value() = callback;
+    }
+
+private:
+    Isolate* m_isolate;
+    Optional<T*> m_parameter;
+    WeakCallbackFields m_fields;
+    Optional<Callback*> m_secondPass;
+};
+
+template <typename T>
+class Global {
+public:
+    Global() = default;
+    Global(Isolate* isolate, Local<T> value) { Reset(isolate, value); }
+    ~Global() { Reset(); }
+    Global(const Global&) = delete;
+    Global& operator=(const Global&) = delete;
+    Global(Global&& other) { moveFrom(other); }
+    Global& operator=(Global&& other)
+    {
+        if (this != &other) {
+            Reset();
+            moveFrom(other);
+        }
+        return *this;
+    }
+
+    bool IsEmpty() const { return !m_value; }
+    bool IsWeak() const { return m_finalizer.has_value(); }
+    void Reset()
+    {
+        detachFinalizer();
+        m_value.reset();
+        m_isolate.reset();
+    }
+    void Reset(Isolate* isolate, Local<T> value)
+    {
+        Reset();
+        if (!value.IsEmpty()) {
+            m_isolate = isolate;
+            m_value.reset(static_cast<T*>(value->clone()));
+        }
+    }
+    Local<T> Get(Isolate* isolate) const
+    {
+        if constexpr (std::is_base_of<Value, T>::value) {
+            if (m_value && m_value->escargotValue() == nullptr) {
+                return {};
+            }
+        }
+        return m_value ? isolate->adoptLocal(static_cast<T*>(m_value->clone())) : Local<T>();
+    }
+
+    template <typename P>
+    void SetWeak(P* parameter, typename WeakCallbackInfo<P>::Callback callback,
+                 WeakCallbackType type)
+    {
+        if (callback == nullptr) {
+            std::abort();
+        }
+        auto* record = prepareWeak(type);
+        if (record == nullptr) {
+            return;
+        }
+        Optional<P*> savedParameter;
+        if (parameter != nullptr) {
+            savedParameter = parameter;
+        }
+        record->invoke = [savedParameter, callback](Isolate* isolate,
+                                                    WeakCallbackFields fields) {
+            typename WeakCallbackInfo<P>::Callback secondPass = nullptr;
+            WeakCallbackInfo<P> info(isolate, savedParameter.value_or(nullptr), fields,
+                                     &secondPass);
+            callback(info);
+            if (secondPass != nullptr) {
+                isolate->enqueueWeakSecondPass([isolate, savedParameter, fields, secondPass] {
+                    WeakCallbackInfo<P> info(isolate, savedParameter.value_or(nullptr), fields);
+                    secondPass(info);
+                });
+            }
+        };
+        if (parameter != nullptr) {
+            record->parameter = parameter;
+        }
+        m_value->setWeakReference();
+    }
+    void SetWeak()
+    {
+        if (prepareWeak(WeakCallbackType::kParameter) != nullptr) {
+            m_value->setWeakReference();
+        }
+    }
+    template <typename P>
+    P* ClearWeak()
+    {
+        if (!m_finalizer.has_value()) {
+            return nullptr;
+        }
+        auto* parameter = static_cast<P*>(m_finalizer.value()->parameter.value_or(nullptr));
+        m_value->clearWeakReference();
+        detachFinalizer();
+        return parameter;
+    }
+    void ClearWeak() { ClearWeak<void>(); }
+
+    template <typename U>
+    bool operator==(Local<U> other) const
+    {
+        return m_value ? !other.IsEmpty() && m_value->identity() == other->identity()
+                       : other.IsEmpty();
+    }
+
+private:
+    struct Finalizer {
+        Global* owner;
+        Isolate* isolate;
+        Escargot::ValueRef* target;
+        Optional<void*> parameter;
+        std::function<void(Isolate*, WeakCallbackFields)> invoke;
+        WeakCallbackType type;
+        bool running = false;
+        bool detached = false;
+    };
+
+    Finalizer* prepareWeak(WeakCallbackType type)
+    {
+        static_assert(std::is_base_of<Value, T>::value, "weak handles require JavaScript values");
+        if (!m_value) {
+            return nullptr;
+        }
+        // Native object/resource finalizers are not resurrection-safe yet.
+        if (type == WeakCallbackType::kFinalizer) {
+            std::abort();
+        }
+        ClearWeak();
+        auto* target = m_value->escargotValue();
+        if (target == nullptr || !(target->isObject() || target->isSymbol() || target->isString())) {
+            std::abort();
+        }
+        auto* record = new Finalizer{ this, m_isolate.value(), target, {}, {}, type };
+        m_finalizer = record;
+        Escargot::Memory::gcRegisterFinalizer(target, finalizerCallback, record);
+        return record;
+    }
+    void detachFinalizer()
+    {
+        if (!m_finalizer.has_value()) {
+            return;
+        }
+        auto* record = m_finalizer.value();
+        m_finalizer.reset();
+        record->detached = true;
+        if (!record->running) {
+            Escargot::Memory::gcUnregisterFinalizer(record->target, finalizerCallback, record);
+            delete record;
+        }
+    }
+    static void finalizerCallback(void*, void* data)
+    {
+        auto* record = static_cast<Finalizer*>(data);
+        record->running = true;
+        WeakCallbackFields fields;
+        if (record->type == WeakCallbackType::kInternalFields && record->target->isObject()) {
+            fields = weakCallbackFields(record->target->asObject());
+        }
+        if (record->invoke) {
+            record->invoke(record->isolate, fields);
+            // V8 requires Reset() in the first-pass callback.
+            if (!record->detached) {
+                std::abort();
+            }
+        } else {
+            record->owner->Reset();
+        }
+        delete record;
+    }
+    void moveFrom(Global& other)
+    {
+        m_value = std::move(other.m_value);
+        m_isolate = other.m_isolate;
+        m_finalizer = other.m_finalizer;
+        if (m_finalizer.has_value()) {
+            m_finalizer.value()->owner = this;
+        }
+        other.m_isolate.reset();
+        other.m_finalizer.reset();
+    }
+
+    std::unique_ptr<T> m_value;
+    Optional<Isolate*> m_isolate;
+    Optional<Finalizer*> m_finalizer;
+};
+
+template <typename T>
+class Eternal {
+public:
+    Eternal() = default;
+    bool IsEmpty() const { return m_value.IsEmpty(); }
+    void Set(Isolate* isolate, Local<T> value) { m_value.Reset(isolate, value); }
+    Local<T> Get(Isolate* isolate) const { return m_value.Get(isolate); }
+
+private:
+    Global<T> m_value;
+};
+
+
+class TracedGlobalBase {
+public:
+    TracedGlobalBase() = default;
+    TracedGlobalBase(Isolate* isolate, Local<Data> value) { Reset(isolate, value); }
+    virtual ~TracedGlobalBase() { Reset(); }
+    TracedGlobalBase(const TracedGlobalBase& other) { copyFrom(other); }
+    TracedGlobalBase& operator=(const TracedGlobalBase& other)
+    {
+        if (this != &other) {
+            Reset();
+            copyFrom(other);
+        }
+        return *this;
+    }
+    TracedGlobalBase(TracedGlobalBase&& other) { moveFrom(other); }
+    TracedGlobalBase& operator=(TracedGlobalBase&& other)
+    {
+        if (this != &other) {
+            Reset();
+            moveFrom(other);
+        }
+        return *this;
+    }
+
+    bool IsEmpty() const;
+    void Reset()
+    {
+        if (m_isolate.has_value()) {
+            m_isolate.value()->unregisterTracedGlobal(this);
+        }
+        if (m_finalizer.has_value()) {
+            Finalizer* record = m_finalizer.value();
+            record->owner.reset();
+            if (!record->running) {
+                Escargot::Memory::gcUnregisterFinalizer(
+                    record->object, finalizerCallback, record);
+                delete record;
+            }
+        }
+        m_finalizer.reset();
+        m_value.reset();
+        m_isolate.reset();
+        m_weakened = false;
+        m_wrapperClassId = 0;
+    }
+    void Reset(Isolate* isolate, Local<Data> value)
+    {
+        Reset();
+        if (!value.IsEmpty()) {
+            m_isolate = isolate;
+            m_value.reset(value->clone());
+            isolate->registerTracedGlobal(this);
+        }
+    }
+    template <typename U>
+    bool operator==(Local<U> other) const
+    {
+        return m_value && !other.IsEmpty() && m_value->identity() == other->identity();
+    }
+    void SetWrapperClassId(uint16_t id)
+    {
+        if (!IsEmpty())
+            m_wrapperClassId = id;
+    }
+    uint16_t WrapperClassId() const { return IsEmpty() ? 0 : m_wrapperClassId; }
+    bool operator==(const TracedGlobalBase& other) const
+    {
+        if (IsEmpty() || other.IsEmpty()) {
+            return IsEmpty() && other.IsEmpty();
+        }
+        return m_value->identity() == other.m_value->identity();
+    }
+    void SetFinalizationCallback(void* parameter,
+                                 WeakCallbackInfo<void>::Callback callback)
+    {
+        auto value = tracedValue();
+        if (!value.has_value() || !value.value()->isObject() || callback == nullptr) {
+            return;
+        }
+        if (m_finalizer.has_value()) {
+            Finalizer* old = m_finalizer.value();
+            Escargot::Memory::gcUnregisterFinalizer(old->object,
+                                                    finalizerCallback, old);
+            delete old;
+        }
+        auto* record = new Finalizer{ this, m_isolate.value(),
+                                      value.value()->asObject(),
+                                      parameter == nullptr ? Optional<void*>() : Optional<void*>(parameter),
+                                      callback, false };
+        m_finalizer = record;
+        Escargot::Memory::gcRegisterFinalizer(record->object,
+                                              finalizerCallback, record);
+        updateTracing(m_isolate.value()->GetEmbedderHeapTracer() != nullptr);
+    }
+
+    void updateTracing(bool tracing)
+    {
+        auto value = tracedValue();
+        if (!value.has_value())
+            return;
+        // Immediate values cannot be targets of disappearing links.
+        bool weak = value.value()->isStoredInHeap()
+            && (tracing || m_finalizer.has_value());
+        if (weak && !m_weakened) {
+            m_value->setWeakReference();
+            m_weakened = true;
+        } else if (!weak && m_weakened) {
+            m_value->clearWeakReference();
+            m_weakened = false;
+        }
+    }
+    void dispose()
+    {
+        if (m_finalizer.has_value()) {
+            auto* record = m_finalizer.value();
+            Escargot::Memory::gcUnregisterFinalizer(record->object, finalizerCallback, record);
+            // The callback may delete the native owner containing this handle.
+            finalizerCallback(record->object, record);
+        } else {
+            Reset();
+        }
+    }
+    Optional<Escargot::ValueRef*> tracedValue() const
+    {
+        return m_value ? m_value->nativeValue() : Optional<Escargot::ValueRef*>();
+    }
+
+protected:
+    struct Finalizer {
+        Optional<TracedGlobalBase*> owner;
+        Isolate* isolate;
+        Escargot::ObjectRef* object;
+        Optional<void*> parameter;
+        WeakCallbackInfo<void>::Callback callback;
+        bool running;
+    };
+
+    static void finalizerCallback(void*, void* data)
+    {
+        auto* record = static_cast<Finalizer*>(data);
+        record->running = true;
+        auto fields = weakCallbackFields(record->object);
+        WeakCallbackInfo<void>::Callback secondPass = nullptr;
+        WeakCallbackInfo<void> info(record->isolate, record->parameter.value_or(nullptr),
+                                    fields, &secondPass);
+        record->callback(info);
+        if (secondPass != nullptr) {
+            Isolate* isolate = record->isolate;
+            auto parameter = record->parameter;
+            isolate->enqueueWeakSecondPass([isolate, parameter, fields, secondPass] {
+                WeakCallbackInfo<void> info(isolate, parameter.value_or(nullptr), fields);
+                secondPass(info);
+            });
+        }
+        if (record->owner.has_value()) {
+            TracedGlobalBase* owner = record->owner.value();
+            owner->m_finalizer.reset();
+            owner->Reset();
+        }
+        delete record;
+    }
+
+    void copyFrom(const TracedGlobalBase& other)
+    {
+        // V8 forbids copying handles with finalization callbacks.
+        if (other.m_finalizer.has_value())
+            std::abort();
+        if (!other.IsEmpty()) {
+            m_isolate = other.m_isolate;
+            m_value.reset(other.m_value->clone());
+            m_isolate.value()->registerTracedGlobal(this);
+        }
+    }
+
+    void moveFrom(TracedGlobalBase& other)
+    {
+        if (other.m_isolate.has_value()) {
+            other.m_isolate.value()->unregisterTracedGlobal(&other);
+        }
+        m_isolate = other.m_isolate;
+        m_value = std::move(other.m_value);
+        m_finalizer = other.m_finalizer;
+        m_weakened = other.m_weakened;
+        m_wrapperClassId = other.m_wrapperClassId;
+        if (m_finalizer.has_value()) {
+            m_finalizer.value()->owner = this;
+        }
+        if (m_isolate.has_value()) {
+            m_isolate.value()->registerTracedGlobal(this);
+        }
+        other.m_isolate.reset();
+        other.m_finalizer.reset();
+        other.m_weakened = false;
+    }
+
+    Optional<Isolate*> m_isolate;
+    std::unique_ptr<Data> m_value;
+    Optional<Finalizer*> m_finalizer;
+    bool m_weakened = false;
+    uint16_t m_wrapperClassId = 0;
+};
+
+template <typename T>
+class TracedGlobal final : public TracedGlobalBase {
+public:
+    TracedGlobal() = default;
+    TracedGlobal(Isolate* isolate, Local<T> value)
+        : TracedGlobalBase(isolate, value)
+    {
+    }
+    TracedGlobal(const TracedGlobal&) = default;
+    TracedGlobal& operator=(const TracedGlobal&) = default;
+    TracedGlobal(TracedGlobal&&) = default;
+    TracedGlobal& operator=(TracedGlobal&&) = default;
+    template <typename U, typename = typename std::enable_if<std::is_convertible<U*, T*>::value>::type>
+    TracedGlobal(const TracedGlobal<U>& other)
+        : TracedGlobalBase(other)
+    {
+    }
+    template <typename U, typename = typename std::enable_if<std::is_convertible<U*, T*>::value>::type>
+    TracedGlobal& operator=(const TracedGlobal<U>& other)
+    {
+        TracedGlobalBase::operator=(other);
+        return *this;
+    }
+    Local<T> Get(Isolate* isolate) const
+    {
+        return IsEmpty() ? Local<T>() : isolate->adoptLocal(static_cast<T*>(m_value->clone()));
+    }
+    template <typename U>
+    TracedGlobal<U>& As() const
+    {
+        static_assert(std::is_base_of<U, T>::value || std::is_base_of<T, U>::value,
+                      "invalid traced handle cast");
+        // As in V8, As is a view of the same handle. All state and finalizer
+        // operations live in the common base and do not depend on T.
+        return reinterpret_cast<TracedGlobal<U>&>(const_cast<TracedGlobal&>(*this));
+    }
+};
+
+class EmbedderHeapTracer {
+public:
+    enum TraceFlags : uint64_t { kNoFlags = 0,
+                                 kReduceMemory = 1,
+                                 kForced = 4 };
+    enum class EmbedderStackState { kMayContainHeapPointers,
+                                    kNoHeapPointers };
+    struct TraceSummary {
+        double time = 0;
+        size_t allocated_size = 0;
+    };
+    virtual ~EmbedderHeapTracer() = default;
+    virtual void RegisterV8References(
+        const std::vector<std::pair<void*, void*>>& embedderFields)
+        = 0;
+    virtual void TracePrologue(TraceFlags flags) = 0;
+    virtual bool AdvanceTracing(double deadlineInMs) = 0;
+    virtual bool IsTracingDone() = 0;
+    virtual void TraceEpilogue(TraceSummary* summary) = 0;
+    virtual void EnterFinalPause(EmbedderStackState stackState) = 0;
+    void RegisterEmbedderReference(const TracedGlobalBase& handle)
+    {
+        auto value = handle.tracedValue();
+        if (m_markingContext.has_value() && value.has_value()) {
+            m_markingContext.value()->mark(value.value());
+        }
+    }
+
+private:
+    Optional<Escargot::Memory::GCMarkingContext*> m_markingContext;
+    friend class Isolate;
+};
+
+template <typename T>
+Local<T> Local<T>::New(Isolate* isolate, Local<T> value)
+{
+    return value.IsEmpty() ? Local<T>()
+                           : isolate->adoptLocal(static_cast<T*>(value->clone()));
+}
+
+template <typename T>
+template <typename U>
+Local<T> Local<T>::New(Isolate* isolate, const Global<U>& global)
+{
+    return Local<T>::Cast(global.Get(isolate));
+}
+
+template <typename T>
+template <typename U>
+Local<T> Local<T>::New(Isolate* isolate, const TracedGlobal<U>& global)
+{
+    return Local<T>::Cast(global.Get(isolate));
+}
+
+class TryCatch {
+public:
+    explicit TryCatch(Isolate* isolate);
+    ~TryCatch();
+    bool HasCaught() const;
+    Local<Value> Exception() const;
+    Local<v8::Message> Message() const;
+    void Reset();
+    Local<Value> ReThrow();
+
+private:
+    Isolate* m_isolate;
+    Optional<TryCatch*> m_previous;
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+    bool m_rethrow = false;
+    friend class Isolate;
+};
+
+class Exception {
+public:
+    static Local<Value> Error(Local<String> message, Isolate* isolate = nullptr);
+    static Local<Value> TypeError(Local<String> message, Isolate* isolate = nullptr);
+    static Local<Value> RangeError(Local<String> message, Isolate* isolate = nullptr);
+    static Local<Value> ReferenceError(Local<String> message, Isolate* isolate = nullptr);
+    static Local<Value> SyntaxError(Local<String> message, Isolate* isolate = nullptr);
+    static Local<Value> URIError(Local<String> message, Isolate* isolate = nullptr);
+};
+
+class MicrotasksScope {
+public:
+    enum Type { kRunMicrotasks,
+                kDoNotRunMicrotasks };
+    MicrotasksScope(Isolate* isolate, Type type);
+    ~MicrotasksScope();
+    MicrotasksScope(const MicrotasksScope&) = delete;
+    MicrotasksScope& operator=(const MicrotasksScope&) = delete;
+    static void PerformCheckpoint(Isolate* isolate);
+
+private:
+    Isolate* m_isolate;
+    Type m_type;
+};
+
+class ValueSerializer {
+public:
+    class Delegate {
+    public:
+        virtual ~Delegate() = default;
+        virtual void ThrowDataCloneError(Local<String> message) = 0;
+        virtual Maybe<bool> WriteHostObject(Isolate* isolate, Local<Object> object);
+        virtual Maybe<uint32_t> GetSharedArrayBufferId(
+            Isolate* isolate, Local<SharedArrayBuffer> buffer);
+        virtual void* ReallocateBufferMemory(void* oldBuffer, size_t size,
+                                             size_t* actualSize);
+        virtual void FreeBufferMemory(void* buffer);
+    };
+
+    explicit ValueSerializer(Isolate* isolate);
+    ValueSerializer(Isolate* isolate, Delegate* delegate);
+    ~ValueSerializer();
+    void WriteHeader();
+    Maybe<bool> WriteValue(Local<Context> context, Local<Value> value);
+    std::pair<uint8_t*, size_t> Release();
+    void WriteUint32(uint32_t value);
+    void WriteUint64(uint64_t value);
+    void WriteDouble(double value);
+    void WriteRawBytes(const void* source, size_t length);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
+class ValueDeserializer {
+public:
+    class Delegate {
+    public:
+        virtual ~Delegate() = default;
+        virtual MaybeLocal<Object> ReadHostObject(Isolate* isolate);
+        virtual MaybeLocal<SharedArrayBuffer> GetSharedArrayBufferFromId(
+            Isolate* isolate, uint32_t cloneId);
+    };
+
+    ValueDeserializer(Isolate* isolate, const uint8_t* data, size_t size);
+    ValueDeserializer(Isolate* isolate, const uint8_t* data, size_t size,
+                      Delegate* delegate);
+    ~ValueDeserializer();
+    Maybe<bool> ReadHeader(Local<Context> context);
+    MaybeLocal<Value> ReadValue(Local<Context> context);
+    uint32_t GetWireFormatVersion() const;
+    bool ReadUint32(uint32_t* value);
+    bool ReadUint64(uint64_t* value);
+    bool ReadDouble(double* value);
+    bool ReadRawBytes(size_t length, const void** data);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
+class V8 {
+public:
+    static void InitializePlatform(Platform* platform);
+    static void ShutdownPlatform();
+    static void SetFlagsFromString(const char* flags, int length);
+    static bool Initialize();
+    static bool Dispose();
+    static const char* GetVersion();
+};
+
+Local<Value> Undefined(Isolate* isolate);
+Local<Value> Null(Isolate* isolate);
+
+} // namespace v8
+
+#endif // ESCARGOT_V8_COMPAT_H

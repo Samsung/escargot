@@ -28,6 +28,14 @@ using namespace Escargot;
 #include "RuntimeICUBinder.h"
 #endif
 
+#if defined(ESCARGOT_TEST_V8_COMPAT)
+#include "v8.h"
+#include "libplatform/libplatform.h"
+#include <atomic>
+#include <future>
+#include <optional>
+#endif
+
 #include <algorithm>
 #include <vector>
 #if defined(ENABLE_THREADING)
@@ -7327,3 +7335,2393 @@ TEST(Evaluator, StringWrapperToNumberUsesPrimitiveConversion)
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1856.js"), false), "true");
 }
+
+#if defined(ESCARGOT_TEST_V8_COMPAT)
+namespace {
+
+class V8Compat : public testing::Test {
+protected:
+    class RecordingAllocator final : public v8::ArrayBuffer::Allocator {
+    public:
+        void* Allocate(size_t length) override
+        {
+            ++allocations;
+            return m_delegate->Allocate(length);
+        }
+        void* AllocateUninitialized(size_t length) override
+        {
+            ++allocations;
+            return m_delegate->AllocateUninitialized(length);
+        }
+        void Free(void* data, size_t length) override
+        {
+            m_delegate->Free(data, length);
+            ++frees;
+        }
+        size_t allocations = 0;
+        size_t frees = 0;
+
+    private:
+        std::unique_ptr<v8::ArrayBuffer::Allocator> m_delegate{
+            v8::ArrayBuffer::Allocator::NewDefaultAllocator()
+        };
+    };
+
+    struct DisposeIsolate {
+        void operator()(v8::Isolate* isolate) const { isolate->Dispose(); }
+    };
+
+    void SetUp() override
+    {
+        m_allocator = std::make_shared<RecordingAllocator>();
+        v8::Isolate::CreateParams params;
+        params.array_buffer_allocator_shared = m_allocator;
+        m_isolate.reset(v8::Isolate::New(params));
+        m_isolateScope.reset(new v8::Isolate::Scope(isolate()));
+        m_handles.emplace(isolate());
+        context = v8::Context::New(isolate());
+        m_contextScope.reset(new v8::Context::Scope(context));
+    }
+
+    v8::Isolate* isolate() const { return m_isolate.get(); }
+    v8::Local<v8::String> str(const char* text) const
+    {
+        return v8::String::NewFromUtf8(isolate(), text).ToLocalChecked();
+    }
+    v8::MaybeLocal<v8::Value> run(const char* text, v8::Local<v8::Context> target) const
+    {
+        v8::Local<v8::Script> script;
+        if (!v8::Script::Compile(target, str(text)).ToLocal(&script)) {
+            return {};
+        }
+        return script->Run(target);
+    }
+    v8::Local<v8::Value> eval(const char* text) const
+    {
+        v8::Local<v8::Value> value;
+        if (!run(text, context).ToLocal(&value)) {
+            ADD_FAILURE() << "Unexpected JavaScript exception: " << text;
+            return v8::Undefined(isolate());
+        }
+        return value;
+    }
+    std::string text(v8::Local<v8::Value> value) const
+    {
+        v8::String::Utf8Value utf8(isolate(), value);
+        return *utf8 ? std::string(*utf8, utf8.length()) : std::string();
+    }
+    void expose(const char* name, v8::Local<v8::Value> value) const
+    {
+        ASSERT_TRUE(context->Global()->Set(context, str(name), value).FromMaybe(false));
+    }
+
+    std::shared_ptr<RecordingAllocator> m_allocator;
+    std::unique_ptr<v8::Isolate, DisposeIsolate> m_isolate;
+    std::unique_ptr<v8::Isolate::Scope> m_isolateScope;
+    std::optional<v8::HandleScope> m_handles;
+    v8::Local<v8::Context> context;
+    std::unique_ptr<v8::Context::Scope> m_contextScope;
+};
+
+TEST_F(V8Compat, EmptyAndMaybeHandles)
+{
+    v8::Local<v8::Object> empty;
+    v8::Local<v8::Value> converted(empty);
+    EXPECT_TRUE(converted.IsEmpty());
+    EXPECT_TRUE(converted.As<v8::Object>().IsEmpty());
+    EXPECT_TRUE(v8::Local<v8::Value>::Cast(empty).IsEmpty());
+    EXPECT_TRUE(converted == empty);
+    auto object = v8::Object::New(isolate());
+    EXPECT_TRUE(object != empty);
+    v8::MaybeLocal<v8::Object> nothing;
+    auto output = object;
+    EXPECT_FALSE(nothing.ToLocal(&output));
+    EXPECT_TRUE(output.IsEmpty());
+    v8::MaybeLocal<v8::Object> just(object);
+    EXPECT_TRUE(just.ToLocal(&output));
+    EXPECT_TRUE(output == object);
+    int number = 7;
+    EXPECT_FALSE(v8::Nothing<int>().To(&number));
+    EXPECT_EQ(number, 7);
+    EXPECT_EQ(v8::Nothing<int>().FromMaybe(11), 11);
+    EXPECT_TRUE(v8::Just(42).To(&number));
+    EXPECT_EQ(number, 42);
+}
+
+TEST_F(V8Compat, PersistentHandlesOutliveLocalScopeAndMove)
+{
+    v8::Global<v8::Object> persistent;
+    {
+        v8::HandleScope inner(isolate());
+        auto object = v8::Object::New(isolate());
+        ASSERT_TRUE(object->Set(context, str("answer"), v8::Integer::New(isolate(), 42)).FromMaybe(false));
+        persistent.Reset(isolate(), object);
+        EXPECT_TRUE(persistent.Get(isolate()) == object);
+    }
+    // Force an existing collector cycle without changing collector behavior.
+    isolate()->LowMemoryNotification();
+    v8::Global<v8::Object> moved(std::move(persistent));
+    EXPECT_TRUE(persistent.IsEmpty());
+    auto object = v8::Local<v8::Object>::New(isolate(), moved);
+    ASSERT_FALSE(object.IsEmpty());
+    EXPECT_EQ(object->Get(context, str("answer")).ToLocalChecked()->Int32Value(context).FromJust(), 42);
+    v8::Global<v8::Object> assigned(isolate(), v8::Object::New(isolate()));
+    assigned = std::move(moved);
+    EXPECT_TRUE(moved.IsEmpty());
+    EXPECT_TRUE(assigned.Get(isolate()) == object);
+    assigned.Reset();
+    EXPECT_TRUE(assigned.Get(isolate()).IsEmpty());
+}
+
+TEST_F(V8Compat, NestedEscapePreservesObject)
+{
+    auto create = [&]() {
+        v8::EscapableHandleScope outer(isolate());
+        v8::Local<v8::Object> object;
+        {
+            v8::EscapableHandleScope inner(isolate());
+            object = v8::Object::New(isolate());
+            EXPECT_TRUE(object->Set(context, str("answer"), v8::Integer::New(isolate(), 42)).FromMaybe(false));
+            object = inner.Escape(object);
+        }
+        return outer.Escape(object);
+    };
+    auto object = create();
+    isolate()->LowMemoryNotification();
+    EXPECT_EQ(object->Get(context, str("answer")).ToLocalChecked()->Int32Value(context).FromJust(), 42);
+}
+
+TEST_F(V8Compat, PersistentCopiesResetIndependentlyAndCompareEmptyHandles)
+{
+    v8::Global<v8::Object> first;
+    v8::Global<v8::Object> second;
+    v8::Local<v8::Object> empty;
+    EXPECT_TRUE(first == empty);
+    {
+        v8::HandleScope inner(isolate());
+        auto object = v8::Object::New(isolate());
+        ASSERT_TRUE(object->Set(context, str("answer"), v8::Integer::New(isolate(), 42)).FromJust());
+        first.Reset(isolate(), object);
+        second.Reset(isolate(), first.Get(isolate()));
+        EXPECT_TRUE(first == object);
+        first.Reset();
+        EXPECT_TRUE(first == empty);
+        EXPECT_TRUE(second == object);
+    }
+    isolate()->LowMemoryNotification();
+    auto object = second.Get(isolate());
+    EXPECT_EQ(object->Get(context, str("answer")).ToLocalChecked()->Int32Value(context).FromJust(), 42);
+    second.Reset(isolate(), empty);
+    EXPECT_TRUE(second.IsEmpty());
+    EXPECT_TRUE(second == empty);
+    EXPECT_TRUE(first == empty);
+}
+
+TEST_F(V8Compat, LargeApiStringsKeepTheirEncodingAfterCollection)
+{
+    std::string expected(256 * 1024, 'a');
+    expected[1024] = '\0';
+    expected += "\xc3\xa9\xf0\x9f\x98\x80";
+    auto utf8 = v8::String::NewFromUtf8(isolate(), expected.data(),
+                                        v8::NewStringType::kNormal, static_cast<int>(expected.size()))
+                    .ToLocalChecked();
+    std::vector<uint8_t> latin1(256 * 1024, 'b');
+    latin1[2048] = 0;
+    latin1.back() = 0xe9;
+    auto oneByte = v8::String::NewFromOneByte(isolate(), latin1.data(),
+                                              v8::NewStringType::kNormal, static_cast<int>(latin1.size()))
+                       .ToLocalChecked();
+    isolate()->LowMemoryNotification();
+    v8::String::Utf8Value utf8Result(isolate(), utf8);
+    ASSERT_NE(*utf8Result, nullptr);
+    EXPECT_EQ(std::string(*utf8Result, utf8Result.length()), expected);
+    v8::String::Utf8Value latin1Result(isolate(), oneByte);
+    std::string latin1Expected(latin1.begin(), latin1.end() - 1);
+    latin1Expected += "\xc3\xa9";
+    ASSERT_NE(*latin1Result, nullptr);
+    EXPECT_EQ(std::string(*latin1Result, latin1Result.length()), latin1Expected);
+}
+
+TEST_F(V8Compat, ContextProvidesConsoleWithoutADelegate)
+{
+    EXPECT_TRUE(eval(R"JS((function () {
+        var descriptor = Object.getOwnPropertyDescriptor(globalThis, 'console');
+        if (!descriptor || descriptor.enumerable || !descriptor.writable || !descriptor.configurable)
+            return false;
+        var argument = { toString: function () { throw new Error('must not format'); } };
+        var child = console.context('worker');
+        var methods = ['debug', 'error', 'info', 'log', 'warn', 'dir', 'dirxml',
+            'table', 'trace', 'group', 'groupCollapsed', 'groupEnd', 'clear',
+            'count', 'countReset', 'assert', 'profile', 'profileEnd', 'time',
+            'timeLog', 'timeEnd', 'timeStamp'];
+        return methods.every(function (name) {
+            return typeof console[name] === 'function'
+                && console[name](false, argument) === undefined
+                && child[name](argument) === undefined;
+        });
+    })())JS")
+                    ->BooleanValue(isolate()));
+}
+
+TEST_F(V8Compat, LocalCopySurvivesPersistentReset)
+{
+    v8::Global<v8::Object> persistent;
+    {
+        v8::HandleScope inner(isolate());
+        auto object = v8::Object::New(isolate());
+        ASSERT_TRUE(object->Set(context, str("answer"), v8::Integer::New(isolate(), 42)).FromJust());
+        persistent.Reset(isolate(), object);
+    }
+    auto local = v8::Local<v8::Object>::New(isolate(), persistent);
+    persistent.Reset();
+    isolate()->LowMemoryNotification();
+    ASSERT_FALSE(local.IsEmpty());
+    EXPECT_EQ(local->Get(context, str("answer")).ToLocalChecked()->Int32Value(context).FromJust(), 42);
+}
+
+TEST_F(V8Compat, HandleScopeReleasesLocalsAndKeepsEscapedOuterValue)
+{
+    auto outer = v8::Object::New(isolate());
+    int baseline = v8::HandleScope::NumberOfHandles(isolate());
+    {
+        v8::HandleScope inner(isolate());
+        auto object = v8::Object::New(isolate());
+        auto copy = v8::Local<v8::Object>::New(isolate(), object);
+        EXPECT_TRUE(copy == object);
+        EXPECT_GT(v8::HandleScope::NumberOfHandles(isolate()), baseline);
+    }
+    EXPECT_EQ(v8::HandleScope::NumberOfHandles(isolate()), baseline);
+    v8::Local<v8::Object> escaped;
+    {
+        v8::EscapableHandleScope inner(isolate());
+        escaped = inner.Escape(outer);
+    }
+    isolate()->LowMemoryNotification();
+    EXPECT_TRUE(escaped == outer);
+    ASSERT_TRUE(escaped->Set(context, str("answer"), v8::Integer::New(isolate(), 42)).FromJust());
+    EXPECT_EQ(outer->Get(context, str("answer")).ToLocalChecked()->Int32Value(context).FromJust(), 42);
+}
+
+TEST_F(V8Compat, ArrayBufferAllocationUsesProvidedAllocatorAndZerosMemory)
+{
+    size_t previous = m_allocator->allocations;
+    auto buffer = v8::ArrayBuffer::New(isolate(), 64);
+    ASSERT_FALSE(buffer.IsEmpty());
+    EXPECT_GT(m_allocator->allocations, previous);
+    auto store = buffer->GetBackingStore();
+    ASSERT_TRUE(store);
+    EXPECT_FALSE(store->IsShared());
+    EXPECT_EQ(store->ByteLength(), 64u);
+    ASSERT_NE(store->Data(), nullptr);
+    auto* bytes = static_cast<unsigned char*>(store->Data());
+    for (size_t i = 0; i < store->ByteLength(); ++i) {
+        EXPECT_EQ(bytes[i], 0);
+    }
+}
+
+TEST_F(V8Compat, ArrayBufferViewsAliasDataAndReportOffsets)
+{
+    auto buffer = v8::ArrayBuffer::New(isolate(), 32);
+    auto bytes = v8::Uint8Array::New(buffer, 4, 12);
+    auto words = v8::Uint16Array::New(buffer, 8, 4);
+    auto view = v8::DataView::New(buffer, 6, 10);
+    EXPECT_TRUE(bytes->Buffer() == buffer);
+    EXPECT_TRUE(words->Buffer() == buffer);
+    EXPECT_TRUE(view->Buffer() == buffer);
+    EXPECT_EQ(bytes->ByteOffset(), 4u);
+    EXPECT_EQ(bytes->ByteLength(), 12u);
+    EXPECT_EQ(words->ByteOffset(), 8u);
+    EXPECT_EQ(words->ByteLength(), 8u);
+    EXPECT_EQ(words->Length(), 4u);
+    EXPECT_EQ(view->ByteOffset(), 6u);
+    EXPECT_EQ(view->ByteLength(), 10u);
+    expose("bufferBytes", bytes);
+    expose("bufferView", view);
+    EXPECT_EQ(eval("bufferBytes[2] = 42; bufferView.getUint8(0)")->Int32Value(context).FromJust(), 42);
+    auto store = buffer->GetBackingStore();
+    EXPECT_EQ(static_cast<unsigned char*>(store->Data())[6], 42);
+}
+
+TEST_F(V8Compat, DetachClearsViewsButRetainedBackingStoreKeepsData)
+{
+    auto buffer = v8::ArrayBuffer::New(isolate(), 32);
+    auto bytes = v8::Uint8Array::New(buffer, 4, 12);
+    auto view = v8::DataView::New(buffer, 6, 10);
+    auto store = buffer->GetBackingStore();
+    static_cast<unsigned char*>(store->Data())[6] = 42;
+    ASSERT_TRUE(buffer->IsDetachable());
+    buffer->Detach();
+    EXPECT_EQ(buffer->ByteLength(), 0u);
+    EXPECT_EQ(bytes->Length(), 0u);
+    EXPECT_EQ(bytes->ByteOffset(), 0u);
+    EXPECT_EQ(bytes->ByteLength(), 0u);
+    EXPECT_EQ(view->ByteOffset(), 0u);
+    EXPECT_EQ(view->ByteLength(), 0u);
+    EXPECT_TRUE(bytes->Buffer() == buffer);
+    EXPECT_TRUE(view->Buffer() == buffer);
+    isolate()->LowMemoryNotification();
+    EXPECT_EQ(store->ByteLength(), 32u);
+    EXPECT_EQ(static_cast<unsigned char*>(store->Data())[6], 42);
+    auto detached = buffer->GetBackingStore();
+    ASSERT_TRUE(detached);
+    EXPECT_EQ(detached->ByteLength(), 0u);
+    EXPECT_FALSE(detached->IsShared());
+    expose("detachedBytes", bytes);
+    expose("detachedView", view);
+    EXPECT_TRUE(eval("detachedBytes[0] === undefined")->BooleanValue(isolate()));
+    EXPECT_TRUE(eval("try { detachedView.getUint8(0); false } catch(e) { e instanceof TypeError }")->BooleanValue(isolate()));
+}
+
+TEST_F(V8Compat, ArrayBuffersShareBackingStoreAndDetachIndependently)
+{
+    std::shared_ptr<v8::BackingStore> store;
+    {
+        v8::HandleScope inner(isolate());
+        auto buffer = v8::ArrayBuffer::New(isolate(), 24);
+        store = buffer->GetBackingStore();
+        static_cast<unsigned char*>(store->Data())[3] = 42;
+        buffer->Detach();
+    }
+    isolate()->LowMemoryNotification();
+    auto first = v8::ArrayBuffer::New(isolate(), store);
+    auto second = v8::ArrayBuffer::New(isolate(), store);
+    ASSERT_FALSE(first.IsEmpty());
+    ASSERT_FALSE(second.IsEmpty());
+    EXPECT_TRUE(first != second);
+    EXPECT_EQ(first->GetBackingStore()->Data(), second->GetBackingStore()->Data());
+    expose("firstBytes", v8::Uint8Array::New(first, 0, 24));
+    expose("secondBytes", v8::Uint8Array::New(second, 0, 24));
+    EXPECT_EQ(eval("firstBytes[3]")->Int32Value(context).FromJust(), 42);
+    EXPECT_EQ(eval("secondBytes[3] = 7; firstBytes[3]")->Int32Value(context).FromJust(), 7);
+    first->Detach();
+    store.reset();
+    isolate()->LowMemoryNotification();
+    EXPECT_EQ(second->ByteLength(), 24u);
+    EXPECT_EQ(eval("secondBytes[3]")->Int32Value(context).FromJust(), 7);
+}
+
+TEST_F(V8Compat, ZeroLengthArrayBufferHasNonSharedBackingStore)
+{
+    auto buffer = v8::ArrayBuffer::New(isolate(), 0);
+    ASSERT_FALSE(buffer.IsEmpty());
+    auto store = buffer->GetBackingStore();
+    ASSERT_TRUE(store);
+    EXPECT_FALSE(store->IsShared());
+    EXPECT_EQ(store->ByteLength(), 0u);
+    auto copy = v8::ArrayBuffer::New(isolate(), store);
+    EXPECT_EQ(copy->ByteLength(), 0u);
+    buffer->Detach();
+    EXPECT_EQ(buffer->GetBackingStore()->ByteLength(), 0u);
+}
+
+TEST_F(V8Compat, SharedArrayBuffersShareBackingStoreAcrossLocalScopes)
+{
+    std::shared_ptr<v8::BackingStore> store;
+    {
+        v8::HandleScope inner(isolate());
+        auto buffer = v8::SharedArrayBuffer::New(isolate(), 16);
+        store = buffer->GetBackingStore();
+        ASSERT_TRUE(store);
+        EXPECT_TRUE(store->IsShared());
+        static_cast<unsigned char*>(store->Data())[5] = 42;
+    }
+    isolate()->LowMemoryNotification();
+    auto first = v8::SharedArrayBuffer::New(isolate(), store);
+    auto second = v8::SharedArrayBuffer::New(isolate(), store);
+    EXPECT_EQ(first->ByteLength(), 16u);
+    EXPECT_EQ(first->GetBackingStore()->Data(), second->GetBackingStore()->Data());
+    EXPECT_TRUE(second->GetBackingStore()->IsShared());
+    expose("sharedFirst", first);
+    expose("sharedSecond", second);
+    store.reset();
+    isolate()->LowMemoryNotification();
+    EXPECT_EQ(eval("new Uint8Array(sharedFirst)[5]")->Int32Value(context).FromJust(), 42);
+    EXPECT_EQ(eval("new Uint8Array(sharedSecond)[5] = 7; new Uint8Array(sharedFirst)[5]")->Int32Value(context).FromJust(), 7);
+}
+
+TEST_F(V8Compat, SharedAllocatorAndBackingStoreOutliveIsolate)
+{
+    std::weak_ptr<RecordingAllocator> weak;
+    std::shared_ptr<v8::BackingStore> store;
+    {
+        auto allocator = std::make_shared<RecordingAllocator>();
+        weak = allocator;
+        v8::Isolate::CreateParams params;
+        params.array_buffer_allocator_shared = allocator;
+        std::unique_ptr<v8::Isolate, DisposeIsolate> other(v8::Isolate::New(params));
+        {
+            v8::Isolate::Scope entered(other.get());
+            v8::HandleScope handles(other.get());
+            auto otherContext = v8::Context::New(other.get());
+            v8::Context::Scope contextScope(otherContext);
+            auto buffer = v8::ArrayBuffer::New(other.get(), 16);
+            store = buffer->GetBackingStore();
+            static_cast<unsigned char*>(store->Data())[5] = 42;
+            buffer->Detach();
+        }
+    }
+    isolate()->LowMemoryNotification();
+    EXPECT_FALSE(weak.expired());
+    EXPECT_EQ(store->ByteLength(), 16u);
+    EXPECT_EQ(static_cast<unsigned char*>(store->Data())[5], 42);
+    auto buffer = v8::ArrayBuffer::New(isolate(), store);
+    EXPECT_EQ(buffer->GetBackingStore()->Data(), store->Data());
+    store.reset();
+    isolate()->LowMemoryNotification();
+    EXPECT_EQ(static_cast<unsigned char*>(buffer->GetBackingStore()->Data())[5], 42);
+}
+
+struct V8WeakState {
+    v8::Global<v8::Object>* handle;
+    int firstPasses = 0;
+    int secondPasses = 0;
+    std::optional<int*> totalFirstPasses{};
+    int expectedFirstPasses = 0;
+    std::optional<void*> expectedField{};
+    bool requestSecondPass = false;
+    bool inspectFields = false;
+
+    static void SecondPass(const v8::WeakCallbackInfo<V8WeakState>& info)
+    {
+        auto* state = info.GetParameter();
+        ++state->secondPasses;
+        EXPECT_TRUE(state->handle->IsEmpty());
+        if (state->totalFirstPasses.has_value()) {
+            EXPECT_EQ(*state->totalFirstPasses.value(), state->expectedFirstPasses);
+        }
+        // JavaScript APIs are allowed in the second pass.
+        v8::HandleScope handles(info.GetIsolate());
+        auto object = v8::Object::New(info.GetIsolate());
+        EXPECT_FALSE(object.IsEmpty());
+        if (state->inspectFields) {
+            EXPECT_EQ(info.GetInternalField(0), state->expectedField.value_or(nullptr));
+            EXPECT_EQ(info.GetInternalField(1), nullptr);
+        }
+    }
+    static void FirstPass(const v8::WeakCallbackInfo<V8WeakState>& info)
+    {
+        auto* state = info.GetParameter();
+        ++state->firstPasses;
+        if (state->totalFirstPasses.has_value()) {
+            ++*state->totalFirstPasses.value();
+        }
+        if (state->inspectFields) {
+            EXPECT_EQ(info.GetInternalField(0), state->expectedField.value_or(nullptr));
+            EXPECT_EQ(info.GetInternalField(1), nullptr);
+        }
+        state->handle->Reset();
+        if (state->requestSecondPass) {
+            info.SetSecondPassCallback(SecondPass);
+        }
+    }
+};
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+createV8WeakObject(v8::Isolate* isolate, V8WeakState* first,
+                   std::optional<V8WeakState*> second = {})
+{
+    {
+        v8::HandleScope handles(isolate);
+        auto object = v8::Object::New(isolate);
+        first->handle->Reset(isolate, object);
+        first->handle->SetWeak(first, V8WeakState::FirstPass, v8::WeakCallbackType::kParameter);
+        if (second.has_value()) {
+            second.value()->handle->Reset(isolate, object);
+            second.value()->handle->SetWeak(second.value(), V8WeakState::FirstPass, v8::WeakCallbackType::kParameter);
+        }
+    }
+    // Keep the assertion temporary in this frame. Reusing one byte of
+    // an old stack pointer in the caller can conservatively root a nearby
+    // object until that caller returns, even after clearV8WeakStack().
+    EXPECT_TRUE(first->handle->IsWeak());
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+clearV8WeakStack()
+{
+    // BDWGC conservatively scans native stack words. Reuse the creation frame
+    // so an expired Local's old pointer does not keep the object alive.
+    volatile unsigned char cleared[128 * 1024];
+    for (size_t i = 0; i < sizeof(cleared); ++i) {
+        cleared[i] = 0;
+    }
+    GC_clear_stack(nullptr);
+}
+
+static void collectV8WeakObjects(v8::Isolate* isolate)
+{
+    for (int i = 0; i < 8; ++i) {
+        clearV8WeakStack();
+        isolate->LowMemoryNotification();
+    }
+}
+
+TEST_F(V8Compat, WeakGlobalCallbackRunsOnceAndResets)
+{
+    v8::Global<v8::Object> weak;
+    V8WeakState state{ &weak };
+    createV8WeakObject(isolate(), &state);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(state.firstPasses, 1);
+    EXPECT_TRUE(weak.IsEmpty());
+    EXPECT_FALSE(weak.IsWeak());
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(state.firstPasses, 1);
+}
+
+TEST_F(V8Compat, WeakGlobalClearWeakRestoresStrongReference)
+{
+    v8::Global<v8::Object> weak;
+    V8WeakState state{ &weak };
+    createV8WeakObject(isolate(), &state);
+    EXPECT_EQ(weak.ClearWeak<V8WeakState>(), &state);
+    EXPECT_FALSE(weak.IsWeak());
+    EXPECT_EQ(weak.ClearWeak<V8WeakState>(), nullptr);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(state.firstPasses, 0);
+    EXPECT_FALSE(weak.Get(isolate()).IsEmpty());
+    weak.Reset();
+}
+
+TEST_F(V8Compat, WeakGlobalMovePreservesFinalizationAndCancelsOldTarget)
+{
+    v8::Global<v8::Object> original;
+    V8WeakState state{ &original };
+    createV8WeakObject(isolate(), &state);
+    v8::Global<v8::Object> moved(std::move(original));
+    EXPECT_TRUE(original.IsEmpty());
+    EXPECT_FALSE(original.IsWeak());
+    EXPECT_TRUE(moved.IsWeak());
+    v8::Global<v8::Object> assigned;
+    V8WeakState replaced{ &assigned };
+    createV8WeakObject(isolate(), &replaced);
+    assigned = std::move(moved);
+    state.handle = &assigned;
+    EXPECT_TRUE(moved.IsEmpty());
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(state.firstPasses, 1);
+    EXPECT_EQ(replaced.firstPasses, 0);
+    EXPECT_TRUE(assigned.IsEmpty());
+}
+
+TEST_F(V8Compat, WeakGlobalsOnSameObjectCancelIndependently)
+{
+    v8::Global<v8::Object> first, second;
+    V8WeakState firstState{ &first }, secondState{ &second };
+    createV8WeakObject(isolate(), &firstState, &secondState);
+    second.Reset();
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(firstState.firstPasses, 1);
+    EXPECT_EQ(secondState.firstPasses, 0);
+    EXPECT_TRUE(first.IsEmpty());
+}
+
+TEST_F(V8Compat, WeakSecondPassRunsAfterAllFirstPasses)
+{
+    v8::Global<v8::Object> first, second;
+    V8WeakState firstState{ &first }, secondState{ &second };
+    int totalFirstPasses = 0;
+    for (auto* state : { &firstState, &secondState }) {
+        state->requestSecondPass = true;
+        state->totalFirstPasses = &totalFirstPasses;
+        state->expectedFirstPasses = 2;
+    }
+    createV8WeakObject(isolate(), &firstState, &secondState);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(totalFirstPasses, 2);
+    EXPECT_EQ(firstState.secondPasses, 1);
+    EXPECT_EQ(secondState.secondPasses, 1);
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+createV8WeakObjectWithFields(v8::Isolate* isolate, V8WeakState* state)
+{
+    v8::HandleScope handles(isolate);
+    auto objectTemplate = v8::ObjectTemplate::New(isolate);
+    objectTemplate->SetInternalFieldCount(2);
+    auto object = objectTemplate->NewInstance(isolate->GetCurrentContext()).ToLocalChecked();
+    object->SetAlignedPointerInInternalField(0, nullptr);
+    object->SetAlignedPointerInInternalField(1, nullptr);
+    state->handle->Reset(isolate, object);
+    state->handle->SetWeak(state, V8WeakState::FirstPass, v8::WeakCallbackType::kInternalFields);
+    // The callback observes fields at collection, rather than a SetWeak snapshot.
+    object->SetAlignedPointerInInternalField(0, state->expectedField.value_or(nullptr));
+}
+
+TEST_F(V8Compat, WeakInternalFieldsSurviveBothCallbackPasses)
+{
+    v8::Global<v8::Object> weak;
+    V8WeakState state{ &weak };
+    alignas(void*) int payload = 42;
+    state.expectedField = &payload;
+    state.inspectFields = true;
+    state.requestSecondPass = true;
+    createV8WeakObjectWithFields(isolate(), &state);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(state.firstPasses, 1);
+    EXPECT_EQ(state.secondPasses, 1);
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+createV8PhantomObject(v8::Isolate* isolate, v8::Global<v8::Object>* handle)
+{
+    v8::HandleScope handles(isolate);
+    handle->Reset(isolate, v8::Object::New(isolate));
+    handle->SetWeak();
+}
+
+TEST_F(V8Compat, WeakPhantomHandleAutomaticallyResets)
+{
+    v8::Global<v8::Object> weak;
+    createV8PhantomObject(isolate(), &weak);
+    EXPECT_TRUE(weak.IsWeak());
+    collectV8WeakObjects(isolate());
+    EXPECT_TRUE(weak.IsEmpty());
+    EXPECT_FALSE(weak.IsWeak());
+}
+
+TEST_F(V8Compat, WeakGlobalResetCancelsFinalization)
+{
+    v8::Global<v8::Object> weak;
+    V8WeakState state{ &weak };
+    createV8WeakObject(isolate(), &state);
+    weak.Reset();
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(state.firstPasses, 0);
+    EXPECT_TRUE(weak.IsEmpty());
+}
+
+class V8TestHeapTracer final : public v8::EmbedderHeapTracer {
+public:
+    void RegisterV8References(const std::vector<std::pair<void*, void*>>&) override {}
+    void TracePrologue(TraceFlags) override { ++prologues; }
+    bool AdvanceTracing(double) override
+    {
+        if (retained.has_value()) {
+            RegisterEmbedderReference(retained.value()->As<v8::Data>());
+        }
+        return true;
+    }
+    bool IsTracingDone() override { return true; }
+    void TraceEpilogue(TraceSummary*) override { ++epilogues; }
+    void EnterFinalPause(EmbedderStackState) override {}
+    std::optional<v8::TracedGlobal<v8::Object>*> retained;
+    int prologues = 0;
+    int epilogues = 0;
+};
+
+struct V8TracedFinalizerState {
+    v8::TracedGlobal<v8::Object>* handle;
+    void* field;
+    int firstPasses = 0;
+    int secondPasses = 0;
+    static void SecondPass(const v8::WeakCallbackInfo<void>& info)
+    {
+        auto* state = static_cast<V8TracedFinalizerState*>(info.GetParameter());
+        ++state->secondPasses;
+        EXPECT_TRUE(state->handle->IsEmpty());
+        EXPECT_EQ(info.GetInternalField(0), state->field);
+        EXPECT_EQ(info.GetInternalField(1), nullptr);
+    }
+    static void FirstPass(const v8::WeakCallbackInfo<void>& info)
+    {
+        auto* state = static_cast<V8TracedFinalizerState*>(info.GetParameter());
+        ++state->firstPasses;
+        EXPECT_EQ(info.GetInternalField(0), state->field);
+        EXPECT_EQ(info.GetInternalField(1), nullptr);
+        state->handle->Reset();
+        info.SetSecondPassCallback(SecondPass);
+    }
+};
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+createV8TracedObject(v8::Isolate* isolate, V8TracedFinalizerState* state)
+{
+    v8::HandleScope handles(isolate);
+    auto objectTemplate = v8::ObjectTemplate::New(isolate);
+    objectTemplate->SetInternalFieldCount(2);
+    auto object = objectTemplate->NewInstance(isolate->GetCurrentContext()).ToLocalChecked();
+    object->SetAlignedPointerInInternalField(0, state->field);
+    object->SetAlignedPointerInInternalField(1, nullptr);
+    state->handle->Reset(isolate, object);
+    state->handle->SetFinalizationCallback(state, V8TracedFinalizerState::FirstPass);
+}
+
+TEST_F(V8Compat, TracedFinalizationWithoutEmbedderTracerRunsBothPasses)
+{
+    auto handle = std::make_unique<v8::TracedGlobal<v8::Object>>();
+    alignas(void*) int field = 42;
+    V8TracedFinalizerState state{ handle.get(), &field };
+    createV8TracedObject(isolate(), &state);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(state.firstPasses, 1);
+    EXPECT_EQ(state.secondPasses, 1);
+    EXPECT_TRUE(handle->IsEmpty());
+    handle->Reset();
+}
+
+TEST_F(V8Compat, TracedFinalizationPassesFieldsAndRunsSecondPass)
+{
+    V8TestHeapTracer tracer;
+    isolate()->SetEmbedderHeapTracer(&tracer);
+    auto weak = std::make_unique<v8::TracedGlobal<v8::Object>>();
+    alignas(void*) int field = 42;
+    V8TracedFinalizerState state{ weak.get(), &field };
+    createV8TracedObject(isolate(), &state);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(state.firstPasses, 1);
+    EXPECT_EQ(state.secondPasses, 1);
+    EXPECT_TRUE(weak->IsEmpty());
+    EXPECT_GT(tracer.prologues, 0);
+    EXPECT_EQ(tracer.prologues, tracer.epilogues);
+    weak->Reset();
+    isolate()->SetEmbedderHeapTracer(nullptr);
+}
+
+TEST_F(V8Compat, TracedEmbedderReferenceRetainsThenReleasesObject)
+{
+    V8TestHeapTracer tracer;
+    isolate()->SetEmbedderHeapTracer(&tracer);
+    auto weak = std::make_unique<v8::TracedGlobal<v8::Object>>();
+    alignas(void*) int field = 42;
+    V8TracedFinalizerState state{ weak.get(), &field };
+    createV8TracedObject(isolate(), &state);
+    tracer.retained = weak.get();
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(state.firstPasses, 0);
+    EXPECT_FALSE(weak->IsEmpty());
+    tracer.retained.reset();
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(state.firstPasses, 1);
+    EXPECT_EQ(state.secondPasses, 1);
+    weak->Reset();
+    isolate()->SetEmbedderHeapTracer(nullptr);
+}
+
+TEST_F(V8Compat, TracedHandleMoveAndReset)
+{
+    auto object = v8::Object::New(isolate());
+    v8::TracedGlobal<v8::Object> original(isolate(), object);
+    original.SetWrapperClassId(9);
+    v8::TracedGlobal<v8::Object> moved(std::move(original));
+    EXPECT_TRUE(original.IsEmpty());
+    EXPECT_EQ(moved.WrapperClassId(), 9);
+    EXPECT_TRUE(moved.Get(isolate()) == object);
+    v8::TracedGlobal<v8::Object> assigned(isolate(), v8::Object::New(isolate()));
+    assigned = std::move(moved);
+    EXPECT_TRUE(moved.IsEmpty());
+    isolate()->LowMemoryNotification();
+    EXPECT_TRUE(v8::Local<v8::Object>::New(isolate(), assigned) == object);
+    assigned.Reset(isolate(), v8::Local<v8::Object>());
+    EXPECT_TRUE(assigned.IsEmpty());
+    EXPECT_TRUE(assigned == original);
+}
+
+TEST_F(V8Compat, NestedContextScopesRestoreAndSeparateGlobals)
+{
+    eval("globalThis.answer = 11");
+    auto second = v8::Context::New(isolate());
+    {
+        v8::Context::Scope scope(second);
+        EXPECT_TRUE(isolate()->GetCurrentContext() == second);
+        EXPECT_TRUE(isolate()->GetEnteredOrMicrotaskContext() == second);
+        ASSERT_FALSE(run("globalThis.answer = 22", second).IsEmpty());
+        {
+            v8::Context::Scope inner(context);
+            EXPECT_TRUE(isolate()->GetCurrentContext() == context);
+            EXPECT_EQ(eval("answer")->Int32Value(context).FromJust(), 11);
+        }
+        EXPECT_TRUE(isolate()->GetCurrentContext() == second);
+        EXPECT_EQ(run("answer", second).ToLocalChecked()->Int32Value(second).FromJust(), 22);
+    }
+    EXPECT_TRUE(isolate()->GetCurrentContext() == context);
+    EXPECT_EQ(eval("answer")->Int32Value(context).FromJust(), 11);
+}
+
+TEST_F(V8Compat, CallbackUsesExecutingContextAndRestoresEnteredContext)
+{
+    auto second = v8::Context::New(isolate());
+    ASSERT_TRUE(second->Global()->Set(second, str("answer"), v8::Integer::New(isolate(), 42)).FromMaybe(false));
+    auto callback = v8::Function::New(second, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        auto current = info.GetIsolate()->GetCurrentContext();
+        EXPECT_TRUE(info.GetIsolate()->GetEnteredOrMicrotaskContext()->Global() == info.Data());
+        auto key = v8::String::NewFromUtf8(info.GetIsolate(), "answer").ToLocalChecked();
+        info.GetReturnValue().Set(current->Global()->Get(current, key).ToLocalChecked()); }, context->Global()).ToLocalChecked();
+    ASSERT_TRUE(second->Global()->Set(second, str("native"), callback).FromMaybe(false));
+    EXPECT_EQ(run("native()", second).ToLocalChecked()->Int32Value(second).FromJust(), 42);
+    EXPECT_TRUE(isolate()->GetCurrentContext() == context);
+}
+
+TEST_F(V8Compat, CodeGenerationPolicyIsPerContext)
+{
+    auto second = v8::Context::New(isolate());
+    context->AllowCodeGenerationFromStrings(false);
+    context->SetErrorMessageForCodeGenerationFromStrings(str("blocked by embedder"));
+    EXPECT_FALSE(context->IsCodeGenerationFromStringsAllowed());
+    EXPECT_TRUE(second->IsCodeGenerationFromStringsAllowed());
+    {
+        v8::TryCatch caught(isolate());
+        EXPECT_TRUE(run("eval('42')", context).IsEmpty());
+        ASSERT_TRUE(caught.HasCaught());
+        EXPECT_NE(text(caught.Exception()).find("blocked by embedder"), std::string::npos);
+    }
+    EXPECT_EQ(run("eval('42')", second).ToLocalChecked()->Int32Value(second).FromJust(), 42);
+    context->AllowCodeGenerationFromStrings(true);
+    EXPECT_EQ(eval("Function('return 42')()")->Int32Value(context).FromJust(), 42);
+}
+
+TEST_F(V8Compat, RuntimeExceptionResetAndRecovery)
+{
+    v8::TryCatch caught(isolate());
+    EXPECT_FALSE(caught.HasCaught());
+    EXPECT_TRUE(caught.Exception().IsEmpty());
+    EXPECT_TRUE(run("throw new TypeError('expected')", context).IsEmpty());
+    ASSERT_TRUE(caught.HasCaught());
+    EXPECT_EQ(text(caught.Exception()), "TypeError: expected");
+    ASSERT_FALSE(caught.Message().IsEmpty());
+    caught.Reset();
+    EXPECT_FALSE(caught.HasCaught());
+    EXPECT_TRUE(caught.Message().IsEmpty());
+    EXPECT_EQ(eval("6 * 7")->Int32Value(context).FromJust(), 42);
+}
+
+TEST_F(V8Compat, CaughtExceptionSurvivesSuccessfulCallsAndNestedHandlers)
+{
+    v8::TryCatch outer(isolate());
+    v8::ScriptOrigin origin(str("outer.js"));
+    auto script = v8::Script::Compile(context, str("throw new Error('outer')"), &origin).ToLocalChecked();
+    EXPECT_TRUE(script->Run(context).IsEmpty());
+    ASSERT_TRUE(outer.HasCaught());
+    auto exception = outer.Exception();
+    {
+        v8::TryCatch inner(isolate());
+        EXPECT_TRUE(run("throw new Error('inner')", context).IsEmpty());
+        ASSERT_TRUE(inner.HasCaught());
+        EXPECT_EQ(text(inner.Exception()), "Error: inner");
+        EXPECT_TRUE(outer.Exception() == exception);
+        EXPECT_EQ(text(outer.Message()->GetScriptResourceName()), "outer.js");
+    }
+    auto callback = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                        info.GetReturnValue().Set(v8::Integer::New(info.GetIsolate(), 42));
+                    }).ToLocalChecked();
+    EXPECT_EQ(callback->Call(context, context->Global(), 0, nullptr).ToLocalChecked()->Int32Value(context).FromJust(), 42);
+    EXPECT_TRUE(outer.HasCaught());
+    EXPECT_TRUE(outer.Exception() == exception);
+    EXPECT_EQ(text(outer.Message()->GetScriptResourceName()), "outer.js");
+    outer.Reset();
+}
+
+TEST_F(V8Compat, NativeRethrowCanBeCaughtByJavaScript)
+{
+    auto callback = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                        v8::TryCatch inner(info.GetIsolate());
+                        auto ctx = info.GetIsolate()->GetCurrentContext();
+                        auto source = v8::String::NewFromUtf8(info.GetIsolate(), "throw new Error('nested')").ToLocalChecked();
+                        EXPECT_TRUE(v8::Script::Compile(ctx, source).ToLocalChecked()->Run(ctx).IsEmpty());
+                        EXPECT_TRUE(inner.HasCaught());
+                        inner.ReThrow();
+                    }).ToLocalChecked();
+    expose("native", callback);
+    v8::TryCatch outer(isolate());
+    EXPECT_EQ(text(eval("try { native(); } catch (e) { e.message; }")), "nested");
+    EXPECT_FALSE(outer.HasCaught());
+    EXPECT_TRUE(run("native()", context).IsEmpty());
+    ASSERT_TRUE(outer.HasCaught());
+    EXPECT_EQ(text(outer.Exception()), "Error: nested");
+    outer.Reset();
+}
+
+void v8CompatMessageListener(v8::Local<v8::Message> message, v8::Local<v8::Value> exception)
+{
+    void* data = v8::Isolate::GetCurrent()->GetData(0);
+    ASSERT_NE(data, nullptr);
+    ++*static_cast<int*>(data);
+    EXPECT_FALSE(message.IsEmpty());
+    EXPECT_FALSE(exception.IsEmpty());
+}
+
+TEST_F(V8Compat, MessageListenersIgnoreCaughtErrorsAndCanBeRemoved)
+{
+    int count = 0;
+    isolate()->SetData(0, &count);
+    ASSERT_TRUE(isolate()->AddMessageListener(v8CompatMessageListener));
+    {
+        v8::TryCatch caught(isolate());
+        EXPECT_TRUE(run("throw new Error('caught')", context).IsEmpty());
+        EXPECT_TRUE(caught.HasCaught());
+        EXPECT_EQ(count, 0);
+    }
+    EXPECT_TRUE(run("throw new Error('uncaught')", context).IsEmpty());
+    EXPECT_EQ(count, 1);
+    isolate()->RemoveMessageListeners(v8CompatMessageListener);
+    EXPECT_TRUE(run("throw new Error('removed')", context).IsEmpty());
+    EXPECT_EQ(count, 1);
+    isolate()->SetData(0, nullptr);
+}
+
+TEST_F(V8Compat, MessageListenersRespectErrorLevel)
+{
+    int count = 0;
+    isolate()->SetData(0, &count);
+    ASSERT_TRUE(isolate()->AddMessageListenerWithErrorLevel(v8CompatMessageListener, v8::Isolate::kMessageWarning));
+    EXPECT_TRUE(run("throw new Error('not warning')", context).IsEmpty());
+    EXPECT_EQ(count, 0);
+    isolate()->RemoveMessageListeners(v8CompatMessageListener);
+    ASSERT_TRUE(isolate()->AddMessageListenerWithErrorLevel(v8CompatMessageListener, v8::Isolate::kMessageError));
+    EXPECT_TRUE(v8::Script::Compile(context, str("let =")).IsEmpty());
+    EXPECT_EQ(count, 1);
+    isolate()->RemoveMessageListeners(v8CompatMessageListener);
+    isolate()->SetData(0, nullptr);
+}
+
+TEST_F(V8Compat, CompileExceptionHasResourceAndRecovers)
+{
+    {
+        v8::TryCatch caught(isolate());
+        v8::ScriptOrigin origin(str("broken.js"));
+        EXPECT_TRUE(v8::Script::Compile(context, str("let ="), &origin).IsEmpty());
+        ASSERT_TRUE(caught.HasCaught());
+        auto message = caught.Message();
+        ASSERT_FALSE(message.IsEmpty());
+        EXPECT_EQ(text(message->GetScriptResourceName()), "broken.js");
+        EXPECT_FALSE(message->GetSourceLine(context).IsEmpty());
+        EXPECT_NE(text(caught.Exception()).find("SyntaxError"), std::string::npos);
+    }
+    EXPECT_EQ(eval("42")->Int32Value(context).FromJust(), 42);
+}
+
+TEST_F(V8Compat, NestedTryCatchCatchesOnlyInInnermostHandler)
+{
+    v8::TryCatch outer(isolate());
+    {
+        v8::TryCatch inner(isolate());
+        EXPECT_TRUE(run("throw 'inner'", context).IsEmpty());
+        ASSERT_TRUE(inner.HasCaught());
+        EXPECT_EQ(text(inner.Exception()), "inner");
+        EXPECT_FALSE(outer.HasCaught());
+    }
+    EXPECT_FALSE(outer.HasCaught());
+    EXPECT_EQ(eval("42")->Int32Value(context).FromJust(), 42);
+}
+
+TEST_F(V8Compat, NestedTryCatchRethrowsToOuterHandler)
+{
+    v8::TryCatch outer(isolate());
+    v8::Global<v8::Value> exception;
+    {
+        v8::TryCatch inner(isolate());
+        EXPECT_TRUE(run("throw new Error('rethrow')", context).IsEmpty());
+        exception.Reset(isolate(), inner.Exception());
+        EXPECT_TRUE(inner.ReThrow()->IsUndefined());
+    }
+    ASSERT_TRUE(outer.HasCaught());
+    EXPECT_TRUE(outer.Exception() == exception.Get(isolate()));
+    ASSERT_FALSE(outer.Message().IsEmpty());
+    EXPECT_EQ(text(outer.Message()->Get()), "Uncaught Error: rethrow");
+    outer.Reset();
+}
+
+TEST_F(V8Compat, NativeThrowPropagatesToJavaScriptAndCpp)
+{
+    auto callback = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                        auto* isolate = info.GetIsolate();
+                        auto message = v8::String::NewFromUtf8(isolate, "native failure").ToLocalChecked();
+                        isolate->ThrowException(v8::Exception::TypeError(message));
+                    }).ToLocalChecked();
+    expose("native", callback);
+    EXPECT_EQ(text(eval("try { native(); } catch (e) { e.name + ':' + e.message; }")), "TypeError:native failure");
+    {
+        v8::TryCatch caught(isolate());
+        EXPECT_TRUE(callback->Call(context, context->Global(), 0, nullptr).IsEmpty());
+        ASSERT_TRUE(caught.HasCaught());
+        EXPECT_EQ(text(caught.Exception()), "TypeError: native failure");
+    }
+    EXPECT_EQ(eval("42")->Int32Value(context).FromJust(), 42);
+}
+
+TEST_F(V8Compat, ConversionAndPropertyAccessPropagateExceptions)
+{
+    auto object = eval("({ valueOf() { throw 'number'; }, toString() { throw 'string'; }, get broken() { throw 'getter'; }, set broken(x) { throw 'setter'; } })").As<v8::Object>();
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(object->NumberValue(context).IsNothing());
+    EXPECT_EQ(text(caught.Exception()), "number");
+    caught.Reset();
+    EXPECT_TRUE(object->ToString(context).IsEmpty());
+    EXPECT_EQ(text(caught.Exception()), "string");
+    caught.Reset();
+    EXPECT_TRUE(object->Get(context, str("broken")).IsEmpty());
+    EXPECT_EQ(text(caught.Exception()), "getter");
+    caught.Reset();
+    EXPECT_TRUE(object->Set(context, str("broken"), v8::Integer::New(isolate(), 1)).IsNothing());
+    EXPECT_EQ(text(caught.Exception()), "setter");
+    caught.Reset();
+}
+
+TEST_F(V8Compat, FunctionCallbackArgumentsReceiverDataAndDefaultReturn)
+{
+    auto data = v8::Object::New(isolate());
+    auto receiver = v8::Object::New(isolate());
+    auto callback = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        EXPECT_EQ(info.Length(), 2);
+        EXPECT_FALSE(info.IsConstructCall());
+        EXPECT_TRUE(info.Holder() == info.This());
+        EXPECT_TRUE(info[-1]->IsUndefined());
+        EXPECT_TRUE(info[2]->IsUndefined());
+        EXPECT_TRUE(info.Data()->IsObject());
+        EXPECT_EQ(info[0]->Int32Value(info.GetIsolate()->GetCurrentContext()).FromJust(), 42);
+        EXPECT_TRUE(info[1]->IsUndefined());
+        info.GetReturnValue().Set(info.This()); }, data, 2).ToLocalChecked();
+    v8::Local<v8::Value> arguments[] = { v8::Integer::New(isolate(), 42), v8::Undefined(isolate()) };
+    EXPECT_TRUE(callback->Call(context, receiver, 2, arguments).ToLocalChecked() == receiver);
+    auto noReturn = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>&) {}).ToLocalChecked();
+    EXPECT_TRUE(noReturn->Call(context, receiver, 0, nullptr).ToLocalChecked()->IsUndefined());
+
+    auto scopedCallback = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        auto* isolate = info.GetIsolate();
+        EXPECT_TRUE(info.GetReturnValue().Get()->IsUndefined());
+        {
+            v8::HandleScope nested(isolate);
+            info.GetReturnValue().Set(v8::Number::New(isolate, 37.25));
+        }
+        // Reuse storage released by the nested scope before the callback returns.
+        v8::Number::New(isolate, 99.5);
+        isolate->LowMemoryNotification();
+        EXPECT_DOUBLE_EQ(info.GetReturnValue().Get()->NumberValue(isolate->GetCurrentContext()).FromJust(), 37.25);
+    };
+    auto scopedReturn = v8::Function::New(context, scopedCallback).ToLocalChecked();
+    EXPECT_DOUBLE_EQ(scopedReturn->Call(context, receiver, 0, nullptr).ToLocalChecked()->NumberValue(context).FromJust(), 37.25);
+    auto scopedTemplate = v8::FunctionTemplate::New(isolate(), scopedCallback)->GetFunction(context).ToLocalChecked();
+    EXPECT_DOUBLE_EQ(scopedTemplate->Call(context, receiver, 0, nullptr).ToLocalChecked()->NumberValue(context).FromJust(), 37.25);
+
+    auto scopedObject = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                            auto* isolate = info.GetIsolate();
+                            auto current = isolate->GetCurrentContext();
+                            auto key = v8::String::NewFromUtf8(isolate, "answer").ToLocalChecked();
+                            {
+                                v8::HandleScope nested(isolate);
+                                auto result = v8::Object::New(isolate);
+                                EXPECT_TRUE(result->Set(current, key, v8::Integer::New(isolate, 42)).FromMaybe(false));
+                                info.GetReturnValue().Set(result);
+                            }
+                            v8::Object::New(isolate);
+                            isolate->LowMemoryNotification();
+                        }).ToLocalChecked();
+    auto objectResult = scopedObject->Call(context, receiver, 0, nullptr).ToLocalChecked();
+    ASSERT_TRUE(objectResult->IsObject());
+    EXPECT_EQ(objectResult.As<v8::Object>()->Get(context, str("answer")).ToLocalChecked()->Int32Value(context).FromJust(), 42);
+}
+
+TEST_F(V8Compat, ObjectTemplateAttributesAndIndependentInternalFields)
+{
+    auto objectTemplate = v8::ObjectTemplate::New(isolate());
+    EXPECT_EQ(objectTemplate->InternalFieldCount(), 0);
+    objectTemplate->SetInternalFieldCount(2);
+    objectTemplate->Set(str("fixed"), v8::Integer::New(isolate(), 42),
+                        static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontEnum | v8::DontDelete));
+    auto first = objectTemplate->NewInstance(context).ToLocalChecked();
+    auto second = objectTemplate->NewInstance(context).ToLocalChecked();
+    EXPECT_EQ(first->InternalFieldCount(), 2);
+    EXPECT_EQ(second->InternalFieldCount(), 2);
+    EXPECT_TRUE(first->GetInternalField(0)->IsUndefined());
+    first->SetAlignedPointerInInternalField(1, nullptr);
+    EXPECT_EQ(first->GetAlignedPointerFromInternalField(1), nullptr);
+    alignas(8) int nativeData = 9;
+    first->SetInternalField(0, second);
+    first->SetAlignedPointerInInternalField(1, &nativeData);
+    EXPECT_TRUE(first->GetInternalField(0) == second);
+    EXPECT_EQ(first->GetAlignedPointerFromInternalField(1), &nativeData);
+    EXPECT_TRUE(second->GetInternalField(0)->IsUndefined());
+    second->SetAlignedPointerInInternalField(1, nullptr);
+    EXPECT_EQ(second->GetAlignedPointerFromInternalField(1), nullptr);
+    expose("object", first);
+    EXPECT_TRUE(eval("object.fixed = 7; var d = Object.getOwnPropertyDescriptor(object, 'fixed'); object.fixed === 42 && !d.writable && !d.enumerable && !d.configurable && !delete object.fixed")->BooleanValue(isolate()));
+
+    auto intercepted = v8::ObjectTemplate::New(isolate());
+    intercepted->SetHandler(v8::NamedPropertyHandlerConfiguration(
+        [](v8::Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Value>& info) {
+            auto* isolate = info.GetIsolate();
+            auto current = isolate->GetCurrentContext();
+            auto key = v8::String::NewFromUtf8(isolate, "scoped").ToLocalChecked();
+            EXPECT_TRUE(info.GetReturnValue().Get()->IsUndefined());
+            if (!name->Equals(current, key).FromMaybe(false)) {
+                info.GetReturnValue().Set(v8::Local<v8::Value>());
+                return;
+            }
+            {
+                v8::HandleScope nested(isolate);
+                info.GetReturnValue().Set(v8::Number::New(isolate, 37.25));
+            }
+            v8::Number::New(isolate, 99.5);
+            isolate->LowMemoryNotification();
+        }));
+    intercepted->Set(str("ordinary"), v8::Integer::New(isolate(), 42));
+    auto interceptedObject = intercepted->NewInstance(context).ToLocalChecked();
+    EXPECT_DOUBLE_EQ(interceptedObject->Get(context, str("scoped")).ToLocalChecked()->NumberValue(context).FromJust(), 37.25);
+    EXPECT_EQ(interceptedObject->Get(context, str("ordinary")).ToLocalChecked()->Int32Value(context).FromJust(), 42);
+}
+
+TEST_F(V8Compat, TemplateAccessorReceivesThisAndData)
+{
+    auto objectTemplate = v8::ObjectTemplate::New(isolate());
+    auto getter = v8::FunctionTemplate::New(isolate(), [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        auto ctx = info.GetIsolate()->GetCurrentContext();
+        auto key = v8::String::NewFromUtf8(info.GetIsolate(), "stored").ToLocalChecked();
+        info.GetReturnValue().Set(info.This()->Get(ctx, key).ToLocalChecked());
+    });
+    auto setter = v8::FunctionTemplate::New(isolate(), [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        auto ctx = info.GetIsolate()->GetCurrentContext();
+        auto key = v8::String::NewFromUtf8(info.GetIsolate(), "stored").ToLocalChecked();
+        EXPECT_TRUE(info.This()->Set(ctx, key, info[0]).FromMaybe(false));
+        EXPECT_EQ(info.Data()->Int32Value(ctx).FromJust(), 9); }, v8::Integer::New(isolate(), 9));
+    objectTemplate->SetAccessorProperty(str("value"), getter, setter, v8::DontEnum);
+    expose("object", objectTemplate->NewInstance(context).ToLocalChecked());
+    EXPECT_EQ(eval("object.value = 42; object.value")->Int32Value(context).FromJust(), 42);
+    EXPECT_TRUE(eval("!Object.getOwnPropertyDescriptor(object, 'value').enumerable")->BooleanValue(isolate()));
+}
+
+TEST_F(V8Compat, FunctionTemplateCachesPerContextAndSupportsInheritance)
+{
+    auto parent = v8::FunctionTemplate::New(isolate());
+    parent->PrototypeTemplate()->Set(str("inherited"), v8::Integer::New(isolate(), 42));
+    auto child = v8::FunctionTemplate::New(isolate());
+    child->SetClassName(str("Child"));
+    child->Inherit(parent);
+    child->InstanceTemplate()->SetInternalFieldCount(1);
+    auto first = child->GetFunction(context).ToLocalChecked();
+    EXPECT_TRUE(first == child->GetFunction(context).ToLocalChecked());
+    auto second = v8::Context::New(isolate());
+    EXPECT_TRUE(first != child->GetFunction(second).ToLocalChecked());
+    expose("Parent", parent->GetFunction(context).ToLocalChecked());
+    expose("Child", first);
+    auto instance = eval("globalThis.instance = new Child(); instance");
+    EXPECT_TRUE(child->HasInstance(instance));
+    EXPECT_TRUE(parent->HasInstance(instance));
+    EXPECT_FALSE(child->HasInstance(v8::Object::New(isolate())));
+    EXPECT_FALSE(child->HasInstance(v8::Integer::New(isolate(), 42)));
+    EXPECT_EQ(instance.As<v8::Object>()->InternalFieldCount(), 1);
+    EXPECT_TRUE(eval("instance.inherited === 42 && instance instanceof Parent && instance instanceof Child && Child.name === 'Child'")->BooleanValue(isolate()));
+}
+
+TEST_F(V8Compat, FunctionTemplateLengthReadOnlyAndRemovedPrototype)
+{
+    auto constructor = v8::FunctionTemplate::New(isolate(), nullptr, {}, {}, 2);
+    constructor->SetLength(3);
+    constructor->ReadOnlyPrototype();
+    expose("Ctor", constructor->GetFunction(context).ToLocalChecked());
+    EXPECT_TRUE(eval("Ctor.length === 3 && !Object.getOwnPropertyDescriptor(Ctor, 'prototype').writable")->BooleanValue(isolate()));
+    auto callable = v8::FunctionTemplate::New(isolate());
+    callable->RemovePrototype();
+    expose("Callable", callable->GetFunction(context).ToLocalChecked());
+    EXPECT_TRUE(eval("!Object.prototype.hasOwnProperty.call(Callable, 'prototype') && Callable() === globalThis && (() => { try { new Callable(); return false; } catch (e) { return e instanceof TypeError; } })()")->BooleanValue(isolate()));
+}
+
+TEST_F(V8Compat, ConstructorCallbackReceivesConstructFlagAndReceiver)
+{
+    auto constructor = v8::FunctionTemplate::New(isolate(), [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        auto ctx = info.GetIsolate()->GetCurrentContext();
+        auto key = v8::String::NewFromUtf8(info.GetIsolate(), "constructed").ToLocalChecked();
+        EXPECT_TRUE(info.This()->Set(ctx, key, v8::Boolean::New(info.GetIsolate(), info.IsConstructCall())).FromMaybe(false));
+        info.GetReturnValue().Set(info[0]);
+    });
+    expose("Ctor", constructor->GetFunction(context).ToLocalChecked());
+    EXPECT_TRUE(eval("new Ctor(7).constructed === true && Ctor(7) === 7")->BooleanValue(isolate()));
+    EXPECT_TRUE(eval("var replacement = {}; new Ctor(replacement) === replacement")->BooleanValue(isolate()));
+}
+
+TEST_F(V8Compat, PromiseResolverSettlesOnlyOnce)
+{
+    auto resolver = v8::Promise::Resolver::New(context).ToLocalChecked();
+    auto promise = resolver->GetPromise();
+    EXPECT_EQ(promise->State(), v8::Promise::kPending);
+    ASSERT_TRUE(resolver->Resolve(context, v8::Integer::New(isolate(), 42)).FromMaybe(false));
+    EXPECT_EQ(promise->State(), v8::Promise::kFulfilled);
+    EXPECT_EQ(promise->Result()->Int32Value(context).FromJust(), 42);
+    ASSERT_TRUE(resolver->Reject(context, str("ignored")).FromMaybe(false));
+    ASSERT_TRUE(resolver->Resolve(context, v8::Integer::New(isolate(), 7)).FromMaybe(false));
+    EXPECT_EQ(promise->State(), v8::Promise::kFulfilled);
+    EXPECT_EQ(promise->Result()->Int32Value(context).FromJust(), 42);
+}
+
+TEST_F(V8Compat, PromiseResolverAdoptsThenables)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    auto resolver = v8::Promise::Resolver::New(context).ToLocalChecked();
+    auto promise = resolver->GetPromise();
+    auto thenable = eval("({ then(resolve) { resolve(42); } })");
+    ASSERT_TRUE(resolver->Resolve(context, thenable).FromMaybe(false));
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+    EXPECT_EQ(promise->State(), v8::Promise::kFulfilled);
+#else
+    EXPECT_EQ(promise->State(), v8::Promise::kPending);
+#endif
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(promise->State(), v8::Promise::kFulfilled);
+    EXPECT_TRUE(promise->Result()->IsNumber());
+    EXPECT_EQ(promise->Result()->Int32Value(context).FromMaybe(-1), 42);
+}
+
+TEST_F(V8Compat, PromiseSelfResolutionRejects)
+{
+    auto resolver = v8::Promise::Resolver::New(context).ToLocalChecked();
+    auto promise = resolver->GetPromise();
+    ASSERT_TRUE(resolver->Resolve(context, promise).FromMaybe(false));
+    EXPECT_EQ(promise->State(), v8::Promise::kRejected);
+    expose("reason", promise->Result());
+    EXPECT_TRUE(eval("reason instanceof TypeError")->BooleanValue(isolate()));
+}
+
+TEST_F(V8Compat, PromiseResolverClonesShareSettlementState)
+{
+    v8::Global<v8::Promise::Resolver> saved;
+    v8::Global<v8::Promise> promise;
+    {
+        v8::HandleScope inner(isolate());
+        auto resolver = v8::Promise::Resolver::New(context).ToLocalChecked();
+        saved.Reset(isolate(), resolver);
+        promise.Reset(isolate(), resolver->GetPromise());
+    }
+    isolate()->LowMemoryNotification();
+    auto first = saved.Get(isolate());
+    auto second = saved.Get(isolate());
+    ASSERT_TRUE(first->Reject(context, str("first")).FromMaybe(false));
+    ASSERT_TRUE(second->Resolve(context, v8::Integer::New(isolate(), 42)).FromMaybe(false));
+    EXPECT_EQ(promise.Get(isolate())->State(), v8::Promise::kRejected);
+    EXPECT_EQ(text(promise.Get(isolate())->Result()), "first");
+}
+
+TEST_F(V8Compat, PromiseResolutionRejectsThrowingThenGetter)
+{
+    auto resolver = v8::Promise::Resolver::New(context).ToLocalChecked();
+    auto thenable = eval("({ get then() { throw 'then getter'; } })");
+    v8::TryCatch caught(isolate());
+    ASSERT_TRUE(resolver->Resolve(context, thenable).FromMaybe(false));
+    ASSERT_TRUE(caught.HasCaught());
+    EXPECT_EQ(text(caught.Exception()), "then getter");
+    EXPECT_EQ(resolver->GetPromise()->State(), v8::Promise::kRejected);
+    EXPECT_EQ(text(resolver->GetPromise()->Result()), "then getter");
+    caught.Reset();
+    EXPECT_EQ(eval("42")->Int32Value(context).FromJust(), 42);
+}
+
+TEST_F(V8Compat, PromiseResolverAdoptsPendingPromise)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    auto source = v8::Promise::Resolver::New(context).ToLocalChecked();
+    auto target = v8::Promise::Resolver::New(context).ToLocalChecked();
+    ASSERT_TRUE(target->Resolve(context, source->GetPromise()).FromMaybe(false));
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(target->GetPromise()->State(), v8::Promise::kPending);
+    ASSERT_TRUE(source->Resolve(context, v8::Integer::New(isolate(), 42)).FromMaybe(false));
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(target->GetPromise()->State(), v8::Promise::kFulfilled);
+    EXPECT_EQ(target->GetPromise()->Result()->Int32Value(context).FromJust(), 42);
+}
+
+TEST_F(V8Compat, PromiseCallbackThrowRejectsChainWithoutCppException)
+{
+    auto resolver = v8::Promise::Resolver::New(context).ToLocalChecked();
+    auto callback = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                        auto message = v8::String::NewFromUtf8(info.GetIsolate(), "rejected chain").ToLocalChecked();
+                        info.GetIsolate()->ThrowException(message);
+                    }).ToLocalChecked();
+    auto chained = resolver->GetPromise()->Then(context, callback).ToLocalChecked();
+    v8::TryCatch caught(isolate());
+    ASSERT_TRUE(resolver->Resolve(context, v8::Integer::New(isolate(), 42)).FromMaybe(false));
+    EXPECT_FALSE(caught.HasCaught());
+    EXPECT_EQ(chained->State(), v8::Promise::kRejected);
+    EXPECT_EQ(text(chained->Result()), "rejected chain");
+}
+
+TEST_F(V8Compat, PromiseThenCallbacksAndRejectionChains)
+{
+    auto resolver = v8::Promise::Resolver::New(context).ToLocalChecked();
+    auto onFulfilled = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                           auto ctx = info.GetIsolate()->GetCurrentContext();
+                           info.GetReturnValue().Set(v8::Integer::New(info.GetIsolate(), info[0]->Int32Value(ctx).FromJust() + 1));
+                       }).ToLocalChecked();
+    auto chained = resolver->GetPromise()->Then(context, onFulfilled).ToLocalChecked();
+    EXPECT_EQ(chained->State(), v8::Promise::kPending);
+    ASSERT_TRUE(resolver->Resolve(context, v8::Integer::New(isolate(), 41)).FromMaybe(false));
+    EXPECT_EQ(chained->State(), v8::Promise::kFulfilled);
+    EXPECT_EQ(chained->Result()->Int32Value(context).FromJust(), 42);
+    auto rejected = v8::Promise::Resolver::New(context).ToLocalChecked();
+    auto onRejected = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                          info.GetReturnValue().Set(info[0]);
+                      }).ToLocalChecked();
+    auto identity = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                        info.GetReturnValue().Set(info[0]);
+                    }).ToLocalChecked();
+    auto recovered = rejected->GetPromise()->Then(context, identity, onRejected).ToLocalChecked();
+    ASSERT_TRUE(rejected->Reject(context, str("handled")).FromMaybe(false));
+    EXPECT_EQ(recovered->State(), v8::Promise::kFulfilled);
+    EXPECT_EQ(text(recovered->Result()), "handled");
+}
+
+TEST_F(V8Compat, AutomaticMicrotasksWaitForOutermostApiCall)
+{
+    EXPECT_EQ(isolate()->GetMicrotasksPolicy(), v8::MicrotasksPolicy::kAuto);
+    auto callback = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                        auto ctx = info.GetIsolate()->GetCurrentContext();
+                        auto source = v8::String::NewFromUtf8(info.GetIsolate(), "events.push('native')").ToLocalChecked();
+                        EXPECT_FALSE(v8::Script::Compile(ctx, source).ToLocalChecked()->Run(ctx).IsEmpty());
+                    }).ToLocalChecked();
+    expose("native", callback);
+    eval("var events = []; Promise.resolve().then(() => { events.push('first'); Promise.resolve().then(() => events.push('second')); }); native(); events.push('script');");
+    EXPECT_EQ(text(eval("events.join(',')")), "native,script,first,second");
+}
+
+TEST_F(V8Compat, ExplicitMicrotasksNeedCheckpoint)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    eval("var answer = 0; Promise.resolve(41).then(x => answer = x + 1)");
+    EXPECT_EQ(eval("answer")->Int32Value(context).FromJust(), 0);
+    v8::MicrotasksScope::PerformCheckpoint(isolate());
+    EXPECT_EQ(eval("answer")->Int32Value(context).FromJust(), 42);
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(eval("answer")->Int32Value(context).FromJust(), 42);
+}
+
+TEST_F(V8Compat, ScopedMicrotasksWaitForOutermostRunScope)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kScoped);
+    eval("var answer = 0");
+    {
+        v8::MicrotasksScope outer(isolate(), v8::MicrotasksScope::kRunMicrotasks);
+        {
+            v8::MicrotasksScope inner(isolate(), v8::MicrotasksScope::kRunMicrotasks);
+            eval("Promise.resolve(41).then(x => answer = x + 1)");
+        }
+        isolate()->PerformMicrotaskCheckpoint();
+        EXPECT_EQ(eval("answer")->Int32Value(context).FromJust(), 0);
+    }
+    EXPECT_EQ(eval("answer")->Int32Value(context).FromJust(), 42);
+    {
+        v8::MicrotasksScope noRun(isolate(), v8::MicrotasksScope::kDoNotRunMicrotasks);
+        eval("Promise.resolve().then(() => answer = 7)");
+    }
+    EXPECT_EQ(eval("answer")->Int32Value(context).FromJust(), 42);
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(eval("answer")->Int32Value(context).FromJust(), 7);
+}
+
+TEST_F(V8Compat, ReentrantCheckpointDoesNotReorderMicrotasks)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    auto checkpoint = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                          info.GetIsolate()->PerformMicrotaskCheckpoint();
+                      }).ToLocalChecked();
+    expose("checkpoint", checkpoint);
+    eval("var events = []; Promise.resolve().then(() => { events.push('start'); checkpoint(); events.push('end'); }); Promise.resolve().then(() => events.push('next'));");
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(text(eval("events.join(',')")), "start,end,next");
+}
+
+
+TEST_F(V8Compat, ThrowExceptionReturnsUndefinedAndPreservesThrownValue)
+{
+    auto callback = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                        EXPECT_TRUE(info.GetIsolate()->ThrowException(info[0])->IsUndefined());
+                    }).ToLocalChecked();
+    expose("native", callback);
+    EXPECT_TRUE(eval("var thrown = {}; try { native(thrown); } catch (e) { e === thrown; }")->BooleanValue(isolate()));
+    EXPECT_TRUE(eval("try { native(undefined); } catch (e) { e === undefined; }")->BooleanValue(isolate()));
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(caught.ReThrow().IsEmpty());
+}
+
+TEST_F(V8Compat, FunctionCallbackBoxesPrimitiveReceivers)
+{
+    auto callback = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                        EXPECT_TRUE(info.This()->IsObject());
+                        info.GetReturnValue().Set(info.This());
+                    }).ToLocalChecked();
+    expose("native", callback);
+    expose("withoutCallback", v8::FunctionTemplate::New(isolate())->GetFunction(context).ToLocalChecked());
+    EXPECT_TRUE(eval("native.call(7) instanceof Number && native.call(7).valueOf() === 7")->BooleanValue(isolate()));
+    EXPECT_TRUE(eval("native.call('text') instanceof String && native.call('text').valueOf() === 'text'")->BooleanValue(isolate()));
+    EXPECT_TRUE(eval("native.call(true) instanceof Boolean && native.call(true).valueOf() === true")->BooleanValue(isolate()));
+    EXPECT_TRUE(eval("native.call(null) === globalThis && native.call(undefined) === globalThis")->BooleanValue(isolate()));
+    EXPECT_TRUE(eval("withoutCallback.call(7).valueOf() === 7 && withoutCallback() === globalThis")->BooleanValue(isolate()));
+}
+
+TEST_F(V8Compat, FunctionTemplateHasInstanceUsesOriginInsteadOfPrototype)
+{
+    auto parent = v8::FunctionTemplate::New(isolate());
+    auto child = v8::FunctionTemplate::New(isolate());
+    child->Inherit(parent);
+    expose("Ctor", child->GetFunction(context).ToLocalChecked());
+    auto instance = eval("globalThis.instance = new Ctor(); instance");
+    EXPECT_TRUE(child->HasInstance(instance));
+    EXPECT_TRUE(parent->HasInstance(instance));
+    EXPECT_FALSE(child->HasInstance(eval("Object.create(Ctor.prototype)")));
+    EXPECT_FALSE(child->HasInstance(eval("new Proxy(instance, {})")));
+    eval("Object.setPrototypeOf(instance, null); Object.defineProperty(Ctor, Symbol.hasInstance, { value() { throw 'must not run'; } });");
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(child->HasInstance(instance));
+    EXPECT_TRUE(parent->HasInstance(instance));
+    EXPECT_FALSE(caught.HasCaught());
+}
+
+TEST_F(V8Compat, FunctionTemplateOriginSurvivesFieldsContextsAndCollection)
+{
+    auto constructor = v8::FunctionTemplate::New(isolate());
+    constructor->InstanceTemplate()->SetInternalFieldCount(1);
+    auto other = v8::Context::New(isolate());
+    v8::Global<v8::Object> saved;
+    {
+        v8::HandleScope inner(isolate());
+        v8::Context::Scope entered(other);
+        auto object = constructor->InstanceTemplate()->NewInstance(other).ToLocalChecked();
+        object->SetInternalField(0, v8::Integer::New(isolate(), 42));
+        saved.Reset(isolate(), object);
+    }
+    isolate()->LowMemoryNotification();
+    auto object = saved.Get(isolate());
+    EXPECT_TRUE(constructor->HasInstance(object));
+    EXPECT_EQ(object->InternalFieldCount(), 1);
+    EXPECT_EQ(object->GetInternalField(0)->Int32Value(context).FromJust(), 42);
+}
+
+TEST_F(V8Compat, PromiseResolverCanSettleWhileAdoptionIsPending)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    auto resolver = v8::Promise::Resolver::New(context).ToLocalChecked();
+    auto thenable = eval("({ then(resolve) { globalThis.finish = resolve; } })");
+    ASSERT_TRUE(resolver->Resolve(context, thenable).FromMaybe(false));
+    EXPECT_EQ(resolver->GetPromise()->State(), v8::Promise::kPending);
+    ASSERT_TRUE(resolver->Resolve(context, v8::Integer::New(isolate(), 7)).FromMaybe(false));
+    isolate()->PerformMicrotaskCheckpoint();
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(resolver->GetPromise()->State(), v8::Promise::kFulfilled);
+    EXPECT_EQ(resolver->GetPromise()->Result()->Int32Value(context).FromJust(), 7);
+    auto source = v8::Promise::Resolver::New(context).ToLocalChecked();
+    auto target = v8::Promise::Resolver::New(context).ToLocalChecked();
+    ASSERT_TRUE(target->Resolve(context, source->GetPromise()).FromMaybe(false));
+    ASSERT_TRUE(target->Reject(context, str("wins")).FromMaybe(false));
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(target->GetPromise()->State(), v8::Promise::kRejected);
+    EXPECT_EQ(text(target->GetPromise()->Result()), "wins");
+}
+
+TEST_F(V8Compat, ApiPromiseCheckpointMatchesSelectedMode)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    auto identity = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                        info.GetReturnValue().Set(info[0]);
+                    }).ToLocalChecked();
+    auto source = v8::Promise::Resolver::New(context).ToLocalChecked();
+    auto chained = source->GetPromise()->Then(context, identity).ToLocalChecked();
+    ASSERT_TRUE(source->Resolve(context, v8::Integer::New(isolate(), 42)).FromMaybe(false));
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+    EXPECT_EQ(chained->State(), v8::Promise::kFulfilled);
+#else
+    EXPECT_EQ(chained->State(), v8::Promise::kPending);
+#endif
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(chained->Result()->Int32Value(context).FromJust(), 42);
+    auto rejected = v8::Promise::Resolver::New(context).ToLocalChecked();
+    auto recovered = rejected->GetPromise()->Then(context, identity, identity).ToLocalChecked();
+    ASSERT_TRUE(rejected->Reject(context, str("handled")).FromMaybe(false));
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+    EXPECT_EQ(recovered->State(), v8::Promise::kFulfilled);
+#else
+    EXPECT_EQ(recovered->State(), v8::Promise::kPending);
+#endif
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(text(recovered->Result()), "handled");
+    eval("var unrelated = 0; Promise.resolve().then(() => unrelated = 1)");
+    auto empty = v8::Promise::Resolver::New(context).ToLocalChecked();
+    ASSERT_TRUE(empty->Resolve(context, v8::Integer::New(isolate(), 7)).FromMaybe(false));
+    EXPECT_EQ(eval("unrelated")->Int32Value(context).FromJust(), 0);
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(eval("unrelated")->Int32Value(context).FromJust(), 1);
+
+    auto ordered = v8::Promise::Resolver::New(context).ToLocalChecked();
+    expose("ordered", ordered->GetPromise());
+    eval("var events = []; ordered.then(() => { events.push('first'); Promise.resolve().then(() => events.push('child')); }); ordered.then(() => events.push('second'));");
+    ASSERT_TRUE(ordered->Resolve(context, v8::Integer::New(isolate(), 42)).FromMaybe(false));
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+    EXPECT_EQ(text(eval("events.join(',')")), "first,child,second");
+#else
+    EXPECT_EQ(text(eval("events.join(',')")), "");
+#endif
+    isolate()->PerformMicrotaskCheckpoint();
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+    EXPECT_EQ(text(eval("events.join(',')")), "first,child,second");
+#else
+    EXPECT_EQ(text(eval("events.join(',')")), "first,second,child");
+#endif
+
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kScoped);
+    auto scoped = v8::Promise::Resolver::New(context).ToLocalChecked();
+    auto scopedChain = scoped->GetPromise()->Then(context, identity).ToLocalChecked();
+    {
+        v8::MicrotasksScope runScope(isolate(), v8::MicrotasksScope::kRunMicrotasks);
+        ASSERT_TRUE(scoped->Resolve(context, v8::Integer::New(isolate(), 42)).FromMaybe(false));
+        EXPECT_EQ(scopedChain->State(), v8::Promise::kPending);
+    }
+    EXPECT_EQ(scopedChain->State(), v8::Promise::kFulfilled);
+    EXPECT_EQ(scopedChain->Result()->Int32Value(context).FromJust(), 42);
+}
+
+TEST_F(V8Compat, MessageTextIncludesUncaughtPrefix)
+{
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(run("throw 'text'", context).IsEmpty());
+    EXPECT_EQ(text(caught.Message()->Get()), "Uncaught text");
+    caught.Reset();
+    EXPECT_TRUE(run("throw undefined", context).IsEmpty());
+    EXPECT_EQ(text(caught.Message()->Get()), "Uncaught undefined");
+    caught.Reset();
+    EXPECT_TRUE(run("throw new TypeError('failure')", context).IsEmpty());
+    EXPECT_EQ(text(caught.Message()->Get()), "Uncaught TypeError: failure");
+    caught.Reset();
+}
+
+#if defined(ESCARGOT_TEST_V8_COMPAT)
+class V8CompatSafety : public V8Compat {};
+
+#if defined(ENABLE_THREADING)
+TEST(V8CompatLifecycle, SizeFlagRespectsThreadOwnership)
+{
+    constexpr auto sizeFlag = static_cast<size_t>(VMInstanceRef::ConfigFlag::OptimizeForSize);
+    auto workerDivisor = [=](bool expectSizeMode) {
+        size_t divisor = 0;
+        std::thread worker([&] {
+            v8::Isolate::CreateParams params;
+            auto* isolate = v8::Isolate::New(params);
+            divisor = GC_get_free_space_divisor();
+            EXPECT_EQ(!!(isolate->escargotVM()->config() & sizeFlag), expectSizeMode);
+            isolate->Dispose();
+        });
+        worker.join();
+        return divisor;
+    };
+    const auto baseline = workerDivisor(false);
+    const auto host = GC_get_free_space_divisor();
+    const char flags[] = "--jitless\t--optimize_for_size --nooptimize-for-size";
+    v8::V8::SetFlagsFromString(flags, sizeof("--jitless\t--optimize_for_size") - 1);
+    const auto optimized = workerDivisor(true);
+    if (std::getenv("GC_FREE_SPACE_DIVISOR")) {
+        EXPECT_EQ(optimized, baseline);
+    } else {
+        EXPECT_GT(optimized, baseline);
+    }
+    v8::Isolate::CreateParams params;
+    auto* isolated = v8::Isolate::New(params);
+    EXPECT_EQ(GC_get_free_space_divisor(), host);
+    EXPECT_TRUE(isolated->escargotVM()->config() & sizeFlag);
+    isolated->Dispose();
+    const auto hostConfig = g_instance->config();
+    auto* borrowed = v8::Isolate::NewFromEscargot(g_instance.get());
+    EXPECT_EQ(borrowed->escargotVM()->config(), hostConfig);
+    EXPECT_EQ(GC_get_free_space_divisor(), host);
+    borrowed->Dispose();
+    v8::V8::SetFlagsFromString(flags, sizeof(flags) - 1);
+    EXPECT_EQ(workerDivisor(false), baseline);
+    EXPECT_TRUE(v8::V8::Dispose());
+}
+
+TEST(V8CompatLifecycle, BorrowHostPlatformOnWorker)
+{
+    ASSERT_TRUE(Globals::isInitialized());
+    std::thread worker([] {
+        EXPECT_FALSE(Globals::isInitialized());
+        v8::Isolate::CreateParams params;
+        auto* first = v8::Isolate::New(params);
+        auto* second = v8::Isolate::New(params);
+        first->Dispose();
+        EXPECT_TRUE(Globals::isInitialized());
+        EXPECT_FALSE(v8::V8::Dispose());
+        second->Dispose();
+        EXPECT_FALSE(Globals::isInitialized());
+    });
+    worker.join();
+    EXPECT_TRUE(v8::V8::Dispose());
+    EXPECT_TRUE(Globals::isInitialized());
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII("6 * 7"),
+                         StringRef::createFromASCII("host-platform.js"), false),
+              "42");
+}
+
+#if GTEST_HAS_DEATH_TEST
+TEST(V8CompatLifecycle, DisposePlatformAfterWebModuleThreadExits)
+{
+    EXPECT_EXIT({
+        g_context.release();
+        g_instance.release();
+        Globals::finalize();
+
+        std::thread owner([] {
+            if (!v8::V8::Initialize()) {
+                std::_Exit(1);
+            }
+            v8::Isolate::CreateParams params;
+            auto* isolate = v8::Isolate::New(params);
+            {
+                v8::Isolate::Scope entered(isolate);
+                v8::HandleScope handles(isolate);
+                auto context = v8::Context::New(isolate);
+                v8::Context::Scope scope(context);
+                if (context->Global().IsEmpty()) {
+                    std::_Exit(2);
+                }
+            }
+            isolate->Dispose();
+            if (Globals::isInitialized()) {
+                std::_Exit(3);
+            }
+        });
+        owner.join();
+        std::_Exit(v8::V8::Dispose() && !Globals::isInitialized() ? 0 : 4); }, testing::ExitedWithCode(0), "");
+}
+#endif
+#endif
+
+TEST_F(V8CompatSafety, BrowserCacheObjectOperations)
+{
+    v8::Local<v8::Value> values[] = { str("request"), v8::Integer::New(isolate(), 42) };
+    eval("Object.defineProperty(Array.prototype, '0', {set() { throw Error('setter'); }, configurable: true})");
+    auto array = v8::Array::New(isolate(), values, 2);
+    eval("delete Array.prototype[0]");
+    ASSERT_FALSE(array.IsEmpty());
+    EXPECT_EQ(array->Length(), 2u);
+    EXPECT_EQ(text(array->Get(context, 0).ToLocalChecked()), "request");
+    EXPECT_EQ(array->Get(context, 1).ToLocalChecked()->Int32Value(context).FromJust(), 42);
+    EXPECT_TRUE(array->Delete(context, 0).FromJust());
+    EXPECT_TRUE(array->Get(context, 0).ToLocalChecked()->IsUndefined());
+    auto fixed = eval("Object.defineProperty({}, 'fixed', {value: 1})").As<v8::Object>();
+    EXPECT_FALSE(fixed->Delete(context, str("fixed")).FromJust());
+    auto proxy = eval("new Proxy({}, { deleteProperty() { throw 17; } })").As<v8::Object>();
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(proxy->Delete(context, str("key")).IsNothing());
+    ASSERT_TRUE(caught.HasCaught());
+    EXPECT_EQ(caught.Exception()->Int32Value(context).FromJust(), 17);
+    v8::MaybeLocal<v8::String> empty;
+    EXPECT_EQ(text(empty.FromMaybe(str("fallback"))), "fallback");
+}
+
+TEST_F(V8CompatSafety, BrowserConstructorsAndByteCopies)
+{
+    auto constructor = eval("new Proxy(function(x) { this.answer = x; }, {})").As<v8::Function>();
+    v8::Local<v8::Value> arguments[] = { v8::Integer::New(isolate(), 42) };
+    auto instance = constructor->NewInstance(context, 1, arguments).ToLocalChecked();
+    EXPECT_EQ(instance->Get(context, str("answer")).ToLocalChecked()->Int32Value(context).FromJust(), 42);
+    auto throwing = eval("(function() { throw 23; })").As<v8::Function>();
+    {
+        v8::TryCatch caught(isolate());
+        EXPECT_TRUE(throwing->NewInstance(context).IsEmpty());
+        ASSERT_TRUE(caught.HasCaught());
+        EXPECT_EQ(caught.Exception()->Int32Value(context).FromJust(), 23);
+    }
+    auto buffer = v8::ArrayBuffer::New(isolate(), 8);
+    auto* bytes = static_cast<uint8_t*>(buffer->GetBackingStore()->Data());
+    for (size_t i = 0; i < 8; ++i)
+        bytes[i] = static_cast<uint8_t>(i);
+    auto view = v8::Uint8Array::New(buffer, 2, 4);
+    uint8_t copied[6] = { 99, 99, 99, 99, 99, 99 };
+    EXPECT_EQ(view->CopyContents(copied, 3), 3u);
+    EXPECT_EQ(copied[0], 2);
+    EXPECT_EQ(copied[2], 4);
+    EXPECT_EQ(copied[3], 99);
+    EXPECT_EQ(view->CopyContents(copied, sizeof(copied)), 4u);
+    EXPECT_EQ(copied[3], 5);
+    EXPECT_EQ(copied[4], 99);
+    buffer->Detach();
+    EXPECT_EQ(view->CopyContents(copied, sizeof(copied)), 0u);
+}
+
+TEST_F(V8CompatSafety, SerializedValuesKeepIdentityAndOwnProperties)
+{
+    auto input = eval(R"JS((() => {
+        const obj = { ["__proto__"]: 42, [Symbol()]: 1, bytes: new Uint8Array([3, 7]) };
+        Object.defineProperty(obj, "hidden", { value: 1 });
+        obj.self = obj;
+        return obj;
+    })())JS");
+    v8::ValueSerializer writer(isolate());
+    writer.WriteHeader();
+    ASSERT_TRUE(writer.WriteValue(context, input).FromMaybe(false));
+    ASSERT_TRUE(writer.WriteValue(context, input).FromMaybe(false));
+    auto bytes = writer.Release();
+    std::unique_ptr<uint8_t, decltype(&std::free)> data(bytes.first, &std::free);
+    ASSERT_NE(data.get(), nullptr);
+    v8::ValueDeserializer reader(isolate(), data.get(), bytes.second);
+    ASSERT_TRUE(reader.ReadHeader(context).FromMaybe(false));
+    v8::Local<v8::Value> first, second;
+    ASSERT_TRUE(reader.ReadValue(context).ToLocal(&first));
+    ASSERT_TRUE(reader.ReadValue(context).ToLocal(&second));
+    EXPECT_TRUE(first == second);
+    expose("copy", first);
+    EXPECT_TRUE(eval("copy.self === copy && copy.__proto__ === 42 && copy.bytes[1] === 7"
+                     " && Reflect.ownKeys(copy).length === 3")
+                    ->BooleanValue(isolate()));
+    v8::ValueDeserializer empty(isolate(), nullptr, 0);
+    uint32_t word;
+    EXPECT_FALSE(empty.ReadUint32(&word));
+    EXPECT_FALSE(empty.ReadHeader(context).FromMaybe(false));
+}
+
+TEST_F(V8CompatSafety, BrowserObjectsKeepTheirOwningIsolate)
+{
+    auto object = v8::Object::New(isolate());
+    auto resolver = v8::Promise::Resolver::New(context).ToLocalChecked();
+    v8::Isolate::CreateParams params;
+    params.array_buffer_allocator_shared = m_allocator;
+    auto* child = v8::Isolate::New(params);
+    {
+        v8::Isolate::Scope entered(child);
+        EXPECT_EQ(object->GetIsolate(), isolate());
+        EXPECT_EQ(resolver->GetIsolate(), isolate());
+    }
+    child->Dispose();
+}
+
+TEST_F(V8CompatSafety, LargeScriptKeepsExactSourceAfterCollection)
+{
+    for (bool twoByte : { false, true }) {
+        std::u16string source = u"globalThis.keptLargeSource = function keptLargeSource() { /*";
+        source.append(256 * 1024, u'x');
+        source += u"*/ return '";
+        source += twoByte ? char16_t(0xd800) : char16_t(0x00e9);
+        source += u"'; };";
+        {
+            v8::HandleScope handles(isolate());
+            auto input = isolate()->makeLocal<v8::String>(
+                Escargot::StringRef::createFromUTF16(source.data(), source.size()));
+            auto script = v8::Script::Compile(context, input).ToLocalChecked();
+            ASSERT_FALSE(script->Run(context).IsEmpty());
+        }
+        isolate()->LowMemoryNotification();
+        auto result = eval("keptLargeSource().charCodeAt(0)");
+        EXPECT_EQ(result->Int32Value(context).FromJust(), twoByte ? 0xd800 : 0x00e9);
+        auto text = eval("keptLargeSource.toString()")->escargotValue()->asString();
+        const size_t begin = source.find(u"function");
+        // The function excludes the assignment and the final semicolon.
+        const auto expected = source.substr(begin, source.size() - begin - 1);
+        ASSERT_EQ(text->length(), expected.size());
+        auto buffer = text->stringBufferAccessData();
+        for (size_t i = 0; i < expected.size(); ++i) {
+            ASSERT_EQ(buffer.charAt(i), expected[i]) << "at " << i;
+        }
+        eval("delete globalThis.keptLargeSource");
+    }
+}
+
+TEST_F(V8CompatSafety, Utf8ScriptOwnsInputAndPreservesSourceAfterCollection)
+{
+    std::string function = "function keptUtf8Source() { /*";
+    function.append(256 * 1024, 'x');
+    function += "*/ return '\xc3\xa9\xf0\x9f\x98\x80\xed\x95\x9c";
+    function.push_back('\0');
+    function += "'; }";
+    for (bool transfer : { false, true }) {
+        {
+            v8::HandleScope handles(isolate());
+            std::string source = "globalThis.keptUtf8Source = " + function + ";";
+            Escargot::PersistentRefHolder<Escargot::ScriptSourceRef> prepared(
+                transfer ? v8::Script::PrepareUtf8(isolate(), std::move(source))
+                         : v8::Script::PrepareUtf8(isolate(), source.data(), source.size()));
+            source.assign(function.size() + 64, '?');
+            isolate()->LowMemoryNotification();
+            auto script = v8::Script::CompileSource(context, prepared.get()).ToLocalChecked();
+            ASSERT_FALSE(script->Run(context).IsEmpty());
+        }
+        isolate()->LowMemoryNotification();
+        EXPECT_EQ(text(eval("keptUtf8Source.toString()")), function);
+        EXPECT_EQ(text(eval("Array.from(keptUtf8Source(), c => c.codePointAt(0)).join(',')")), "233,128512,54620,0");
+        eval("delete globalThis.keptUtf8Source");
+    }
+
+    // A message can escape the script and TryCatch that created it.
+    // Locate the error by its UTF-16 index even across non-ASCII lines.
+    for (const char* separator : { "\n", "\r\n", "\r", "\xe2\x80\xa8", "\xe2\x80\xa9" }) {
+        std::string line = std::string(300, ' ') + "throw new Error('\\u{1f600}'); /*\xed\x95\x9c*/" + std::string(300, ' ');
+        v8::Local<v8::Message> message;
+        {
+            v8::EscapableHandleScope handles(isolate());
+            v8::TryCatch caught(isolate());
+            std::string source = "/*\xf0\x9f\x98\x80" + std::string(160 * 1024, 'x') + "*/" + separator + line + separator + "// end";
+            auto script = v8::Script::CompileUtf8(context, source.data(), source.size()).ToLocalChecked();
+            EXPECT_TRUE(script->Run(context).IsEmpty());
+            ASSERT_TRUE(caught.HasCaught());
+            message = handles.Escape(caught.Message());
+        }
+        isolate()->LowMemoryNotification();
+        EXPECT_EQ(text(message->GetSourceLine(context).ToLocalChecked()), line);
+    }
+
+    const char invalidUtf8[] = "'\xff'";
+    auto replacement = v8::Script::CompileUtf8(context, invalidUtf8, sizeof(invalidUtf8) - 1).ToLocalChecked();
+    EXPECT_EQ(text(replacement->Run(context).ToLocalChecked()), "\xef\xbf\xbd");
+    v8::TryCatch caught(isolate());
+    v8::ScriptOrigin origin(str("utf8-source.js"));
+    EXPECT_TRUE(v8::Script::CompileUtf8(context, "function {", 10, &origin).IsEmpty());
+    ASSERT_TRUE(caught.HasCaught());
+    EXPECT_EQ(text(caught.Message()->GetScriptResourceName()), "utf8-source.js");
+}
+
+TEST_F(V8CompatSafety, DefaultArrayBufferAllocatorClearsReusedStorage)
+{
+    std::unique_ptr<v8::ArrayBuffer::Allocator> allocator(v8::ArrayBuffer::Allocator::NewDefaultAllocator());
+    constexpr size_t boundary = 1024 * 1024;
+    for (size_t length : { boundary - 1, boundary, boundary + 1 }) {
+        v8::Optional<void*> dirty = allocator->AllocateUninitialized(length);
+        ASSERT_NE(dirty.value_or(nullptr), nullptr);
+        memset(dirty.value(), 0xa5, length);
+        allocator->Free(dirty.value(), length);
+
+        v8::Optional<void*> clean = allocator->Allocate(length);
+        ASSERT_NE(clean.value_or(nullptr), nullptr);
+        auto* bytes = static_cast<unsigned char*>(clean.value());
+        EXPECT_TRUE(std::all_of(bytes, bytes + length, [](unsigned char value) { return value == 0; }));
+        bytes[0] = 1;
+        bytes[length - 1] = 2;
+        EXPECT_EQ(bytes[0], 1);
+        EXPECT_EQ(bytes[length - 1], 2);
+        allocator->Free(clean.value(), length);
+    }
+}
+
+TEST_F(V8CompatSafety, ApiArrayBufferAllocationPressureCollectsDeadStorage)
+{
+    auto kept = v8::ArrayBuffer::New(isolate(), 16);
+    auto backing = kept->GetBackingStore();
+    static_cast<unsigned char*>(backing->Data())[0] = 42;
+    size_t before = m_allocator->frees;
+    for (size_t i = 0; i < 64; ++i) {
+        v8::HandleScope handles(isolate());
+        auto buffer = v8::ArrayBuffer::New(isolate(), 1024 * 1024);
+        ASSERT_FALSE(buffer.IsEmpty());
+        ASSERT_EQ(buffer->ByteLength(), 1024u * 1024u);
+    }
+    // No explicit GC: native payload allocations must supply enough pressure.
+    EXPECT_GT(m_allocator->frees, before);
+    EXPECT_EQ(kept->ByteLength(), 16u);
+    EXPECT_EQ(static_cast<unsigned char*>(backing->Data())[0], 42);
+}
+
+TEST_F(V8CompatSafety, TransferredArrayBuffersSupplyAllocationPressure)
+{
+    isolate()->LowMemoryNotification();
+    const auto freed = m_allocator->frees;
+    const size_t length = 1024 * 1024;
+    // Cobalt hands ownership of preallocated network data to the isolate.
+    // The allocator must receive it back without an explicit collection.
+    for (size_t i = 0; i < 24; ++i) {
+        v8::HandleScope handles(isolate());
+        v8::Optional<void*> data = std::calloc(length, 1);
+        ASSERT_NE(data.value_or(nullptr), nullptr);
+        auto buffer = v8::ArrayBuffer::New(isolate(), data.value(), length,
+                                           v8::ArrayBufferCreationMode::kInternalized);
+        ASSERT_FALSE(buffer.IsEmpty());
+        EXPECT_EQ(buffer->GetContents().Data(), data.value());
+    }
+    EXPECT_GT(m_allocator->frees, freed);
+}
+
+TEST_F(V8CompatSafety, CallbackDataFollowsFunctionAndTemplateLifetime)
+{
+    auto returnData = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        info.GetReturnValue().Set(info.Data());
+    };
+    v8::Global<v8::FunctionTemplate> keptTemplate;
+    v8::Global<v8::Function> keptFunction;
+    {
+        v8::HandleScope handles(isolate());
+        keptTemplate.Reset(isolate(), v8::FunctionTemplate::New(isolate(), returnData, str("template")));
+        keptFunction.Reset(isolate(), v8::Function::New(context, returnData, str("function")).ToLocalChecked());
+    }
+    for (bool cycle : { false, true }) {
+        size_t before = m_allocator->frees;
+        for (size_t i = 0; i < 16; ++i) {
+            v8::HandleScope handles(isolate());
+            auto data = v8::ArrayBuffer::New(isolate(), 1024);
+            if (cycle) {
+                auto function = v8::Function::New(context, returnData, data).ToLocalChecked();
+                ASSERT_TRUE(data->Set(context, str("self"), function).FromMaybe(false));
+            } else {
+                v8::FunctionTemplate::New(isolate(), returnData, data);
+            }
+        }
+        collectV8WeakObjects(isolate());
+        // Allow for individual conservative stack roots.
+        EXPECT_GE(m_allocator->frees - before, 12u);
+    }
+    auto function = keptTemplate.Get(isolate())->GetFunction(context).ToLocalChecked();
+    EXPECT_EQ(text(function->Call(context, context->Global(), 0, nullptr).ToLocalChecked()), "template");
+    EXPECT_EQ(text(keptFunction.Get(isolate())->Call(context, context->Global(), 0, nullptr).ToLocalChecked()), "function");
+}
+
+TEST_F(V8CompatSafety, HeapStatisticsReportCurrentCapacity)
+{
+    // Allocation churn must not be reported as current heap capacity.
+    for (size_t i = 0; i < 32; ++i) {
+        void* allocation = Escargot::Memory::gcMallocAtomic(1024 * 1024);
+        Escargot::Memory::gcFree(allocation);
+    }
+    v8::HeapStatistics statistics;
+    isolate()->GetHeapStatistics(&statistics);
+    EXPECT_EQ(statistics.total_heap_size(), Escargot::Memory::heapSize());
+    EXPECT_EQ(statistics.used_heap_size(), Escargot::Memory::allocatedHeapSize());
+    EXPECT_LE(statistics.used_heap_size(), statistics.total_heap_size());
+    EXPECT_LT(statistics.total_heap_size(), Escargot::Memory::totalSize());
+}
+
+TEST_F(V8CompatSafety, BrowserAsyncResolverCopiesTracedHandles)
+{
+    V8TestHeapTracer tracer;
+    isolate()->SetEmbedderHeapTracer(&tracer);
+    v8::TracedGlobal<v8::Value> root;
+    {
+        v8::HandleScope handles(isolate());
+        root.Reset(isolate(), v8::Promise::Resolver::New(context).ToLocalChecked());
+        root.SetWrapperClassId(7);
+    }
+    auto copied = root.As<v8::Promise::Resolver>();
+    EXPECT_EQ(copied.WrapperClassId(), 0);
+    root.Reset();
+    tracer.retained = &copied.As<v8::Object>();
+    collectV8WeakObjects(isolate());
+    ASSERT_FALSE(copied.IsEmpty());
+    v8::TracedGlobal<v8::Value> assigned;
+    assigned = copied;
+    copied.Reset();
+    tracer.retained = &assigned.As<v8::Object>();
+    collectV8WeakObjects(isolate());
+    auto resolver = assigned.As<v8::Promise::Resolver>().Get(isolate());
+    EXPECT_EQ(resolver->GetIsolate(), isolate());
+    EXPECT_TRUE(resolver->Resolve(context, v8::Integer::New(isolate(), 42)).FromJust());
+    EXPECT_EQ(resolver->GetPromise()->State(), v8::Promise::kFulfilled);
+    EXPECT_EQ(resolver->GetPromise()->Result()->Int32Value(context).FromJust(), 42);
+    isolate()->SetEmbedderHeapTracer(nullptr);
+}
+
+static size_t v8AllocationGCIterationLimit()
+{
+    // Earlier native tests can leave a large reusable heap, especially with
+    // 32-bit objects. Budget enough allocations to exhaust that free space.
+    return 64 + Escargot::Memory::heapSize() / (20000 * sizeof(void*));
+}
+
+TEST_F(V8CompatSafety, WeakCallbacksRunDuringAllocationDrivenGC)
+{
+    v8::Global<v8::Object> weak;
+    V8WeakState state{ &weak };
+    state.requestSecondPass = true;
+    createV8WeakObject(isolate(), &state);
+    clearV8WeakStack();
+    auto before = GC_get_gc_no();
+    // No LowMemoryNotification or explicit native collection. Script allocation
+    // triggers BDWGC, then the API exit drains second-pass callbacks.
+    const size_t iterationLimit = v8AllocationGCIterationLimit();
+    for (size_t i = 0; i < iterationLimit && state.firstPasses == 0; ++i) {
+        v8::HandleScope handles(isolate());
+        eval("for (let i = 0; i < 20000; ++i) { let a = { value: i }; }");
+    }
+    EXPECT_GT(GC_get_gc_no(), before);
+    EXPECT_EQ(state.firstPasses, 1);
+    EXPECT_EQ(state.secondPasses, 1);
+    EXPECT_TRUE(weak.IsEmpty());
+}
+
+struct V8CrossHeapNode {
+    v8::TracedGlobal<v8::Object> wrapper;
+    std::optional<V8CrossHeapNode*> edge;
+    int finalized = 0;
+
+    static void Finalize(const v8::WeakCallbackInfo<void>& info)
+    {
+        auto* node = static_cast<V8CrossHeapNode*>(info.GetParameter());
+        ++node->finalized;
+        node->wrapper.Reset();
+    }
+};
+
+class V8CrossHeapTracer final : public v8::EmbedderHeapTracer {
+public:
+    void RegisterV8References(const std::vector<std::pair<void*, void*>>& fields) override
+    {
+        for (const auto& pair : fields) {
+            auto* node = static_cast<V8CrossHeapNode*>(pair.first);
+            ++reported;
+            if (node->edge.has_value()) {
+                RegisterEmbedderReference(node->edge.value()->wrapper);
+            }
+        }
+    }
+    void TracePrologue(TraceFlags) override { ++prologues; }
+    bool AdvanceTracing(double) override
+    {
+        if (root.has_value()) {
+            RegisterEmbedderReference(root.value()->wrapper);
+        }
+        return true;
+    }
+    bool IsTracingDone() override { return true; }
+    void TraceEpilogue(TraceSummary*) override { ++epilogues; }
+    void EnterFinalPause(EmbedderStackState) override {}
+    std::optional<V8CrossHeapNode*> root;
+    int reported = 0;
+    int prologues = 0;
+    int epilogues = 0;
+};
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+createV8CrossHeapCycle(v8::Isolate* isolate, V8CrossHeapNode* nodes,
+                       bool jsRoot)
+{
+    v8::HandleScope handles(isolate);
+    auto context = isolate->GetCurrentContext();
+    auto objectTemplate = v8::ObjectTemplate::New(isolate);
+    objectTemplate->SetInternalFieldCount(2);
+    for (int i = 0; i < 3; ++i) {
+        auto object = objectTemplate->NewInstance(context).ToLocalChecked();
+        object->SetAlignedPointerInInternalField(0, &nodes[i]);
+        nodes[i].wrapper.Reset(isolate, object);
+        nodes[i].wrapper.SetFinalizationCallback(&nodes[i], V8CrossHeapNode::Finalize);
+        nodes[i].edge = &nodes[(i + 1) % 3];
+        if (jsRoot && i == 0) {
+            EXPECT_TRUE(context->Global()->Set(context, v8::String::NewFromUtf8(isolate, "root").ToLocalChecked(), object).FromJust());
+        }
+    }
+}
+
+TEST_F(V8CompatSafety, CrossHeapCycleFollowsJavaScriptAndNativeEdges)
+{
+    V8CrossHeapTracer tracer;
+    isolate()->SetEmbedderHeapTracer(&tracer);
+    auto nodes = std::make_unique<V8CrossHeapNode[]>(3);
+    createV8CrossHeapCycle(isolate(), nodes.get(), true);
+    collectV8WeakObjects(isolate());
+    EXPECT_GE(tracer.reported, 3);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_FALSE(nodes[i].wrapper.IsEmpty());
+        EXPECT_EQ(nodes[i].finalized, 0);
+    }
+    eval("delete globalThis.root");
+    collectV8WeakObjects(isolate());
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(nodes[i].wrapper.IsEmpty());
+        EXPECT_EQ(nodes[i].finalized, 1);
+    }
+    EXPECT_EQ(tracer.prologues, tracer.epilogues);
+    isolate()->SetEmbedderHeapTracer(nullptr);
+}
+
+TEST_F(V8CompatSafety, CrossHeapNativeRootSurvivesAllocationDrivenGC)
+{
+    V8CrossHeapTracer tracer;
+    isolate()->SetEmbedderHeapTracer(&tracer);
+    auto nodes = std::make_unique<V8CrossHeapNode[]>(3);
+    createV8CrossHeapCycle(isolate(), nodes.get(), false);
+    tracer.root = &nodes[0];
+    clearV8WeakStack();
+    auto before = GC_get_gc_no();
+    const size_t iterationLimit = v8AllocationGCIterationLimit();
+    for (size_t i = 0; i < iterationLimit && GC_get_gc_no() == before; ++i) {
+        v8::HandleScope handles(isolate());
+        eval("for (let i = 0; i < 20000; ++i) { let a = { value: i }; }");
+    }
+    EXPECT_GT(GC_get_gc_no(), before);
+    EXPECT_GE(tracer.reported, 3);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_FALSE(nodes[i].wrapper.IsEmpty());
+        EXPECT_EQ(nodes[i].finalized, 0);
+    }
+    tracer.root.reset();
+    for (size_t i = 0; i < iterationLimit && nodes[2].finalized == 0; ++i) {
+        clearV8WeakStack();
+        v8::HandleScope handles(isolate());
+        eval("for (let i = 0; i < 20000; ++i) { let a = { value: i }; }");
+    }
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(nodes[i].wrapper.IsEmpty());
+        EXPECT_EQ(nodes[i].finalized, 1);
+    }
+    EXPECT_EQ(tracer.prologues, tracer.epilogues);
+    isolate()->SetEmbedderHeapTracer(nullptr);
+}
+
+TEST_F(V8CompatSafety, TracedPrimitiveValuesSurviveCollections)
+{
+    V8CrossHeapTracer tracer;
+    isolate()->SetEmbedderHeapTracer(&tracer);
+    v8::Local<v8::Value> values[] = { v8::Undefined(isolate()), v8::Null(isolate()),
+                                      v8::Boolean::New(isolate(), true), v8::Integer::New(isolate(), 42),
+                                      v8::Number::New(isolate(), 1.25), str("traced string") };
+    std::vector<v8::TracedGlobal<v8::Value>> handles;
+    for (auto value : values)
+        handles.emplace_back(isolate(), value);
+    collectV8WeakObjects(isolate());
+    for (size_t i = 0; i < handles.size(); ++i) {
+        ASSERT_FALSE(handles[i].IsEmpty());
+        EXPECT_TRUE(handles[i].Get(isolate())->Equals(context, values[i]).FromJust());
+    }
+    isolate()->SetEmbedderHeapTracer(nullptr);
+    collectV8WeakObjects(isolate());
+    for (auto& handle : handles)
+        EXPECT_FALSE(handle.IsEmpty());
+}
+
+TEST_F(V8CompatSafety, IsolateDisposalFinalizesRetainedWrappers)
+{
+    struct Native {
+        v8::TracedGlobal<v8::Object> wrapper;
+        int& finalized;
+        Native(int& count)
+            : finalized(count)
+        {
+        }
+    };
+    int finalized = 0;
+    auto* native = new Native(finalized);
+    v8::TracedGlobal<v8::Value> retained;
+    v8::Isolate::CreateParams params;
+    params.array_buffer_allocator_shared = m_allocator;
+    auto* child = v8::Isolate::New(params);
+    {
+        v8::Isolate::Scope entered(child);
+        v8::HandleScope handles(child);
+        auto childContext = v8::Context::New(child);
+        v8::Context::Scope contextScope(childContext);
+        auto object = v8::Object::New(child);
+        retained.Reset(child, object);
+        native->wrapper.Reset(child, object);
+        native->wrapper.SetFinalizationCallback(native, [](const v8::WeakCallbackInfo<void>& info) {
+            auto* native = static_cast<Native*>(info.GetParameter());
+            ++native->finalized;
+            delete native;
+        });
+    }
+    child->Dispose();
+    EXPECT_EQ(finalized, 1);
+    EXPECT_TRUE(retained.IsEmpty());
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(finalized, 1);
+}
+
+class V8LambdaTask final : public v8::Task {
+public:
+    explicit V8LambdaTask(std::function<void()> run)
+        : m_run(std::move(run))
+    {
+    }
+    void Run() override { m_run(); }
+
+private:
+    std::function<void()> m_run;
+};
+
+TEST_F(V8CompatSafety, ForegroundTasksRespectThreadAndNesting)
+{
+    auto platform = v8::platform::NewDefaultPlatform(2);
+    auto runner = platform->GetForegroundTaskRunner(isolate());
+    auto owner = std::this_thread::get_id();
+    std::vector<int> order;
+    auto* instance = isolate();
+    std::thread posting([&] {
+        runner->PostTask(std::make_unique<V8LambdaTask>([&] {
+            EXPECT_EQ(std::this_thread::get_id(), owner);
+            order.push_back(1);
+            runner->PostNonNestableTask(std::make_unique<V8LambdaTask>([&] { order.push_back(3); }));
+            runner->PostTask(std::make_unique<V8LambdaTask>([&] { order.push_back(2); }));
+            EXPECT_TRUE(v8::platform::PumpMessageLoop(platform.get(), instance));
+            EXPECT_FALSE(v8::platform::PumpMessageLoop(platform.get(), instance));
+        }));
+        EXPECT_FALSE(v8::platform::PumpMessageLoop(platform.get(), instance));
+    });
+    posting.join();
+    EXPECT_TRUE(order.empty());
+    EXPECT_TRUE(v8::platform::PumpMessageLoop(platform.get(), instance));
+    EXPECT_EQ(order, (std::vector<int>{ 1, 2 }));
+    EXPECT_TRUE(v8::platform::PumpMessageLoop(platform.get(), instance));
+    EXPECT_EQ(order, (std::vector<int>{ 1, 2, 3 }));
+    runner->PostDelayedTask(std::make_unique<V8LambdaTask>([&] { order.push_back(4); }), 0.02);
+    EXPECT_TRUE(v8::platform::PumpMessageLoop(platform.get(), instance,
+                                              v8::platform::MessageLoopBehavior::kWaitForWork));
+    EXPECT_EQ(order.back(), 4);
+    runner->PostTask(std::make_unique<V8LambdaTask>([&] { ADD_FAILURE() << "Task after shutdown"; }));
+    v8::platform::NotifyIsolateShutdown(platform.get(), instance);
+    runner->PostTask(std::make_unique<V8LambdaTask>([&] { ADD_FAILURE() << "Post after shutdown"; }));
+    EXPECT_FALSE(v8::platform::PumpMessageLoop(platform.get(), instance));
+}
+
+TEST_F(V8CompatSafety, PlatformRunsIdleWorkerAndJobTasks)
+{
+    auto platform = v8::platform::NewDefaultPlatform(2, v8::platform::IdleTaskSupport::kEnabled);
+    class Idle final : public v8::IdleTask {
+    public:
+        Idle(bool& ran, double start)
+            : m_ran(ran)
+            , m_start(start)
+        {
+        }
+        void Run(double deadline) override
+        {
+            EXPECT_GT(deadline, m_start);
+            m_ran = true;
+        }
+
+    private:
+        bool& m_ran;
+        double m_start;
+    };
+    bool idleRan = false;
+    platform->GetForegroundTaskRunner(isolate())->PostIdleTask(
+        std::make_unique<Idle>(idleRan, platform->MonotonicallyIncreasingTime()));
+    EXPECT_FALSE(idleRan);
+    v8::platform::RunIdleTasks(platform.get(), isolate(), 0.1);
+    EXPECT_TRUE(idleRan);
+    std::promise<std::thread::id> completed;
+    auto future = completed.get_future();
+    platform->CallDelayedOnWorkerThread(std::make_unique<V8LambdaTask>([&] {
+                                            completed.set_value(std::this_thread::get_id());
+                                        }),
+                                        0.01);
+    ASSERT_EQ(future.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    EXPECT_NE(future.get(), std::this_thread::get_id());
+    class Job final : public v8::JobTask {
+    public:
+        explicit Job(std::atomic<int>& completed)
+            : m_completed(completed)
+        {
+        }
+        void Run(v8::JobDelegate* delegate) override
+        {
+            EXPECT_LT(delegate->GetTaskId(), 2);
+            if (!delegate->ShouldYield() && m_remaining.fetch_sub(1) > 0)
+                ++m_completed;
+        }
+        size_t GetMaxConcurrency(size_t) const override { return m_remaining > 0 ? 2 : 0; }
+
+    private:
+        std::atomic<int> m_remaining{ 128 };
+        std::atomic<int>& m_completed;
+    };
+    std::atomic<int> jobs{ 0 };
+    auto job = platform->PostJob(v8::TaskPriority::kUserVisible, std::make_unique<Job>(jobs));
+    job->Join();
+    EXPECT_EQ(jobs, 128);
+    EXPECT_FALSE(job->IsActive());
+    EXPECT_FALSE(job->IsValid());
+    platform->CallDelayedOnWorkerThread(std::make_unique<V8LambdaTask>([] {
+                                            ADD_FAILURE() << "Delayed task should be discarded at shutdown";
+                                        }),
+                                        3600);
+    platform.reset();
+}
+
+TEST_F(V8CompatSafety, ReceiverSignatureChecksTemplateInheritance)
+{
+    auto base = v8::FunctionTemplate::New(isolate());
+    auto derived = v8::FunctionTemplate::New(isolate());
+    derived->Inherit(base);
+    auto method = v8::FunctionTemplate::New(isolate(), [](const v8::FunctionCallbackInfo<v8::Value>& info) { info.GetReturnValue().Set(42); }, {}, v8::Signature::New(isolate(), base));
+    expose("Base", base->GetFunction(context).ToLocalChecked());
+    expose("Derived", derived->GetFunction(context).ToLocalChecked());
+    expose("method", method->GetFunction(context).ToLocalChecked());
+    EXPECT_EQ(eval("method.call(new Base())")->Int32Value(context).FromJust(), 42);
+    EXPECT_EQ(eval("method.call(new Derived())")->Int32Value(context).FromJust(), 42);
+    EXPECT_EQ(text(eval("try { method.call({}); } catch(e) { e.name; }")), "TypeError");
+    EXPECT_EQ(text(eval("try { method.call(new Proxy(new Base(), {})); } catch(e) { e.name; }")), "TypeError");
+    EXPECT_EQ(text(eval("try { method.call(null); } catch(e) { e.name; }")), "TypeError");
+}
+
+TEST_F(V8CompatSafety, CallableProxyPreservesReceiverAndExceptions)
+{
+    auto proxy = eval("new Proxy(function(x) { return this.base + x; }, {})");
+    ASSERT_TRUE(proxy->IsFunction());
+    v8::Local<v8::Value> arguments[] = { v8::Integer::New(isolate(), 2) };
+    auto result = proxy.As<v8::Function>()->Call(context, eval("({base: 40})"), 1, arguments);
+    ASSERT_FALSE(result.IsEmpty());
+    EXPECT_EQ(result.ToLocalChecked()->Int32Value(context).FromJust(), 42);
+    auto revoked = eval("var rev = Proxy.revocable(function() {}, {}); rev.revoke(); rev.proxy;");
+    ASSERT_TRUE(revoked->IsFunction());
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(revoked.As<v8::Function>()->Call(context, context->Global(), 0, nullptr).IsEmpty());
+    EXPECT_TRUE(caught.HasCaught());
+}
+
+TEST_F(V8CompatSafety, ThrownObjectIsFormattedOnlyWhenReporting)
+{
+    expose("throwNative", v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                              info.GetIsolate()->ThrowException(info[0]);
+                          }).ToLocalChecked());
+    EXPECT_TRUE(eval("var formats = 0; var error = { toString() { ++formats; return 'error'; } };"
+                     "try { throwNative(error); } catch (e) { e === error && formats === 0; }")
+                    ->BooleanValue(isolate()));
+    v8::TryCatch caught(isolate());
+    isolate()->ThrowException(str("outside JavaScript"));
+    ASSERT_TRUE(caught.HasCaught());
+    EXPECT_EQ(text(caught.Message()->Get()), "Uncaught outside JavaScript");
+}
+
+TEST_F(V8CompatSafety, GlobalTemplateHasSeparateProxyAndGlobalFields)
+{
+    auto constructor = v8::FunctionTemplate::New(isolate());
+    auto instance = constructor->InstanceTemplate();
+    instance->SetInternalFieldCount(2);
+    instance->Set(str("answer"), v8::Integer::New(isolate(), 42));
+    auto globalContext = v8::Context::New(isolate(), nullptr, instance);
+    ASSERT_FALSE(globalContext.IsEmpty());
+    v8::Context::Scope scope(globalContext);
+    auto proxy = globalContext->Global();
+    auto global = proxy->GetPrototype().As<v8::Object>();
+    EXPECT_TRUE(proxy != global);
+    EXPECT_TRUE(constructor->HasInstance(proxy));
+    EXPECT_TRUE(constructor->HasInstance(global));
+    alignas(void*) int first = 1, second = 2;
+    proxy->SetAlignedPointerInInternalField(0, &first);
+    global->SetAlignedPointerInInternalField(0, &second);
+    EXPECT_EQ(proxy->GetAlignedPointerFromInternalField(0), &first);
+    EXPECT_EQ(global->GetAlignedPointerFromInternalField(0), &second);
+    EXPECT_EQ(run("answer", globalContext).ToLocalChecked()->Int32Value(globalContext).FromJust(), 42);
+    EXPECT_TRUE(run("this === globalThis", globalContext).ToLocalChecked()->BooleanValue(isolate()));
+}
+
+TEST_F(V8CompatSafety, LateThenableCannotOverwriteApiSettlement)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    auto resolver = v8::Promise::Resolver::New(context).ToLocalChecked();
+    auto thenable = eval("({ then(resolve) { globalThis.finish = resolve; } })");
+    ASSERT_TRUE(resolver->Resolve(context, thenable).FromMaybe(false));
+    EXPECT_EQ(resolver->GetPromise()->State(), v8::Promise::kPending);
+    ASSERT_TRUE(resolver->Resolve(context, v8::Integer::New(isolate(), 7)).FromMaybe(false));
+    isolate()->PerformMicrotaskCheckpoint();
+    eval("finish(42)");
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(resolver->GetPromise()->State(), v8::Promise::kFulfilled);
+    EXPECT_EQ(resolver->GetPromise()->Result()->Int32Value(context).FromJust(), 7);
+    auto source = v8::Promise::Resolver::New(context).ToLocalChecked();
+    auto target = v8::Promise::Resolver::New(context).ToLocalChecked();
+    ASSERT_TRUE(target->Resolve(context, source->GetPromise()).FromMaybe(false));
+    ASSERT_TRUE(target->Reject(context, str("wins")).FromMaybe(false));
+    ASSERT_TRUE(source->Resolve(context, v8::Integer::New(isolate(), 42)).FromMaybe(false));
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(target->GetPromise()->State(), v8::Promise::kRejected);
+    EXPECT_EQ(text(target->GetPromise()->Result()), "wins");
+}
+
+#endif // ESCARGOT_TEST_V8_COMPAT
+
+} // namespace
+#endif // ESCARGOT_TEST_V8_COMPAT

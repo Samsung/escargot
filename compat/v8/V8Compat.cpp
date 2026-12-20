@@ -1,0 +1,3724 @@
+/*
+ * Copyright (c) 2026-present Samsung Electronics Co., Ltd
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License, version 2.1 or
+ * (at your option) any later version.
+ */
+
+#include "v8.h"
+#include "internal/PlatformLifecycle.h"
+#include <libplatform/libplatform.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <new>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
+namespace v8 {
+
+class ExecutionContextScope {
+public:
+    ExecutionContextScope(Isolate* isolate, Local<Context> context);
+    ~ExecutionContextScope();
+    ExecutionContextScope(const ExecutionContextScope&) = delete;
+    ExecutionContextScope& operator=(const ExecutionContextScope&) = delete;
+
+private:
+    Isolate* m_isolate;
+    Optional<Context*> m_previous;
+};
+
+namespace {
+
+#if defined(__linux__)
+// A large JS buffer may be mostly untouched. calloc can reuse dirty heap
+// pages and eagerly clear the entire buffer. Use zero-filled anonymous
+// pages for both JS-created buffers and the default V8 allocator.
+constexpr size_t mappingThreshold = 1024 * 1024;
+
+Optional<void*> mapArrayBuffer(size_t size)
+{
+    void* mapping = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapping == MAP_FAILED)
+        return {};
+    return mapping;
+}
+#endif
+
+class EscargotPlatform final : public Escargot::PlatformRef {
+public:
+    void* onMallocArrayBufferObjectDataBuffer(size_t size) override
+    {
+#if defined(__linux__)
+        if (size >= mappingThreshold) {
+            auto mapping = mapArrayBuffer(size);
+            if (!mapping) {
+                return nullptr;
+            }
+            return mapping.value();
+        }
+#endif
+        return Escargot::PlatformRef::onMallocArrayBufferObjectDataBuffer(size);
+    }
+
+    void onFreeArrayBufferObjectDataBuffer(void* data, size_t size, void* user) override
+    {
+        if (!data) {
+            return;
+        }
+#if defined(__linux__)
+        if (size >= mappingThreshold) {
+            munmap(data, size);
+            return;
+        }
+#endif
+        Escargot::PlatformRef::onFreeArrayBufferObjectDataBuffer(data, size, user);
+    }
+
+    void* onReallocArrayBufferObjectDataBuffer(void* data, size_t oldSize, size_t size) override
+    {
+#if defined(__linux__)
+        if (oldSize >= mappingThreshold || size >= mappingThreshold) {
+            if (!size) {
+                onFreeArrayBufferObjectDataBuffer(data, oldSize, nullptr);
+                return nullptr;
+            }
+            if (auto* replacement = onMallocArrayBufferObjectDataBuffer(size)) {
+                if (data) {
+                    std::memcpy(replacement, data, std::min(oldSize, size));
+                    onFreeArrayBufferObjectDataBuffer(data, oldSize, nullptr);
+                }
+                return replacement;
+            }
+            return nullptr;
+        }
+#endif
+        return Escargot::PlatformRef::onReallocArrayBufferObjectDataBuffer(data, oldSize, size);
+    }
+
+    void markJSJobEnqueued(Escargot::ContextRef*) override {}
+    void markJSJobFromAnotherThreadExists(Escargot::ContextRef*) override {}
+
+    LoadModuleResult onLoadModule(Escargot::ContextRef*, Escargot::ScriptRef*,
+                                  Escargot::StringRef*, ModuleType) override
+    {
+        return LoadModuleResult(Escargot::ErrorObjectRef::Code::TypeError,
+                                Escargot::StringRef::createFromASCII("module loading is not supported"));
+    }
+
+    void didLoadModule(Escargot::ContextRef*, Escargot::OptionalRef<Escargot::ScriptRef>,
+                       Escargot::ScriptRef*) override
+    {
+    }
+};
+
+bool g_ownsPlatform = false;
+bool g_optimizeForSize = false;
+Optional<Platform*> g_v8Platform;
+std::mutex g_platformMutex;
+thread_local Optional<Isolate*> g_currentIsolate;
+thread_local unsigned g_threadIsolateCount = 0;
+thread_local bool g_ownsThreadInitialization = false;
+thread_local Optional<Escargot::ExecutionStateRef*> g_callbackState;
+std::atomic<unsigned> g_isolateCount{ 0 };
+
+// Cobalt creates its platform on a web module thread and disposes it on
+// shutdown on a different thread. Each isolate thread owns its own GC state.
+void initializePlatformIfNeeded()
+{
+    if (!g_ownsPlatform) {
+        g_ownsPlatform = Escargot::PlatformLifecycle::initializeIfNeeded(
+            []() -> Escargot::PlatformRef* { return new EscargotPlatform(); });
+    }
+}
+
+class CallbackStateScope {
+public:
+    explicit CallbackStateScope(Escargot::ExecutionStateRef* state)
+        : m_previous(g_callbackState)
+    {
+        g_callbackState = state;
+    }
+    ~CallbackStateScope() { g_callbackState = m_previous; }
+
+private:
+    Optional<Escargot::ExecutionStateRef*> m_previous;
+};
+
+std::vector<StackFrame::Frame> copyFrames(
+    const Escargot::GCManagedVector<Escargot::Evaluator::StackTraceData>& trace)
+{
+    std::vector<StackFrame::Frame> result;
+    result.reserve(trace.size());
+    for (size_t i = 0; i < trace.size(); ++i) {
+        const auto& frame = trace[i];
+        result.push_back({
+            frame.functionName == nullptr ? "" : frame.functionName->toStdUTF8String(),
+            frame.srcName == nullptr ? "" : frame.srcName->toStdUTF8String(),
+            static_cast<int>(frame.loc.line),
+            static_cast<int>(frame.loc.column),
+        });
+    }
+    return result;
+}
+
+// Both the template and the resulting function trace their extra data. A
+// persistent handle here would root the callback's data even when the data
+// points back to an otherwise unreachable function.
+struct CallbackData {
+    Isolate* isolate;
+    Optional<FunctionCallback> callback;
+    Escargot::ValueRef* data;
+    Optional<Escargot::FunctionTemplateRef*> receiver;
+    Optional<Escargot::FunctionTemplateRef*> functionTemplate;
+};
+
+CallbackData* makeCallbackData(Isolate* isolate, FunctionCallback callback, Local<Value> data)
+{
+    return new (Escargot::Memory::gcMalloc(sizeof(CallbackData))) CallbackData{
+        isolate, callback ? Optional<FunctionCallback>(callback) : std::nullopt, data.IsEmpty() ? Escargot::ValueRef::createUndefined() : data->escargotValue(), {}, {}
+    };
+}
+
+Local<Value> makeError(Local<String> message, Isolate* isolate,
+                       Escargot::ErrorObjectRef::Code code)
+{
+    if (isolate == nullptr) {
+        isolate = Isolate::GetCurrent();
+    }
+    if (isolate == nullptr || message.IsEmpty()) {
+        return {};
+    }
+    Local<Context> context = isolate->GetCurrentContext();
+    if (context.IsEmpty()) {
+        return {};
+    }
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ErrorObjectRef::Code errorCode,
+           Escargot::StringRef* text) -> Escargot::ValueRef* {
+            return Escargot::ErrorObjectRef::create(state, errorCode, text);
+        },
+        code, message->escargotValue()->asString());
+    if (!result.isSuccessful()) {
+        isolate->setException(result);
+        return {};
+    }
+    return isolate->wrapValue(result.result);
+}
+
+constexpr uint64_t kTemplateFieldsMagic = UINT64_C(0x45535638544d504c);
+constexpr uint64_t kObjectFieldsMagic = UINT64_C(0x455356384f424a46);
+constexpr uint64_t kExternalMagic = UINT64_C(0x455356384558544e);
+
+struct ExternalData {
+    uint64_t magic;
+    Optional<void*> pointer;
+};
+
+struct TemplateFieldsData {
+    uint64_t magic;
+    int count;
+    Optional<Escargot::FunctionTemplateRef*> constructor;
+};
+
+Escargot::ObjectTemplateRef* ensureInstanceTemplate(Escargot::FunctionTemplateRef* functionTemplate)
+{
+    auto* instanceTemplate = functionTemplate->instanceTemplate();
+    if (instanceTemplate->instanceExtraData() == nullptr) {
+        auto* metadata = new (Escargot::Memory::gcMalloc(sizeof(TemplateFieldsData))) TemplateFieldsData{
+            kTemplateFieldsMagic, 0, functionTemplate
+        };
+        instanceTemplate->setInstanceExtraData(metadata);
+    }
+    return instanceTemplate;
+}
+
+struct InternalSlot {
+    Optional<void*> pointer;
+    bool isValue = false;
+};
+
+struct ObjectFieldsData {
+    uint64_t magic;
+    int count;
+    Optional<Escargot::FunctionTemplateRef*> constructor;
+
+    InternalSlot* slots() { return reinterpret_cast<InternalSlot*>(this + 1); }
+};
+
+uint64_t extraDataMagic(void* data)
+{
+    if (data == nullptr) {
+        return 0;
+    }
+    uint64_t magic;
+    std::memcpy(&magic, data, sizeof(magic));
+    return magic;
+}
+
+int internalFieldCount(Escargot::ObjectRef* object)
+{
+    void* data = object->extraData();
+    uint64_t magic = extraDataMagic(data);
+    if (magic == kTemplateFieldsMagic) {
+        return static_cast<TemplateFieldsData*>(data)->count;
+    }
+    if (magic == kObjectFieldsMagic) {
+        return static_cast<ObjectFieldsData*>(data)->count;
+    }
+    return 0;
+}
+
+Optional<ObjectFieldsData*> ensureObjectFields(Escargot::ObjectRef* object)
+{
+    void* data = object->extraData();
+    if (extraDataMagic(data) == kObjectFieldsMagic) {
+        return static_cast<ObjectFieldsData*>(data);
+    }
+    if (extraDataMagic(data) != kTemplateFieldsMagic) {
+        return {};
+    }
+    auto* metadata = static_cast<TemplateFieldsData*>(data);
+    int count = metadata->count;
+    size_t size = sizeof(ObjectFieldsData) + static_cast<size_t>(count) * sizeof(InternalSlot);
+    auto* fields = new (Escargot::Memory::gcMalloc(size)) ObjectFieldsData{
+        kObjectFieldsMagic, count, metadata->constructor
+    };
+    for (int i = 0; i < count; ++i) {
+        new (&fields->slots()[i]) InternalSlot();
+    }
+    object->setExtraData(fields);
+    if (count >= 2)
+        Isolate::GetCurrent()->registerWrapper(object);
+    return fields;
+}
+
+Escargot::ValueRef* runFunctionCallback(Escargot::ExecutionStateRef* state,
+                                        Escargot::ValueRef* thisValue, size_t argc,
+                                        Escargot::ValueRef** argv, bool isConstructorCall)
+{
+    Escargot::FunctionObjectRef* callee = state->resolveCallee().value();
+    CallbackData* callbackData = static_cast<CallbackData*>(callee->extraData());
+    Isolate* isolate = callbackData->isolate;
+    HandleScope scope(isolate);
+    Local<Context> context = isolate->GetCurrentContext();
+    if (context.IsEmpty() || context->escargotContext() != state->context()) {
+        context = isolate->makeLocal<Context>(isolate, state->context());
+    }
+    ExecutionContextScope contextScope(isolate, context);
+    CallbackStateScope callbackScope(state);
+
+    std::vector<Local<Value>> arguments;
+    arguments.reserve(argc);
+    for (size_t i = 0; i < argc; ++i) {
+        arguments.push_back(isolate->wrapValue(argv[i]));
+    }
+    Local<Object> receiver = thisValue->isUndefined() || thisValue->isNull()
+        ? context->Global()
+        : isolate->wrapValue(thisValue->toObject(state)).As<Object>();
+    if (callbackData->receiver.has_value()) {
+        FunctionTemplate signature(callbackData->receiver.value());
+        if (!thisValue->isObject() || !signature.HasInstance(receiver)) {
+            state->throwException(Escargot::ErrorObjectRef::create(state,
+                                                                   Escargot::ErrorObjectRef::Code::TypeError,
+                                                                   Escargot::StringRef::createFromASCII("Illegal invocation")));
+        }
+    }
+    FunctionCallbackInfo<Value> info(
+        isolate, std::move(arguments), receiver,
+        isolate->wrapValue(callbackData->data),
+        isolate->wrapValue(Escargot::ValueRef::createUndefined()),
+        isConstructorCall);
+    if (callbackData->callback.has_value()) {
+        callbackData->callback.value()(info);
+    } else {
+        info.GetReturnValue().Set(receiver);
+    }
+    auto exception = isolate->takeException();
+    if (exception.has_value()) {
+        state->throwException(exception.value());
+        return Escargot::ValueRef::createUndefined();
+    }
+    Escargot::ValueRef* result = info.result().value_or(Escargot::ValueRef::createUndefined());
+    return isConstructorCall && !result->isObject() ? thisValue : result;
+}
+
+Escargot::ValueRef* runFunctionTemplateCallback(
+    Escargot::ExecutionStateRef* state, Escargot::ValueRef* thisValue,
+    size_t argc, Escargot::ValueRef** argv,
+    Escargot::OptionalRef<Escargot::ObjectRef> newTarget)
+{
+    if (newTarget.hasValue() && thisValue->asObject()->extraData() == nullptr) {
+        auto* callbackData = static_cast<CallbackData*>(state->resolveCallee()->extraData());
+        if (callbackData->functionTemplate.has_value()) {
+            auto* instanceTemplate = ensureInstanceTemplate(callbackData->functionTemplate.value());
+            thisValue->asObject()->setExtraData(instanceTemplate->instanceExtraData());
+        }
+    }
+    return runFunctionCallback(state, thisValue, argc, argv, newTarget.hasValue());
+}
+
+} // namespace
+
+struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
+    std::thread::id ownerThread = std::this_thread::get_id();
+    // The registry itself is native memory, and every entry is weak. A JS
+    // wrapper is reported only after the native collector has marked it.
+    // Each object is registered once, when its template fields are materialized.
+    // Moving a holder leaves its GC disappearing-link slot at a stable address.
+    struct Wrapper {
+        Escargot::PersistentRefHolder<Escargot::ObjectRef> holder;
+        bool reported = false;
+    };
+    std::vector<Wrapper> wrappers;
+    bool tracing = false;
+    bool wrappersNeedPrune = false;
+    bool contextsNeedPrune = false;
+
+    static void markStart(void* data)
+    {
+        auto* self = static_cast<Impl*>(data);
+        // An incremental mark can be abandoned and restarted. Finish the old
+        // embedder session before dropping its visited set.
+        markEnd(data);
+        for (auto& wrapper : self->wrappers) {
+            wrapper.reported = false;
+        }
+    }
+
+    static void markEnd(void* data)
+    {
+        auto* self = static_cast<Impl*>(data);
+        self->wrappersNeedPrune = true;
+        self->contextsNeedPrune = true;
+        if (self->tracing) {
+            EmbedderHeapTracer::TraceSummary summary;
+            self->embedderHeapTracer.value()->TraceEpilogue(&summary);
+            self->tracing = false;
+        }
+    }
+
+    void pruneWrappers()
+    {
+        if (!wrappersNeedPrune || tracing) {
+            return;
+        }
+        wrappersNeedPrune = false;
+        wrappers.erase(std::remove_if(wrappers.begin(), wrappers.end(),
+                                      [](Wrapper& wrapper) { return !wrapper.holder.get(); }),
+                       wrappers.end());
+    }
+
+    void trace(Escargot::Memory::GCMarkingContext& context) override
+    {
+        if (!embedderHeapTracer.has_value()) {
+            return;
+        }
+        auto* tracer = embedderHeapTracer.value();
+        tracer->m_markingContext = &context;
+        if (!tracing) {
+            tracing = true;
+            tracer->TracePrologue(EmbedderHeapTracer::kNoFlags);
+            tracer->EnterFinalPause(
+                EmbedderHeapTracer::EmbedderStackState::kMayContainHeapPointers);
+        }
+        std::vector<std::pair<void*, void*>> references;
+        for (auto& wrapper : wrappers) {
+            Escargot::OptionalRef<Escargot::ObjectRef> object = wrapper.holder.get();
+            if (wrapper.reported || !object || !context.isMarked(object.value())) {
+                continue;
+            }
+            auto* fields = static_cast<ObjectFieldsData*>(object->extraData());
+            if (fields->count < 2 || fields->slots()[0].isValue
+                || fields->slots()[1].isValue || !fields->slots()[0].pointer.has_value()) {
+                continue;
+            }
+            wrapper.reported = true;
+            references.emplace_back(fields->slots()[0].pointer.value(), fields->slots()[1].pointer.value_or(nullptr));
+        }
+        if (!references.empty()) {
+            tracer->RegisterV8References(references);
+        }
+        do {
+            tracer->AdvanceTracing(std::numeric_limits<double>::infinity());
+        } while (!tracer->IsTracingDone());
+        tracer->m_markingContext.reset();
+        // RegisterEmbedderReference pushes onto the native mark stack. Its
+        // drain may discover more wrappers and invoke this hook again.
+    }
+
+    struct ContextSettings {
+        explicit ContextSettings(Escargot::ContextRef* context)
+            : owner(context)
+        {
+            owner.setWeak();
+        }
+
+        Escargot::PersistentRefHolder<Escargot::ContextRef> owner;
+        bool allowCodeGeneration = true;
+        std::string codeGenerationError = "Code generation from strings disallowed";
+    };
+
+    struct ExceptionInfo {
+        std::string text;
+        std::string sourceName;
+        Message::Source source;
+        int line = 0;
+        int column = 0;
+        std::vector<StackFrame::Frame> frames;
+    };
+
+    Escargot::PersistentRefHolder<Escargot::VMInstanceRef> vm;
+    std::shared_ptr<ArrayBuffer::Allocator> arrayBufferAllocator;
+    std::vector<std::unique_ptr<Data>> handles;
+    Optional<Context*> currentContext;
+    Optional<Context*> enteredContext;
+    Escargot::PersistentRefHolder<Escargot::ValueRef> exception;
+    ExceptionInfo exceptionInfo;
+    std::array<Optional<void*>, 4> dataSlots;
+    Optional<EmbedderHeapTracer*> embedderHeapTracer;
+    std::vector<TracedGlobalBase*> tracedGlobals;
+    std::vector<std::pair<Isolate::MessageCallback, int>> messageListeners;
+    Optional<TryCatch*> currentTryCatch;
+    std::vector<GCCallback> gcPrologueCallbacks;
+    std::vector<GCCallback> gcEpilogueCallbacks;
+    int64_t externalAllocatedMemory = 0;
+    uintptr_t requestedStackLimit = 0;
+    std::unordered_map<Escargot::ContextRef*, ContextSettings> contextSettings;
+    Optional<ModifyCodeGenerationFromStringsCallback> modifyCodeGeneration;
+    Optional<AllowWasmCodeGenerationCallback> allowWasmCodeGeneration;
+    MicrotasksPolicy microtasksPolicy = MicrotasksPolicy::kAuto;
+    unsigned apiCallDepth = 0;
+    unsigned microtasksScopeDepth = 0;
+    bool runningMicrotasks = false;
+    bool runningWeakSecondPasses = false;
+    std::vector<std::function<void()>> weakSecondPasses;
+};
+
+struct TryCatch::Impl {
+    Escargot::PersistentRefHolder<Escargot::ValueRef> exception;
+    Isolate::Impl::ExceptionInfo info;
+    Escargot::PersistentRefHolder<Escargot::ValueRef> previousException;
+    Isolate::Impl::ExceptionInfo previousInfo;
+};
+
+ExecutionContextScope::ExecutionContextScope(Isolate* isolate, Local<Context> context)
+    : m_isolate(isolate)
+    , m_previous(isolate->m_impl->currentContext)
+{
+    isolate->m_impl->currentContext = context.get();
+}
+
+ExecutionContextScope::~ExecutionContextScope()
+{
+    m_isolate->m_impl->currentContext = m_previous;
+}
+
+class ApiCallScope {
+public:
+    explicit ApiCallScope(Isolate* isolate)
+        : m_isolate(isolate)
+    {
+        ++m_isolate->m_impl->apiCallDepth;
+    }
+
+    ~ApiCallScope()
+    {
+        auto& impl = *m_isolate->m_impl;
+        if (--impl.apiCallDepth == 0) {
+            m_isolate->drainWeakSecondPasses();
+            if (impl.exception.get()) {
+                // A C++ handler owns a caught exception. Do not leave it pending
+                // for a later successful JavaScript call or run jobs on failure.
+                if (impl.currentTryCatch.has_value()) {
+                    m_isolate->takeException();
+                }
+            } else if (impl.microtasksPolicy == MicrotasksPolicy::kAuto) {
+                m_isolate->PerformMicrotaskCheckpoint();
+            }
+        }
+    }
+
+    ApiCallScope(const ApiCallScope&) = delete;
+    ApiCallScope& operator=(const ApiCallScope&) = delete;
+
+private:
+    Isolate* m_isolate;
+};
+
+Value::Value(Escargot::ValueRef* value)
+    : m_value(value)
+{
+}
+
+Data* Value::clone() const { return new Value(escargotValue()); }
+
+// Inlining can spill the weak target's Optional into the caller's frame, where
+// conservative GC keeps seeing it after the query ends. Keep that temporary in
+// this frame and return only bool to callers that do not need the target.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+bool
+TracedGlobalBase::IsEmpty() const
+{
+    return !tracedValue().has_value();
+}
+
+
+bool Value::IsUndefined() const { return escargotValue()->isUndefined(); }
+bool Value::IsNull() const { return escargotValue()->isNull(); }
+bool Value::IsBoolean() const { return escargotValue()->isBoolean(); }
+bool Value::IsNumber() const { return escargotValue()->isNumber(); }
+bool Value::IsString() const { return escargotValue()->isString(); }
+bool Value::IsSymbol() const { return escargotValue()->isSymbol(); }
+bool Value::IsObject() const { return escargotValue()->isObject(); }
+bool Value::IsFunction() const { return escargotValue()->isCallable(); }
+bool Value::IsArray() const { return escargotValue()->isArrayObject(); }
+bool Value::IsArrayBuffer() const { return escargotValue()->isArrayBufferObject(); }
+bool Value::IsSharedArrayBuffer() const { return escargotValue()->isSharedArrayBufferObject(); }
+bool Value::IsArrayBufferView() const { return escargotValue()->isArrayBufferView(); }
+bool Value::IsDataView() const { return escargotValue()->isDataViewObject(); }
+bool Value::IsTypedArray() const { return escargotValue()->isTypedArrayObject(); }
+#define ESCARGOT_V8_TYPED_ARRAY_IS(Name, EscargotName, Element) \
+    bool Value::Is##Name() const { return escargotValue()->is##EscargotName(); }
+ESCARGOT_V8_TYPED_ARRAY_LIST(ESCARGOT_V8_TYPED_ARRAY_IS)
+#undef ESCARGOT_V8_TYPED_ARRAY_IS
+bool Value::IsPromise() const { return escargotValue()->isPromiseObject(); }
+bool Value::IsDate() const { return escargotValue()->isDateObject(); }
+bool Value::IsExternal() const
+{
+    return escargotValue()->isObject()
+        && extraDataMagic(escargotValue()->asObject()->extraData()) == kExternalMagic;
+}
+
+Maybe<double> Value::NumberValue(Local<Context> context) const
+{
+    ApiCallScope callScope(context->GetIsolate());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* value) {
+            return Escargot::ValueRef::create(value->toNumber(state));
+        },
+        escargotValue());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return result.result->asNumber();
+}
+
+Maybe<int32_t> Value::Int32Value(Local<Context> context) const
+{
+    ApiCallScope callScope(context->GetIsolate());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* value) {
+            return Escargot::ValueRef::create(value->toInt32(state));
+        },
+        escargotValue());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return result.result->asInt32();
+}
+
+Maybe<uint32_t> Value::Uint32Value(Local<Context> context) const
+{
+    ApiCallScope callScope(context->GetIsolate());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* value) {
+            return Escargot::ValueRef::create(value->toUint32(state));
+        },
+        escargotValue());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return static_cast<uint32_t>(result.result->asNumber());
+}
+
+Maybe<int64_t> Value::IntegerValue(Local<Context> context) const
+{
+    ApiCallScope callScope(context->GetIsolate());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* value) {
+            return Escargot::ValueRef::create(value->toInteger(state));
+        },
+        escargotValue());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    double integer = result.result->asNumber();
+    if (!std::isfinite(integer)) {
+        return int64_t{ 0 };
+    }
+    double wrapped = std::fmod(integer, 18446744073709551616.0);
+    if (wrapped >= 9223372036854775808.0) {
+        wrapped -= 18446744073709551616.0;
+    } else if (wrapped < -9223372036854775808.0) {
+        wrapped += 18446744073709551616.0;
+    }
+    return static_cast<int64_t>(wrapped);
+}
+
+MaybeLocal<Boolean> Value::ToBoolean(Isolate* isolate) const
+{
+    Local<Context> context = isolate->GetCurrentContext();
+    if (context.IsEmpty()) {
+        return {};
+    }
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* value) {
+            return Escargot::ValueRef::create(value->toBoolean(state));
+        },
+        escargotValue());
+    if (!result.isSuccessful()) {
+        isolate->setException(result);
+        return {};
+    }
+    return isolate->makeLocal<Boolean>(result.result);
+}
+
+bool Value::BooleanValue(Isolate* isolate) const
+{
+    Local<Boolean> result;
+    return ToBoolean(isolate).ToLocal(&result) && result->Value();
+}
+
+MaybeLocal<Number> Value::ToNumber(Local<Context> context) const
+{
+    ApiCallScope callScope(context->GetIsolate());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* value) {
+            return Escargot::ValueRef::create(value->toNumber(state));
+        },
+        escargotValue());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return context->GetIsolate()->makeLocal<Number>(result.result);
+}
+
+MaybeLocal<Object> Value::ToObject(Local<Context> context) const
+{
+    ApiCallScope callScope(context->GetIsolate());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* value) {
+            return static_cast<Escargot::ValueRef*>(value->toObject(state));
+        },
+        escargotValue());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return context->GetIsolate()->makeLocal<Object>(result.result->asObject());
+}
+
+MaybeLocal<String> Value::ToString(Local<Context> context) const
+{
+    ApiCallScope callScope(context->GetIsolate());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* value) -> Escargot::ValueRef* {
+            return value->toString(state);
+        },
+        escargotValue());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return context->GetIsolate()->makeLocal<String>(result.result->asString());
+}
+
+Name::Name(Escargot::ValueRef* value)
+    : Value(value)
+{
+}
+
+Data* Name::clone() const { return new Name(escargotValue()); }
+
+String::String(Escargot::StringRef* value)
+    : Name(value)
+{
+}
+
+Data* String::clone() const { return new String(escargotValue()->asString()); }
+
+MaybeLocal<String> String::NewFromUtf8(Isolate* isolate, const char* data,
+                                       NewStringType, int length)
+{
+    if (length < -1 || (data == nullptr && length != 0)) {
+        return {};
+    }
+    if (length == 0) {
+        return Empty(isolate);
+    }
+    size_t actualLength = length < 0 ? std::strlen(data) : static_cast<size_t>(length);
+    // Avoid creating a large GC-managed decoded buffer only to copy it again
+    // when a script is compiled. The VM can compress this backing store once
+    // it is cold, while StringRef preserves the usual string API semantics.
+    if (actualLength >= 128 * 1024 && Escargot::StringRef::isCompressibleStringEnabled()) {
+        return isolate->makeLocal<String>(Escargot::StringRef::createFromUTF8ToCompressibleString(
+            isolate->escargotVM(), data, actualLength));
+    }
+    return isolate->makeLocal<String>(Escargot::StringRef::createFromUTF8(data, actualLength));
+}
+
+MaybeLocal<String> String::NewFromOneByte(Isolate* isolate, const uint8_t* data,
+                                          NewStringType, int length)
+{
+    if (length < -1 || (data == nullptr && length != 0)) {
+        return {};
+    }
+    if (length == 0) {
+        return Empty(isolate);
+    }
+    size_t actualLength = length < 0
+        ? std::strlen(reinterpret_cast<const char*>(data))
+        : static_cast<size_t>(length);
+    if (actualLength >= 128 * 1024 && Escargot::StringRef::isCompressibleStringEnabled()) {
+        return isolate->makeLocal<String>(Escargot::StringRef::createFromLatin1ToCompressibleString(
+            isolate->escargotVM(), data, actualLength));
+    }
+    return isolate->makeLocal<String>(Escargot::StringRef::createFromLatin1(data, actualLength));
+}
+
+Local<String> String::Empty(Isolate* isolate)
+{
+    return isolate->makeLocal<String>(Escargot::StringRef::emptyString());
+}
+
+int String::Length() const
+{
+    return static_cast<int>(escargotValue()->asString()->length());
+}
+
+int String::Utf8Length(Isolate*) const
+{
+    return static_cast<int>(escargotValue()->asString()->toStdUTF8String(
+                                                           Escargot::StringRef::ReplaceInvalidUtf8)
+                                .size());
+}
+
+int String::WriteUtf8(Isolate*, char* buffer, int length, int* ncharsRef,
+                      int options) const
+{
+    if (buffer == nullptr || length < -1) {
+        return 0;
+    }
+    std::string text = escargotValue()->asString()->toStdUTF8String(
+        options & REPLACE_INVALID_UTF8 ? Escargot::StringRef::ReplaceInvalidUtf8
+                                       : Escargot::StringRef::NoOptions);
+    size_t capacity = length < 0 ? text.size() : static_cast<size_t>(length);
+    size_t written = std::min(text.size(), capacity);
+    std::memcpy(buffer, text.data(), written);
+    if (length >= 0 && written < capacity && !(options & NO_NULL_TERMINATION)) {
+        buffer[written] = '\0';
+    }
+    if (ncharsRef != nullptr) {
+        *ncharsRef = static_cast<int>(escargotValue()->asString()->length());
+    }
+    return static_cast<int>(written);
+}
+
+int String::WriteOneByte(Isolate*, uint8_t* buffer, int start, int length,
+                         int) const
+{
+    if (buffer == nullptr || start < 0 || length < -1) {
+        return 0;
+    }
+    Escargot::StringRef* string = escargotValue()->asString();
+    size_t offset = static_cast<size_t>(start);
+    if (offset >= string->length()) {
+        return 0;
+    }
+    size_t count = string->length() - offset;
+    if (length >= 0) {
+        count = std::min(count, static_cast<size_t>(length));
+    }
+    for (size_t i = 0; i < count; ++i) {
+        buffer[i] = static_cast<uint8_t>(string->charAt(offset + i));
+    }
+    return static_cast<int>(count);
+}
+
+String::Utf8Value::Utf8Value(Isolate* isolate, Local<Value> value)
+{
+    if (value.IsEmpty()) {
+        return;
+    }
+    if (value->IsString()) {
+        m_text = value->escargotValue()->asString()->toStdUTF8String();
+        return;
+    }
+    Local<Context> context = isolate->GetCurrentContext();
+    if (!context.IsEmpty()) {
+        Local<String> converted;
+        if (value->ToString(context).ToLocal(&converted)) {
+            m_text = converted->escargotValue()->asString()->toStdUTF8String();
+        }
+    }
+}
+
+Symbol::Symbol(Escargot::SymbolRef* value)
+    : v8::Name(value)
+{
+}
+
+Data* Symbol::clone() const { return new Symbol(escargotValue()->asSymbol()); }
+
+Local<Symbol> Symbol::New(Isolate* isolate, Local<String> description)
+{
+    Escargot::OptionalRef<Escargot::StringRef> text(
+        description.IsEmpty() ? nullptr : description->escargotValue()->asString());
+    return isolate->makeLocal<Symbol>(Escargot::SymbolRef::create(text));
+}
+
+Local<Symbol> Symbol::GetIterator(Isolate* isolate)
+{
+    return isolate->makeLocal<Symbol>(isolate->escargotVM()->iteratorSymbol());
+}
+
+Local<Symbol> Symbol::GetToStringTag(Isolate* isolate)
+{
+    return isolate->makeLocal<Symbol>(isolate->escargotVM()->toStringTagSymbol());
+}
+
+Local<Value> Symbol::Name() const
+{
+    Isolate* isolate = Isolate::GetCurrent();
+    return isolate->wrapValue(escargotValue()->asSymbol()->descriptionValue());
+}
+
+Number::Number(Escargot::ValueRef* value)
+    : v8::Value(value)
+{
+}
+
+Data* Number::clone() const { return new Number(escargotValue()); }
+
+Local<Number> Number::New(Isolate* isolate, double value)
+{
+    return isolate->makeLocal<Number>(Escargot::ValueRef::create(value));
+}
+
+double Number::Value() const
+{
+    return escargotValue()->asNumber();
+}
+
+Integer::Integer(Escargot::ValueRef* value)
+    : v8::Number(value)
+{
+}
+
+Data* Integer::clone() const { return new Integer(escargotValue()); }
+
+Local<Integer> Integer::New(Isolate* isolate, int32_t value)
+{
+    return isolate->makeLocal<Integer>(Escargot::ValueRef::create(value));
+}
+
+Local<Integer> Integer::NewFromUnsigned(Isolate* isolate, uint32_t value)
+{
+    return isolate->makeLocal<Integer>(Escargot::ValueRef::create(value));
+}
+
+Boolean::Boolean(Escargot::ValueRef* value)
+    : v8::Value(value)
+{
+}
+
+Data* Boolean::clone() const { return new Boolean(escargotValue()); }
+
+Local<Boolean> Boolean::New(Isolate* isolate, bool value)
+{
+    return isolate->makeLocal<Boolean>(Escargot::ValueRef::create(value));
+}
+
+bool Boolean::Value() const
+{
+    return escargotValue()->asBoolean();
+}
+
+Object::Object(Escargot::ObjectRef* value)
+    : Value(value)
+{
+}
+
+Data* Object::clone() const { return new Object(escargotValue()->asObject()); }
+
+Local<Object> Object::New(Isolate* isolate)
+{
+    Local<Context> context = isolate->GetCurrentContext();
+    if (context.IsEmpty()) {
+        return {};
+    }
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state) -> Escargot::ValueRef* {
+            return Escargot::ObjectRef::create(state);
+        });
+    if (!result.isSuccessful()) {
+        isolate->setException(result);
+        return {};
+    }
+    return isolate->makeLocal<Object>(result.result->asObject());
+}
+
+Maybe<bool> Value::Equals(Local<Context> context, Local<Value> other) const
+{
+    ApiCallScope callScope(context->GetIsolate());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(context->escargotContext(), [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* left, Escargot::ValueRef* right) -> Escargot::ValueRef* { return Escargot::ValueRef::create(left->abstractEqualsTo(state, right)); }, escargotValue(), other->escargotValue());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return Just(result.result->asBoolean());
+}
+
+Maybe<bool> Object::DefineOwnProperty(Local<Context> context, Local<Name> key,
+                                      Local<Value> value, PropertyAttribute attributes)
+{
+    ApiCallScope callScope(context->GetIsolate());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(context->escargotContext(), [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object, Escargot::ValueRef* key, Escargot::ValueRef* value, int attributes) -> Escargot::ValueRef* { return Escargot::ValueRef::create(object->defineDataProperty(state, key, value,
+                                                                                                                                                                                                                                                                                                                           !(attributes & ReadOnly), !(attributes & DontEnum), !(attributes & DontDelete))); }, escargotValue()->asObject(), key->escargotValue(), value->escargotValue(), static_cast<int>(attributes));
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return Just(result.result->asBoolean());
+}
+
+Maybe<bool> Object::Delete(Local<Context> context, Local<Value> key)
+{
+    ApiCallScope callScope(context->GetIsolate());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(context->escargotContext(), [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object, Escargot::ValueRef* key) -> Escargot::ValueRef* { return Escargot::ValueRef::create(object->deleteOwnProperty(state, key)); }, escargotValue()->asObject(), key->escargotValue());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return Just(result.result->asBoolean());
+}
+
+Maybe<bool> Object::Delete(Local<Context> context, uint32_t index)
+{
+    return Delete(context, context->GetIsolate()->wrapValue(Escargot::ValueRef::create(index)));
+}
+
+MaybeLocal<Value> Object::Get(Local<Context> context, Local<Value> key)
+{
+    ApiCallScope callScope(context->GetIsolate());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object,
+           Escargot::ValueRef* name) -> Escargot::ValueRef* {
+            return object->get(state, name);
+        },
+        escargotValue()->asObject(), key->escargotValue());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return context->GetIsolate()->wrapValue(result.result);
+}
+
+MaybeLocal<Value> Object::Get(Local<Context> context, uint32_t index)
+{
+    ApiCallScope callScope(context->GetIsolate());
+    return Get(context, context->GetIsolate()->wrapValue(Escargot::ValueRef::create(index)));
+}
+
+MaybeLocal<Array> Object::GetPropertyNames(Local<Context> context)
+{
+    ApiCallScope callScope(context->GetIsolate());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object)
+            -> Escargot::ValueRef* {
+            auto* names = Escargot::ValueVectorRef::create();
+            std::unordered_set<std::string> seen;
+            Escargot::OptionalRef<Escargot::ObjectRef> current = object;
+            while (current.hasValue()) {
+                auto* keys = current.value()->ownPropertyKeys(state);
+                for (size_t i = 0; i < keys->size(); ++i) {
+                    Escargot::ValueRef* key = keys->at(i);
+                    if (!key->isString()) {
+                        continue;
+                    }
+                    if (!seen.insert(key->asString()->toStdUTF8String()).second) {
+                        continue;
+                    }
+                    Escargot::ValueRef* descriptor = current.value()->getOwnPropertyDescriptor(state, key);
+                    if (descriptor->isUndefined()) {
+                        continue;
+                    }
+                    auto* enumerable = Escargot::StringRef::createFromASCII("enumerable");
+                    if (descriptor->asObject()->get(state, enumerable)->toBoolean(state)) {
+                        names->pushBack(key);
+                    }
+                }
+                current = current.value()->getPrototypeObject(state);
+            }
+            return Escargot::ArrayObjectRef::create(state, names);
+        },
+        escargotValue()->asObject());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return context->GetIsolate()->makeLocal<Array>(result.result->asArrayObject());
+}
+
+Maybe<bool> Object::Set(Local<Context> context, Local<Value> key, Local<Value> value)
+{
+    ApiCallScope callScope(context->GetIsolate());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object,
+           Escargot::ValueRef* name, Escargot::ValueRef* newValue) -> Escargot::ValueRef* {
+            return Escargot::ValueRef::create(object->set(state, name, newValue));
+        },
+        escargotValue()->asObject(), key->escargotValue(), value->escargotValue());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return result.result->asBoolean();
+}
+
+Maybe<bool> Object::Set(Local<Context> context, uint32_t index, Local<Value> value)
+{
+    ApiCallScope callScope(context->GetIsolate());
+    return Set(context, context->GetIsolate()->wrapValue(Escargot::ValueRef::create(index)), value);
+}
+
+MaybeLocal<Value> Object::CallAsFunction(Local<Context> context,
+                                         Local<Value> receiver, int argc,
+                                         Local<Value> argv[])
+{
+    ApiCallScope callScope(context->GetIsolate());
+    if (argc < 0 || (argc != 0 && argv == nullptr)) {
+        return {};
+    }
+    std::vector<Escargot::ValueRef*> arguments;
+    arguments.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) {
+        arguments.push_back(argv[i].IsEmpty()
+                                ? Escargot::ValueRef::createUndefined()
+                                : argv[i]->escargotValue());
+    }
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* callable,
+           Escargot::ValueRef* thisValue, size_t count,
+           Escargot::ValueRef** values) -> Escargot::ValueRef* {
+            return callable->call(state, thisValue, count, values);
+        },
+        escargotValue(),
+        receiver.IsEmpty() ? Escargot::ValueRef::createUndefined()
+                           : receiver->escargotValue(),
+        arguments.size(), arguments.data());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return context->GetIsolate()->wrapValue(result.result);
+}
+
+WeakCallbackFields weakCallbackFields(Escargot::ObjectRef* object)
+{
+    WeakCallbackFields result;
+    void* data = object->extraData();
+    if (extraDataMagic(data) == kObjectFieldsMagic) {
+        auto* fields = static_cast<ObjectFieldsData*>(data);
+        for (int i = 0; i < kEmbedderFieldsInWeakCallback && i < fields->count; ++i) {
+            const auto& slot = fields->slots()[i];
+            if (!slot.isValue && slot.pointer.has_value()) {
+                result[i] = slot.pointer;
+            }
+        }
+    }
+    return result;
+}
+
+Local<Value> Object::GetPrototype()
+{
+    auto* isolate = Isolate::GetCurrent();
+    auto* object = escargotValue()->asObject();
+    // V8 exposes its hidden global object through the C++ API, while JS
+    // Object.getPrototypeOf(globalThis) observes the global template prototype.
+    if (object->isGlobalObjectProxyObject()) {
+        return isolate->wrapValue(object->asGlobalObjectProxyObject()->target());
+    }
+    auto result = Escargot::Evaluator::executeWithDeferredSource(isolate->GetCurrentContext()->escargotContext(), [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object) -> Escargot::ValueRef* { return object->getPrototype(state); }, object);
+    if (!result.isSuccessful()) {
+        isolate->setException(result);
+        return {};
+    }
+    return isolate->wrapValue(result.result);
+}
+
+Maybe<bool> Object::SetPrototype(Local<Context> context, Local<Value> prototype)
+{
+    ApiCallScope callScope(context->GetIsolate());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(context->escargotContext(), [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object, Escargot::ValueRef* prototype) -> Escargot::ValueRef* { return Escargot::ValueRef::create(object->setPrototype(state, prototype)); }, escargotValue()->asObject(), prototype->escargotValue());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return Just(result.result->asBoolean());
+}
+
+int Object::InternalFieldCount() const
+{
+    return internalFieldCount(escargotValue()->asObject());
+}
+
+void Object::SetAlignedPointerInInternalField(int index, void* value)
+{
+    auto* object = escargotValue()->asObject();
+    if (index < 0 || index >= internalFieldCount(object)) {
+        return;
+    }
+    auto fields = ensureObjectFields(object);
+    if (fields.has_value()) {
+        fields.value()->slots()[index] = { value == nullptr ? Optional<void*>() : Optional<void*>(value), false };
+    }
+}
+
+void* Object::GetAlignedPointerFromInternalField(int index) const
+{
+    auto* object = escargotValue()->asObject();
+    if (index < 0 || index >= internalFieldCount(object)) {
+        return nullptr;
+    }
+    void* data = object->extraData();
+    if (extraDataMagic(data) != kObjectFieldsMagic) {
+        return nullptr;
+    }
+    InternalSlot& slot = static_cast<ObjectFieldsData*>(data)->slots()[index];
+    return slot.isValue ? nullptr : slot.pointer.value_or(nullptr);
+}
+
+void Object::SetInternalField(int index, Local<Value> value)
+{
+    auto* object = escargotValue()->asObject();
+    if (index < 0 || index >= internalFieldCount(object)) {
+        return;
+    }
+    auto fields = ensureObjectFields(object);
+    if (fields.has_value()) {
+        fields.value()->slots()[index] = {
+            value.IsEmpty() ? Escargot::ValueRef::createUndefined() : value->escargotValue(), true
+        };
+    }
+}
+
+Local<Value> Object::GetInternalField(int index) const
+{
+    auto* object = escargotValue()->asObject();
+    if (index < 0 || index >= internalFieldCount(object)) {
+        return {};
+    }
+    void* data = object->extraData();
+    if (extraDataMagic(data) != kObjectFieldsMagic) {
+        return Undefined(Isolate::GetCurrent());
+    }
+    InternalSlot& slot = static_cast<ObjectFieldsData*>(data)->slots()[index];
+    return slot.isValue && slot.pointer.has_value()
+        ? Isolate::GetCurrent()->wrapValue(static_cast<Escargot::ValueRef*>(slot.pointer.value()))
+        : Undefined(Isolate::GetCurrent());
+}
+
+Array::Array(Escargot::ArrayObjectRef* value)
+    : Object(value)
+{
+}
+
+Data* Array::clone() const { return new Array(escargotValue()->asArrayObject()); }
+
+Local<Array> Array::New(Isolate* isolate, int length)
+{
+    Local<Context> context = isolate->GetCurrentContext();
+    if (context.IsEmpty() || length < 0) {
+        return {};
+    }
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, uint64_t size) -> Escargot::ValueRef* {
+            return Escargot::ArrayObjectRef::create(state, size);
+        },
+        static_cast<uint64_t>(length));
+    if (!result.isSuccessful()) {
+        isolate->setException(result);
+        return {};
+    }
+    return isolate->makeLocal<Array>(result.result->asArrayObject());
+}
+
+Local<Array> Array::New(Isolate* isolate, Local<Value>* elements, size_t length)
+{
+    if (length > static_cast<size_t>(std::numeric_limits<int>::max())
+        || (length != 0 && elements == nullptr))
+        return {};
+    auto context = isolate->GetCurrentContext();
+    if (context.IsEmpty())
+        return {};
+    ApiCallScope callScope(isolate);
+    std::vector<Escargot::ValueRef*> values;
+    values.reserve(length);
+    for (size_t i = 0; i < length; ++i) {
+        values.push_back(elements[i].IsEmpty() ? Escargot::ValueRef::createUndefined()
+                                               : elements[i]->escargotValue());
+    }
+    auto result = Escargot::Evaluator::executeWithDeferredSource(context->escargotContext(), [](Escargot::ExecutionStateRef* state, size_t length, Escargot::ValueRef** values) -> Escargot::ValueRef* {
+            auto* array = Escargot::ArrayObjectRef::create(state, length);
+            for (size_t i = 0; i < length; ++i) {
+                array->defineDataProperty(state, Escargot::ValueRef::create(static_cast<uint32_t>(i)),
+                                          values[i], true, true, true);
+            }
+            return array; }, length, values.data());
+    if (!result.isSuccessful()) {
+        isolate->setException(result);
+        return {};
+    }
+    return isolate->makeLocal<Array>(result.result->asArrayObject());
+}
+
+uint32_t Array::Length() const
+{
+    Isolate* isolate = Isolate::GetCurrent();
+    Local<Context> context = isolate->GetCurrentContext();
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* array)
+            -> Escargot::ValueRef* {
+            return Escargot::ValueRef::create(array->length(state));
+        },
+        escargotValue()->asObject());
+    if (!result.isSuccessful()) {
+        isolate->setException(result);
+        return 0;
+    }
+    return result.result->asUInt32();
+}
+
+ArrayBuffer::ArrayBuffer(Escargot::ArrayBufferObjectRef* value)
+    : Object(value)
+{
+}
+
+Data* ArrayBuffer::clone() const
+{
+    return new ArrayBuffer(escargotValue()->asArrayBufferObject());
+}
+
+namespace {
+class DefaultArrayBufferAllocator final : public ArrayBuffer::Allocator {
+public:
+    void* Allocate(size_t length) override
+    {
+#if defined(__linux__)
+        if (length >= mappingThreshold) {
+            auto mapping = mapArrayBuffer(length);
+            if (!mapping)
+                return nullptr;
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_mappings.insert(mapping.value());
+            return mapping.value();
+        }
+#endif
+        return std::calloc(length, 1);
+    }
+
+    void* AllocateUninitialized(size_t length) override { return std::malloc(length); }
+
+    void Free(void* data, size_t length) override
+    {
+#if defined(__linux__)
+        // Cobalt also transfers malloc-backed data via kInternalized. Only
+        // unmap buffers allocated by this allocator's zero-filled path.
+        if (length >= mappingThreshold) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_mappings.erase(data)) {
+                munmap(data, length);
+                return;
+            }
+        }
+#else
+        (void)length;
+#endif
+        std::free(data);
+    }
+
+#if defined(__linux__)
+private:
+    std::mutex m_mutex;
+    std::unordered_set<void*> m_mappings;
+#endif
+};
+} // namespace
+
+ArrayBuffer::Allocator* ArrayBuffer::Allocator::NewDefaultAllocator()
+{
+    return new DefaultArrayBufferAllocator();
+}
+
+static Escargot::BackingStoreRef* allocatorBackingStore(
+    Escargot::VMInstanceRef* vm, std::shared_ptr<ArrayBuffer::Allocator> allocator,
+    Optional<void*> data, size_t byteLength)
+{
+    // Charge the VM once when it takes ownership, whether the allocator
+    // created fresh storage or the embedder transferred an existing buffer.
+    vm->accountArrayBufferAllocation(byteLength);
+    auto* owner = new std::shared_ptr<ArrayBuffer::Allocator>(std::move(allocator));
+    return Escargot::BackingStoreRef::createNonSharedBackingStore(
+        data.value_or(nullptr), byteLength,
+        [](void* data, size_t length, void* owner) {
+            auto* allocator = static_cast<std::shared_ptr<ArrayBuffer::Allocator>*>(owner);
+            if (data) {
+                (*allocator)->Free(data, length);
+            }
+            delete allocator;
+        },
+        owner);
+}
+
+Local<ArrayBuffer> ArrayBuffer::New(Isolate* isolate, size_t byteLength)
+{
+    auto* vm = isolate->escargotVM();
+    vm->collectGarbageForArrayBufferAllocation(byteLength);
+    auto allocator = isolate->arrayBufferAllocator();
+    Optional<void*> data;
+    if (byteLength) {
+        data = allocator->Allocate(byteLength);
+        if (!data.value_or(nullptr)) {
+            return {};
+        }
+    }
+    auto* store = allocatorBackingStore(vm, std::move(allocator), data, byteLength);
+    return New(isolate, std::make_shared<BackingStore>(store));
+}
+
+Local<ArrayBuffer> ArrayBuffer::New(Isolate* isolate, std::shared_ptr<BackingStore> backingStore)
+{
+    if (!backingStore || backingStore->IsShared()) {
+        return {};
+    }
+    Local<Context> context = isolate->GetCurrentContext();
+    if (context.IsEmpty()) {
+        return {};
+    }
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::BackingStoreRef* store) -> Escargot::ValueRef* {
+            auto* buffer = Escargot::ArrayBufferObjectRef::create(state);
+            buffer->attachBuffer(store);
+            return buffer;
+        },
+        backingStore->escargotBackingStore());
+    if (!result.isSuccessful()) {
+        isolate->setException(result);
+        return {};
+    }
+    return isolate->makeLocal<ArrayBuffer>(result.result->asArrayBufferObject());
+}
+
+Local<ArrayBuffer> ArrayBuffer::New(Isolate* isolate, void* data,
+                                    size_t byteLength, ArrayBufferCreationMode mode)
+{
+    if (data == nullptr && byteLength != 0) {
+        return {};
+    }
+    Local<Context> context = isolate->GetCurrentContext();
+    if (context.IsEmpty()) {
+        return {};
+    }
+    auto* vm = isolate->escargotVM();
+    if (mode == ArrayBufferCreationMode::kInternalized) {
+        vm->collectGarbageForArrayBufferAllocation(byteLength);
+    }
+    auto* backingStore = mode == ArrayBufferCreationMode::kInternalized
+        ? allocatorBackingStore(vm, isolate->arrayBufferAllocator(),
+                                data ? Optional<void*>(data) : std::nullopt, byteLength)
+        : Escargot::BackingStoreRef::createNonSharedBackingStore(
+              data, byteLength, [](void*, size_t, void*) {}, nullptr);
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state,
+           Escargot::BackingStoreRef* store) -> Escargot::ValueRef* {
+            auto* buffer = Escargot::ArrayBufferObjectRef::create(state);
+            buffer->attachBuffer(store);
+            return buffer;
+        },
+        backingStore);
+    if (!result.isSuccessful()) {
+        isolate->setException(result);
+        return {};
+    }
+    return isolate->makeLocal<ArrayBuffer>(result.result->asArrayBufferObject());
+}
+
+size_t ArrayBuffer::ByteLength() const
+{
+    return escargotValue()->asArrayBufferObject()->byteLength();
+}
+
+ArrayBuffer::Contents ArrayBuffer::GetContents() const
+{
+    auto* buffer = escargotValue()->asArrayBufferObject();
+    Contents contents;
+    contents.byteLength = buffer->byteLength();
+    if (auto* bytes = buffer->rawBuffer()) {
+        contents.data = bytes;
+    }
+    return contents;
+}
+
+void ArrayBuffer::Detach()
+{
+    escargotValue()->asArrayBufferObject()->detachArrayBuffer();
+}
+
+std::shared_ptr<BackingStore> ArrayBuffer::GetBackingStore() const
+{
+    auto store = escargotValue()->asArrayBufferObject()->backingStore();
+    return std::make_shared<BackingStore>(store.hasValue() ? store.value()
+                                                           : Escargot::BackingStoreRef::createDefaultNonSharedBackingStore(0));
+}
+
+BackingStore::BackingStore(Escargot::BackingStoreRef* value)
+    : m_value(value)
+{
+}
+
+void* BackingStore::Data() const
+{
+    return m_value.get()->data();
+}
+
+size_t BackingStore::ByteLength() const
+{
+    return m_value.get()->byteLength();
+}
+
+bool BackingStore::IsShared() const
+{
+    return m_value.get()->isShared();
+}
+
+SharedArrayBuffer::SharedArrayBuffer(Escargot::SharedArrayBufferObjectRef* value)
+    : Object(value)
+{
+}
+
+Data* SharedArrayBuffer::clone() const
+{
+    return new SharedArrayBuffer(escargotValue()->asSharedArrayBufferObject());
+}
+
+Local<SharedArrayBuffer> SharedArrayBuffer::New(Isolate* isolate, size_t byteLength)
+{
+    Local<Context> context = isolate->GetCurrentContext();
+    if (context.IsEmpty()) {
+        return {};
+    }
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, size_t size) -> Escargot::ValueRef* {
+            return Escargot::SharedArrayBufferObjectRef::create(state, size);
+        },
+        byteLength);
+    if (!result.isSuccessful()) {
+        isolate->setException(result);
+        return {};
+    }
+    return isolate->makeLocal<SharedArrayBuffer>(
+        result.result->asSharedArrayBufferObject());
+}
+
+Local<SharedArrayBuffer> SharedArrayBuffer::New(
+    Isolate* isolate, std::shared_ptr<BackingStore> backingStore)
+{
+    if (!backingStore) {
+        return {};
+    }
+    Local<Context> context = isolate->GetCurrentContext();
+    if (context.IsEmpty()) {
+        return {};
+    }
+    auto* sharedStore = Escargot::BackingStoreRef::createSharedBackingStore(
+        backingStore->escargotBackingStore());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state,
+           Escargot::BackingStoreRef* store) -> Escargot::ValueRef* {
+            return Escargot::SharedArrayBufferObjectRef::create(state, store);
+        },
+        sharedStore);
+    if (!result.isSuccessful()) {
+        isolate->setException(result);
+        return {};
+    }
+    return isolate->makeLocal<SharedArrayBuffer>(
+        result.result->asSharedArrayBufferObject());
+}
+
+std::shared_ptr<BackingStore> SharedArrayBuffer::GetBackingStore() const
+{
+    auto store = escargotValue()->asSharedArrayBufferObject()->backingStore();
+    return store.hasValue() ? std::make_shared<BackingStore>(store.value())
+                            : std::shared_ptr<BackingStore>();
+}
+
+size_t SharedArrayBuffer::ByteLength() const
+{
+    return escargotValue()->asSharedArrayBufferObject()->byteLength();
+}
+
+ArrayBufferView::ArrayBufferView(Escargot::ArrayBufferViewRef* value)
+    : Object(value)
+{
+}
+
+Data* ArrayBufferView::clone() const
+{
+    return new ArrayBufferView(escargotValue()->asArrayBufferView());
+}
+
+Local<ArrayBuffer> ArrayBufferView::Buffer() const
+{
+    auto* value = escargotValue()->asArrayBufferView()->buffer();
+    if (!value->isArrayBufferObject()) {
+        return {};
+    }
+    return Isolate::GetCurrent()->makeLocal<ArrayBuffer>(value->asArrayBufferObject());
+}
+
+size_t ArrayBufferView::ByteOffset() const
+{
+    return escargotValue()->asArrayBufferView()->byteOffset();
+}
+
+size_t ArrayBufferView::ByteLength() const
+{
+    return escargotValue()->asArrayBufferView()->byteLength();
+}
+
+size_t ArrayBufferView::CopyContents(void* destination, size_t byteLength) const
+{
+    auto* view = escargotValue()->asArrayBufferView();
+    size_t count = std::min(byteLength, view->byteLength());
+    if (count != 0)
+        std::memcpy(destination, view->rawBuffer(), count);
+    return count;
+}
+
+TypedArray::TypedArray(Escargot::ArrayBufferViewRef* value)
+    : ArrayBufferView(value)
+{
+}
+
+Data* TypedArray::clone() const
+{
+    return new TypedArray(escargotValue()->asArrayBufferView());
+}
+
+size_t TypedArray::Length() const
+{
+    return escargotValue()->asArrayBufferView()->arrayLength();
+}
+
+#define ESCARGOT_V8_DEFINE_TYPED_ARRAY(Name, EscargotName, Element)               \
+    Name::Name(Escargot::EscargotName##Ref* value)                                \
+        : TypedArray(value)                                                       \
+    {                                                                             \
+    }                                                                             \
+    Data* Name::clone() const                                                     \
+    {                                                                             \
+        return new Name(escargotValue()->as##EscargotName());                     \
+    }                                                                             \
+    Local<Name> Name::New(Local<ArrayBuffer> buffer, size_t byteOffset,           \
+                          size_t length)                                          \
+    {                                                                             \
+        if (buffer.IsEmpty() || byteOffset > buffer->ByteLength()                 \
+            || byteOffset % sizeof(Element) != 0                                  \
+            || length > (buffer->ByteLength() - byteOffset) / sizeof(Element)) {  \
+            return {};                                                            \
+        }                                                                         \
+        Isolate* isolate = Isolate::GetCurrent();                                 \
+        Local<Context> context = isolate->GetCurrentContext();                    \
+        if (context.IsEmpty()) {                                                  \
+            return {};                                                            \
+        }                                                                         \
+        auto result = Escargot::Evaluator::executeWithDeferredSource(             \
+            context->escargotContext(),                                           \
+            [](Escargot::ExecutionStateRef* state,                                \
+               Escargot::ArrayBufferObjectRef* backing, size_t offset,            \
+               size_t count) -> Escargot::ValueRef* {                             \
+                auto* view = Escargot::EscargotName##Ref::create(state);          \
+                view->setBuffer(backing, offset, count * sizeof(Element), count); \
+                return view;                                                      \
+            },                                                                    \
+            buffer->escargotValue()->asArrayBufferObject(), byteOffset, length);  \
+        if (!result.isSuccessful()) {                                             \
+            isolate->setException(result);                                        \
+            return {};                                                            \
+        }                                                                         \
+        return isolate->makeLocal<Name>(result.result->as##EscargotName());       \
+    }
+ESCARGOT_V8_TYPED_ARRAY_LIST(ESCARGOT_V8_DEFINE_TYPED_ARRAY)
+#undef ESCARGOT_V8_DEFINE_TYPED_ARRAY
+
+DataView::DataView(Escargot::DataViewObjectRef* value)
+    : ArrayBufferView(value)
+{
+}
+
+Data* DataView::clone() const
+{
+    return new DataView(escargotValue()->asDataViewObject());
+}
+
+Local<DataView> DataView::New(Local<ArrayBuffer> buffer, size_t byteOffset,
+                              size_t byteLength)
+{
+    if (buffer.IsEmpty() || byteOffset > buffer->ByteLength()
+        || byteLength > buffer->ByteLength() - byteOffset) {
+        return {};
+    }
+    Isolate* isolate = Isolate::GetCurrent();
+    Local<Context> context = isolate->GetCurrentContext();
+    if (context.IsEmpty()) {
+        return {};
+    }
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state,
+           Escargot::ArrayBufferObjectRef* backing, size_t offset,
+           size_t length) -> Escargot::ValueRef* {
+            auto* view = Escargot::DataViewObjectRef::create(state);
+            view->setBuffer(backing, offset, length);
+            return view;
+        },
+        buffer->escargotValue()->asArrayBufferObject(), byteOffset, byteLength);
+    if (!result.isSuccessful()) {
+        isolate->setException(result);
+        return {};
+    }
+    return isolate->makeLocal<DataView>(result.result->asDataViewObject());
+}
+
+Date::Date(Escargot::DateObjectRef* value)
+    : Object(value)
+{
+}
+
+Data* Date::clone() const
+{
+    return new Date(escargotValue()->asDateObject());
+}
+
+MaybeLocal<Value> Date::New(Local<Context> context, double time)
+{
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, double value) -> Escargot::ValueRef* {
+            auto* date = Escargot::DateObjectRef::create(state);
+            date->setTimeValue(state, Escargot::ValueRef::create(value));
+            return date;
+        },
+        time);
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return Local<Value>(context->GetIsolate()->makeLocal<Date>(
+        result.result->asDateObject()));
+}
+
+double Date::ValueOf() const
+{
+    return escargotValue()->asDateObject()->primitiveValue();
+}
+
+External::External(Escargot::ObjectRef* value)
+    : v8::Value(value)
+{
+}
+
+Data* External::clone() const
+{
+    return new External(escargotValue()->asObject());
+}
+
+Local<External> External::New(Isolate* isolate, void* value)
+{
+    Local<Context> context = isolate->GetCurrentContext();
+    if (context.IsEmpty()) {
+        return {};
+    }
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state) -> Escargot::ValueRef* {
+            return Escargot::ObjectRef::create(state);
+        });
+    if (!result.isSuccessful()) {
+        isolate->setException(result);
+        return {};
+    }
+    auto* metadata = new (Escargot::Memory::gcMalloc(sizeof(ExternalData))) ExternalData{
+        kExternalMagic, value == nullptr ? Optional<void*>() : Optional<void*>(value)
+    };
+    result.result->asObject()->setExtraData(metadata);
+    return isolate->makeLocal<External>(result.result->asObject());
+}
+
+void* External::Value() const
+{
+    void* data = escargotValue()->asObject()->extraData();
+    return extraDataMagic(data) == kExternalMagic
+        ? static_cast<ExternalData*>(data)->pointer.value_or(nullptr)
+        : nullptr;
+}
+
+Promise::Promise(Escargot::PromiseObjectRef* value)
+    : Object(value)
+{
+}
+
+Data* Promise::clone() const
+{
+    return new Promise(escargotValue()->asPromiseObject());
+}
+
+Promise::PromiseState Promise::State() const
+{
+    switch (escargotValue()->asPromiseObject()->state()) {
+    case Escargot::PromiseObjectRef::Pending:
+        return kPending;
+    case Escargot::PromiseObjectRef::FulFilled:
+        return kFulfilled;
+    case Escargot::PromiseObjectRef::Rejected:
+        return kRejected;
+    }
+    return kPending;
+}
+
+Local<Value> Promise::Result() const
+{
+    return Isolate::GetCurrent()->wrapValue(
+        escargotValue()->asPromiseObject()->promiseResult());
+}
+
+MaybeLocal<Promise> Promise::Then(Local<Context> context,
+                                  Local<Function> onFulfilled,
+                                  Local<Function> onRejected)
+{
+    ApiCallScope callScope(context->GetIsolate());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::PromiseObjectRef* promise,
+           Escargot::ValueRef* fulfilled, Escargot::ValueRef* rejected)
+            -> Escargot::ValueRef* {
+            return rejected->isUndefined()
+                ? promise->then(state, fulfilled)
+                : promise->then(state, fulfilled, rejected);
+        },
+        escargotValue()->asPromiseObject(),
+        onFulfilled.IsEmpty() ? Escargot::ValueRef::createUndefined()
+                              : onFulfilled->escargotValue(),
+        onRejected.IsEmpty() ? Escargot::ValueRef::createUndefined()
+                             : onRejected->escargotValue());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return context->GetIsolate()->makeLocal<Promise>(result.result->asPromiseObject());
+}
+
+Promise::Resolver::Resolver(Escargot::PromiseObjectRef* value)
+    : Object(value)
+{
+}
+
+Data* Promise::Resolver::clone() const
+{
+    return new Resolver(escargotValue()->asPromiseObject());
+}
+
+MaybeLocal<Promise::Resolver> Promise::Resolver::New(Local<Context> context)
+{
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state) -> Escargot::ValueRef* {
+            return Escargot::PromiseObjectRef::create(state);
+        });
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return context->GetIsolate()->makeLocal<Resolver>(result.result->asPromiseObject());
+}
+
+Local<Promise> Promise::Resolver::GetPromise() const
+{
+    return Isolate::GetCurrent()->makeLocal<Promise>(escargotValue()->asPromiseObject());
+}
+
+Maybe<bool> Promise::Resolver::Resolve(Local<Context> context, Local<Value> value)
+{
+    Isolate* isolate = context->GetIsolate();
+    ApiCallScope callScope(isolate);
+    auto* promise = escargotValue()->asPromiseObject();
+    if (promise->state() != Escargot::PromiseObjectRef::Pending) {
+        return true;
+    }
+    Escargot::PersistentRefHolder<Escargot::ValueRef> getterException;
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::PromiseObjectRef* promise,
+           Escargot::ValueRef* resolution,
+           Escargot::PersistentRefHolder<Escargot::ValueRef>* exception) -> Escargot::ValueRef* {
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+            auto caught = promise->resolveWithCheckpoint(state, resolution, [](Escargot::ExecutionStateRef*) {
+                Isolate::GetCurrent()->PerformMicrotaskCheckpoint();
+            });
+#else
+            auto caught = promise->resolve(state, resolution);
+#endif
+            if (caught.hasValue()) {
+                exception->reset(caught.value());
+            }
+            return Escargot::ValueRef::create(true);
+        },
+        promise, value->escargotValue(), &getterException);
+    if (!result.isSuccessful()) {
+        isolate->setException(result);
+        return {};
+    }
+    if (getterException.get()) {
+        isolate->recordHandledException(getterException.get());
+    }
+
+    return true;
+}
+
+Maybe<bool> Promise::Resolver::Reject(Local<Context> context, Local<Value> value)
+{
+    Isolate* isolate = context->GetIsolate();
+    ApiCallScope callScope(isolate);
+    auto* promise = escargotValue()->asPromiseObject();
+    if (promise->state() != Escargot::PromiseObjectRef::Pending) {
+        return true;
+    }
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::PromiseObjectRef* promise,
+           Escargot::ValueRef* reason) -> Escargot::ValueRef* {
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+            promise->rejectWithCheckpoint(state, reason, [](Escargot::ExecutionStateRef*) {
+                Isolate::GetCurrent()->PerformMicrotaskCheckpoint();
+            });
+#else
+            promise->reject(state, reason);
+#endif
+            return Escargot::ValueRef::create(true);
+        },
+        promise, value->escargotValue());
+    if (!result.isSuccessful()) {
+        isolate->setException(result);
+        return {};
+    }
+
+    return true;
+}
+
+Function::Function(Escargot::ValueRef* value)
+    : Object(value->asObject())
+{
+}
+
+Data* Function::clone() const { return new Function(escargotValue()); }
+
+MaybeLocal<Function> Function::New(Local<Context> context, FunctionCallback callback,
+                                   Local<Value> data, int length)
+{
+    if (callback == nullptr || length < 0) {
+        return {};
+    }
+    Isolate* isolate = context->GetIsolate();
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, int argc) -> Escargot::ValueRef* {
+            auto* name = Escargot::AtomicStringRef::create(state->context(), "");
+            Escargot::FunctionObjectRef::NativeFunctionInfo info(
+                name, runFunctionCallback, static_cast<size_t>(argc), true, false);
+            return Escargot::FunctionObjectRef::create(state, info);
+        },
+        length);
+    if (!result.isSuccessful()) {
+        isolate->setException(result);
+        return {};
+    }
+    auto* function = result.result->asFunctionObject();
+    function->setExtraData(makeCallbackData(isolate, callback, data));
+    return isolate->makeLocal<Function>(function);
+}
+
+MaybeLocal<Value> Function::Call(Local<Context> context, Local<Value> receiver,
+                                 int argc, Local<Value> argv[])
+{
+    ApiCallScope callScope(context->GetIsolate());
+    if (argc < 0 || (argc != 0 && argv == nullptr)) {
+        return {};
+    }
+    std::vector<Escargot::ValueRef*> arguments;
+    arguments.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) {
+        arguments.push_back(argv[i].IsEmpty()
+                                ? Escargot::ValueRef::createUndefined()
+                                : argv[i]->escargotValue());
+    }
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* function,
+           Escargot::ValueRef* thisValue, size_t count,
+           Escargot::ValueRef** values) -> Escargot::ValueRef* {
+            return function->call(state, thisValue, count, values);
+        },
+        escargotValue(),
+        receiver.IsEmpty() ? Escargot::ValueRef::createUndefined() : receiver->escargotValue(),
+        arguments.size(), arguments.data());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return context->GetIsolate()->wrapValue(result.result);
+}
+
+MaybeLocal<Object> Function::NewInstance(Local<Context> context, int argc, Local<Value> argv[])
+{
+    ApiCallScope callScope(context->GetIsolate());
+    if (argc < 0 || (argc != 0 && argv == nullptr))
+        return {};
+    std::vector<Escargot::ValueRef*> arguments;
+    arguments.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) {
+        arguments.push_back(argv[i].IsEmpty() ? Escargot::ValueRef::createUndefined()
+                                              : argv[i]->escargotValue());
+    }
+    auto result = Escargot::Evaluator::executeWithDeferredSource(context->escargotContext(), [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* function, size_t argc, Escargot::ValueRef** argv) -> Escargot::ValueRef* { return function->construct(state, argc, argv); }, escargotValue(), arguments.size(), arguments.data());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return context->GetIsolate()->wrapValue(result.result).As<Object>();
+}
+
+Template::Template(Escargot::TemplateRef* value)
+    : m_template(value)
+{
+}
+
+void Template::Set(Local<Name> name, Local<Value> value, PropertyAttribute attributes)
+{
+    escargotTemplate()->set(name->escargotValue(), value->escargotValue(),
+                            !(attributes & ReadOnly), !(attributes & DontEnum),
+                            !(attributes & DontDelete));
+}
+
+void Template::Set(Local<Name> name, Local<FunctionTemplate> value,
+                   PropertyAttribute attributes)
+{
+    if (name->IsString()) {
+        value->escargotFunctionTemplate()->setInferredName(
+            Escargot::AtomicStringRef::create(Isolate::GetCurrent()->escargotVM(),
+                                              name->escargotValue()->asString()));
+    }
+    escargotTemplate()->set(name->escargotValue(), value->escargotTemplate(),
+                            !(attributes & ReadOnly), !(attributes & DontEnum),
+                            !(attributes & DontDelete));
+}
+
+void Template::SetAccessorProperty(Local<Name> name, Local<FunctionTemplate> getter,
+                                   Local<FunctionTemplate> setter,
+                                   PropertyAttribute attributes)
+{
+    escargotTemplate()->setAccessorProperty(
+        name->escargotValue(),
+        getter.IsEmpty() ? nullptr : getter->escargotFunctionTemplate(),
+        setter.IsEmpty() ? nullptr : setter->escargotFunctionTemplate(),
+        !(attributes & DontEnum), !(attributes & DontDelete));
+}
+
+PropertyDescriptor::PropertyDescriptor(Isolate* isolate,
+                                       const Escargot::ObjectPropertyDescriptorRef& descriptor)
+{
+    if (descriptor.hasValue())
+        m_value = isolate->wrapValue(descriptor.value());
+    if (descriptor.hasGetter())
+        m_get = isolate->wrapValue(descriptor.getter());
+    if (descriptor.hasSetter())
+        m_set = isolate->wrapValue(descriptor.setter());
+    if (descriptor.hasWritable())
+        m_writable = descriptor.isWritable();
+    if (descriptor.hasEnumerable())
+        m_enumerable = descriptor.isEnumerable();
+    if (descriptor.hasConfigurable())
+        m_configurable = descriptor.isConfigurable();
+}
+
+namespace {
+template <typename Key>
+struct PropertyHandlerData {
+    using Configuration = PropertyHandlerConfiguration<Key>;
+    Isolate* isolate;
+    Configuration configuration;
+    Optional<Escargot::ValueRef*> data;
+
+    PropertyHandlerData(Isolate* isolate, const Configuration& configuration)
+        : isolate(isolate)
+        , configuration(configuration)
+    {
+        if (!configuration.data.IsEmpty())
+            data = configuration.data->escargotValue();
+        // Locals belong to the caller's HandleScope; keep the native value in
+        // this GC-scanned record, which is owned by the native template/objects.
+        this->configuration.data = {};
+    }
+
+    Key key(Escargot::ExecutionStateRef* state, Escargot::ValueRef* name)
+    {
+        if constexpr (std::is_same<Key, uint32_t>::value) {
+            return name->toUint32(state);
+        } else {
+            return isolate->wrapValue(name->isSymbol() ? name : name->toString(state)).template As<Name>();
+        }
+    }
+
+    template <typename T, typename Callback>
+    Escargot::OptionalRef<Escargot::ValueRef> invoke(
+        Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
+        Escargot::ValueRef* receiver, Callback callback)
+    {
+        HandleScope handles(isolate);
+        auto context = isolate->makeLocal<Context>(isolate, state->context());
+        ExecutionContextScope contextScope(isolate, context);
+        CallbackStateScope callbackScope(state);
+        PropertyCallbackInfo<T> info(isolate, isolate->wrapValue(self).template As<Object>(),
+                                     isolate->wrapValue(receiver->toObject(state)).template As<Object>(),
+                                     isolate->wrapValue(data.value_or(Escargot::ValueRef::createUndefined())));
+        callback(info);
+        auto exception = isolate->takeException();
+        if (exception.has_value())
+            state->throwException(exception.value());
+        return Escargot::OptionalRef<Escargot::ValueRef>(info.result().value_or(nullptr));
+    }
+
+    static Escargot::OptionalRef<Escargot::ValueRef> getter(
+        Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
+        Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name)
+    {
+        auto* handler = static_cast<PropertyHandlerData*>(data);
+        return handler->template invoke<Value>(state, self, receiver, [&](const auto& info) {
+            handler->configuration.getter(handler->key(state, name), info);
+        });
+    }
+    static Escargot::OptionalRef<Escargot::ValueRef> setter(
+        Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
+        Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name, Escargot::ValueRef* value)
+    {
+        auto* handler = static_cast<PropertyHandlerData*>(data);
+        auto result = handler->template invoke<Value>(state, self, receiver, [&](const auto& info) {
+            handler->configuration.setter(handler->key(state, name), handler->isolate->wrapValue(value), info);
+        });
+        // Any returned value means the assignment was intercepted, including
+        // false/undefined. Native handlers use a boolean success result.
+        return result.hasValue() ? Escargot::OptionalRef<Escargot::ValueRef>(Escargot::ValueRef::create(true))
+                                 : Escargot::OptionalRef<Escargot::ValueRef>();
+    }
+    static Escargot::ObjectTemplatePropertyAttribute query(
+        Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
+        Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name)
+    {
+        auto* handler = static_cast<PropertyHandlerData*>(data);
+        auto result = handler->template invoke<Integer>(state, self, receiver, [&](const auto& info) {
+            handler->configuration.query(handler->key(state, name), info);
+        });
+        using Attribute = Escargot::ObjectTemplatePropertyAttribute;
+        if (!result.hasValue())
+            return Attribute::PropertyAttributeNotExist;
+        int flags = result.value()->toInt32(state);
+        auto attributes = Attribute::PropertyAttributeExist;
+        if (!(flags & ReadOnly))
+            attributes = attributes | Attribute::PropertyAttributeWritable;
+        if (!(flags & DontEnum))
+            attributes = attributes | Attribute::PropertyAttributeEnumerable;
+        if (!(flags & DontDelete))
+            attributes = attributes | Attribute::PropertyAttributeConfigurable;
+        return attributes;
+    }
+    static Escargot::OptionalRef<Escargot::ValueRef> deleter(
+        Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
+        Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name)
+    {
+        auto* handler = static_cast<PropertyHandlerData*>(data);
+        return handler->template invoke<Boolean>(state, self, receiver, [&](const auto& info) {
+            handler->configuration.deleter(handler->key(state, name), info);
+        });
+    }
+    static Escargot::ValueVectorRef* enumerator(
+        Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
+        Escargot::ValueRef* receiver, void* data)
+    {
+        auto* handler = static_cast<PropertyHandlerData*>(data);
+        auto result = handler->template invoke<Array>(state, self, receiver, [&](const auto& info) {
+            handler->configuration.enumerator(info);
+        });
+        auto* keys = Escargot::ValueVectorRef::create();
+        if (result.hasValue() && result.value()->isArrayObject()) {
+            auto* array = result.value()->asArrayObject();
+            for (uint32_t i = 0; i < array->length(state); ++i) {
+                keys->pushBack(array->get(state, Escargot::ValueRef::create(i)));
+            }
+        }
+        return keys;
+    }
+    static Escargot::OptionalRef<Escargot::ValueRef> definer(
+        Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
+        Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name,
+        const Escargot::ObjectPropertyDescriptorRef& descriptor)
+    {
+        auto* handler = static_cast<PropertyHandlerData*>(data);
+        auto result = handler->template invoke<Value>(state, self, receiver, [&](const auto& info) {
+            PropertyDescriptor desc(handler->isolate, descriptor);
+            handler->configuration.definer(handler->key(state, name), desc, info);
+        });
+        return result.hasValue() ? Escargot::OptionalRef<Escargot::ValueRef>(Escargot::ValueRef::create(true))
+                                 : Escargot::OptionalRef<Escargot::ValueRef>();
+    }
+    static Escargot::OptionalRef<Escargot::ValueRef> descriptor(
+        Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
+        Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name)
+    {
+        auto* handler = static_cast<PropertyHandlerData*>(data);
+        return handler->template invoke<Value>(state, self, receiver, [&](const auto& info) {
+            handler->configuration.descriptor(handler->key(state, name), info);
+        });
+    }
+    Escargot::ObjectTemplatePropertyHandlerConfiguration nativeConfiguration()
+    {
+        const auto& c = configuration;
+        Escargot::ObjectTemplatePropertyHandlerConfiguration result(
+            c.getter ? getter : nullptr, c.setter ? setter : nullptr,
+            c.query ? query : nullptr, c.deleter ? deleter : nullptr,
+            c.enumerator ? enumerator : nullptr, c.definer ? definer : nullptr,
+            c.descriptor ? descriptor : nullptr, this);
+        result.nonMasking = (static_cast<int>(c.flags) & static_cast<int>(PropertyHandlerFlags::kNonMasking)) != 0;
+        result.onlyInterceptStrings = (static_cast<int>(c.flags) & static_cast<int>(PropertyHandlerFlags::kOnlyInterceptStrings)) != 0;
+        return result;
+    }
+};
+} // namespace
+
+void ObjectTemplate::SetHandler(const NamedPropertyHandlerConfiguration& configuration)
+{
+    using Handler = PropertyHandlerData<Local<Name>>;
+    auto* handler = new (Escargot::Memory::gcMalloc(sizeof(Handler))) Handler(Isolate::GetCurrent(), configuration);
+    escargotObjectTemplate()->setNamedPropertyHandler(handler->nativeConfiguration());
+}
+
+void ObjectTemplate::SetHandler(const IndexedPropertyHandlerConfiguration& configuration)
+{
+    using Handler = PropertyHandlerData<uint32_t>;
+    auto* handler = new (Escargot::Memory::gcMalloc(sizeof(Handler))) Handler(Isolate::GetCurrent(), configuration);
+    escargotObjectTemplate()->setIndexedPropertyHandler(handler->nativeConfiguration());
+}
+
+ObjectTemplate::ObjectTemplate(Escargot::ObjectTemplateRef* value)
+    : Template(value)
+{
+}
+
+Data* ObjectTemplate::clone() const
+{
+    return new ObjectTemplate(escargotObjectTemplate());
+}
+
+Escargot::ObjectTemplateRef* ObjectTemplate::escargotObjectTemplate() const
+{
+    return static_cast<Escargot::ObjectTemplateRef*>(escargotTemplate());
+}
+
+Local<ObjectTemplate> ObjectTemplate::New(Isolate* isolate)
+{
+    return isolate->makeLocal<ObjectTemplate>(Escargot::ObjectTemplateRef::create());
+}
+
+MaybeLocal<Object> ObjectTemplate::NewInstance(Local<Context> context)
+{
+    return context->GetIsolate()->makeLocal<Object>(
+        escargotObjectTemplate()->instantiate(context->escargotContext()));
+}
+
+void ObjectTemplate::SetInternalFieldCount(int count)
+{
+    if (count < 0 || count > 64) {
+        return;
+    }
+    auto constructor = escargotObjectTemplate()->constructor();
+    auto* metadata = new (Escargot::Memory::gcMalloc(sizeof(TemplateFieldsData))) TemplateFieldsData{
+        kTemplateFieldsMagic, count,
+        constructor.hasValue() ? Optional<Escargot::FunctionTemplateRef*>(constructor.value()) : Optional<Escargot::FunctionTemplateRef*>()
+    };
+    escargotObjectTemplate()->setInstanceExtraData(metadata);
+}
+
+int ObjectTemplate::InternalFieldCount() const
+{
+    if (extraDataMagic(escargotObjectTemplate()->instanceExtraData()) == kTemplateFieldsMagic) {
+        auto* data = static_cast<TemplateFieldsData*>(escargotObjectTemplate()->instanceExtraData());
+        return data->count;
+    }
+    return 0;
+}
+
+Local<Signature> Signature::New(Isolate* isolate, Local<FunctionTemplate> receiver)
+{
+    return isolate->makeLocal<Signature>(receiver.IsEmpty() ? nullptr : receiver->escargotFunctionTemplate());
+}
+
+FunctionTemplate::FunctionTemplate(Escargot::FunctionTemplateRef* value)
+    : Template(value)
+{
+}
+
+Data* FunctionTemplate::clone() const
+{
+    return new FunctionTemplate(escargotFunctionTemplate());
+}
+
+Escargot::FunctionTemplateRef* FunctionTemplate::escargotFunctionTemplate() const
+{
+    return static_cast<Escargot::FunctionTemplateRef*>(escargotTemplate());
+}
+
+Local<FunctionTemplate> FunctionTemplate::New(Isolate* isolate,
+                                              FunctionCallback callback,
+                                              Local<Value> data,
+                                              Local<Signature> signature,
+                                              int length)
+{
+    if (length < 0) {
+        std::abort();
+    }
+    auto* reference = Escargot::FunctionTemplateRef::create(
+        Escargot::AtomicStringRef::emptyAtomicString(), static_cast<size_t>(length), true, true,
+        runFunctionTemplateCallback);
+    auto* callbackData = makeCallbackData(isolate, callback, data);
+    if (!signature.IsEmpty()) {
+        callbackData->receiver = signature->receiver();
+    }
+    callbackData->functionTemplate = reference;
+    reference->setInstanceExtraData(callbackData);
+    return isolate->makeLocal<FunctionTemplate>(reference);
+}
+
+MaybeLocal<Function> FunctionTemplate::GetFunction(Local<Context> context)
+{
+    auto* reference = escargotFunctionTemplate()->instantiate(context->escargotContext());
+    return context->GetIsolate()->makeLocal<Function>(reference->asFunctionObject());
+}
+
+Local<ObjectTemplate> FunctionTemplate::InstanceTemplate()
+{
+    Isolate* isolate = Isolate::GetCurrent();
+    return isolate->makeLocal<ObjectTemplate>(ensureInstanceTemplate(escargotFunctionTemplate()));
+}
+
+Local<ObjectTemplate> FunctionTemplate::PrototypeTemplate()
+{
+    Isolate* isolate = Isolate::GetCurrent();
+    return isolate->makeLocal<ObjectTemplate>(escargotFunctionTemplate()->prototypeTemplate());
+}
+
+void FunctionTemplate::SetClassName(Local<String> name)
+{
+    escargotFunctionTemplate()->setName(
+        Escargot::AtomicStringRef::create(Isolate::GetCurrent()->escargotVM(),
+                                          name->escargotValue()->asString()));
+}
+
+void FunctionTemplate::Inherit(Local<FunctionTemplate> parent)
+{
+    escargotFunctionTemplate()->inherit(parent->escargotFunctionTemplate());
+}
+
+void FunctionTemplate::SetLength(int length)
+{
+    if (length >= 0) {
+        escargotFunctionTemplate()->setLength(static_cast<size_t>(length));
+    }
+}
+
+void FunctionTemplate::RemovePrototype()
+{
+    escargotFunctionTemplate()->removePrototype();
+}
+
+void FunctionTemplate::ReadOnlyPrototype()
+{
+    escargotFunctionTemplate()->readOnlyPrototype();
+}
+
+void FunctionTemplate::SetIntrinsicDataProperty(Local<Name> name,
+                                                Intrinsic intrinsic)
+{
+    if (intrinsic == kErrorPrototype && !name.IsEmpty()
+        && name->escargotValue()->isString()
+        && name->escargotValue()->asString()->toStdUTF8String() == "prototype") {
+        escargotFunctionTemplate()->useIntrinsicErrorPrototype();
+    }
+}
+
+bool FunctionTemplate::HasInstance(Local<Value> value)
+{
+    if (value.IsEmpty() || !value->IsObject()) {
+        return false;
+    }
+    void* data = value->escargotValue()->asObject()->extraData();
+    Optional<Escargot::FunctionTemplateRef*> constructor;
+    if (extraDataMagic(data) == kTemplateFieldsMagic) {
+        constructor = static_cast<TemplateFieldsData*>(data)->constructor;
+    } else if (extraDataMagic(data) == kObjectFieldsMagic) {
+        constructor = static_cast<ObjectFieldsData*>(data)->constructor;
+    }
+    while (constructor.has_value()) {
+        if (constructor.value() == escargotFunctionTemplate()) {
+            return true;
+        }
+        auto parent = constructor.value()->parent();
+        constructor = parent.hasValue() ? Optional<Escargot::FunctionTemplateRef*>(parent.value()) : Optional<Escargot::FunctionTemplateRef*>();
+    }
+    return false;
+}
+
+Isolate::Isolate(Optional<Escargot::VMInstanceRef*> vm)
+    : m_impl(new Impl())
+{
+    if (vm.has_value()) {
+        m_impl->vm.reset(vm.value());
+    } else {
+        m_impl->vm = Escargot::VMInstanceRef::create();
+    }
+    Escargot::Memory::addGCMarkingListener(m_impl.get());
+    Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_START, Impl::markStart, m_impl.get());
+    Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_END, Impl::markEnd, m_impl.get());
+}
+
+Isolate::~Isolate()
+{
+    if (g_v8Platform.has_value())
+        platform::NotifyIsolateShutdown(g_v8Platform.value(), this);
+    Escargot::Memory::removeGCMarkingListener(m_impl.get());
+    Escargot::Memory::removeGCEventListener(Escargot::Memory::MARK_START, Impl::markStart, m_impl.get());
+    Escargot::Memory::removeGCEventListener(Escargot::Memory::MARK_END, Impl::markEnd, m_impl.get());
+    // Conservative stack roots can keep wrappers alive past the last explicit
+    // collection. Their native finalizers must run while this isolate still
+    // exists, rather than during an unrelated isolate's later collection.
+    Escargot::Memory::disableGC();
+    while (!m_impl->tracedGlobals.empty()) {
+        m_impl->tracedGlobals.back()->dispose();
+    }
+    Escargot::Memory::enableGC();
+    m_impl->wrappers.clear();
+    drainWeakSecondPasses();
+    m_impl->handles.clear();
+    m_impl->contextSettings.clear();
+    m_impl->exception.reset(nullptr);
+    m_impl->vm.reset(nullptr);
+    if (g_currentIsolate == this) {
+        g_currentIsolate.reset();
+    }
+    if (--g_threadIsolateCount == 0 && g_ownsThreadInitialization) {
+        Escargot::Globals::finalizeThread();
+        g_ownsThreadInitialization = false;
+    }
+    --g_isolateCount;
+}
+
+Isolate* Isolate::New(const CreateParams& params)
+{
+    bool optimizeForSize;
+    {
+        std::lock_guard<std::mutex> lock(g_platformMutex);
+        initializePlatformIfNeeded();
+        optimizeForSize = g_optimizeForSize;
+        ++g_isolateCount;
+    }
+    if (g_threadIsolateCount == 0 && !Escargot::Globals::isInitialized()) {
+        Escargot::Globals::initializeThread();
+        g_ownsThreadInitialization = true;
+        // Only tune a collector created by the adapter. Preserve an existing
+        // host thread's policy and BDWGC's explicit environment override.
+        if (optimizeForSize && !std::getenv("GC_FREE_SPACE_DIVISOR")) {
+            // Halve the normal allocation budget (Heap::initialize uses 12).
+            Escargot::Memory::setGCFrequency(24);
+        }
+    }
+    ++g_threadIsolateCount;
+    auto* isolate = new Isolate();
+    if (optimizeForSize) {
+        auto* vm = isolate->escargotVM();
+        vm->setConfig(vm->config() | static_cast<size_t>(Escargot::VMInstanceRef::ConfigFlag::OptimizeForSize));
+    }
+    if (params.array_buffer_allocator_shared) {
+        isolate->m_impl->arrayBufferAllocator = params.array_buffer_allocator_shared;
+    } else if (auto* allocator = params.array_buffer_allocator.value_or(nullptr)) {
+        isolate->m_impl->arrayBufferAllocator = std::shared_ptr<ArrayBuffer::Allocator>(
+            allocator, [](ArrayBuffer::Allocator*) {});
+    } else {
+        isolate->m_impl->arrayBufferAllocator.reset(ArrayBuffer::Allocator::NewDefaultAllocator());
+    }
+    return isolate;
+}
+
+Isolate* Isolate::NewFromEscargot(Escargot::VMInstanceRef* vm)
+{
+    // The hosting API already initialized this thread and owns its VM. The
+    // adapter retains it without taking over process/thread initialization.
+    ++g_threadIsolateCount;
+    ++g_isolateCount;
+    auto* isolate = new Isolate(vm);
+    isolate->m_impl->arrayBufferAllocator.reset(ArrayBuffer::Allocator::NewDefaultAllocator());
+    return isolate;
+}
+
+std::shared_ptr<ArrayBuffer::Allocator> Isolate::arrayBufferAllocator() const
+{
+    return m_impl->arrayBufferAllocator;
+}
+
+Isolate* Isolate::GetCurrent()
+{
+    return g_currentIsolate.value_or(nullptr);
+}
+
+void Isolate::Dispose()
+{
+    delete this;
+}
+
+Escargot::VMInstanceRef* Isolate::escargotVM() const
+{
+    return m_impl->vm.get();
+}
+
+std::thread::id Isolate::ownerThread() const
+{
+    return m_impl->ownerThread;
+}
+
+Local<Context> Isolate::GetCurrentContext() const
+{
+    return Local<Context>(m_impl->currentContext.value_or(nullptr));
+}
+
+Local<Context> Isolate::GetEnteredOrMicrotaskContext() const
+{
+    return m_impl->runningMicrotasks ? GetCurrentContext()
+                                     : Local<Context>(m_impl->enteredContext.value_or(nullptr));
+}
+
+int Isolate::GetNumberOfDataSlots()
+{
+    return 4;
+}
+
+void Isolate::SetData(uint32_t slot, void* data)
+{
+    if (slot < m_impl->dataSlots.size()) {
+        m_impl->dataSlots[slot] = data == nullptr ? Optional<void*>() : Optional<void*>(data);
+    }
+}
+
+void* Isolate::GetData(uint32_t slot) const
+{
+    return slot < m_impl->dataSlots.size() ? m_impl->dataSlots[slot].value_or(nullptr) : nullptr;
+}
+
+void Isolate::GetHeapStatistics(HeapStatistics* statistics) const
+{
+    statistics->m_totalHeapSize = Escargot::Memory::heapSize();
+    statistics->m_usedHeapSize = Escargot::Memory::allocatedHeapSize();
+    statistics->m_heapSizeLimit = std::numeric_limits<size_t>::max();
+}
+
+void Isolate::LowMemoryNotification()
+{
+    for (GCCallback callback : m_impl->gcPrologueCallbacks) {
+        callback(this, kGCTypeMarkSweepCompact, kNoGCCallbackFlags);
+    }
+    // Idle collection also prunes compiled code. Enter it before an explicit
+    // collection resets the allocation count used by its collection guard.
+    escargotVM()->enterIdleMode();
+    Escargot::Memory::gc();
+    drainWeakSecondPasses();
+    // A large, short-lived HandleScope can set a high-water mark that
+    // outlives its objects. Release unused capacity on explicit pressure.
+    m_impl->handles.shrink_to_fit();
+    m_impl->tracedGlobals.shrink_to_fit();
+    if (m_impl->wrappers.empty()) {
+        std::vector<Impl::Wrapper>().swap(m_impl->wrappers);
+    } else {
+        m_impl->wrappers.shrink_to_fit();
+    }
+    for (GCCallback callback : m_impl->gcEpilogueCallbacks) {
+        callback(this, kGCTypeMarkSweepCompact, kNoGCCallbackFlags);
+    }
+}
+
+void Isolate::AddGCPrologueCallback(GCCallback callback)
+{
+    if (callback != nullptr) {
+        m_impl->gcPrologueCallbacks.push_back(callback);
+    }
+}
+
+void Isolate::AddGCEpilogueCallback(GCCallback callback)
+{
+    if (callback != nullptr) {
+        m_impl->gcEpilogueCallbacks.push_back(callback);
+    }
+}
+
+void Isolate::RemoveGCPrologueCallback(GCCallback callback)
+{
+    auto& callbacks = m_impl->gcPrologueCallbacks;
+    callbacks.erase(std::remove(callbacks.begin(), callbacks.end(), callback),
+                    callbacks.end());
+}
+
+void Isolate::RemoveGCEpilogueCallback(GCCallback callback)
+{
+    auto& callbacks = m_impl->gcEpilogueCallbacks;
+    callbacks.erase(std::remove(callbacks.begin(), callbacks.end(), callback),
+                    callbacks.end());
+}
+
+int64_t Isolate::AdjustAmountOfExternalAllocatedMemory(int64_t change)
+{
+    if (change < 0 && change < -m_impl->externalAllocatedMemory) {
+        m_impl->externalAllocatedMemory = 0;
+    } else if (change > 0
+               && change > std::numeric_limits<int64_t>::max()
+                       - m_impl->externalAllocatedMemory) {
+        m_impl->externalAllocatedMemory = std::numeric_limits<int64_t>::max();
+    } else {
+        m_impl->externalAllocatedMemory += change;
+    }
+    return m_impl->externalAllocatedMemory;
+}
+
+void Isolate::SetStackLimit(uintptr_t stackLimit)
+{
+    // Escargot enforces its own stack guard; retain the requested value for
+    // callers that inspect their configuration through this adapter.
+    m_impl->requestedStackLimit = stackLimit;
+}
+
+void Isolate::SetModifyCodeGenerationFromStringsCallback(
+    ModifyCodeGenerationFromStringsCallback callback)
+{
+    m_impl->modifyCodeGeneration = callback == nullptr
+        ? Optional<ModifyCodeGenerationFromStringsCallback>()
+        : Optional<ModifyCodeGenerationFromStringsCallback>(callback);
+}
+
+void Isolate::SetAllowWasmCodeGenerationCallback(
+    AllowWasmCodeGenerationCallback callback)
+{
+    m_impl->allowWasmCodeGeneration = callback == nullptr
+        ? Optional<AllowWasmCodeGenerationCallback>()
+        : Optional<AllowWasmCodeGenerationCallback>(callback);
+}
+
+void Isolate::registerContext(Escargot::ContextRef* context)
+{
+    // A collected context's address can be reused before the next API exit.
+    m_impl->contextSettings.erase(context);
+    context->setSecurityPolicyCheckCallback(&Isolate::securityPolicyCheck);
+}
+
+Escargot::OptionalRef<Escargot::ValueRef> Isolate::securityPolicyCheck(
+    Escargot::ExecutionStateRef* state, bool isEval)
+{
+    Isolate* isolate = Isolate::GetCurrent();
+    if (isolate == nullptr) {
+        return {};
+    }
+    auto settings = isolate->m_impl->contextSettings.find(state->context());
+    if (settings == isolate->m_impl->contextSettings.end()
+        || settings->second.allowCodeGeneration) {
+        return {};
+    }
+    // A callback can create other contexts and rehash the settings map.
+    const auto& policy = settings->second;
+    if (isolate->m_impl->modifyCodeGeneration.has_value()) {
+        HandleScope scope(isolate);
+        Local<Context> context = isolate->makeLocal<Context>(isolate, state->context());
+        auto decision = isolate->m_impl->modifyCodeGeneration.value()(
+            context, Undefined(isolate), isEval);
+        if (decision.codegen_allowed) {
+            return {};
+        }
+    }
+    const std::string& message = policy.codeGenerationError;
+    return Escargot::StringRef::createFromUTF8(message.data(), message.size());
+}
+
+void Isolate::DateTimeConfigurationChangeNotification(TimeZoneDetection detection)
+{
+    if (detection == TimeZoneDetection::kRedetect) {
+        ::tzset();
+    }
+}
+
+void Isolate::SetEmbedderHeapTracer(EmbedderHeapTracer* tracer)
+{
+    // Changing holder strength allocates. Do not collect halfway through a
+    // detach, before all non-finalizable handles have become roots again.
+    Escargot::Memory::disableGC();
+    Impl::markEnd(m_impl.get());
+    m_impl->embedderHeapTracer = tracer == nullptr
+        ? Optional<EmbedderHeapTracer*>()
+        : Optional<EmbedderHeapTracer*>(tracer);
+    for (TracedGlobalBase* handle : m_impl->tracedGlobals) {
+        handle->updateTracing(tracer != nullptr);
+    }
+    Escargot::Memory::enableGC();
+}
+
+EmbedderHeapTracer* Isolate::GetEmbedderHeapTracer() const
+{
+    return m_impl->embedderHeapTracer.value_or(nullptr);
+}
+
+bool Isolate::InContext() const
+{
+    return m_impl->currentContext.has_value();
+}
+
+bool Isolate::AddMessageListener(MessageCallback callback)
+{
+    return AddMessageListenerWithErrorLevel(callback, kMessageError);
+}
+
+bool Isolate::AddMessageListenerWithErrorLevel(MessageCallback callback,
+                                               int levels)
+{
+    if (callback == nullptr) {
+        return false;
+    }
+    m_impl->messageListeners.emplace_back(callback, levels);
+    return true;
+}
+
+void Isolate::RemoveMessageListeners(MessageCallback callback)
+{
+    auto& listeners = m_impl->messageListeners;
+    listeners.erase(std::remove_if(listeners.begin(), listeners.end(),
+                                   [callback](const auto& entry) {
+                                       return entry.first == callback;
+                                   }),
+                    listeners.end());
+}
+
+void Isolate::registerTracedGlobal(TracedGlobalBase* handle)
+{
+    m_impl->tracedGlobals.push_back(handle);
+    handle->updateTracing(m_impl->embedderHeapTracer.has_value());
+}
+
+void Isolate::registerWrapper(Escargot::ObjectRef* object)
+{
+    // Creating the slot can trigger a collection. Complete it before
+    // modifying the vector that the marking listener traverses.
+    Escargot::PersistentRefHolder<Escargot::ObjectRef> holder(object);
+    holder.setWeak();
+    m_impl->pruneWrappers();
+    m_impl->wrappers.push_back({ std::move(holder) });
+}
+
+void Isolate::unregisterTracedGlobal(TracedGlobalBase* handle)
+{
+    auto& handles = m_impl->tracedGlobals;
+    auto it = std::find(handles.begin(), handles.end(), handle);
+    if (it != handles.end()) {
+        handles.erase(it);
+    }
+}
+
+void Isolate::enqueueWeakSecondPass(std::function<void()> callback)
+{
+    m_impl->weakSecondPasses.push_back(std::move(callback));
+}
+
+void Isolate::drainWeakSecondPasses()
+{
+    if (m_impl->runningWeakSecondPasses) {
+        return;
+    }
+    m_impl->runningWeakSecondPasses = true;
+    m_impl->pruneWrappers();
+    if (m_impl->contextsNeedPrune) {
+        m_impl->contextsNeedPrune = false;
+        auto& settings = m_impl->contextSettings;
+        for (auto it = settings.begin(); it != settings.end();) {
+            if (!it->second.owner.get()) {
+                it = settings.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    while (!m_impl->weakSecondPasses.empty()) {
+        auto callbacks = std::move(m_impl->weakSecondPasses);
+        m_impl->weakSecondPasses.clear();
+        for (auto& callback : callbacks) {
+            callback();
+        }
+    }
+    m_impl->runningWeakSecondPasses = false;
+}
+
+void Isolate::PerformMicrotaskCheckpoint()
+{
+    drainWeakSecondPasses();
+    if (m_impl->runningMicrotasks || m_impl->microtasksScopeDepth != 0) {
+        return;
+    }
+    m_impl->runningMicrotasks = true;
+    HandleScope handles(this);
+    while (escargotVM()->hasPendingJob()) {
+        auto result = escargotVM()->executePendingJob(Escargot::Evaluator::StackTraceSource::Deferred);
+        if (!result.isSuccessful()) {
+            setException(result);
+            break;
+        }
+    }
+    m_impl->runningMicrotasks = false;
+}
+
+void Isolate::SetMicrotasksPolicy(MicrotasksPolicy policy)
+{
+    m_impl->microtasksPolicy = policy;
+}
+
+MicrotasksPolicy Isolate::GetMicrotasksPolicy() const
+{
+    return m_impl->microtasksPolicy;
+}
+
+MicrotasksScope::MicrotasksScope(Isolate* isolate, Type type)
+    : m_isolate(isolate)
+    , m_type(type)
+{
+    if (m_type == kRunMicrotasks) {
+        ++m_isolate->m_impl->microtasksScopeDepth;
+    }
+}
+
+MicrotasksScope::~MicrotasksScope()
+{
+    if (m_type == kRunMicrotasks && --m_isolate->m_impl->microtasksScopeDepth == 0
+        && m_isolate->GetMicrotasksPolicy() == MicrotasksPolicy::kScoped) {
+        m_isolate->PerformMicrotaskCheckpoint();
+    }
+}
+
+void MicrotasksScope::PerformCheckpoint(Isolate* isolate)
+{
+    isolate->PerformMicrotaskCheckpoint();
+}
+
+Local<Value> Isolate::ThrowException(Local<Value> exception)
+{
+    if (exception.IsEmpty()) {
+        exception = wrapValue(Escargot::ValueRef::createUndefined());
+    }
+    setException(exception->escargotValue());
+    return Undefined(this);
+}
+
+void Isolate::SetCaptureStackTraceForUncaughtExceptions(bool, int)
+{
+    // Escargot records the stack trace in EvaluatorResult on script failure.
+}
+
+void Isolate::track(Data* value)
+{
+    value->setOwner(this);
+    m_impl->handles.emplace_back(value);
+}
+
+size_t Isolate::handleCount() const
+{
+    return m_impl->handles.size();
+}
+
+void Isolate::closeHandles(size_t count)
+{
+    m_impl->handles.resize(count);
+}
+
+void Isolate::enterContext(Context* context)
+{
+    m_impl->currentContext = context;
+}
+
+Data* Isolate::escapeHandle(Data* value, size_t& boundary)
+{
+    std::unique_ptr<Data> copy(value->clone());
+    Data* escaped = copy.get();
+    m_impl->handles.insert(m_impl->handles.begin() + boundary, std::move(copy));
+    ++boundary;
+    return escaped;
+}
+
+Local<Value> Isolate::wrapValue(Escargot::ValueRef* value)
+{
+    if (value->isCallable()) {
+        return makeLocal<Function>(value);
+    }
+    if (value->isArrayObject()) {
+        return makeLocal<Array>(value->asArrayObject());
+    }
+    if (value->isArrayBufferObject()) {
+        return makeLocal<ArrayBuffer>(value->asArrayBufferObject());
+    }
+    if (value->isSharedArrayBufferObject()) {
+        return makeLocal<SharedArrayBuffer>(value->asSharedArrayBufferObject());
+    }
+    if (value->isDataViewObject()) {
+        return makeLocal<DataView>(value->asDataViewObject());
+    }
+#define ESCARGOT_V8_WRAP_TYPED_ARRAY(Name, EscargotName, Element) \
+    if (value->is##EscargotName()) {                              \
+        return makeLocal<Name>(value->as##EscargotName());        \
+    }
+    ESCARGOT_V8_TYPED_ARRAY_LIST(ESCARGOT_V8_WRAP_TYPED_ARRAY)
+#undef ESCARGOT_V8_WRAP_TYPED_ARRAY
+    if (value->isPromiseObject()) {
+        return makeLocal<Promise>(value->asPromiseObject());
+    }
+    if (value->isDateObject()) {
+        return makeLocal<Date>(value->asDateObject());
+    }
+    if (value->isObject()
+        && extraDataMagic(value->asObject()->extraData()) == kExternalMagic) {
+        return makeLocal<External>(value->asObject());
+    }
+    if (value->isString()) {
+        return makeLocal<String>(value->asString());
+    }
+    if (value->isSymbol()) {
+        return makeLocal<Symbol>(value->asSymbol());
+    }
+    if (value->isObject()) {
+        return makeLocal<Object>(value->asObject());
+    }
+    if (value->isBoolean()) {
+        return makeLocal<Boolean>(value);
+    }
+    if (value->isNumber()) {
+        if (value->isInt32()) {
+            return makeLocal<Integer>(value);
+        }
+        return makeLocal<Number>(value);
+    }
+    return makeLocal<Value>(value);
+}
+
+void Isolate::setException(Escargot::ValueRef* value)
+{
+    m_impl->exception.reset(value);
+    m_impl->exceptionInfo = {};
+    // ThrowException only schedules the value. Formatting here can invoke
+    // user getters, whose callback exit would consume this pending exception
+    // before the surrounding JavaScript catch has a chance to see it.
+    if (m_impl->apiCallDepth == 0 && !m_impl->runningMicrotasks) {
+        captureException();
+    }
+}
+
+void Isolate::recordHandledException(Escargot::ValueRef* value)
+{
+    // V8's external TryCatch observes a throwing `then` getter even though
+    // the resolution procedure handles it by rejecting the promise.
+    setException(value);
+    captureException();
+    takeException();
+}
+
+void Isolate::setException(Escargot::Evaluator::EvaluatorResult& result)
+{
+    setException(result.error.value());
+    auto context = GetCurrentContext();
+    if (!context.IsEmpty()) {
+        std::string text;
+        {
+            TryCatch formatting(this);
+            text = result.error.value()->toStringWithoutException(context->escargotContext())->toStdUTF8String();
+        }
+        m_impl->exceptionInfo.text = std::move(text);
+    }
+    m_impl->exceptionInfo.frames = copyFrames(result.stackTrace);
+    if (result.stackTrace.size() != 0) {
+        auto& first = result.stackTrace[0];
+        m_impl->exceptionInfo.sourceName = first.srcName == nullptr
+            ? ""
+            : first.srcName->toStdUTF8String();
+        // Stack frames need locations, but only Message::GetSourceLine
+        // reads text. Keep one source across TryCatch and Message copies.
+        if (first.scriptSource && first.loc.index != SIZE_MAX) {
+            auto& source = m_impl->exceptionInfo.source;
+            source.script = std::make_shared<Escargot::PersistentRefHolder<Escargot::ScriptSourceRef>>(first.scriptSource.value());
+            source.index = first.loc.index;
+        }
+        m_impl->exceptionInfo.line = static_cast<int>(first.loc.line);
+        m_impl->exceptionInfo.column = static_cast<int>(first.loc.column);
+    }
+    dispatchExceptionMessage();
+}
+
+void Isolate::dispatchExceptionMessage()
+{
+    captureException();
+    if (m_impl->currentTryCatch.has_value() || m_impl->messageListeners.empty()
+        || !peekException().has_value()) {
+        if (m_impl->currentTryCatch.has_value() && m_impl->apiCallDepth == 0) {
+            takeException();
+        }
+        return;
+    }
+    Scope isolateScope(this);
+    HandleScope handles(this);
+    Local<Message> message = exceptionMessage();
+    Local<Value> exception = wrapValue(peekException().value());
+    auto listeners = m_impl->messageListeners;
+    for (const auto& listener : listeners) {
+        if (listener.second & kMessageError) {
+            listener.first(message, exception);
+        }
+    }
+}
+
+void Isolate::captureException()
+{
+    if (m_impl->currentTryCatch.has_value() && m_impl->exception.get()) {
+        auto& handler = *m_impl->currentTryCatch.value()->m_impl;
+        handler.exception.reset(m_impl->exception.get());
+        handler.info = m_impl->exceptionInfo;
+    }
+}
+
+Optional<Escargot::ValueRef*> Isolate::peekException() const
+{
+    if (m_impl->exception.get() == nullptr) {
+        return {};
+    }
+    return m_impl->exception.get();
+}
+
+Optional<Escargot::ValueRef*> Isolate::takeException()
+{
+    Optional<Escargot::ValueRef*> value(m_impl->exception.release());
+    m_impl->exceptionInfo = {};
+    return value.value() == nullptr ? Optional<Escargot::ValueRef*>() : value;
+}
+
+Local<Message> Isolate::exceptionMessage()
+{
+    if (m_impl->exception.get() == nullptr) {
+        return {};
+    }
+    const auto& info = m_impl->exceptionInfo;
+    return makeLocal<Message>(this, info.text, info.sourceName,
+                              info.source, info.line, info.column, info.frames);
+}
+
+Isolate::Scope::Scope(Isolate* isolate)
+    : m_previous(g_currentIsolate)
+{
+    g_currentIsolate = isolate;
+}
+
+Isolate::Scope::~Scope()
+{
+    g_currentIsolate = m_previous;
+}
+
+HandleScope::HandleScope(Isolate* isolate)
+    : m_isolate(isolate)
+    , m_start(isolate->handleCount())
+{
+}
+
+HandleScope::~HandleScope()
+{
+    m_isolate->closeHandles(m_start);
+}
+
+EscapableHandleScope::EscapableHandleScope(Isolate* isolate)
+    : m_isolate(isolate)
+    , m_start(isolate->handleCount())
+{
+}
+
+EscapableHandleScope::~EscapableHandleScope()
+{
+    m_isolate->closeHandles(m_start);
+}
+
+namespace {
+
+Escargot::ValueRef* ignoreConsoleCall(Escargot::ExecutionStateRef*, Escargot::ValueRef*,
+                                      size_t, Escargot::ValueRef**, bool)
+{
+    // V8's console methods return undefined when no console delegate is installed.
+    return Escargot::ValueRef::createUndefined();
+}
+
+Escargot::ObjectRef* createConsoleObject(Escargot::ExecutionStateRef* state, bool isContext)
+{
+    auto* console = Escargot::ObjectRef::create(state);
+    const char* methods[] = {
+        "debug", "error", "info", "log", "warn", "dir", "dirxml", "table",
+        "trace", "group", "groupCollapsed", "groupEnd", "clear", "count",
+        "countReset", "assert", "profile", "profileEnd", "time", "timeLog",
+        "timeEnd", "timeStamp"
+    };
+    for (const char* method : methods) {
+        auto* name = Escargot::AtomicStringRef::create(state->context(), method, std::strlen(method));
+        Escargot::FunctionObjectRef::NativeFunctionInfo info(
+            name, ignoreConsoleCall, isContext ? 1 : 0, true, false);
+        auto* function = Escargot::FunctionObjectRef::create(state, info);
+        console->defineDataProperty(state, name->string(), function, true, true, true);
+    }
+    if (!isContext) {
+        auto* name = Escargot::AtomicStringRef::create(state->context(), "context");
+        Escargot::FunctionObjectRef::NativeFunctionInfo info(name, [](Escargot::ExecutionStateRef* state, Escargot::ValueRef*, size_t, Escargot::ValueRef**, bool) -> Escargot::ValueRef* { return createConsoleObject(state, true); }, 1);
+        console->defineDataProperty(state, name->string(),
+                                    Escargot::FunctionObjectRef::create(state, info), true, true, true);
+    }
+    return console;
+}
+
+} // namespace
+
+Context::Context(Isolate* isolate, Escargot::ContextRef* context)
+    : m_isolate(isolate)
+    , m_context(context)
+{
+}
+
+Data* Context::clone() const { return new Context(m_isolate, escargotContext()); }
+
+Local<Context> Context::New(Isolate* isolate, void* extensions,
+                            Local<ObjectTemplate> globalTemplate)
+{
+    if (extensions != nullptr)
+        return {};
+    auto context = Escargot::ContextRef::create(isolate->escargotVM());
+    isolate->registerContext(context.get());
+    auto builtins = Escargot::Evaluator::executeWithDeferredSource(context.get(),
+                                                                   [](Escargot::ExecutionStateRef* state) -> Escargot::ValueRef* {
+                                                                       auto* console = createConsoleObject(state, false);
+                                                                       state->context()->globalObject()->defineDataProperty(state,
+                                                                                                                            Escargot::StringRef::createFromASCII("console"), console, true, false, true);
+                                                                       return console;
+                                                                   });
+    if (!builtins.isSuccessful()) {
+        isolate->setException(builtins);
+        return {};
+    }
+    if (!globalTemplate.IsEmpty()) {
+        auto* objectTemplate = globalTemplate->escargotObjectTemplate();
+        auto* instance = objectTemplate->instantiate(context.get());
+        auto* global = context->globalObject();
+        if (!objectTemplate->installTo(context.get(), global))
+            return {};
+        global->setExtraData(objectTemplate->instanceExtraData());
+        auto result = Escargot::Evaluator::executeWithDeferredSource(context.get(), [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* instance) -> Escargot::ValueRef* {
+                auto* global = state->context()->globalObject();
+                global->setObjectPrototype(state, instance->getPrototype(state));
+                auto* proxy = Escargot::GlobalObjectProxyObjectRef::create(state, global,
+                    [](Escargot::ExecutionStateRef*, Escargot::GlobalObjectProxyObjectRef*,
+                       Escargot::GlobalObjectRef*, Escargot::GlobalObjectProxyObjectRef::AccessOperationType,
+                       Escargot::OptionalRef<Escargot::AtomicStringRef>) { });
+                proxy->setExtraData(global->extraData());
+                state->context()->setGlobalObjectProxy(proxy);
+                return proxy; }, instance);
+        if (!result.isSuccessful()) {
+            isolate->setException(result);
+            return {};
+        }
+    }
+    return isolate->makeLocal<Context>(isolate, context.get());
+}
+
+Local<Object> Context::Global()
+{
+    return m_isolate->makeLocal<Object>(escargotContext()->globalObjectProxy());
+}
+
+void Context::AllowCodeGenerationFromStrings(bool allow)
+{
+    auto& settings = m_isolate->m_impl->contextSettings;
+    settings.try_emplace(escargotContext(), escargotContext()).first->second.allowCodeGeneration = allow;
+}
+
+bool Context::IsCodeGenerationFromStringsAllowed() const
+{
+    const auto& settings = m_isolate->m_impl->contextSettings;
+    auto it = settings.find(escargotContext());
+    return it == settings.end() || it->second.allowCodeGeneration;
+}
+
+void Context::SetErrorMessageForCodeGenerationFromStrings(Local<String> message)
+{
+    auto& settings = m_isolate->m_impl->contextSettings;
+    settings.try_emplace(escargotContext(), escargotContext()).first->second.codeGenerationError = message.IsEmpty() ? std::string() : message->escargotValue()->asString()->toStdUTF8String();
+}
+
+Context::Scope::Scope(Local<Context> context)
+    : m_context(context.get())
+    , m_previous(context->GetIsolate()->m_impl->currentContext)
+    , m_previousEntered(context->GetIsolate()->m_impl->enteredContext)
+{
+    m_context->GetIsolate()->enterContext(m_context);
+    m_context->GetIsolate()->m_impl->enteredContext = m_context;
+}
+
+Context::Scope::~Scope()
+{
+    m_context->GetIsolate()->m_impl->currentContext = m_previous;
+    m_context->GetIsolate()->m_impl->enteredContext = m_previousEntered;
+}
+
+ScriptOrigin::ScriptOrigin(Local<Value> resourceName, Local<Integer>,
+                           Local<Integer>, Local<Boolean>)
+    : m_resourceName(resourceName.IsEmpty() || !resourceName->IsString()
+                         ? "v8-compat"
+                         : resourceName->escargotValue()->asString()->toStdUTF8String())
+{
+    // Escargot's parser accepts a source name but no line/column offset.
+}
+
+Local<Value> ScriptOrigin::ResourceName() const
+{
+    return String::NewFromUtf8(Isolate::GetCurrent(), m_resourceName.c_str())
+        .ToLocalChecked();
+}
+
+Script::Script(Escargot::ScriptRef* script)
+    : m_script(script)
+{
+}
+
+Data* Script::clone() const { return new Script(m_script.get()); }
+
+MaybeLocal<Script> Script::Compile(Local<Context> context, Local<String> source,
+                                   const ScriptOrigin* origin)
+{
+    const std::string sourceName = origin == nullptr ? "v8-compat" : origin->resourceName();
+    auto* sourceString = source->escargotValue()->asString();
+    // Parsed functions retain their source. Use the VM's compressible storage
+    // for large scripts so cold source text can be released between calls.
+    // Copy UTF-16 code units directly, including unpaired surrogates.
+    if (sourceString->length() >= 128 * 1024
+        && Escargot::StringRef::isCompressibleStringEnabled()
+        && !sourceString->isCompressibleString() && !sourceString->isReloadableString()) {
+        auto buffer = sourceString->stringBufferAccessData();
+        sourceString = buffer.has8BitContent
+            ? Escargot::StringRef::createFromLatin1ToCompressibleString(
+                  context->GetIsolate()->escargotVM(),
+                  static_cast<const unsigned char*>(buffer.buffer), buffer.length)
+            : Escargot::StringRef::createFromUTF16ToCompressibleString(
+                  context->GetIsolate()->escargotVM(),
+                  static_cast<const char16_t*>(buffer.buffer), buffer.length);
+    }
+    auto parsed = context->escargotContext()->scriptParser()->initializeScript(
+        sourceString,
+        Escargot::StringRef::createFromUTF8(sourceName.data(), sourceName.size()));
+    if (!parsed.isSuccessful()) {
+        auto error = Escargot::Evaluator::executeWithDeferredSource(
+            context->escargotContext(),
+            [](Escargot::ExecutionStateRef* state, Escargot::ErrorObjectRef::Code code,
+               Escargot::StringRef* message) -> Escargot::ValueRef* {
+                return Escargot::ErrorObjectRef::create(state, code, message);
+            },
+            parsed.parseErrorCode, parsed.parseErrorMessage);
+        Isolate* isolate = context->GetIsolate();
+        isolate->setException(
+            error.isSuccessful() ? error.result : error.error.value());
+        isolate->m_impl->exceptionInfo.sourceName = sourceName;
+        // The public parser result does not expose error line/column positions.
+        isolate->dispatchExceptionMessage();
+        return {};
+    }
+    return context->GetIsolate()->makeLocal<Script>(parsed.script.value());
+}
+
+MaybeLocal<Script> Script::CompileUtf8(Local<Context> context, const char* source,
+                                       size_t length, const ScriptOrigin* origin)
+{
+    return CompileSource(context, PrepareUtf8(context->GetIsolate(), source, length), origin);
+}
+
+Escargot::ScriptSourceRef* Script::PrepareUtf8(Isolate* isolate, std::string&& source)
+{
+    return Escargot::ScriptSourceRef::createFromOwnedUTF8(isolate->escargotVM(), std::move(source));
+}
+
+Escargot::ScriptSourceRef* Script::PrepareUtf8(Isolate* isolate, const char* source, size_t length)
+{
+    void* buffer = Escargot::ScriptSourceRef::allocateUTF8Buffer(length);
+    if (length) {
+        std::memcpy(buffer, source, length);
+    }
+    return Escargot::ScriptSourceRef::createFromAlreadyAllocatedUTF8Buffer(
+        isolate->escargotVM(), buffer, length);
+}
+
+MaybeLocal<Script> Script::CompileSource(Local<Context> context, Escargot::ScriptSourceRef* scriptSource,
+                                         const ScriptOrigin* origin)
+{
+    Isolate* isolate = context->GetIsolate();
+    const std::string sourceName = origin == nullptr ? "v8-compat" : origin->resourceName();
+    auto parsed = context->escargotContext()->scriptParser()->initializeScript(
+        scriptSource, Escargot::StringRef::createFromUTF8(sourceName.data(), sourceName.size()));
+    if (!parsed.isSuccessful()) {
+        auto error = Escargot::Evaluator::executeWithDeferredSource(
+            context->escargotContext(),
+            [](Escargot::ExecutionStateRef* state, Escargot::ErrorObjectRef::Code code,
+               Escargot::StringRef* message) -> Escargot::ValueRef* {
+                return Escargot::ErrorObjectRef::create(state, code, message);
+            },
+            parsed.parseErrorCode, parsed.parseErrorMessage);
+        isolate->setException(error.isSuccessful() ? error.result : error.error.value());
+        isolate->m_impl->exceptionInfo.sourceName = sourceName;
+        isolate->dispatchExceptionMessage();
+        return {};
+    }
+    return isolate->makeLocal<Script>(parsed.script.value());
+}
+
+MaybeLocal<Value> Script::Run(Local<Context> context)
+{
+    ApiCallScope callScope(context->GetIsolate());
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ScriptRef* script) {
+            return script->execute(state);
+        },
+        m_script.get());
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return context->GetIsolate()->wrapValue(result.result);
+}
+
+Local<UnboundScript> Script::GetUnboundScript()
+{
+    return Isolate::GetCurrent()->makeLocal<UnboundScript>(m_script.get());
+}
+
+UnboundScript::UnboundScript(Escargot::ScriptRef* script)
+    : m_script(script)
+{
+}
+
+Data* UnboundScript::clone() const
+{
+    return new UnboundScript(m_script.get());
+}
+
+Escargot::StringRef* UnboundScript::sourceCode() const
+{
+    return m_script.get()->sourceCode();
+}
+
+ScriptCompiler::CachedData::CachedData(const uint8_t* input, int size,
+                                       BufferPolicy policy)
+    : data(input ? Optional<const uint8_t*>(input) : std::nullopt)
+    , length(size)
+    , m_policy(policy)
+{
+}
+
+ScriptCompiler::CachedData::~CachedData()
+{
+    if (m_policy == BufferOwned) {
+        delete[] data.value_or(nullptr);
+    }
+}
+
+ScriptCompiler::Source::Source(Local<String> source, const ScriptOrigin& origin,
+                               CachedData* cachedData)
+    : m_source(source)
+    , m_origin(origin)
+    , m_cachedData(cachedData)
+{
+}
+
+uint32_t ScriptCompiler::CachedDataVersionTag()
+{
+    return UINT32_C(0x45534335);
+}
+
+ScriptCompiler::CachedData* ScriptCompiler::CreateCodeCache(
+    Local<UnboundScript> script)
+{
+    // Escargot does not expose V8 bytecode cache blobs. Preserve source bytes
+    // so Cobalt's cache path remains correct while recompiling on a cache hit.
+    std::string source = script->sourceCode()->toStdUTF8String();
+    if (source.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return nullptr;
+    }
+    auto* bytes = new uint8_t[source.size()];
+    std::memcpy(bytes, source.data(), source.size());
+    return new CachedData(bytes, static_cast<int>(source.size()),
+                          CachedData::BufferOwned);
+}
+
+MaybeLocal<Script> ScriptCompiler::Compile(Local<Context> context, Source* source,
+                                           CompileOptions options)
+{
+    if (source == nullptr) {
+        return {};
+    }
+    if (options == kConsumeCodeCache && source->cached_data() != nullptr) {
+        std::string text = source->source_string()->escargotValue()->asString()->toStdUTF8String();
+        CachedData* data = source->cached_data();
+        data->rejected = data->length < 0
+            || text.size() != static_cast<size_t>(data->length)
+            || (!data->data && !text.empty())
+            || (!text.empty()
+                && std::memcmp(text.data(), data->data.value(), text.size()) != 0);
+    }
+    return Script::Compile(context, source->source_string(), &source->origin());
+}
+
+StackFrame::StackFrame(Frame frame)
+    : m_frame(std::move(frame))
+{
+}
+
+Data* StackFrame::clone() const { return new StackFrame(m_frame); }
+
+Local<String> StackFrame::GetFunctionName() const
+{
+    return String::NewFromUtf8(Isolate::GetCurrent(), m_frame.functionName.c_str())
+        .ToLocalChecked();
+}
+
+Local<String> StackFrame::GetScriptName() const
+{
+    return String::NewFromUtf8(Isolate::GetCurrent(), m_frame.scriptName.c_str())
+        .ToLocalChecked();
+}
+
+StackTrace::StackTrace(std::vector<StackFrame::Frame> frames)
+    : m_frames(std::move(frames))
+{
+}
+
+Data* StackTrace::clone() const { return new StackTrace(m_frames); }
+
+Local<StackTrace> StackTrace::CurrentStackTrace(Isolate* isolate, int frameLimit)
+{
+    std::vector<StackFrame::Frame> frames;
+    Local<Context> context = isolate->GetCurrentContext();
+    if (g_callbackState.has_value() && frameLimit > 0) {
+        frames = copyFrames(g_callbackState.value()->computeStackTrace(Escargot::Evaluator::StackTraceSource::Deferred));
+        frames.erase(std::remove_if(frames.begin(), frames.end(),
+                                    [](const auto& frame) { return frame.line <= 0; }),
+                     frames.end());
+    } else if (!context.IsEmpty() && frameLimit > 0) {
+        Escargot::Evaluator::executeFunction(
+            context->escargotContext(),
+            [](Escargot::ExecutionStateRef* state, void* data)
+                -> Escargot::ValueRef* {
+                *static_cast<std::vector<StackFrame::Frame>*>(data) = copyFrames(state->computeStackTrace(Escargot::Evaluator::StackTraceSource::Deferred));
+                return Escargot::ValueRef::createUndefined();
+            },
+            &frames);
+    }
+    if (frameLimit > 0 && frames.size() > static_cast<size_t>(frameLimit)) {
+        frames.resize(static_cast<size_t>(frameLimit));
+    }
+    return isolate->makeLocal<StackTrace>(std::move(frames));
+}
+
+Local<StackFrame> StackTrace::GetFrame(Isolate* isolate, int index) const
+{
+    if (index < 0 || static_cast<size_t>(index) >= m_frames.size()) {
+        return {};
+    }
+    return isolate->makeLocal<StackFrame>(m_frames[index]);
+}
+
+Message::Message(Isolate* isolate, std::string text, std::string sourceName,
+                 Source source, int line, int column,
+                 std::vector<StackFrame::Frame> frames)
+    : m_isolate(isolate)
+    , m_text(std::move(text))
+    , m_sourceName(std::move(sourceName))
+    , m_source(std::move(source))
+    , m_line(line)
+    , m_column(column)
+    , m_frames(std::move(frames))
+{
+}
+
+Data* Message::clone() const { return new Message(*this); }
+
+Local<String> Message::Get() const
+{
+    return String::NewFromUtf8(m_isolate, ("Uncaught " + m_text).c_str()).ToLocalChecked();
+}
+
+ScriptOrigin Message::GetScriptOrigin() const
+{
+    return ScriptOrigin(String::NewFromUtf8(m_isolate, m_sourceName.c_str())
+                            .ToLocalChecked());
+}
+
+Local<Value> Message::GetScriptResourceName() const
+{
+    return String::NewFromUtf8(m_isolate, m_sourceName.c_str()).ToLocalChecked();
+}
+
+Maybe<int> Message::GetLineNumber(Local<Context>) const
+{
+    return m_line > 0 ? Maybe<int>(m_line) : Maybe<int>();
+}
+
+Maybe<int> Message::GetStartColumn(Local<Context>) const
+{
+    return m_column >= 0 ? Maybe<int>(m_column) : Maybe<int>();
+}
+
+MaybeLocal<String> Message::GetSourceLine(Local<Context>) const
+{
+    if (m_line <= 0 || !m_source.script) {
+        return String::Empty(m_isolate);
+    }
+    return m_isolate->makeLocal<String>(m_source.script->get()->sourceLine(m_source.index));
+}
+
+Local<StackTrace> Message::GetStackTrace() const
+{
+    return m_isolate->makeLocal<StackTrace>(m_frames);
+}
+
+TryCatch::TryCatch(Isolate* isolate)
+    : m_isolate(isolate)
+    , m_previous(isolate->m_impl->currentTryCatch)
+    , m_impl(new Impl())
+{
+    m_impl->previousInfo = isolate->m_impl->exceptionInfo;
+    m_impl->previousException.reset(isolate->takeException().value_or(nullptr));
+    isolate->m_impl->currentTryCatch = this;
+}
+
+TryCatch::~TryCatch()
+{
+    auto& isolate = *m_isolate->m_impl;
+    isolate.currentTryCatch = m_previous;
+    m_isolate->takeException();
+    if (m_rethrow && m_impl->exception.get()) {
+        isolate.exception.reset(m_impl->exception.get());
+        isolate.exceptionInfo = m_impl->info;
+        // During JavaScript execution, a surrounding JS catch may still handle
+        // the rethrow before it reaches the next external C++ handler.
+        if (isolate.apiCallDepth == 0) {
+            m_isolate->captureException();
+        }
+    } else if (m_impl->previousException.get()) {
+        isolate.exception.reset(m_impl->previousException.get());
+        isolate.exceptionInfo = m_impl->previousInfo;
+    }
+}
+
+bool TryCatch::HasCaught() const
+{
+    return m_impl->exception.get() != nullptr;
+}
+
+Local<Value> TryCatch::Exception() const
+{
+    return HasCaught() ? m_isolate->wrapValue(m_impl->exception.get()) : Local<Value>();
+}
+
+Local<v8::Message> TryCatch::Message() const
+{
+    if (!HasCaught()) {
+        return {};
+    }
+    const auto& info = m_impl->info;
+    std::string text = info.text;
+    auto context = m_isolate->GetCurrentContext();
+    if (text.empty() && !context.IsEmpty()) {
+        TryCatch formatting(m_isolate);
+        text = m_impl->exception.get()->toStringWithoutException(context->escargotContext())->toStdUTF8String();
+    }
+    return m_isolate->makeLocal<v8::Message>(m_isolate, std::move(text), info.sourceName,
+                                             info.source, info.line, info.column, info.frames);
+}
+
+void TryCatch::Reset()
+{
+    if (m_isolate->m_impl->currentTryCatch == this) {
+        m_isolate->takeException();
+    }
+    m_impl->exception.reset(nullptr);
+    m_impl->info = {};
+    m_rethrow = false;
+}
+
+Local<Value> TryCatch::ReThrow()
+{
+    m_rethrow = HasCaught();
+    return m_rethrow ? Undefined(m_isolate) : Local<Value>();
+}
+
+Local<Value> Exception::Error(Local<String> message, Isolate* isolate)
+{
+    return makeError(message, isolate, Escargot::ErrorObjectRef::None);
+}
+
+Local<Value> Exception::TypeError(Local<String> message, Isolate* isolate)
+{
+    return makeError(message, isolate, Escargot::ErrorObjectRef::TypeError);
+}
+
+Local<Value> Exception::RangeError(Local<String> message, Isolate* isolate)
+{
+    return makeError(message, isolate, Escargot::ErrorObjectRef::RangeError);
+}
+
+Local<Value> Exception::ReferenceError(Local<String> message, Isolate* isolate)
+{
+    return makeError(message, isolate, Escargot::ErrorObjectRef::ReferenceError);
+}
+
+Local<Value> Exception::SyntaxError(Local<String> message, Isolate* isolate)
+{
+    return makeError(message, isolate, Escargot::ErrorObjectRef::SyntaxError);
+}
+
+Local<Value> Exception::URIError(Local<String> message, Isolate* isolate)
+{
+    return makeError(message, isolate, Escargot::ErrorObjectRef::URIError);
+}
+
+bool V8::Initialize()
+{
+    std::lock_guard<std::mutex> lock(g_platformMutex);
+    initializePlatformIfNeeded();
+    return true;
+}
+
+void V8::InitializePlatform(Platform* platform)
+{
+    g_v8Platform = platform;
+}
+
+void V8::ShutdownPlatform()
+{
+    g_v8Platform.reset();
+}
+
+void V8::SetFlagsFromString(const char* flags, int length)
+{
+    if (!flags || length <= 0)
+        return;
+    // Cobalt passes --optimize_for_size and can supply several flags in
+    // one call. V8 accepts both underscores and hyphens in flag names.
+    std::string options(flags, static_cast<size_t>(length));
+    std::replace(options.begin(), options.end(), '_', '-');
+    constexpr const char* whitespace = " \t\r\n";
+    std::lock_guard<std::mutex> lock(g_platformMutex);
+    size_t begin = 0;
+    while ((begin = options.find_first_not_of(whitespace, begin)) != std::string::npos) {
+        const size_t end = options.find_first_of(whitespace, begin);
+        const auto flag = options.substr(begin, end - begin);
+        if (flag == "--optimize-for-size") {
+            g_optimizeForSize = true;
+        } else if (flag == "--nooptimize-for-size" || flag == "--no-optimize-for-size") {
+            g_optimizeForSize = false;
+        }
+        begin = end;
+    }
+}
+
+bool V8::Dispose()
+{
+    std::lock_guard<std::mutex> lock(g_platformMutex);
+    if (g_isolateCount != 0) {
+        return false;
+    }
+    if (g_ownsPlatform) {
+        Escargot::PlatformLifecycle::finalize();
+        g_ownsPlatform = false;
+    }
+    g_optimizeForSize = false;
+    return true;
+}
+
+const char* V8::GetVersion()
+{
+    return Escargot::Globals::version();
+}
+
+Local<Value> Undefined(Isolate* isolate)
+{
+    return isolate->wrapValue(Escargot::ValueRef::createUndefined());
+}
+
+Local<Value> Null(Isolate* isolate)
+{
+    return isolate->wrapValue(Escargot::ValueRef::createNull());
+}
+
+} // namespace v8
