@@ -2429,6 +2429,11 @@ private:
 
 class Context : public Data {
 public:
+    class DeepFreezeDelegate {
+    public:
+        virtual bool FreezeEmbedderObjectAndGetChildren(Local<Object> object, LocalVector<Object>& children) = 0;
+    };
+    Maybe<void> DeepFreeze(DeepFreezeDelegate* delegate = nullptr);
     static Context* Cast(v8::Data* value) { return static_cast<Context*>(value); }
     bool IsContext() const override { return true; }
     explicit Context(Isolate* isolate, Escargot::ContextRef* context);

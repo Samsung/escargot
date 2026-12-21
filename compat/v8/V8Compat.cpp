@@ -2052,6 +2052,7 @@ Local<External> External::New(Isolate* isolate, void* value)
         kExternalMagic, value == nullptr ? Optional<void*>() : Optional<void*>(value)
     };
     object->setExtraData(metadata);
+    Escargot::V8Operations::sealExternal(object);
     return isolate->makeLocal<External>(object);
 }
 
@@ -4884,6 +4885,36 @@ bool Context::HasTemplateLiteralObject(Local<Value> object)
 {
     return !object.IsEmpty() && object->owner() == m_isolate
         && Escargot::V8Operations::hasTemplateLiteralObject(escargotContext(), object->escargotValue());
+}
+
+Maybe<void> Context::DeepFreeze(DeepFreezeDelegate* delegate)
+{
+    using Ops = Escargot::V8Operations;
+    struct State {
+        Isolate* isolate;
+        Optional<DeepFreezeDelegate*> delegate;
+    } state{ GetIsolate(), delegate ? Optional<DeepFreezeDelegate*>(delegate) : std::nullopt };
+    HandleScope scope(state.isolate);
+    auto result = detail::evaluate(Local<Context>(this), [&](Escargot::ExecutionStateRef* exec) {
+        Ops::deepFreeze(exec, [](Escargot::ObjectRef* object, Ops::HeapVisitor& graph, void* data) {
+            if (extraDataMagic(object->extraData()) != kExternalMagic && (usesBufferFields(object) || !internalFieldCount(object)))
+                return true;
+            auto& state = *static_cast<State*>(data);
+            if (!state.delegate)
+                return false;
+            LocalVector<Object> children(state.isolate);
+            auto wrapper = state.isolate->wrapValue(object).As<Object>();
+            if (!state.delegate.value()->FreezeEmbedderObjectAndGetChildren(wrapper, children))
+                return false;
+            for (auto child : children) {
+                if (child.IsEmpty() || child->owner() != state.isolate)
+                    return false;
+                graph.internal("embedder", child->escargotValue());
+            }
+            return true; }, &state);
+        return Escargot::ValueRef::createUndefined();
+    });
+    return result ? JustVoid() : Nothing<void>();
 }
 
 Local<Object> Context::Global()

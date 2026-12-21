@@ -1078,6 +1078,9 @@ bool Object::defineOwnPropertyMethod(ExecutionState& state, const ObjectProperty
                 auto* updated = new ObjectPropertyNativeGetterSetterData(newDesc.isWritable(), newDesc.isEnumerable(), newDesc.isConfigurable(),
                                                                          native->m_getter, native->m_setter, native->m_actsLikeJSGetterSetter);
                 updated->m_replaceOnWrite = native->m_replaceOnWrite;
+#if defined(ESCARGOT_V8_COMPAT)
+                updated->m_isEmbedderAccessor = native->m_isEmbedderAccessor;
+#endif
                 m_structure = m_structure->replacePropertyDescriptor(idx, ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(updated));
                 if (!desc.isValuePresent()) {
                     return true;
@@ -1686,10 +1689,10 @@ bool Object::setIntegrityLevel(ExecutionState& state, Object* O, bool isSealed)
         // For each element k of keys, do
         for (size_t i = 0; i < keys.size(); i++) {
             ObjectGetResult currentDesc = O->getOwnProperty(state, ObjectPropertyName(state, keys[i]));
-            if (currentDesc.isConfigurable()) {
-                // Perform ? DefinePropertyOrThrow(O, k, PropertyDescriptor { [[Configurable]]: false }).
-                ObjectPropertyDescriptor newDesc = currentDesc.convertToPropertyDescriptor(state, O);
-                newDesc.setConfigurable(false);
+            if (currentDesc.hasValue() && currentDesc.isConfigurable()) {
+                // Change only the requested attributes. Converting the full
+                // descriptor would evaluate native and lazy getters.
+                ObjectPropertyDescriptor newDesc(ObjectPropertyDescriptor::NonConfigurablePresent, true);
 
                 O->defineOwnPropertyThrowsException(state, ObjectPropertyName(state, keys[i]), newDesc);
             }
@@ -1704,8 +1707,7 @@ bool Object::setIntegrityLevel(ExecutionState& state, Object* O, bool isSealed)
             if (currentDesc.hasValue()) {
                 if (currentDesc.isConfigurable() || (currentDesc.isDataProperty() && currentDesc.isWritable())) {
                     // Let desc be the PropertyDescriptor { [[Configurable]]: false, [[Writable]]: false }.
-                    ObjectPropertyDescriptor newDesc = currentDesc.convertToPropertyDescriptor(state, O);
-                    newDesc.setConfigurable(false);
+                    ObjectPropertyDescriptor newDesc(ObjectPropertyDescriptor::NonConfigurablePresent, true);
                     if (currentDesc.isDataProperty()) {
                         newDesc.setWritable(false);
                     }
@@ -1745,6 +1747,13 @@ bool Object::testIntegrityLevel(ExecutionState& state, Object* O, bool isSealed)
             // If level is frozen and IsDataDescriptor(currentDesc) is true, then
             // If currentDesc.[[Writable]] is true, return false.
             if (!isSealed && currentDesc.isDataProperty() && currentDesc.isWritable()) {
+#if defined(ESCARGOT_V8_COMPAT)
+                // V8 treats native accessors as accessors for this check until
+                // a lazy property is replaced by an ordinary data property.
+                if (currentDesc.isDataAccessorProperty() && currentDesc.nativeGetterSetterData()->m_isEmbedderAccessor && state.context()->vmInstance()->v8Data()) {
+                    continue;
+                }
+#endif
                 return false;
             }
         }

@@ -1935,4 +1935,184 @@ void V8Operations::visitObjectEdges(ObjectRef* object, HeapVisitor& visitor)
     }
 }
 
+namespace {
+
+class FreezeGraph final : public V8Operations::HeapVisitor {
+public:
+    void property(StringRef*, ValueRef* value) override { add(toImpl(value)); }
+    void element(uint32_t, ValueRef* value) override { add(toImpl(value)); }
+    void variable(StringRef*, ValueRef* value) override { add(toImpl(value)); }
+    void internal(const char*, ValueRef* value) override { add(toImpl(value)); }
+
+    void add(Value value)
+    {
+        if (value.isObject()) {
+            auto* object = value.asObject();
+            if (seen.insert(object).second)
+                objects.pushBack(object);
+        }
+    }
+
+    void binding(ExecutionState& state, AtomicString name, bool isMutable, Value value)
+    {
+        if (isMutable) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Cannot DeepFreeze non-const value %s", name.string());
+        }
+        add(value);
+    }
+
+    template <typename T>
+    using Visited = HashSet<T*, std::hash<T*>, std::equal_to<T*>, GCUtil::gc_malloc_allocator<T*>>;
+    Visited<Object> seen;
+    Visited<LexicalEnvironment> environments;
+    Vector<Object*, GCUtil::gc_malloc_allocator<Object*>> objects;
+};
+
+static Optional<String*> unsupportedFreezeType(ExecutionState& state, Object* object)
+{
+    if (object->isDateObject() || object->isTypedArrayObject()
+        || (object->isRegExpObject() && !object->isRegExpPrototypeObject()))
+        return objectTag(state, object);
+    if (object->isErrorObject())
+        return String::fromASCII("Error");
+    if (object->isMapObject())
+        return String::fromASCII("Map");
+    if (object->isSetObject())
+        return String::fromASCII("Set");
+    if (object->isWeakMapObject())
+        return String::fromASCII("WeakMap");
+    if (object->isWeakSetObject())
+        return String::fromASCII("WeakSet");
+    if (object->isSharedArrayBufferObject())
+        return String::fromASCII("SharedArrayBuffer");
+    if (object->isArrayBufferObject())
+        return String::fromASCII("ArrayBuffer");
+    if (object->isBoundFunctionObject())
+        return String::fromASCII("Function");
+    if (object->isGeneratorObject() || object->isAsyncGeneratorObject())
+        return String::fromASCII("Generator");
+    if (object->isArgumentsObject())
+        return String::fromASCII("Arguments");
+    if (object->isArrayIteratorObject() || object->isSetIteratorObject() || object->isMapIteratorObject())
+        return objectTag(state, object);
+    if (object->isPromiseObject() || object->isArrayBufferView() || object->isIteratorObject()
+        || object->isModuleNamespaceObject() || object->isWeakRefObject() || object->isFinalizationRegistryObject()
+        || object->isShadowRealmObject() || object->isDisposableStackObject() || object->isAsyncDisposableStackObject())
+        return String::fromASCII("Object");
+#if defined(ENABLE_INTL)
+    if (object->isIntlLocaleObject() || object->isIntlDateTimeFormatObject() || object->isIntlRelativeTimeFormatObject()
+        || object->isIntlListFormatObject() || object->isIntlPluralRulesObject() || object->isIntlDisplayNamesObject()
+        || object->isIntlDurationFormatObject() || object->isIntlSegmenterObject() || object->isIntlSegmentsObject()
+        || (object->hasInternalSlot() && object->internalSlot()->hasOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().lazyInitializedIntlObject()))))
+        return String::fromASCII("Object");
+#endif
+    return nullptr;
+}
+
+} // namespace
+
+void V8Operations::sealExternal(ObjectRef* object)
+{
+    // External values are empty and non-extensible even before a context
+    // has been entered. Object::preventExtensions requires an execution state.
+    auto* native = toImpl(object);
+    native->markThisObjectDontNeedStructureTransitionTable();
+    native->ensureRareData()->m_isExtensible = false;
+}
+
+void V8Operations::deepFreeze(ExecutionStateRef* state, FreezeEmbedder callback, void* opaque)
+{
+    auto& exec = *toImpl(state);
+    auto* context = exec.context();
+    FreezeGraph graph;
+    auto& record = *context->globalDeclarativeRecord();
+    auto& storage = *context->globalDeclarativeStorage();
+    for (size_t i = 0; i < storage.size(); ++i)
+        graph.binding(exec, record[i].m_name, record[i].m_isMutable, storage[i]);
+
+    // Materialize intrinsics before changing their property attributes. An
+    // installer may reference other built-ins which have not been read yet.
+    auto* global = context->globalObject();
+#define ADD_INTRINSIC(name, type, group) graph.add(Value(global->name()));
+    GLOBALOBJECT_BUILTIN_ALL_LIST(ADD_INTRINSIC)
+#undef ADD_INTRINSIC
+    visitContextRoots(toRef(context), graph);
+
+    auto visitEnvironment = [&](ScriptFunctionObject* function) {
+        Optional<LexicalEnvironment*> current = function->outerEnvironment();
+        while (current && graph.environments.insert(current.value()).second) {
+            auto* env = current->record();
+            current = current->outerEnvironment();
+            if (env->isGlobalEnvironmentRecord())
+                break;
+            if (env->isObjectEnvironmentRecord()) {
+                graph.add(env->asObjectEnvironmentRecord()->bindingObject());
+                continue;
+            }
+            auto* declarative = env->asDeclarativeEnvironmentRecord();
+            if (env->isModuleEnvironmentRecord()) {
+                for (const auto& binding : env->asModuleEnvironmentRecord()->moduleBindings())
+                    graph.binding(exec, binding.m_localName, binding.m_isMutable, binding.m_value);
+            } else if (declarative->isFunctionEnvironmentRecord()) {
+                auto* fn = declarative->asFunctionEnvironmentRecord();
+                if (Optional<IdentifierRecordVector*> records = fn->getRecordVector()) {
+                    for (size_t i = 0; i < records.value()->size(); ++i) {
+                        const auto& item = (*records.value())[i];
+                        graph.binding(exec, item.m_name, item.m_isMutable, fn->getHeapValueByIndex(exec, i));
+                    }
+                } else {
+                    const auto& identifiers = fn->functionObject()->interpretedCodeBlock()->identifierInfos();
+                    for (const auto& item : identifiers) {
+                        if (!item.m_needToAllocateOnStack)
+                            graph.binding(exec, item.m_name, item.m_isMutable, fn->getHeapValueByIndex(exec, item.m_indexForIndexedStorage));
+                    }
+                }
+            } else if (declarative->isDeclarativeEnvironmentRecordIndexed()) {
+                auto* block = declarative->asDeclarativeEnvironmentRecordIndexed();
+                for (const auto& item : block->m_blockInfo->identifiers()) {
+                    if (!item.m_needToAllocateOnStack)
+                        graph.binding(exec, item.m_name, item.m_isMutable, block->m_heapStorage[item.m_indexForIndexedStorage]);
+                }
+            } else if (declarative->isDeclarativeEnvironmentRecordNotIndexed()) {
+                auto* block = declarative->asDeclarativeEnvironmentRecordNotIndexed();
+                for (size_t i = 0; i < block->m_recordVector.size(); ++i) {
+                    auto& binding = block->m_recordVector[i];
+                    graph.binding(exec, binding.m_name, binding.m_isMutable, block->m_heapStorage[i]);
+                }
+            }
+        }
+    };
+
+    // Validate the entire graph before freezing the first object. Walk
+    // descriptors and captured bindings without evaluating JS getters.
+    for (size_t i = 0; i < graph.objects.size(); ++i) {
+        auto* obj = graph.objects[i];
+        if (auto type = unsupportedFreezeType(exec, obj))
+            ErrorObject::throwBuiltinError(exec, ErrorCode::TypeError, "Cannot DeepFreeze object of type %s", type.value());
+        if (!callback(toRef(obj), graph, opaque))
+            ErrorObject::throwBuiltinError(exec, ErrorCode::TypeError, "Cannot DeepFreeze object of type Object");
+        if (obj->isScriptFunctionObject())
+            visitEnvironment(obj->asScriptFunctionObject());
+        auto* structure = obj->structure();
+        for (size_t j = 0; j < structure->propertyCount(); ++j) {
+            auto desc = structure->propertyDescriptor(j);
+            if (desc.isAccessorProperty()) {
+                auto* pair = Value(obj->m_values[j]).asPointerValue()->asJSGetterSetter();
+                if (pair->hasGetter())
+                    graph.add(pair->getter());
+                if (pair->hasSetter())
+                    graph.add(pair->setter());
+            } else if (desc.isNativeAccessorProperty() && desc.nativeGetterSetterData()->m_getter == VMInstance::functionPrototypeNativeGetter) {
+                graph.add(obj->getOwnDataPropertyUtilForObject(exec, j, obj));
+            }
+        }
+        visitObjectEdges(toRef(obj), graph);
+    }
+
+    for (auto* obj : graph.objects) {
+        if (!obj->isGlobalObjectProxyObject() && !Object::setIntegrityLevel(exec, obj, false))
+            ErrorObject::throwBuiltinError(exec, ErrorCode::TypeError, "Cannot DeepFreeze object of type Object");
+    }
+}
+
 } // namespace Escargot

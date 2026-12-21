@@ -28,7 +28,12 @@ typedef Value (*ObjectPropertyNativeGetter)(ExecutionState& state, Object* self,
 typedef bool (*ObjectPropertyNativeSetter)(ExecutionState& state, Object* self, const Value& receiver, EncodedValue& privateDataFromObjectPrivateArea, const Value& setterInputData);
 
 struct ObjectPropertyNativeGetterSetterData : public gc {
+#if defined(ESCARGOT_V8_COMPAT)
+    size_t m_presentAttributes : 29;
+    bool m_isEmbedderAccessor : 1;
+#else
     size_t m_presentAttributes : 30;
+#endif
     bool m_actsLikeJSGetterSetter : 1;
     bool m_replaceOnWrite : 1;
     ObjectPropertyNativeGetter m_getter;
@@ -40,6 +45,9 @@ struct ObjectPropertyNativeGetterSetterData : public gc {
     ObjectPropertyNativeGetterSetterData(size_t presentAttributes,
                                          ObjectPropertyNativeGetter getter, ObjectPropertyNativeSetter setter)
         : m_presentAttributes(presentAttributes)
+#if defined(ESCARGOT_V8_COMPAT)
+        , m_isEmbedderAccessor(false)
+#endif
         , m_actsLikeJSGetterSetter(false)
         , m_replaceOnWrite(false)
         , m_getter(getter)
@@ -284,6 +292,9 @@ inline ObjectPropertyNativeGetterSetterData::ObjectPropertyNativeGetterSetterDat
                                                                                   ObjectPropertyNativeGetter getter, ObjectPropertyNativeSetter setter,
                                                                                   bool actsLikeJSGetterSetter)
     : m_presentAttributes(0)
+#if defined(ESCARGOT_V8_COMPAT)
+    , m_isEmbedderAccessor(false)
+#endif
     , m_actsLikeJSGetterSetter(actsLikeJSGetterSetter)
     , m_replaceOnWrite(false)
     , m_getter(getter)

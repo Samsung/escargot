@@ -28,6 +28,9 @@ public:
         virtual void internal(const char* name, ValueRef* target) = 0;
         virtual void variable(StringRef* name, ValueRef* target) = 0;
     };
+    static void sealExternal(ObjectRef* object);
+    using FreezeEmbedder = bool(ObjectRef*, HeapVisitor&, void*);
+    static void deepFreeze(ExecutionStateRef* state, FreezeEmbedder callback, void* data);
     static void visitContextRoots(ContextRef* context, HeapVisitor& visitor);
     static void visitObjectEdges(ObjectRef* object, HeapVisitor& visitor);
     static size_t shallowSize(ValueRef* value);

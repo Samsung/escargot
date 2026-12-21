@@ -10385,6 +10385,76 @@ TEST_F(V8CompatSafety, LazyDataPropertiesReplaceTheOriginalAccessorOnly)
     EXPECT_EQ(text(second->Get(context, key).ToLocalChecked()), "9");
 }
 
+TEST_F(V8CompatSafety, IntegrityChangesDoNotEvaluateNativeProperties)
+{
+    int reads = 0;
+    auto counter = v8::External::New(isolate(), &reads);
+    auto get = [](v8::Local<v8::Name>, const v8::PropertyCallbackInfo<v8::Value>& info) {
+        ++*static_cast<int*>(info.Data().As<v8::External>()->Value());
+        info.GetReturnValue().Set(42);
+    };
+    auto shape = v8::ObjectTemplate::New(isolate());
+    shape->SetLazyDataProperty(str("lazy"), get, counter);
+    shape->SetNativeDataProperty(str("native"), get, nullptr, counter);
+    auto sealed = shape->NewInstance(context).ToLocalChecked();
+    auto frozen = shape->NewInstance(context).ToLocalChecked();
+    context->Global()->Set(context, str("s"), sealed).Check();
+    context->Global()->Set(context, str("f"), frozen).Check();
+    EXPECT_TRUE(sealed->SetIntegrityLevel(context, v8::IntegrityLevel::kSealed).FromJust());
+    EXPECT_TRUE(frozen->SetIntegrityLevel(context, v8::IntegrityLevel::kFrozen).FromJust());
+    EXPECT_TRUE(eval("Object.isFrozen(s) && Object.isFrozen(f)")->IsTrue());
+    EXPECT_EQ(reads, 0);
+    EXPECT_TRUE(eval("s.native === 42 && Object.isFrozen(s)")->IsTrue());
+    EXPECT_TRUE(eval("s.lazy === 42 && !Object.isFrozen(s)")->IsTrue());
+    EXPECT_TRUE(eval("f.lazy === 42 && Object.isFrozen(f) && !Reflect.set(f, 'native', 1)")->IsTrue());
+    EXPECT_EQ(reads, 3);
+    EXPECT_FALSE(eval("Object.isFrozen(Object.seal([]))")->IsTrue());
+}
+
+TEST_F(V8CompatSafety, DeepFreezeTraversesClosuresAndEmbedderChildren)
+{
+    class Delegate final : public v8::Context::DeepFreezeDelegate {
+    public:
+        v8::Local<v8::Object> host;
+        v8::Local<v8::Object> child;
+        bool visited = false;
+        bool FreezeEmbedderObjectAndGetChildren(v8::Local<v8::Object> object, v8::LocalVector<v8::Object>& children) override
+        {
+            if (object == host) {
+                visited = true;
+                children.push_back(child);
+            }
+            return true;
+        }
+    } delegate;
+    auto shape = v8::ObjectTemplate::New(isolate());
+    shape->SetInternalFieldCount(1);
+    delegate.host = shape->NewInstance(context).ToLocalChecked();
+    delegate.child = eval("({ nested: [] })").As<v8::Object>();
+    context->Global()->Set(context, str("host"), delegate.host).Check();
+    eval("var hits = 0; const read = (() => { const hidden = { get x() { ++hits } };"
+         "hidden.self = hidden; return () => hidden })();");
+    ASSERT_TRUE(context->DeepFreeze(&delegate).IsJust());
+    EXPECT_TRUE(delegate.visited);
+    EXPECT_TRUE(eval("hits === 0 && [globalThis, Array.prototype, host, read, read(),"
+                     "Object.getOwnPropertyDescriptor(read(), 'x').get].every(Object.isFrozen)")
+                    ->IsTrue());
+    auto check = eval("value => Object.isFrozen(value) && Object.isFrozen(value.nested)").As<v8::Function>();
+    v8::Local<v8::Value> arg = delegate.child;
+    EXPECT_TRUE(check->Call(context, v8::Undefined(isolate()), 1, &arg).ToLocalChecked()->IsTrue());
+}
+
+TEST_F(V8CompatSafety, DeepFreezeRejectsMutableCapturesBeforeFreezing)
+{
+    eval("var root = {}; var next = (() => { let counter = 0; return () => ++counter })();");
+    v8::TryCatch catcher(isolate());
+    ASSERT_TRUE(context->DeepFreeze().IsNothing());
+    ASSERT_TRUE(catcher.HasCaught());
+    EXPECT_EQ(text(catcher.Exception()), "TypeError: Cannot DeepFreeze non-const value counter");
+    catcher.Reset();
+    EXPECT_TRUE(eval("Object.isExtensible(root) && Object.isExtensible(globalThis) && next() === 1")->IsTrue());
+}
+
 TEST_F(V8CompatSafety, NativeAccessorPreservesReceiverAndCallbackData)
 {
     auto objectTemplate = v8::ObjectTemplate::New(isolate());

@@ -2930,6 +2930,9 @@ bool ObjectRef::defineNativeDataAccessorProperty(ExecutionStateRef* state, Value
         return toImpl(publicData->m_getter(toRef(&state), toRef(self), toRef(receiver), publicData)); }, nullptr, actsLikeJSGetterSetter);
 
     innerData->m_replaceOnWrite = publicData->m_replaceOnWrite && !publicData->m_setter && !actsLikeJSGetterSetter;
+#if defined(ESCARGOT_V8_COMPAT)
+    innerData->m_isEmbedderAccessor = true;
+#endif
     if (!publicData->m_isWritable) {
         innerData->m_setter = nullptr;
     } else if (publicData->m_isWritable && !publicData->m_setter) {
@@ -5378,6 +5381,9 @@ void TemplateRef::setNativeDataAccessorProperty(ValueRef* propertyName, ObjectRe
                                                                                                    return toImpl(publicData->m_getter(toRef(&state), toRef(self), toRef(receiver), publicData)); }, nullptr);
     innerData->m_actsLikeJSGetterSetter = actsLikeJSGetterSetter;
     innerData->m_replaceOnWrite = publicData->m_replaceOnWrite && !publicData->m_setter && !actsLikeJSGetterSetter;
+#if defined(ESCARGOT_V8_COMPAT)
+    innerData->m_isEmbedderAccessor = true;
+#endif
     if (!publicData->m_isWritable) {
         innerData->m_setter = nullptr;
     } else if (publicData->m_isWritable && !publicData->m_setter) {
