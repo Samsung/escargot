@@ -429,7 +429,8 @@ int main(int argc, char* argv[])
 
     testing::InitGoogleTest(&argc, argv);
 
-    Globals::initialize(new ShellPlatform());
+    auto* platform = new ShellPlatform();
+    Globals::initialize(platform);
 
     Memory::setGCFrequency(24);
 
@@ -438,6 +439,9 @@ int main(int argc, char* argv[])
 
     const int testResult = RUN_ALL_TESTS();
 
+    // Cached scripts keep their contexts alive until the platform is deleted.
+    // Release those roots before Globals::finalize() runs the final collection.
+    platform->loadedModules.clear();
     g_context.release();
     g_instance.release();
     Globals::finalize();
