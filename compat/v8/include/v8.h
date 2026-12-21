@@ -31,7 +31,8 @@
 
 namespace Escargot {
 class V8ShapeRef;
-}
+struct V8WasmModuleData;
+} // namespace Escargot
 
 namespace v8 {
 
@@ -74,6 +75,9 @@ class Proxy;
 class RegExp;
 class Array;
 class ArrayBuffer;
+class WasmModuleObject;
+class WasmMemoryObject;
+class WasmStreaming;
 class SharedArrayBuffer;
 class BackingStore;
 class PageAllocator;
@@ -487,6 +491,8 @@ public:
     bool IsArray() const;
     bool IsArrayBuffer() const;
     bool IsSharedArrayBuffer() const;
+    bool IsWasmModuleObject() const;
+    bool IsWasmMemoryObject() const;
     bool IsArrayBufferView() const;
     bool IsDataView() const;
     bool IsTypedArray() const;
@@ -1226,7 +1232,7 @@ public:
     Contents Externalize();
     void Externalize(const std::shared_ptr<BackingStore>& store);
     std::shared_ptr<BackingStore> GetBackingStore() const;
-    bool IsDetachable() const { return !IsSharedArrayBuffer(); }
+    bool IsDetachable() const;
     bool WasDetached() const;
     bool IsResizableByUserJavaScript() const;
     void SetDetachKey(Local<Value> key);
@@ -1291,6 +1297,50 @@ public:
 private:
     Optional<T*> m_data;
     size_t m_size = 0;
+};
+
+struct OwnedBuffer {
+    std::unique_ptr<const uint8_t[]> buffer;
+    size_t size = 0;
+    OwnedBuffer() = default;
+    OwnedBuffer(std::unique_ptr<const uint8_t[]> bytes, size_t length)
+        : buffer(std::move(bytes))
+        , size(length)
+    {
+    }
+};
+
+class CompiledWasmModule {
+public:
+    // Walrus cannot serialize native code. An empty buffer indicates a
+    // cache miss, separate from the module's portable WebAssembly bytes.
+    OwnedBuffer Serialize() { return {}; }
+    MemorySpan<const uint8_t> GetWireBytesRef() const;
+    const std::string& source_url() const;
+
+private:
+    friend class WasmModuleObject;
+    explicit CompiledWasmModule(std::shared_ptr<const Escargot::V8WasmModuleData> data);
+    std::shared_ptr<const Escargot::V8WasmModuleData> m_data;
+    std::string m_url;
+};
+
+class WasmModuleObject : public Object {
+public:
+    using Object::Object;
+    static WasmModuleObject* Cast(v8::Value* value) { return static_cast<WasmModuleObject*>(value); }
+    Data* clone() const override { return new WasmModuleObject(escargotValue()); }
+    static MaybeLocal<WasmModuleObject> Compile(Isolate* isolate, MemorySpan<const uint8_t> wireBytes);
+    CompiledWasmModule GetCompiledModule();
+    static MaybeLocal<WasmModuleObject> FromCompiledModule(Isolate* isolate, const CompiledWasmModule& module);
+};
+
+class WasmMemoryObject : public Object {
+public:
+    using Object::Object;
+    static WasmMemoryObject* Cast(v8::Value* value) { return static_cast<WasmMemoryObject*>(value); }
+    Data* clone() const override { return new WasmMemoryObject(escargotValue()); }
+    Local<ArrayBuffer> Buffer();
 };
 
 class ArrayBufferView : public Object {
@@ -1479,6 +1529,42 @@ private:
 };
 
 using FunctionCallback = void (*)(const FunctionCallbackInfo<Value>& info);
+using ExtensionCallback = bool (*)(const FunctionCallbackInfo<Value>& info);
+using WasmStreamingCallback = FunctionCallback;
+enum class WasmAsyncSuccess { kSuccess,
+                              kFail };
+using WasmAsyncResolvePromiseCallback = void (*)(Isolate*, Local<Context>, Local<Promise::Resolver>, Local<Value>, WasmAsyncSuccess);
+
+class WasmStreaming final {
+public:
+    class Client {
+    public:
+        virtual ~Client() = default;
+        virtual void OnModuleCompiled(CompiledWasmModule module) = 0;
+    };
+
+    class WasmStreamingImpl;
+    explicit WasmStreaming(std::unique_ptr<WasmStreamingImpl> impl);
+    ~WasmStreaming();
+    void OnBytesReceived(const uint8_t* bytes, size_t size);
+    void Finish(bool canUseCompiledModule = true);
+    void Abort(MaybeLocal<Value> exception);
+    bool SetCompiledModuleBytes(const uint8_t* bytes, size_t size);
+    void SetMoreFunctionsCanBeSerializedCallback(std::function<void(CompiledWasmModule)> callback);
+    void SetClient(std::shared_ptr<Client> client);
+    void SetUrl(const char* url, size_t length);
+    static std::shared_ptr<WasmStreaming> Unpack(Isolate* isolate, Local<Value> value);
+
+private:
+    friend class Context;
+    friend class Isolate;
+    friend class WasmModuleObjectBuilderStreaming;
+    static bool install(Local<Context> context);
+    static bool allowed(Local<Context> context, Local<Promise::Resolver> resolver);
+    static void start(const FunctionCallbackInfo<Value>& info);
+    static Optional<WasmStreamingCallback> attach(Isolate* isolate, Local<Value> key, std::shared_ptr<WasmStreaming> stream);
+    std::unique_ptr<WasmStreamingImpl> m_impl;
+};
 
 enum class ConstructorBehavior { kThrow,
                                  kAllow };
@@ -2703,6 +2789,10 @@ public:
     void SetModifyCodeGenerationFromStringsCallback(v8::ModifyCodeGenerationFromStringsCallback callback);
     void SetModifyCodeGenerationFromStringsCallback(std::nullptr_t);
     void SetAllowCodeGenerationFromStringsCallback(AllowCodeGenerationFromStringsCallback callback);
+    void SetWasmStreamingCallback(WasmStreamingCallback callback);
+    void SetWasmAsyncResolvePromiseCallback(WasmAsyncResolvePromiseCallback callback);
+    void SetWasmModuleCallback(ExtensionCallback callback);
+    void SetWasmInstanceCallback(ExtensionCallback callback);
     void SetAllowWasmCodeGenerationCallback(
         AllowWasmCodeGenerationCallback callback);
     enum GarbageCollectionType { kFullGarbageCollection,
@@ -2809,6 +2899,13 @@ public:
     void unregisterTracedGlobal(TracedGlobalBase* handle);
     void registerWrapper(Escargot::ObjectRef* object);
     void registerContext(Escargot::ContextRef* context);
+    friend class WasmStreaming;
+    void resolveWasmPromise(Local<Context> context, Local<Promise::Resolver> resolver, Local<Value> result, WasmAsyncSuccess success);
+    friend class WasmModuleObject;
+    static bool checkWasmCodeGeneration(Escargot::ExecutionStateRef* state, bool raise);
+    static Escargot::OptionalRef<Escargot::ValueRef> interceptWasmConstructor(
+        Escargot::ExecutionStateRef* state, bool module, Escargot::ValueRef* receiver,
+        const std::vector<Escargot::ValueRef*>& arguments, Escargot::OptionalRef<Escargot::ObjectRef> newTarget);
     static Escargot::ValueRef* checkGeneratedSource(Escargot::ExecutionStateRef* state, Escargot::ValueRef* input, bool function, bool codeLike);
 
 private:
@@ -3076,6 +3173,7 @@ public:
     void AllowCodeGenerationFromStrings(bool allow);
     bool IsCodeGenerationFromStringsAllowed() const;
     void SetErrorMessageForCodeGenerationFromStrings(Local<String> message);
+    void SetErrorMessageForWasmCodeGeneration(Local<String> message);
 
     class Scope {
     public:
@@ -4014,6 +4112,20 @@ public:
     Global Pass() { return std::move(*this); }
 };
 
+class WasmModuleObjectBuilderStreaming final {
+public:
+    explicit WasmModuleObjectBuilderStreaming(Isolate* isolate);
+    void OnBytesReceived(const uint8_t* bytes, size_t size) { m_stream.OnBytesReceived(bytes, size); }
+    void Finish() { m_stream.Finish(); }
+    void Abort(MaybeLocal<Value> exception) { m_stream.Abort(exception); }
+    Local<Promise> GetPromise() { return m_promise.Get(m_isolate); }
+
+private:
+    Isolate* m_isolate;
+    Global<Promise> m_promise;
+    WasmStreaming m_stream;
+};
+
 template <typename T>
 class NonCopyablePersistentTraits {
 public:
@@ -4547,6 +4659,9 @@ public:
     static Local<Value> SyntaxError(Local<String> message) { return SyntaxError(message, Isolate::GetCurrent()); }
     static Local<Value> SyntaxError(Local<String> message, Isolate* isolate);
     static Local<Value> SyntaxError(Local<String> message, Local<Value> options);
+    static Local<Value> WasmCompileError(Local<String> message, Local<Value> options = {});
+    static Local<Value> WasmLinkError(Local<String> message, Local<Value> options = {});
+    static Local<Value> WasmRuntimeError(Local<String> message, Local<Value> options = {});
     static Local<Value> URIError(Local<String> message) { return URIError(message, Isolate::GetCurrent()); }
     static Local<Value> URIError(Local<String> message, Isolate* isolate);
 };
@@ -4589,6 +4704,7 @@ public:
         virtual bool HasCustomHostObject(Isolate* isolate);
         virtual Maybe<bool> IsHostObject(Isolate* isolate, Local<Object> object);
         virtual Maybe<bool> WriteHostObject(Isolate* isolate, Local<Object> object);
+        virtual Maybe<uint32_t> GetWasmModuleTransferId(Isolate* isolate, Local<WasmModuleObject> module);
         virtual Maybe<uint32_t> GetSharedArrayBufferId(
             Isolate* isolate, Local<SharedArrayBuffer> buffer);
         virtual void* ReallocateBufferMemory(void* oldBuffer, size_t size,
@@ -4620,6 +4736,7 @@ public:
     public:
         virtual ~Delegate() = default;
         virtual MaybeLocal<Object> ReadHostObject(Isolate* isolate);
+        virtual MaybeLocal<WasmModuleObject> GetWasmModuleFromId(Isolate* isolate, uint32_t transferId);
         virtual MaybeLocal<SharedArrayBuffer> GetSharedArrayBufferFromId(
             Isolate* isolate, uint32_t cloneId);
     };

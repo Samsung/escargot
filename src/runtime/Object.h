@@ -177,6 +177,9 @@ struct ObjectExtendedExtraData : public gc {
     Optional<struct StackTraceData*> m_capturedStack;
     size_t m_detachedMaxByteLength = 0;
     bool m_isExternalArrayBuffer = false;
+#if defined(ENABLE_WASM)
+    bool m_isWasmMemoryBuffer = false;
+#endif
 #endif
     ObjectExtendedExtraData(Optional<void*> e)
         : m_extraData(e)

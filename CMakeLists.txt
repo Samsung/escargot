@@ -354,6 +354,7 @@ IF (ESCARGOT_V8_COMPAT)
         compat/v8/V8HeapProfiler.cpp
         compat/v8/V8Platform.cpp
         compat/v8/V8Tracing.cpp
+        compat/v8/V8Wasm.cpp
         compat/v8/V8Serialization.cpp)
     ADD_LIBRARY (escargot_v8 STATIC ${V8_COMPAT_SOURCES})
     SET_TARGET_PROPERTIES (escargot_v8 PROPERTIES CXX_STANDARD 17 POSITION_INDEPENDENT_CODE ON)

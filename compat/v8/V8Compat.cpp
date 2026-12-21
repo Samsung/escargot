@@ -753,6 +753,9 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         Optional<Context::AbortScriptExecutionCallback> abortScript;
         Optional<MicrotaskQueue*> queue;
         std::string codeGenerationError = "Code generation from strings disallowed";
+#if defined(ENABLE_WASM)
+        std::string wasmCodeGenerationError = "Wasm code generation disallowed by embedder";
+#endif
     };
 
     struct ExceptionInfo {
@@ -994,6 +997,19 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::unordered_map<Escargot::ContextRef*, ContextSettings> contextSettings;
     std::function<ModifyCodeGenerationFromStringsResult(Local<Context>, Local<Value>, bool)> modifyCodeGeneration;
     Optional<AllowWasmCodeGenerationCallback> allowWasmCodeGeneration;
+#if defined(ENABLE_WASM)
+    Escargot::V8Operations::WasmSources wasmSources;
+    Optional<ExtensionCallback> wasmModule;
+    Optional<ExtensionCallback> wasmInstance;
+    Optional<WasmStreamingCallback> wasmStreaming;
+    Optional<WasmAsyncResolvePromiseCallback> wasmResolve;
+    struct StreamEntry {
+        Global<Value> key;
+        std::shared_ptr<WasmStreaming> pending;
+        std::weak_ptr<WasmStreaming> stream;
+    };
+    std::vector<std::unique_ptr<StreamEntry>> wasmStreams;
+#endif
     Optional<HostInitializeImportMetaObjectCallback> initializeImportMeta;
     Optional<UseCounterCallback> useCounter;
     Optional<AtomicsWaitCallback> waitCallback;
@@ -3644,6 +3660,9 @@ void Isolate::initializeVM(Optional<Escargot::VMInstanceRef*> vm)
         Escargot::V8Operations::setAsyncWaitCompletion(escargotVM(), Impl::asyncWaitCompletion);
     }
     Escargot::V8Operations::setSourcePolicy(escargotVM(), &Isolate::checkGeneratedSource);
+#if defined(ENABLE_WASM)
+    Escargot::V8Operations::setWasmHooks(escargotVM(), &Isolate::checkWasmCodeGeneration, m_impl->wasmSources);
+#endif
     Escargot::V8Operations::setHostHooks(escargotVM(), [](Escargot::ExecutionStateRef* state) -> Escargot::OptionalRef<Escargot::ContextRef> {
         auto* isolate = Isolate::GetCurrent();
         if (!isolate || state->context()->vmInstance() != isolate->escargotVM())
@@ -3719,6 +3738,13 @@ void Isolate::Deinitialize()
         Escargot::V8Operations::setActivityListener(escargotVM(), nullptr, nullptr);
         DumpAndResetStats();
     }
+#if defined(ENABLE_WASM)
+    for (auto& entry : m_impl->wasmStreams) {
+        if (auto stream = entry->stream.lock())
+            stream->Abort({});
+    }
+    m_impl->wasmStreams.clear();
+#endif
     m_impl->taskTarget.reset();
     if (!m_impl->borrowedVM && escargotVM()->hasPendingJobFromAnotherThread())
         Escargot::V8Operations::cancelAsyncWaiters(escargotVM());
@@ -5097,6 +5123,83 @@ void Isolate::SetAllowCodeGenerationFromStringsCallback(AllowCodeGenerationFromS
     };
 }
 
+void Isolate::SetWasmStreamingCallback(WasmStreamingCallback callback)
+{
+#if defined(ENABLE_WASM)
+    m_impl->wasmStreaming = callback ? Optional<WasmStreamingCallback>(callback) : std::nullopt;
+#endif
+}
+
+void Isolate::resolveWasmPromise(Local<Context> context, Local<Promise::Resolver> resolver, Local<Value> result, WasmAsyncSuccess success)
+{
+#if defined(ENABLE_WASM)
+    if (auto callback = m_impl->wasmResolve) {
+        callback.value()(this, context, resolver, result, success);
+        return;
+    }
+#endif
+    if (success == WasmAsyncSuccess::kSuccess)
+        resolver->Resolve(context, result);
+    else
+        resolver->Reject(context, result);
+}
+
+Optional<WasmStreamingCallback> WasmStreaming::attach(Isolate* isolate, Local<Value> key, std::shared_ptr<WasmStreaming> stream)
+{
+#if defined(ENABLE_WASM)
+    auto& impl = *isolate->m_impl;
+    if (!impl.wasmStreaming)
+        return {};
+    auto& streams = impl.wasmStreams;
+    streams.erase(std::remove_if(streams.begin(), streams.end(), [](const auto& entry) {
+                      return entry->stream.expired();
+                  }),
+                  streams.end());
+    using Entry = Isolate::Impl::StreamEntry;
+    auto record = std::make_unique<Entry>();
+    record->stream = stream;
+    record->pending = std::move(stream);
+    record->key.Reset(isolate, key);
+    record->key.SetWeak<Entry>(record.get(), [](const WeakCallbackInfo<Entry>& info) {
+        auto* entry = info.GetParameter();
+        entry->key.Reset();
+        entry->pending.reset(); }, WeakCallbackType::kParameter);
+    streams.emplace_back(std::move(record));
+    return impl.wasmStreaming;
+#else
+    return {};
+#endif
+}
+
+std::shared_ptr<WasmStreaming> WasmStreaming::Unpack(Isolate* isolate, Local<Value> value)
+{
+#if defined(ENABLE_WASM)
+    if (!value.IsEmpty() && value->owner() == isolate) {
+        for (const auto& entry : isolate->m_impl->wasmStreams) {
+            if (!entry->key.IsEmpty() && entry->key == value)
+                return entry->stream.lock();
+        }
+    }
+#endif
+    return {};
+}
+
+void Isolate::SetWasmModuleCallback(ExtensionCallback callback)
+{
+#if defined(ENABLE_WASM)
+    m_impl->wasmModule = callback ? Optional<ExtensionCallback>(callback) : std::nullopt;
+    Escargot::V8Operations::setWasmConstructor(escargotVM(), true, callback ? &Isolate::interceptWasmConstructor : nullptr);
+#endif
+}
+
+void Isolate::SetWasmInstanceCallback(ExtensionCallback callback)
+{
+#if defined(ENABLE_WASM)
+    m_impl->wasmInstance = callback ? Optional<ExtensionCallback>(callback) : std::nullopt;
+    Escargot::V8Operations::setWasmConstructor(escargotVM(), false, callback ? &Isolate::interceptWasmConstructor : nullptr);
+#endif
+}
+
 void Isolate::SetAllowWasmCodeGenerationCallback(
     AllowWasmCodeGenerationCallback callback)
 {
@@ -5113,6 +5216,63 @@ void Isolate::registerContext(Escargot::ContextRef* context)
         updatePromiseHooks();
     m_impl->contextSettings.try_emplace(context, context);
 }
+
+#if defined(ENABLE_WASM)
+Escargot::OptionalRef<Escargot::ValueRef> Isolate::interceptWasmConstructor(
+    Escargot::ExecutionStateRef* state, bool module, Escargot::ValueRef* receiver,
+    const std::vector<Escargot::ValueRef*>& arguments, Escargot::OptionalRef<Escargot::ObjectRef> newTarget)
+{
+    if (!g_currentIsolate || g_currentIsolate.value()->escargotVM() != state->context()->vmInstance())
+        return {};
+    auto* isolate = g_currentIsolate.value();
+    auto callback = module ? isolate->m_impl->wasmModule : isolate->m_impl->wasmInstance;
+    if (!callback)
+        return {};
+    HandleScope scope(isolate);
+    CallbackStateScope callbackState(state);
+    auto context = isolate->makeLocal<Context>(isolate, state->context());
+    ExecutionContextScope entered(isolate, context);
+    std::vector<Local<Value>> args;
+    args.reserve(arguments.size());
+    for (auto* value : arguments)
+        args.push_back(isolate->wrapValue(value));
+    auto object = receiver->isObject() ? isolate->wrapValue(receiver).As<Object>() : context->Global();
+    auto target = newTarget.hasValue() ? isolate->wrapValue(newTarget.get()) : Local<Value>();
+    auto undefined = Undefined(isolate);
+    FunctionCallbackInfo<Value> info(isolate, std::move(args), object, undefined, undefined, target);
+    bool handled = callback.value()(info);
+    if (auto exception = isolate->takeException())
+        state->throwException(exception.value());
+    if (!handled)
+        return {};
+    return info.result().value_or(Escargot::ValueRef::createUndefined());
+}
+
+bool Isolate::checkWasmCodeGeneration(Escargot::ExecutionStateRef* state, bool raise)
+{
+    if (!g_currentIsolate || g_currentIsolate.value()->escargotVM() != state->context()->vmInstance())
+        return true;
+    auto* isolate = g_currentIsolate.value();
+    auto& impl = *isolate->m_impl;
+    auto callback = impl.allowWasmCodeGeneration;
+    if (!callback)
+        return true;
+    HandleScope scope(isolate);
+    CallbackStateScope callbackState(state);
+    auto context = isolate->makeLocal<Context>(isolate, state->context());
+    ExecutionContextScope entered(isolate, context);
+    bool allowed = callback.value()(context, String::Empty(isolate));
+    if (auto exception = isolate->takeException())
+        state->throwException(exception.value());
+    if (!allowed && raise) {
+        auto* ctx = state->context();
+        const auto& message = impl.contextSettings.try_emplace(ctx, ctx).first->second.wasmCodeGenerationError;
+        state->throwException(Escargot::V8Operations::wasmError(state, Escargot::V8Operations::WasmError::Compile,
+                                                                Escargot::StringRef::createFromUTF8(message.data(), message.size())));
+    }
+    return allowed;
+}
+#endif
 
 Escargot::ValueRef* Isolate::checkGeneratedSource(Escargot::ExecutionStateRef* state, Escargot::ValueRef* input, bool function, bool codeLike)
 {
@@ -5890,6 +6050,25 @@ void MicrotaskQueue::PerformCheckpoint(Isolate* isolate)
 bool MicrotaskQueue::IsRunningMicrotasks() const { return m_impl->running; }
 int MicrotaskQueue::GetMicrotasksScopeDepth() const { return m_impl->scopeDepth; }
 
+void Isolate::SetWasmAsyncResolvePromiseCallback(WasmAsyncResolvePromiseCallback callback)
+{
+#if defined(ENABLE_WASM)
+    m_impl->wasmResolve = callback ? Optional<WasmAsyncResolvePromiseCallback>(callback) : std::nullopt;
+    auto deliver = [](Escargot::ExecutionStateRef* state, Escargot::PromiseObjectRef* promise, Escargot::ValueRef* value, bool success) {
+        if (!g_currentIsolate || g_currentIsolate.value()->escargotVM() != state->context()->vmInstance())
+            return false;
+        auto* isolate = g_currentIsolate.value();
+        HostCallbackScope scope(isolate, state);
+        isolate->resolveWasmPromise(scope.context(), isolate->makeLocal<Promise::Resolver>(promise), isolate->wrapValue(value),
+                                    success ? WasmAsyncSuccess::kSuccess : WasmAsyncSuccess::kFail);
+        if (auto exception = isolate->takeException())
+            state->throwException(exception.value());
+        return true;
+    };
+    Escargot::V8Operations::setWasmResolver(escargotVM(), callback ? +deliver : nullptr);
+#endif
+}
+
 void Isolate::SetHostImportModuleDynamicallyCallback(HostImportModuleDynamicallyCallback callback)
 {
     m_impl->legacyDynamicImport.reset();
@@ -6209,6 +6388,12 @@ Local<Value> Isolate::wrapValue(Escargot::ValueRef* value)
         return makeLocal<Map>(value);
     if (value->isSetObject())
         return makeLocal<Set>(value);
+#if defined(ENABLE_WASM)
+    if (Escargot::V8Operations::isWasmModule(value))
+        return makeLocal<WasmModuleObject>(value);
+    if (Escargot::V8Operations::isWasmMemory(value))
+        return makeLocal<WasmMemoryObject>(value);
+#endif
     if (value->isRegExpObject())
         return makeLocal<RegExp>(value);
     if (value->isBooleanObject())
@@ -6687,6 +6872,10 @@ Local<Context> Context::New(Isolate* isolate, ExtensionConfiguration* extensions
     if (queue)
         local->SetMicrotaskQueue(queue);
     ExecutionContextScope scope(isolate, local);
+#if defined(ENABLE_WASM)
+    if (isolate->m_impl->wasmStreaming && !WasmStreaming::install(local))
+        return {};
+#endif
     if (!detail::installExtensions(local, extensions, isolate->m_impl->extensionTemplates)) {
         local->DetachGlobal();
         return {};
@@ -6880,6 +7069,15 @@ bool Context::IsCodeGenerationFromStringsAllowed() const
     const auto& settings = m_isolate->m_impl->contextSettings;
     auto it = settings.find(escargotContext());
     return it == settings.end() || it->second.allowCodeGeneration;
+}
+
+void Context::SetErrorMessageForWasmCodeGeneration(Local<String> message)
+{
+#if defined(ENABLE_WASM)
+    auto& settings = GetIsolate()->m_impl->contextSettings;
+    auto* ctx = escargotContext();
+    settings.try_emplace(ctx, ctx).first->second.wasmCodeGenerationError = message.IsEmpty() ? std::string() : message->escargotValue()->asString()->toStdUTF8String();
+#endif
 }
 
 void Context::SetErrorMessageForCodeGenerationFromStrings(Local<String> message)

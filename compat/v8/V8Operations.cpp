@@ -20,6 +20,12 @@
 #include "runtime/Context.h"
 #include "runtime/V8SourcePolicy.h"
 #include "runtime/V8HostHooks.h"
+#if defined(ENABLE_WASM)
+#include "wasm.h"
+#include "runtime/ThreadLocal.h"
+#include "wasm/WASMObject.h"
+#include "runtime/ExtendedNativeFunctionObject.h"
+#endif
 #include "runtime/V8UseCounter.h"
 #if defined(ESCARGOT_V8_COMPAT)
 #include "runtime/V8ErrorStack.h"
@@ -87,6 +93,42 @@ struct V8VMData : public gc {
     Optional<Global::WaiterItem*> activeWait; // Protected by Global::g_waiterMutex.
 #endif
     Optional<V8Operations::SourcePolicy> policy;
+#if defined(ENABLE_WASM)
+    Optional<V8Operations::WasmPolicy> wasmPolicy;
+    Optional<V8Operations::WasmResolve> wasmResolve;
+    Optional<V8Operations::WasmSources*> wasmSources;
+    GC_word wasmEpoch = 0;
+
+    std::shared_ptr<const V8WasmModuleData> internWasmSource(const std::shared_ptr<const V8WasmModuleData>& source)
+    {
+        if (!wasmSources)
+            return source;
+        // V8 reuses the first script URL for identical bytes in an isolate.
+        // Keep the index weak. The module or an exported CompiledWasmModule
+        // owns the bytes, and each Walrus store owns its own compiled code.
+        auto& sources = *wasmSources.value();
+        if (wasmEpoch != GC_get_gc_no()) {
+            wasmEpoch = GC_get_gc_no();
+            for (auto it = sources.begin(); it != sources.end();) {
+                if (it->second.expired())
+                    it = sources.erase(it);
+                else
+                    ++it;
+            }
+        }
+        auto range = sources.equal_range(source->bytes.size());
+        for (auto it = range.first; it != range.second; ++it) {
+            auto existing = it->second.lock();
+            if (existing && existing->bytes == source->bytes)
+                return existing;
+        }
+        sources.emplace(source->bytes.size(), source);
+        return source;
+    }
+
+    Optional<V8Operations::WasmConstructor> wasmModule;
+    Optional<V8Operations::WasmConstructor> wasmInstance;
+#endif
     Optional<V8Operations::CreateRealm> createRealm;
     Optional<V8Operations::BeginAllocationSection> beginAllocationSection;
     Optional<V8Operations::WrapperError> wrapperError;
@@ -162,6 +204,144 @@ bool V8HostHooks::isWrapperError(ExecutionState& state, Object* object)
     auto data = state.context()->vmInstance()->v8Data();
     return data && data->wrapperError && data->wrapperError.value()(toRef(&state), toRef(object));
 }
+
+#if defined(ENABLE_WASM)
+void V8Operations::setWasmHooks(VMInstanceRef* vm, WasmPolicy policy, WasmSources& sources)
+{
+    if (auto data = toImpl(vm)->v8Data()) {
+        data->wasmPolicy = policy;
+        data->wasmSources = &sources;
+    }
+}
+
+void V8Operations::setWasmResolver(VMInstanceRef* vm, WasmResolve callback)
+{
+    if (auto data = toImpl(vm)->v8Data())
+        data->wasmResolve = callback;
+}
+
+static Value resolveWasmResult(ExecutionState& state, Value, size_t argc, Value* argv, Optional<Object*>)
+{
+    auto* callee = state.resolveCallee()->asExtendedNativeFunctionObject();
+    auto data = state.context()->vmInstance()->v8Data();
+    if (data && data->wasmResolve) {
+        auto* promise = callee->internalSlot(0).asObject()->asPromiseObject();
+        if (data->wasmResolve.value()(toRef(&state), toRef(promise), toRef(argv[0]), callee->internalSlot(1).asBoolean()))
+            return Value();
+    }
+    // The embedder may unregister the callback before the job runs.
+    return Object::call(state, callee->internalSlot(2), Value(), argc, argv);
+}
+
+void V8HostHooks::wrapWasmResolvers(ExecutionState& state, PromiseReaction::Capability& capability)
+{
+    auto data = state.context()->vmInstance()->v8Data();
+    if (!data || !data->wasmResolve || !capability.m_promise->isPromiseObject())
+        return;
+    auto wrap = [&](Object* original, bool success) {
+        auto* handler = new ExtendedNativeFunctionObjectImpl<3>(state, NativeFunctionInfo(AtomicString(), resolveWasmResult, 1, NativeFunctionInfo::Strict));
+        handler->setInternalSlot(0, capability.m_promise);
+        handler->setInternalSlot(1, Value(success));
+        handler->setInternalSlot(2, original);
+        return handler;
+    };
+    capability.m_resolveFunction = wrap(capability.m_resolveFunction, true);
+    capability.m_rejectFunction = wrap(capability.m_rejectFunction, false);
+}
+
+void V8Operations::setWasmConstructor(VMInstanceRef* vm, bool module, WasmConstructor callback)
+{
+    if (auto data = toImpl(vm)->v8Data())
+        (module ? data->wasmModule : data->wasmInstance) = callback;
+}
+
+bool V8HostHooks::interceptWasmConstructor(ExecutionState& state, bool module, const Value& receiver, size_t argc, Value* argv, Optional<Object*> newTarget, Value& result)
+{
+    auto data = state.context()->vmInstance()->v8Data();
+    if (!data)
+        return false;
+    auto callback = module ? data->wasmModule : data->wasmInstance;
+    if (!callback)
+        return false;
+    std::vector<ValueRef*> arguments;
+    arguments.reserve(argc);
+    for (size_t i = 0; i < argc; ++i)
+        arguments.push_back(toRef(argv[i]));
+    auto intercepted = callback.value()(toRef(&state), module, toRef(receiver), arguments,
+                                        newTarget ? OptionalRef<ObjectRef>(toRef(newTarget.value())) : OptionalRef<ObjectRef>());
+    if (!intercepted.hasValue())
+        return false;
+    result = toImpl(intercepted.get());
+    return true;
+}
+
+void V8HostHooks::checkWasmCodeGeneration(ExecutionState& state)
+{
+    auto data = state.context()->vmInstance()->v8Data();
+    if (data && data->wasmPolicy)
+        data->wasmPolicy.value()(toRef(&state), true);
+}
+
+void V8HostHooks::retainWasmSource(ExecutionState& state, WASMModuleObject* module, const uint8_t* bytes, size_t length)
+{
+    auto vm = state.context()->vmInstance()->v8Data();
+    if (!vm)
+        return;
+    auto data = std::make_shared<V8WasmModuleData>();
+    if (length)
+        data->bytes.assign(bytes, bytes + length);
+    module->v8Module = vm->internWasmSource(data);
+}
+
+bool V8Operations::isWasmModule(ValueRef* value)
+{
+    return value->isObject() && toImpl(value->asObject())->isWASMModuleObject();
+}
+
+bool V8Operations::isWasmMemory(ValueRef* value)
+{
+    return value->isObject() && toImpl(value->asObject())->isWASMMemoryObject();
+}
+
+bool V8Operations::isWasmMemoryBuffer(ArrayBufferRef* value)
+{
+    return toImpl(value)->isWasmMemoryBuffer();
+}
+
+ValueRef* V8Operations::wasmBuffer(ValueRef* value)
+{
+    return toRef(Value(toImpl(value->asObject())->asWASMMemoryObject()->buffer()));
+}
+
+std::shared_ptr<const V8WasmModuleData> V8Operations::wasmModuleData(ValueRef* value)
+{
+    return toImpl(value->asObject())->asWASMModuleObject()->v8Module;
+}
+
+ValueRef* V8Operations::compileWasm(ExecutionStateRef* state, const std::shared_ptr<const V8WasmModuleData>& data)
+{
+    auto& exec = *toImpl(state);
+    // wasm_module_new borrows the input span only while parsing. A compiled
+    // Walrus module belongs to its store, so re-import from the retained
+    // wire bytes instead of passing a store-local handle across isolates.
+    wasm_byte_vec_t binary{ data->bytes.size(), reinterpret_cast<char*>(const_cast<uint8_t*>(data->bytes.data())) };
+    Optional<wasm_module_t*> module = wasm_module_new(ThreadLocal::wasmStore(), &binary);
+    if (!module) {
+        ErrorObject::throwBuiltinError(exec, ErrorCode::WASMCompileError, ErrorObject::Messages::WASM_CompileError);
+        return ValueRef::createUndefined();
+    }
+    auto* object = new WASMModuleObject(exec, exec.context()->globalObject()->wasmModulePrototype(), module.value());
+    auto vm = exec.context()->vmInstance()->v8Data();
+    object->v8Module = vm ? vm->internWasmSource(data) : data;
+    return toRef(Value(object));
+}
+
+ErrorObjectRef* V8Operations::wasmError(ExecutionStateRef* state, WasmError code, StringRef* message)
+{
+    ErrorCode kind = code == WasmError::Compile ? ErrorCode::WASMCompileError : (code == WasmError::Link ? ErrorCode::WASMLinkError : ErrorCode::WASMRuntimeError);
+    return toRef(ErrorObject::createError(*toImpl(state), kind, toImpl(message)));
+}
+#endif
 
 void V8Operations::exposeSharedArrayBuffer(ExecutionStateRef* state, bool enabled)
 {
@@ -647,6 +827,18 @@ bool V8Operations::hasTemplateLiteralObject(ContextRef* context, ValueRef* value
     // The template site array is frozen, so its original prototype identifies its realm.
     return array->hasRareData() && array->rareData()->m_isTemplateLiteral
         && array->rawInternalPrototypeObject().unwrap() == toImpl(context)->globalObject()->arrayPrototype();
+}
+
+bool V8Operations::isPackedArray(ObjectRef* object)
+{
+    auto* array = toImpl(object)->asArrayObject();
+    if (!array->isFastModeArray())
+        return false;
+    for (uint32_t i = 0; i < array->fastModeArrayLength(); ++i) {
+        if (array->getFastModeValue(i).isEmpty())
+            return false;
+    }
+    return true;
 }
 
 bool V8Operations::isIteratorObject(ObjectRef* object)

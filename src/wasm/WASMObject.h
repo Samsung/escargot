@@ -34,6 +34,9 @@ struct wasm_ref_t;
 #define WASMEmptyBlockAddress (void*)0x2u
 
 namespace Escargot {
+#if defined(ESCARGOT_V8_COMPAT)
+struct V8WasmModuleData;
+#endif
 
 struct WASMHostFunctionEnvironment : public gc {
     WASMHostFunctionEnvironment(Context* r, Object* f, wasm_functype_t* ft);
@@ -63,6 +66,10 @@ public:
         ASSERT(!!m_module);
         return m_module;
     }
+
+#if defined(ESCARGOT_V8_COMPAT)
+    std::shared_ptr<const V8WasmModuleData> v8Module;
+#endif
 
 private:
     wasm_module_t* m_module;

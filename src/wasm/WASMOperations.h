@@ -32,7 +32,9 @@ class WASMOperations {
 public:
     static Value copyStableBufferBytes(ExecutionState& state, Value source);
     static Value compileModule(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget);
-    static Object* asyncCompileModule(ExecutionState& state, Value source);
+    enum CompilationTarget { Standalone,
+                             ForInstantiation };
+    static Object* asyncCompileModule(ExecutionState& state, Value source, CompilationTarget target = Standalone);
 
     static Object* createExportsObject(ExecutionState& state, wasm_module_t* module, wasm_instance_t* instance);
     static void readImportsOfModule(ExecutionState& state, wasm_module_t* module, const Value& importObj, wasm_extern_vec_t* imports);

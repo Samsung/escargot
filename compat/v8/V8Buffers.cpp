@@ -323,6 +323,15 @@ void ArrayBuffer::Externalize(const std::shared_ptr<BackingStore>& store)
         V8Operations::markExternal(escargotBuffer());
 }
 
+bool ArrayBuffer::IsDetachable() const
+{
+#if defined(ENABLE_WASM)
+    if (V8Operations::isWasmMemoryBuffer(escargotBuffer()))
+        return false;
+#endif
+    return !IsSharedArrayBuffer();
+}
+
 void ArrayBuffer::SetDetachKey(Local<Value> key)
 {
     if (IsDetachable()) {

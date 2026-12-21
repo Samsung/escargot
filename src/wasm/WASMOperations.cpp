@@ -23,6 +23,9 @@
 #include "wasm.h"
 #include "runtime/ThreadLocal.h"
 #include "runtime/VMInstance.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8HostHooks.h"
+#endif
 #include "runtime/Job.h"
 #include "runtime/ArrayBufferObject.h"
 #include "runtime/PromiseObject.h"
@@ -277,12 +280,22 @@ Value WASMOperations::compileModule(ExecutionState& state, Value thisValue, size
     });
 
     // Construct a WebAssembly module object
-    return new WASMModuleObject(state, proto, module);
+    auto* result = new WASMModuleObject(state, proto, module);
+#if defined(ESCARGOT_V8_COMPAT)
+    V8HostHooks::retainWasmSource(state, result, srcBuffer->data(), byteLength);
+#endif
+    return result;
 }
 
-Object* WASMOperations::asyncCompileModule(ExecutionState& state, Value source)
+Object* WASMOperations::asyncCompileModule(ExecutionState& state, Value source, CompilationTarget target)
 {
     PromiseReaction::Capability capability = PromiseObject::newPromiseCapability(state, state.context()->globalObject()->promise());
+#if defined(ESCARGOT_V8_COMPAT)
+    // An instantiation has one public promise. Its intermediate module
+    // must reach the instantiator without a second host notification.
+    if (target == Standalone)
+        V8HostHooks::wrapWasmResolvers(state, capability);
+#endif
     NativeFunctionObject* asyncCompiler = new NativeFunctionObject(state, NativeFunctionInfo(AtomicString(), WASMOperations::compileModule, 1, NativeFunctionInfo::Strict));
     Job* job = new PromiseReactionJob(state.context(), PromiseReaction(asyncCompiler, capability), source);
     state.context()->vmInstance()->enqueueJob(job);
@@ -626,7 +639,14 @@ Object* WASMOperations::instantiatePromiseOfModuleWithImportObject(ExecutionStat
     auto moduleInstantiator = new ExtendedNativeFunctionObjectImpl<1>(state, NativeFunctionInfo(AtomicString(), wasmInstantiateModule, 1, NativeFunctionInfo::Strict));
     moduleInstantiator->setInternalSlot(0, importObj);
 
+#if defined(ESCARGOT_V8_COMPAT)
+    auto capability = promiseOfModule->newPromiseResultCapability(state);
+    V8HostHooks::wrapWasmResolvers(state, capability);
+    promiseOfModule->then(state, moduleInstantiator, Value(), capability);
+    return capability.m_promise;
+#else
     return promiseOfModule->then(state, moduleInstantiator);
+#endif
 }
 
 } // namespace Escargot

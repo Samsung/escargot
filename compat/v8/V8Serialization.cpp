@@ -117,6 +117,7 @@ enum class Wire : uint8_t {
     Transfer = 't',
     View = 'V',
     Shared = 'u',
+    WasmModule = 'w',
     Host = '\\',
     Error = 'r'
 };
@@ -346,23 +347,33 @@ struct ValueSerializer::Impl {
 
     bool properties(State* state, NativeObject* obj, unsigned depth)
     {
-        auto* keys = obj->ownPropertyKeys(state);
-        if (keys->size() > kMaxItems)
-            return false;
         bool array = obj->isArrayObject();
         uint64_t length = array ? obj->length(state) : 0;
         if (length > UINT32_MAX)
             return false;
-        // Sparse encoding preserves holes, trailing length and named properties
-        // without walking an arbitrarily large interval of absent indexes.
-        tag(array ? Wire::Sparse : Wire::Object);
+        bool dense = array && length <= kMaxItems && Ops::isPackedArray(obj);
+        tag(dense ? Wire::Dense : (array ? Wire::Sparse : Wire::Object));
         if (array)
             varint(bytes, length);
+        if (dense) {
+            // A getter or host writer may remove a subsequent element.
+            // Keep the original length without reading inherited values.
+            for (uint32_t i = 0; i < length; ++i) {
+                auto* key = Native::create(i);
+                if (!obj->hasOwnProperty(state, key))
+                    tag(Wire::Hole);
+                else if (!write(state, obj->get(state, key), depth + 1))
+                    return false;
+            }
+        }
+        auto* keys = obj->ownPropertyKeys(state);
+        if (keys->size() > kMaxItems)
+            return false;
         uint32_t count = 0;
         auto* enumerable = Text::createFromASCII("enumerable");
         for (size_t i = 0; i < keys->size(); ++i) {
             auto* key = keys->at(i);
-            if (!key->isString())
+            if (!key->isString() || (dense && key->tryToUseAsIndexProperty(state) != UINT32_MAX))
                 continue;
             auto* desc = obj->getOwnPropertyDescriptor(state, key);
             if (desc->isUndefined() || !desc->asObject()->get(state, enumerable)->toBoolean(state))
@@ -371,7 +382,7 @@ struct ValueSerializer::Impl {
                 return false;
             ++count;
         }
-        tag(array ? Wire::EndSparse : Wire::EndObject);
+        tag(dense ? Wire::EndDense : (array ? Wire::EndSparse : Wire::EndObject));
         varint(bytes, count);
         if (array)
             varint(bytes, length);
@@ -435,6 +446,21 @@ struct ValueSerializer::Impl {
 
         if (value->isArrayBufferView())
             return hostViews ? hostObject(value, depth) : view(value);
+#if defined(ENABLE_WASM)
+        if (Ops::isWasmModule(value)) {
+            if (!delegate)
+                return false;
+            HandleScope scope(isolate);
+            auto id = delegate.value()->GetWasmModuleTransferId(isolate, isolate->wrapValue(value).As<WasmModuleObject>());
+            if (id.IsNothing() || isolate->HasPendingException())
+                return false;
+            tag(Wire::WasmModule);
+            varint(bytes, id.FromJust());
+            return true;
+        }
+        if (Ops::isWasmMemory(value))
+            return false;
+#endif
         if (value->isSharedArrayBufferObject()) {
             if (!delegate)
                 return false;
@@ -519,6 +545,11 @@ Maybe<bool> ValueSerializer::Delegate::IsHostObject(Isolate*, Local<Object> obje
 }
 
 Maybe<bool> ValueSerializer::Delegate::WriteHostObject(Isolate*, Local<Object>)
+{
+    return {};
+}
+
+Maybe<uint32_t> ValueSerializer::Delegate::GetWasmModuleTransferId(Isolate*, Local<WasmModuleObject>)
 {
     return {};
 }
@@ -1092,6 +1123,17 @@ struct ValueDeserializer::Impl {
         case Wire::Map:
         case Wire::Set:
             return collection(state, type, depth);
+        case Wire::WasmModule: {
+            uint32_t id;
+            if (!delegate || !integer(id))
+                return {};
+            HandleScope scope(isolate);
+            Local<WasmModuleObject> module;
+            if (!delegate.value()->GetWasmModuleFromId(isolate, id).ToLocal(&module)
+                || module->owner() != isolate || !module->IsWasmModuleObject() || isolate->HasPendingException())
+                return {};
+            return record(module->escargotValue());
+        }
         case Wire::Shared:
         case Wire::Transfer:
         case Wire::Buffer:
@@ -1362,6 +1404,11 @@ struct ValueDeserializer::Impl {
 };
 
 MaybeLocal<Object> ValueDeserializer::Delegate::ReadHostObject(Isolate*)
+{
+    return {};
+}
+
+MaybeLocal<WasmModuleObject> ValueDeserializer::Delegate::GetWasmModuleFromId(Isolate*, uint32_t)
 {
     return {};
 }

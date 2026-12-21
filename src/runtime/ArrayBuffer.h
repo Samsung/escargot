@@ -111,6 +111,19 @@ public:
     bool isExternal() { return hasExtendedExtraData() && extendedExtraData()->m_isExternalArrayBuffer; }
     void markExternal() { ensureExtendedExtraData()->m_isExternalArrayBuffer = true; }
 
+#if defined(ENABLE_WASM)
+    bool isWasmMemoryBuffer() { return hasExtendedExtraData() && extendedExtraData()->m_isWasmMemoryBuffer; }
+
+    void setWasmMemoryOwner(Object* owner)
+    {
+        // A reachable buffer keeps the Walrus memory alive. A non-undefined
+        // detach key also prevents transfers through JavaScript.
+        auto* data = ensureExtendedExtraData();
+        data->m_isWasmMemoryBuffer = true;
+        data->m_arrayBufferDetachKey = owner;
+    }
+#endif
+
     size_t maxByteLengthForEmbedder()
     {
         if (isDetachedBuffer()) {

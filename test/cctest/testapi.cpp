@@ -11698,6 +11698,239 @@ TEST_F(V8CompatSafety, BrowserConstructorsAndByteCopies)
     EXPECT_EQ(view->CopyContents(copied, sizeof(copied)), 0u);
 }
 
+#if defined(ENABLE_WASM)
+TEST_F(V8CompatSafety, WasmModulesRetainWireBytesAcrossTransfers)
+{
+    uint8_t bytes[] = { 0, 97, 115, 109, 1, 0, 0, 0 };
+    auto module = v8::WasmModuleObject::Compile(isolate(), { bytes, sizeof(bytes) }).ToLocalChecked();
+    expose("module", module);
+    bytes[1] = 0;
+    auto compiled = module->GetCompiledModule();
+    auto wire = compiled.GetWireBytesRef();
+    ASSERT_EQ(sizeof(bytes), wire.size());
+    EXPECT_EQ(97, wire[1]);
+    EXPECT_TRUE(module->IsWasmModuleObject());
+    EXPECT_FALSE(eval("Object.create(WebAssembly.Module.prototype)")->IsWasmModuleObject());
+
+    struct Transfer final : v8::ValueSerializer::Delegate, v8::ValueDeserializer::Delegate {
+        explicit Transfer(v8::CompiledWasmModule& module)
+            : compiled(module)
+        {
+        }
+        v8::CompiledWasmModule& compiled;
+        int writes = 0;
+        int reads = 0;
+
+        void ThrowDataCloneError(v8::Local<v8::String>) override { ADD_FAILURE(); }
+        v8::Maybe<uint32_t> GetWasmModuleTransferId(v8::Isolate*, v8::Local<v8::WasmModuleObject>) override
+        {
+            ++writes;
+            return v8::Just<uint32_t>(754);
+        }
+        v8::MaybeLocal<v8::WasmModuleObject> GetWasmModuleFromId(v8::Isolate* isolate, uint32_t id) override
+        {
+            ++reads;
+            EXPECT_EQ(754u, id);
+            return v8::WasmModuleObject::FromCompiledModule(isolate, compiled);
+        }
+    } transfer(compiled);
+    v8::ValueSerializer serializer(isolate(), &transfer);
+    serializer.WriteHeader();
+    ASSERT_TRUE(serializer.WriteValue(context, eval("[module, module]")).FromMaybe(false));
+    auto encoded = serializer.Release();
+    v8::ValueDeserializer deserializer(isolate(), encoded.first, encoded.second, &transfer);
+    ASSERT_TRUE(deserializer.ReadHeader(context).FromMaybe(false));
+    expose("copies", deserializer.ReadValue(context).ToLocalChecked());
+    transfer.FreeBufferMemory(encoded.first);
+    EXPECT_EQ(1, transfer.writes);
+    EXPECT_EQ(1, transfer.reads);
+    EXPECT_TRUE(eval("copies[0] !== module && copies[0] === copies[1] && new WebAssembly.Instance(copies[0]) instanceof WebAssembly.Instance")->IsTrue());
+}
+
+TEST_F(V8CompatSafety, WasmStreamingSharesSourceButCreatesDistinctModules)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    isolate()->SetWasmStreamingCallback([](const v8::FunctionCallbackInfo<v8::Value>& args) {
+        auto stream = v8::WasmStreaming::Unpack(args.GetIsolate(), args.Data());
+        ASSERT_TRUE(stream);
+        v8::String::Utf8Value url(args.GetIsolate(), args[0]);
+        stream->SetUrl(*url, url.length());
+        uint8_t bytes[] = { 0, 97, 115, 109, 1, 0, 0, 0 };
+        stream->OnBytesReceived(bytes, 4);
+        bytes[0] = 1;
+        stream->OnBytesReceived(bytes + 4, 4);
+        stream->Finish();
+    });
+    auto realm = v8::Context::New(isolate());
+    v8::Context::Scope entered(realm);
+    auto first = run("WebAssembly.compileStreaming(Promise.resolve('first'))", realm).ToLocalChecked().As<v8::Promise>();
+    EXPECT_EQ(v8::Promise::kPending, first->State());
+    isolate()->PerformMicrotaskCheckpoint();
+    ASSERT_EQ(v8::Promise::kFulfilled, first->State());
+    auto module = first->Result().As<v8::WasmModuleObject>();
+    EXPECT_EQ("first", module->GetCompiledModule().source_url());
+
+    auto next = run("WebAssembly.instantiateStreaming('second', {})", realm).ToLocalChecked().As<v8::Promise>();
+    isolate()->PerformMicrotaskCheckpoint();
+    ASSERT_EQ(v8::Promise::kFulfilled, next->State());
+    auto result = next->Result().As<v8::Object>();
+    auto copy = result->Get(realm, str("module")).ToLocalChecked().As<v8::WasmModuleObject>();
+    EXPECT_FALSE(module->StrictEquals(copy));
+    EXPECT_EQ("first", copy->GetCompiledModule().source_url());
+    EXPECT_TRUE(result->Get(realm, str("instance")).ToLocalChecked()->IsObject());
+    auto fromJS = run("new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0]))", realm).ToLocalChecked();
+    EXPECT_EQ("first", fromJS.As<v8::WasmModuleObject>()->GetCompiledModule().source_url());
+}
+
+TEST_F(V8CompatSafety, WasmStreamingPreservesAbortAndInputRejection)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    std::shared_ptr<v8::WasmStreaming> held;
+    isolate()->SetData(0, &held);
+    isolate()->SetWasmStreamingCallback([](const v8::FunctionCallbackInfo<v8::Value>& args) {
+        auto* pending = static_cast<std::shared_ptr<v8::WasmStreaming>*>(args.GetIsolate()->GetData(0));
+        *pending = v8::WasmStreaming::Unpack(args.GetIsolate(), args.Data());
+    });
+    auto realm = v8::Context::New(isolate());
+    v8::Context::Scope entered(realm);
+    auto start = [&](const char* source) {
+        auto promise = run(source, realm).ToLocalChecked().As<v8::Promise>();
+        promise->MarkAsHandled();
+        isolate()->PerformMicrotaskCheckpoint();
+        return promise;
+    };
+    auto rejected = start("WebAssembly.compileStreaming(Promise.reject('input'))");
+    EXPECT_FALSE(held);
+    ASSERT_EQ(v8::Promise::kRejected, rejected->State());
+    EXPECT_EQ("input", text(rejected->Result()));
+
+    auto pending = start("WebAssembly.compileStreaming('hold')");
+    ASSERT_TRUE(held);
+    EXPECT_EQ(v8::Promise::kPending, pending->State());
+    held->Abort(str("stopped"));
+    held->Finish();
+    ASSERT_EQ(v8::Promise::kRejected, pending->State());
+    EXPECT_EQ("stopped", text(pending->Result()));
+
+    auto silent = start("WebAssembly.compileStreaming('silent')");
+    ASSERT_TRUE(held);
+    held->Abort({});
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(v8::Promise::kPending, silent->State());
+    isolate()->SetData(0, nullptr);
+}
+
+TEST_F(V8CompatSafety, WasmHostSettlesOnlyThePublicPromise)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    struct Counts {
+        int modules = 0;
+        int instances = 0;
+        int errors = 0;
+    } counts;
+    isolate()->SetData(0, &counts);
+    isolate()->SetWasmAsyncResolvePromiseCallback([](v8::Isolate* isolate, v8::Local<v8::Context> context,
+                                                     v8::Local<v8::Promise::Resolver> resolver,
+                                                     v8::Local<v8::Value> result, v8::WasmAsyncSuccess status) {
+        auto& counts = *static_cast<Counts*>(isolate->GetData(0));
+        if (status == v8::WasmAsyncSuccess::kFail) {
+            ++counts.errors;
+            resolver->Reject(context, result).Check();
+            return;
+        }
+        if (result->IsWasmModuleObject())
+            ++counts.modules;
+        else
+            ++counts.instances;
+        resolver->Resolve(context, result).Check();
+    });
+    eval("var bytes = new Uint8Array([0,97,115,109,1,0,0,0])");
+    auto compiled = eval("WebAssembly.compile(bytes)").As<v8::Promise>();
+    auto instantiated = eval("WebAssembly.instantiate(bytes, {})").As<v8::Promise>();
+    auto failed = eval("WebAssembly.compile(bytes.subarray(0, 4))").As<v8::Promise>();
+    failed->MarkAsHandled();
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(v8::Promise::kFulfilled, compiled->State());
+    EXPECT_EQ(v8::Promise::kFulfilled, instantiated->State());
+    EXPECT_EQ(v8::Promise::kRejected, failed->State());
+    EXPECT_EQ(1, counts.modules);
+    EXPECT_EQ(1, counts.instances);
+    EXPECT_EQ(1, counts.errors);
+
+    auto late = eval("WebAssembly.compile(bytes)").As<v8::Promise>();
+    isolate()->SetWasmAsyncResolvePromiseCallback(nullptr);
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(v8::Promise::kFulfilled, late->State());
+    EXPECT_EQ(1, counts.modules);
+    isolate()->SetData(0, nullptr);
+}
+
+TEST_F(V8CompatSafety, WasmBuilderKeepsPromiseAcrossHandleScopes)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    v8::WasmModuleObjectBuilderStreaming builder(isolate());
+    auto pending = builder.GetPromise();
+    ASSERT_FALSE(pending.IsEmpty());
+    EXPECT_EQ(v8::Promise::kPending, pending->State());
+    {
+        v8::HandleScope scope(isolate());
+        const uint8_t bytes[] = { 0, 97, 115, 109, 1, 0, 0, 0 };
+        builder.OnBytesReceived(bytes, 3);
+        builder.OnBytesReceived(bytes + 3, 5);
+        builder.Finish();
+    }
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_TRUE(pending->StrictEquals(builder.GetPromise()));
+    ASSERT_EQ(v8::Promise::kFulfilled, pending->State());
+    EXPECT_TRUE(pending->Result()->IsWasmModuleObject());
+
+    v8::WasmModuleObjectBuilderStreaming aborted(isolate());
+    aborted.GetPromise()->MarkAsHandled();
+    aborted.Abort(str("cancel"));
+    ASSERT_EQ(v8::Promise::kRejected, aborted.GetPromise()->State());
+    EXPECT_EQ("cancel", text(aborted.GetPromise()->Result()));
+}
+
+TEST_F(V8CompatSafety, WasmCompilationChecksPolicyBeforeQueuingWork)
+{
+    context->SetErrorMessageForWasmCodeGeneration(str("blocked"));
+    isolate()->SetAllowWasmCodeGenerationCallback([](v8::Local<v8::Context>, v8::Local<v8::String> source) {
+        EXPECT_TRUE(source->IsString());
+        EXPECT_EQ(0, source->Length());
+        return false;
+    });
+    const uint8_t bytes[] = { 0, 97, 115, 109, 1, 0, 0, 0 };
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(v8::WasmModuleObject::Compile(isolate(), { bytes, sizeof(bytes) }).IsEmpty());
+    EXPECT_FALSE(caught.HasCaught());
+    eval("var bytes = new Uint8Array([0,97,115,109,1,0,0,0])");
+    EXPECT_TRUE(eval("try { new WebAssembly.Module(bytes); false } catch(e) { e instanceof WebAssembly.CompileError && e.message.includes('blocked') }")->IsTrue());
+    auto pending = eval("WebAssembly.compile(bytes)").As<v8::Promise>();
+    isolate()->SetAllowWasmCodeGenerationCallback(nullptr);
+    EXPECT_EQ(v8::Promise::kRejected, pending->State());
+    pending->MarkAsHandled();
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_TRUE(eval("new WebAssembly.Module(bytes)")->IsWasmModuleObject());
+}
+
+TEST_F(V8CompatSafety, WasmMemoryGrowthReplacesOnlyTheLiveBuffer)
+{
+    auto value = eval("new WebAssembly.Memory({initial: 1, maximum: 2})");
+    ASSERT_TRUE(value->IsWasmMemoryObject());
+    auto memory = value.As<v8::WasmMemoryObject>();
+    expose("memory", memory);
+    auto old = memory->Buffer();
+    EXPECT_FALSE(old->IsDetachable());
+    EXPECT_TRUE(old->StrictEquals(eval("memory.buffer")));
+    EXPECT_TRUE(eval("try { memory.buffer.transfer(); false } catch (e) { e instanceof TypeError }")->IsTrue());
+    eval("memory.grow(1)");
+    EXPECT_TRUE(old->WasDetached());
+    EXPECT_FALSE(memory->Buffer()->IsDetachable());
+    EXPECT_EQ(131072u, memory->Buffer()->ByteLength());
+    EXPECT_TRUE(memory->Buffer()->StrictEquals(eval("memory.buffer")));
+}
+#endif
+
 TEST_F(V8CompatSafety, SerializedValuesUseV8WireTagsAndRetainContainerIdentity)
 {
     // The V8 stream for [1, "x", <hole>, true], including both array counts.

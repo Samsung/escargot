@@ -14,12 +14,18 @@
 #include "V8PropertyFilter.h"
 #include <functional>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 namespace Escargot {
 
 class ObjectTemplateAccess;
 class V8ShapeRef;
+
+struct V8WasmModuleData {
+    std::vector<uint8_t> bytes;
+    std::string url;
+};
 
 // Adapter-only operations that need runtime types. No runtime or V8 objects
 // cross this boundary. Both sides use the same public Ref representation.
@@ -259,6 +265,27 @@ public:
     static void clearKeptObjects(VMInstanceRef* vm);
     using SourcePolicy = ValueRef* (*)(ExecutionStateRef*, ValueRef*, bool, bool);
     static void setSourcePolicy(VMInstanceRef* vm, SourcePolicy policy);
+
+#if defined(ENABLE_WASM)
+    using WasmPolicy = bool (*)(ExecutionStateRef*, bool);
+    using WasmResolve = bool (*)(ExecutionStateRef*, PromiseObjectRef*, ValueRef*, bool);
+    static void setWasmResolver(VMInstanceRef* vm, WasmResolve callback);
+    using WasmConstructor = OptionalRef<ValueRef> (*)(ExecutionStateRef*, bool, ValueRef*,
+                                                      const std::vector<ValueRef*>&, OptionalRef<ObjectRef>);
+    static void setWasmConstructor(VMInstanceRef* vm, bool module, WasmConstructor callback);
+    enum class WasmError { Compile,
+                           Link,
+                           Runtime };
+    using WasmSources = std::unordered_multimap<size_t, std::weak_ptr<const V8WasmModuleData>>;
+    static void setWasmHooks(VMInstanceRef* vm, WasmPolicy policy, WasmSources& sources);
+    static bool isWasmModule(ValueRef* value);
+    static bool isWasmMemory(ValueRef* value);
+    static bool isWasmMemoryBuffer(ArrayBufferRef* value);
+    static ValueRef* wasmBuffer(ValueRef* value);
+    static std::shared_ptr<const V8WasmModuleData> wasmModuleData(ValueRef* value);
+    static ValueRef* compileWasm(ExecutionStateRef* state, const std::shared_ptr<const V8WasmModuleData>& data);
+    static ErrorObjectRef* wasmError(ExecutionStateRef* state, WasmError code, StringRef* message);
+#endif
     using CreateRealm = OptionalRef<ContextRef> (*)(ExecutionStateRef*);
     using BeginAllocationSection = std::function<void()> (*)();
     using WrapperError = bool (*)(ExecutionStateRef*, ObjectRef*);
@@ -299,6 +326,7 @@ public:
                                Double };
     static bool copyNumericArray(ContextRef* context, ObjectRef* source, void* destination, uint32_t maxLength, NumericBuffer type);
     static bool hasTemplateLiteralObject(ContextRef* context, ValueRef* value);
+    static bool isPackedArray(ObjectRef* object);
     static bool isIteratorObject(ObjectRef* object);
     static bool isGeneratorObject(ValueRef* value);
     static BigIntRef* bigIntFromWords(ExecutionStateRef* state, int signBit, int wordCount, const uint64_t* words);

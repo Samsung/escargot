@@ -11,10 +11,14 @@
 
 #include <functional>
 #include <random>
+#if defined(ENABLE_WASM)
+#include "runtime/PromiseObject.h"
+#endif
 
 namespace Escargot {
 
 class ArrayBuffer;
+class WASMModuleObject;
 class Object;
 struct V8VMData;
 
@@ -35,6 +39,13 @@ public:
     static Optional<String*> boundScriptSource(Object* function);
     static bool isWrapperError(ExecutionState& state, Object* object);
     static std::function<void()> asyncWaitCompletion(ExecutionState& state);
+#if defined(ENABLE_WASM)
+    static void checkWasmCodeGeneration(ExecutionState& state);
+    static void wrapWasmResolvers(ExecutionState& state, PromiseReaction::Capability& capability);
+    static bool interceptWasmConstructor(ExecutionState& state, bool module, const Value& receiver,
+                                         size_t argc, Value* argv, Optional<Object*> newTarget, Value& result);
+    static void retainWasmSource(ExecutionState& state, WASMModuleObject* module, const uint8_t* bytes, size_t length);
+#endif
 #if defined(ENABLE_THREADING)
     static Value atomicsWait(ExecutionState& state, V8VMData& data, ArrayBuffer* buffer, size_t offset, const Value& expected, double timeout);
 #endif
