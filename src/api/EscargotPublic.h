@@ -1442,6 +1442,7 @@ public:
 
 private:
     friend class ObjectWithPropertyHandler;
+    friend class ObjectTemplateAccess;
     ObjectPropertyDescriptorRef(void* src);
 
     void* m_privateData;

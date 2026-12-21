@@ -217,6 +217,7 @@ struct CallbackData {
     Escargot::ValueRef* data;
     Optional<Escargot::FunctionTemplateRef*> receiver;
     Optional<Escargot::FunctionTemplateRef*> functionTemplate;
+    bool acceptAnyReceiver = true;
 };
 
 CallbackData* makeCallbackData(Isolate* isolate, FunctionCallback callback, Local<Value> data)
@@ -371,6 +372,8 @@ Escargot::ValueRef* runFunctionCallback(Escargot::ExecutionStateRef* state,
     Local<Object> receiver = thisValue->isUndefined() || thisValue->isNull()
         ? context->Global()
         : isolate->wrapValue(thisValue->toObject(state)).As<Object>();
+    if (!callbackData->acceptAnyReceiver)
+        Escargot::V8Operations::checkAccess(state, receiver->escargotValue()->asObject());
     if (callbackData->receiver.has_value()) {
         FunctionTemplate signature(callbackData->receiver.value());
         if (!thisValue->isObject() || !signature.HasInstance(receiver)) {
@@ -624,6 +627,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     Optional<PromiseHook> promiseHook;
     bool promiseHooksRegistered = false;
     Optional<PromiseRejectCallback> promiseRejection;
+    Optional<FailedAccessCheckCallback> failedAccess;
     std::vector<BeforeCallEnteredCallback> beforeCall;
     std::vector<CallCompletedCallback> afterCall;
     std::unique_ptr<MicrotaskQueue> defaultQueue;
@@ -2307,7 +2311,7 @@ namespace {
 template <typename T, typename Callback>
 Escargot::OptionalRef<Escargot::ValueRef> invokePropertyCallback(
     Isolate* isolate, Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
-    Escargot::ValueRef* receiver, Optional<Escargot::ValueRef*> data, Callback callback)
+    Escargot::ValueRef* receiver, Optional<Escargot::ValueRef*> data, Callback callback, bool write = false)
 {
     HandleScope handles(isolate);
     auto context = isolate->makeLocal<Context>(isolate, state->context());
@@ -2315,7 +2319,7 @@ Escargot::OptionalRef<Escargot::ValueRef> invokePropertyCallback(
     CallbackStateScope callbackScope(state);
     PropertyCallbackInfo<T> info(isolate, isolate->wrapValue(self).As<Object>(),
                                  isolate->wrapValue(receiver->toObject(state)).As<Object>(),
-                                 isolate->wrapValue(data.value_or(Escargot::ValueRef::createUndefined())));
+                                 isolate->wrapValue(data.value_or(Escargot::ValueRef::createUndefined())), write && Escargot::V8Operations::shouldThrowOnError(state));
     callback(info);
     auto exception = isolate->takeException();
     if (exception.has_value())
@@ -2376,10 +2380,8 @@ struct AccessorData : Escargot::ObjectRef::NativeDataAccessorPropertyData {
         auto* record = static_cast<AccessorData*>(raw);
         if (!record->setter)
             return false;
-        invokePropertyCallback<void>(record->isolate, state, self, receiver, record->data, [&](const auto& info) {
-            record->setter.value()(record->isolate->wrapValue(record->name).template As<Key>(),
-                                   record->isolate->wrapValue(input), info);
-        });
+        invokePropertyCallback<void>(record->isolate, state, self, receiver, record->data, [&](const auto& info) { record->setter.value()(record->isolate->wrapValue(record->name).template As<Key>(),
+                                                                                                                                          record->isolate->wrapValue(input), info); }, true);
         return true;
     }
 };
@@ -2414,9 +2416,9 @@ struct PropertyHandlerData {
     template <typename T, typename Callback>
     Escargot::OptionalRef<Escargot::ValueRef> invoke(
         Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
-        Escargot::ValueRef* receiver, Callback callback)
+        Escargot::ValueRef* receiver, Callback callback, bool write = false)
     {
-        return invokePropertyCallback<T>(isolate, state, self, receiver, data, callback);
+        return invokePropertyCallback<T>(isolate, state, self, receiver, data, callback, write);
     }
 
     static Escargot::OptionalRef<Escargot::ValueRef> getter(
@@ -2433,9 +2435,7 @@ struct PropertyHandlerData {
         Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name, Escargot::ValueRef* value)
     {
         auto* handler = static_cast<PropertyHandlerData*>(data);
-        auto result = handler->template invoke<Value>(state, self, receiver, [&](const auto& info) {
-            handler->configuration.setter(handler->key(state, name), handler->isolate->wrapValue(value), info);
-        });
+        auto result = handler->template invoke<Value>(state, self, receiver, [&](const auto& info) { handler->configuration.setter(handler->key(state, name), handler->isolate->wrapValue(value), info); }, true);
         // Any returned value means the assignment was intercepted, including
         // false/undefined. Native handlers use a boolean success result.
         return result.hasValue() ? Escargot::OptionalRef<Escargot::ValueRef>(Escargot::ValueRef::create(true))
@@ -2467,9 +2467,7 @@ struct PropertyHandlerData {
         Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name)
     {
         auto* handler = static_cast<PropertyHandlerData*>(data);
-        return handler->template invoke<Boolean>(state, self, receiver, [&](const auto& info) {
-            handler->configuration.deleter(handler->key(state, name), info);
-        });
+        return handler->template invoke<Boolean>(state, self, receiver, [&](const auto& info) { handler->configuration.deleter(handler->key(state, name), info); }, true);
     }
     static Escargot::ValueVectorRef* enumerator(
         Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
@@ -2496,8 +2494,7 @@ struct PropertyHandlerData {
         auto* handler = static_cast<PropertyHandlerData*>(data);
         auto result = handler->template invoke<Value>(state, self, receiver, [&](const auto& info) {
             PropertyDescriptor desc(handler->isolate, descriptor);
-            handler->configuration.definer(handler->key(state, name), desc, info);
-        });
+            handler->configuration.definer(handler->key(state, name), desc, info); }, true);
         return result.hasValue() ? Escargot::OptionalRef<Escargot::ValueRef>(Escargot::ValueRef::create(true))
                                  : Escargot::OptionalRef<Escargot::ValueRef>();
     }
@@ -2622,6 +2619,54 @@ Maybe<bool> Object::SetAccessor(Local<Context> context, Local<Name> name, Access
                                 PropertyAttribute attributes, SideEffectType, SideEffectType)
 {
     return installAccessor(this, context, name, getter, setter, data.FromMaybe({}), attributes, AccessorKind::Accessor);
+}
+
+void Isolate::SetFailedAccessCheckCallbackFunction(FailedAccessCheckCallback callback)
+{
+    m_impl->failedAccess = callback ? Optional<FailedAccessCheckCallback>(callback) : std::nullopt;
+}
+
+void ObjectTemplate::SetAccessCheckCallback(AccessCheckCallback callback, Local<Value> data)
+{
+    SetAccessCheckCallbackAndHandler(callback, {}, {}, data);
+}
+
+void ObjectTemplate::SetAccessCheckCallbackAndHandler(AccessCheckCallback callback,
+                                                      const NamedPropertyHandlerConfiguration& named,
+                                                      const IndexedPropertyHandlerConfiguration& indexed,
+                                                      Local<Value> data)
+{
+    if (!callback)
+        return;
+    struct AccessData {
+        Isolate* isolate;
+        AccessCheckCallback callback;
+        Escargot::ValueRef* data;
+        PropertyHandlerData<Local<Name>> named;
+        PropertyHandlerData<uint32_t> indexed;
+    };
+    auto* record = new (Escargot::Memory::gcMalloc(sizeof(AccessData))) AccessData{
+        owner(), callback, data.IsEmpty() ? Escargot::ValueRef::createUndefined() : data->escargotValue(), { owner(), named }, { owner(), indexed }
+    };
+    Escargot::V8Operations::setAccessCheck(escargotObjectTemplate(), [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self, bool report, void* raw) {
+        auto* record = static_cast<AccessData*>(raw);
+        auto* isolate = record->isolate;
+        HandleScope handles(isolate);
+        auto context = isolate->makeLocal<Context>(isolate, state->context());
+        ExecutionContextScope contextScope(isolate, context);
+        CallbackStateScope callbackScope(state);
+        auto object = isolate->wrapValue(self).As<Object>();
+        auto payload = isolate->wrapValue(record->data);
+        bool allowed = false;
+        if (report) {
+            if (auto failed = isolate->m_impl->failedAccess)
+                failed.value()(object, ACCESS_HAS, payload);
+        } else {
+            allowed = record->callback(context, object, payload);
+        }
+        if (auto exception = isolate->takeException())
+            state->throwException(exception.value());
+        return allowed; }, record, record->named.nativeConfiguration(), record->indexed.nativeConfiguration());
 }
 
 void ObjectTemplate::SetHandler(const NamedPropertyHandlerConfiguration& configuration)
@@ -2754,6 +2799,12 @@ Local<FunctionTemplate> FunctionTemplate::NewWithCache(Isolate* isolate, Functio
                                                return slots.value()->get(state, name);
                                            });
     return result;
+}
+
+void FunctionTemplate::SetAcceptAnyReceiver(bool value)
+{
+    auto* record = static_cast<CallbackData*>(escargotFunctionTemplate()->instanceExtraData());
+    record->acceptAnyReceiver = value;
 }
 
 void FunctionTemplate::SetCallHandler(FunctionCallback callback, Local<Value> data, SideEffectType)
@@ -4421,14 +4472,17 @@ Local<Context> Context::New(Isolate* isolate, void* extensions,
         global->setExtraData(objectTemplate->instanceExtraData());
         auto result = Escargot::Evaluator::executeWithDeferredSource(context.get(), [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* instance) -> Escargot::ValueRef* {
                 auto* global = state->context()->globalObject();
-                global->setObjectPrototype(state, instance->getPrototype(state));
+                global->setObjectPrototype(state, Escargot::V8Operations::templatePrototype(instance));
                 return global; }, instance);
         if (!result.isSuccessful()) {
             isolate->setException(result);
             return {};
         }
     }
-    auto attached = Escargot::Evaluator::executeWithDeferredSource(context.get(), [](Escargot::ExecutionStateRef* state, Escargot::OptionalRef<Escargot::ObjectRef> reuse) -> Escargot::ValueRef* { return Escargot::ValueRef::create(Escargot::V8Operations::attachGlobal(state, reuse)); }, reuse);
+    Escargot::OptionalRef<Escargot::ObjectTemplateRef> templateRef;
+    if (!globalTemplate.IsEmpty())
+        templateRef = globalTemplate->escargotObjectTemplate();
+    auto attached = Escargot::Evaluator::executeWithDeferredSource(context.get(), [](Escargot::ExecutionStateRef* state, Escargot::OptionalRef<Escargot::ObjectRef> reuse, Escargot::OptionalRef<Escargot::ObjectTemplateRef> shape) -> Escargot::ValueRef* { return Escargot::ValueRef::create(Escargot::V8Operations::attachGlobal(state, reuse, shape)); }, reuse, templateRef);
     if (!attached.isSuccessful()) {
         isolate->setException(attached);
         return {};

@@ -26,6 +26,7 @@
 #include "runtime/ArrayObject.h"
 #include "runtime/ArrayBufferObject.h"
 #include "runtime/ObjectTemplate.h"
+#include "runtime/ObjectTemplateAccess.h"
 #include "runtime/FunctionTemplate.h"
 #include "runtime/KeyedCollectionHashIndex.h"
 #include "runtime/MapObject.h"
@@ -733,13 +734,9 @@ ValueRef* V8Operations::realProperty(ExecutionStateRef* state, ObjectRef* object
     auto* receiver = toImpl(object);
     ObjectPropertyName name(exec, toImpl(key));
     Optional<Object*> current = receiver;
-    if (receiver->isGlobalObjectProxyObject()) {
-        if (!canAccessGlobal(state, object)) {
-            ErrorObject::throwBuiltinError(exec, ErrorCode::TypeError, "no access");
-            return ValueRef::createUndefined();
-        }
+    checkAccess(state, object);
+    if (receiver->isGlobalObjectProxyObject())
         current = receiver->asGlobalObjectProxyObject()->target().unwrap();
-    }
     if (search == PropertySearch::Prototype) {
         current = current->rawInternalPrototypeObject();
     }
@@ -1266,6 +1263,7 @@ struct V8ContextData : public gc {
     Optional<Object*> extras;
     Value promiseHooks[4];
     Value securityToken = Value(Value::EmptyValue);
+    Optional<ObjectTemplateAccess*> access;
 
     static V8ContextData* ensure(Optional<V8ContextData*>& data)
     {
@@ -1288,80 +1286,103 @@ ValueRef* V8Operations::securityToken(ContextRef* context)
     return data && !data->securityToken.isEmpty() ? toRef(data->securityToken) : toRef(ctx->globalObject());
 }
 
-bool V8Operations::canAccessGlobal(ExecutionStateRef* state, ObjectRef* proxy)
+class V8AccessPolicy final : public ObjectTemplateAccess {
+public:
+    V8AccessPolicy()
+        : ObjectTemplateAccess({}, {})
+    {
+    }
+
+    V8AccessPolicy(V8Operations::AccessCallback callback, void* data, const Handler& named, const Handler& indexed)
+        : ObjectTemplateAccess(named, indexed)
+        , m_callback(callback)
+        , m_data(data)
+    {
+    }
+
+    bool check(ExecutionState& state, Object* object) override
+    {
+        return m_callback && m_data && m_callback.value()(toRef(&state), toRef(object), false, m_data.value());
+    }
+
+    void reject(ExecutionState& state, Object* object) override
+    {
+        if (m_callback && m_data)
+            m_callback.value()(toRef(&state), toRef(object), true, m_data.value());
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "no access");
+    }
+
+private:
+    Optional<V8Operations::AccessCallback> m_callback;
+    Optional<void*> m_data;
+};
+
+void V8Operations::setAccessCheck(ObjectTemplateRef* shape, AccessCallback callback, void* data,
+                                  const ObjectTemplatePropertyHandlerConfiguration& named,
+                                  const ObjectTemplatePropertyHandlerConfiguration& indexed)
 {
-    auto target = toImpl(proxy)->asGlobalObjectProxyObject()->target();
-    if (!target)
-        return false;
-    auto* caller = toImpl(state)->context();
-    if (caller->globalObject() == target.value())
-        return true;
-    auto* owner = target->object()->codeBlock()->context();
-    return securityToken(toRef(caller)) == securityToken(toRef(owner));
+    toImpl(shape)->setAccessCheck(new V8AccessPolicy(callback, data, named, indexed));
 }
 
-// V8 exposes a filtered view across realms. Ordinary property reads and
-// writes throw on denial, while key enumeration and prototype lookup see
-// an empty object. Keep the same layout as the native compressed proxy.
-class V8GlobalProxy final : public GlobalObjectProxyObject {
+ValueRef* V8Operations::templatePrototype(ObjectRef* instance)
+{
+    auto prototype = toImpl(instance)->rawInternalPrototypeObject();
+    return prototype ? toRef(prototype.value()) : ValueRef::createNull();
+}
+
+void V8Operations::checkAccess(ExecutionStateRef* state, ObjectRef* receiver)
+{
+    auto& exec = *toImpl(state);
+    auto* object = toImpl(receiver);
+    if (auto denied = object->deniedAccess(exec))
+        denied->reject(exec, object);
+}
+
+bool V8Operations::shouldThrowOnError(ExecutionStateRef* state)
+{
+    return !toImpl(state)->isNativeFunctionObjectExecutionContext() && toImpl(state)->inStrictMode();
+}
+
+OptionalRef<ObjectTemplateAccess> V8Operations::deniedGlobalAccess(ExecutionStateRef* current, GlobalObjectProxyObjectRef* object)
+{
+    auto& state = *toImpl(current);
+    auto* proxy = toImpl(object);
+    static V8AccessPolicy deny;
+    auto target = proxy->target();
+    if (!target)
+        return &deny;
+    auto* caller = state.context();
+    if (caller->globalObject() == target.value())
+        return {};
+    auto* owner = target->object()->codeBlock()->context();
+    if (securityToken(toRef(caller)) == securityToken(toRef(owner)))
+        return {};
+    auto data = owner->m_embedderData;
+    if (!data || !data->access)
+        return &deny;
+    auto access = data->access;
+    return access->check(state, proxy) ? OptionalRef<ObjectTemplateAccess>() : access.unwrap();
+}
+
+class V8GlobalProxyBase : public GlobalObjectProxyObject {
 public:
-    explicit V8GlobalProxy(ExecutionState& state)
-        : GlobalObjectProxyObject(state, state.context()->globalObject(), check)
+    explicit V8GlobalProxyBase(ExecutionState& state)
+        : GlobalObjectProxyObject(state, state.context()->globalObject(),
+                                  [](ExecutionStateRef*, GlobalObjectProxyObjectRef*, GlobalObjectRef*,
+                                     GlobalObjectProxyObjectRef::AccessOperationType, OptionalRef<AtomicStringRef>) {})
     {
     }
 
-    static void check(ExecutionStateRef* state, GlobalObjectProxyObjectRef* proxy, GlobalObjectRef*,
-                      GlobalObjectProxyObjectRef::AccessOperationType, OptionalRef<AtomicStringRef>)
+    Optional<ObjectTemplateAccess*> deniedAccess(ExecutionState& state) override
     {
-        if (!V8Operations::canAccessGlobal(state, proxy))
-            ErrorObject::throwBuiltinError(*toImpl(state), ErrorCode::TypeError, "no access");
-    }
-
-    bool allowed(ExecutionState& state)
-    {
-        return V8Operations::canAccessGlobal(toRef(&state), toRef(static_cast<Object*>(this)));
-    }
-
-    ObjectGetResult get(ExecutionState& state, const ObjectPropertyName& name, const Value& receiver) override
-    {
-        if (name.toPlainValue() == Value(state.context()->vmInstance()->globalSymbols().toStringTag)) {
-            if (!allowed(state))
-                return {};
-            return m_target->get(state, name, receiver);
-        }
-        return GlobalObjectProxyObject::get(state, name, receiver);
-    }
-
-    Value getPrototype(ExecutionState& state) override
-    {
-        return allowed(state) ? m_target->getPrototype(state) : Value(Value::Null);
-    }
-
-    Object* getPrototypeObject(ExecutionState& state) override
-    {
-        return allowed(state) ? m_target->getPrototypeObject(state) : nullptr;
-    }
-
-    OwnPropertyKeyVector ownPropertyKeys(ExecutionState& state) override
-    {
-        return allowed(state) ? m_target->ownPropertyKeys(state) : OwnPropertyKeyVector();
-    }
-
-    void enumeration(ExecutionState& state, bool (*callback)(ExecutionState&, Object*, const ObjectPropertyName&, const ObjectStructurePropertyDescriptor&, void*), void* data, bool skipSymbols) override
-    {
-        if (allowed(state))
-            m_target->enumeration(state, callback, data, skipSymbols);
-    }
-
-    bool isExtensible(ExecutionState& state) override
-    {
-        return !allowed(state) || m_target->isExtensible(state);
+        return V8Operations::deniedGlobalAccess(toRef(&state), toRef(static_cast<GlobalObjectProxyObject*>(this))).get();
     }
 };
 
+using V8GlobalProxy = AccessCheckedObject<V8GlobalProxyBase>;
 static_assert(sizeof(V8GlobalProxy) == sizeof(GlobalObjectProxyObject), "Global proxy must use the native GC descriptor");
 
-bool V8Operations::attachGlobal(ExecutionStateRef* state, OptionalRef<ObjectRef> reuse)
+bool V8Operations::attachGlobal(ExecutionStateRef* state, OptionalRef<ObjectRef> reuse, OptionalRef<ObjectTemplateRef> shape)
 {
     auto& exec = *toImpl(state);
     auto* ctx = exec.context();
@@ -1375,6 +1396,11 @@ bool V8Operations::attachGlobal(ExecutionStateRef* state, OptionalRef<ObjectRef>
         proxy->setTarget(global);
     } else {
         proxy = new V8GlobalProxy(exec);
+    }
+    if (shape) {
+        auto access = toImpl(shape.value())->accessCheck();
+        if (access)
+            V8ContextData::ensure(ctx->m_embedderData)->access = access;
     }
     ctx->setGlobalObjectProxy(proxy.value());
     return true;

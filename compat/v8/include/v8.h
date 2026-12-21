@@ -1381,14 +1381,16 @@ template <typename T>
 class PropertyCallbackInfo {
 public:
     PropertyCallbackInfo(Isolate* isolate, Local<Object> holder,
-                         Local<Object> receiver, Local<Value> data)
+                         Local<Object> receiver, Local<Value> data, bool shouldThrow = false)
         : m_isolate(isolate)
+        , m_shouldThrow(shouldThrow)
         , m_holder(holder)
         , m_receiver(receiver)
         , m_data(data)
     {
     }
     Isolate* GetIsolate() const { return m_isolate; }
+    bool ShouldThrowOnError() const { return m_shouldThrow; }
     Local<Object> Holder() const { return m_holder; }
     Local<Object> This() const { return m_receiver; }
     Local<Value> Data() const { return m_data; }
@@ -1397,6 +1399,7 @@ public:
 
 private:
     Isolate* m_isolate;
+    bool m_shouldThrow;
     Local<Object> m_holder;
     Local<Object> m_receiver;
     Local<Value> m_data;
@@ -1500,6 +1503,28 @@ struct PropertyHandlerConfiguration {
 };
 using NamedPropertyHandlerConfiguration = PropertyHandlerConfiguration<Local<Name>>;
 using IndexedPropertyHandlerConfiguration = PropertyHandlerConfiguration<uint32_t>;
+using IndexedPropertyGetterCallback = IndexedPropertyHandlerConfiguration::Getter;
+using IndexedPropertySetterCallback = IndexedPropertyHandlerConfiguration::Setter;
+using IndexedPropertyQueryCallback = IndexedPropertyHandlerConfiguration::Query;
+using IndexedPropertyDeleterCallback = IndexedPropertyHandlerConfiguration::Deleter;
+using IndexedPropertyEnumeratorCallback = IndexedPropertyHandlerConfiguration::Enumerator;
+using IndexedPropertyDefinerCallback = IndexedPropertyHandlerConfiguration::Definer;
+using IndexedPropertyDescriptorCallback = IndexedPropertyHandlerConfiguration::Descriptor;
+using GenericNamedPropertyGetterCallback = NamedPropertyHandlerConfiguration::Getter;
+using GenericNamedPropertySetterCallback = NamedPropertyHandlerConfiguration::Setter;
+using GenericNamedPropertyQueryCallback = NamedPropertyHandlerConfiguration::Query;
+using GenericNamedPropertyDeleterCallback = NamedPropertyHandlerConfiguration::Deleter;
+using GenericNamedPropertyEnumeratorCallback = NamedPropertyHandlerConfiguration::Enumerator;
+using GenericNamedPropertyDefinerCallback = NamedPropertyHandlerConfiguration::Definer;
+using GenericNamedPropertyDescriptorCallback = NamedPropertyHandlerConfiguration::Descriptor;
+
+enum AccessType { ACCESS_GET,
+                  ACCESS_SET,
+                  ACCESS_HAS,
+                  ACCESS_DELETE,
+                  ACCESS_KEYS };
+using AccessCheckCallback = bool (*)(Local<Context>, Local<Object>, Local<Value>);
+using FailedAccessCheckCallback = void (*)(Local<Object>, AccessType, Local<Value>);
 
 enum Intrinsic { kArrayProto_entries,
                  kArrayProto_forEach,
@@ -1569,6 +1594,20 @@ public:
                      AccessControl settings = DEFAULT, PropertyAttribute attributes = None);
     void SetHandler(const NamedPropertyHandlerConfiguration& configuration);
     void SetHandler(const IndexedPropertyHandlerConfiguration& configuration);
+    void SetIndexedPropertyHandler(IndexedPropertyGetterCallback getter,
+                                   IndexedPropertySetterCallback setter = nullptr,
+                                   IndexedPropertyQueryCallback query = nullptr,
+                                   IndexedPropertyDeleterCallback deleter = nullptr,
+                                   IndexedPropertyEnumeratorCallback enumerator = nullptr,
+                                   Local<Value> data = {})
+    {
+        SetHandler(IndexedPropertyHandlerConfiguration(getter, setter, query, deleter, enumerator, data));
+    }
+    void SetAccessCheckCallback(AccessCheckCallback callback, Local<Value> data = {});
+    void SetAccessCheckCallbackAndHandler(AccessCheckCallback callback,
+                                          const NamedPropertyHandlerConfiguration& named,
+                                          const IndexedPropertyHandlerConfiguration& indexed,
+                                          Local<Value> data = {});
     void SetCallAsFunctionHandler(FunctionCallback callback, Local<Value> data = {});
     void SetInternalFieldCount(int count);
     int InternalFieldCount() const;
@@ -1593,6 +1632,7 @@ public:
                                                 Local<Private> cacheProperty, Local<Value> data = {},
                                                 Local<Signature> signature = {}, int length = 0,
                                                 SideEffectType effects = SideEffectType::kHasSideEffect);
+    void SetAcceptAnyReceiver(bool value);
     void SetCallHandler(FunctionCallback callback, Local<Value> data = {},
                         SideEffectType effects = SideEffectType::kHasSideEffect);
     MaybeLocal<Function> GetFunction(Local<Context> context);
@@ -1947,6 +1987,7 @@ public:
     void TerminateExecution();
     void CancelTerminateExecution();
     bool IsExecutionTerminating();
+    void SetFailedAccessCheckCallbackFunction(FailedAccessCheckCallback callback);
     void SetPromiseHook(PromiseHook hook);
     void SetPromiseRejectCallback(PromiseRejectCallback callback);
     void EnqueueMicrotask(Local<Function> microtask);
@@ -2034,6 +2075,7 @@ private:
     Optional<String::ExternalStringResourceBase*> externalResource(Escargot::StringRef* string);
     static void finalizeExternalString(void* target, void* data);
     friend class Template;
+    friend class ObjectTemplate;
     friend class FunctionTemplate;
     friend class Private;
     Escargot::SymbolRef* apiSymbol(Local<String> name, bool isPrivate);

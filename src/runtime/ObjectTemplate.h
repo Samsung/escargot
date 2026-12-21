@@ -31,6 +31,7 @@ class ObjectTemplatePropertyHandlerData;
 struct ObjectTemplatePropertyHandlerConfiguration;
 
 #if defined(ESCARGOT_V8_COMPAT)
+class ObjectTemplateAccess;
 class ObjectTemplateCallHandler : public gc {
 public:
     virtual Value invoke(ExecutionState& state, Object* receiver, size_t argc, Value* argv, bool construct) = 0;
@@ -63,6 +64,8 @@ public:
 #if defined(ESCARGOT_V8_COMPAT)
     void markAsUndetectable() { m_undetectable = true; }
     void setCallHandler(ObjectTemplateCallHandler* handler) { m_callHandler = handler; }
+    void setAccessCheck(ObjectTemplateAccess* check) { m_access = check; }
+    Optional<ObjectTemplateAccess*> accessCheck() { return m_access; }
     void setImmutablePrototype() { m_immutablePrototype = true; }
     void setCodeLike() { m_codeLike = true; }
     bool isImmutablePrototype() const { return m_immutablePrototype; }
@@ -81,6 +84,7 @@ private:
     ObjectTemplatePropertyHandlerData* m_indexedPropertyHandler;
 #if defined(ESCARGOT_V8_COMPAT)
     Optional<ObjectTemplateCallHandler*> m_callHandler;
+    Optional<ObjectTemplateAccess*> m_access;
     bool m_undetectable = false;
     bool m_immutablePrototype = false;
     bool m_codeLike = false;

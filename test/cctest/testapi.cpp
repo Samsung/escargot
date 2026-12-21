@@ -11589,6 +11589,89 @@ TEST_F(V8CompatSafety, ThrownObjectIsFormattedOnlyWhenReporting)
     EXPECT_EQ(text(caught.Message()->Get()), "Uncaught outside JavaScript");
 }
 
+TEST_F(V8CompatSafety, TemplateAccessChecksAndCrossRealmInterceptors)
+{
+    struct Policy {
+        bool allowed = false;
+        int checks = 0;
+        int failures = 0;
+    } policy;
+    auto payload = v8::External::New(isolate(), &policy);
+    auto shape = v8::ObjectTemplate::New(isolate());
+    shape->Set(str("secret"), str("private"));
+    shape->SetAccessCheckCallbackAndHandler(
+        [](v8::Local<v8::Context> caller, v8::Local<v8::Object> target, v8::Local<v8::Value> data) {
+            auto* policy = static_cast<Policy*>(data.As<v8::External>()->Value());
+            ++policy->checks;
+            EXPECT_EQ(caller, target->GetIsolate()->GetCurrentContext());
+            return policy->allowed;
+        },
+        v8::NamedPropertyHandlerConfiguration([](v8::Local<v8::Name> key, const v8::PropertyCallbackInfo<v8::Value>& info) {
+            if (key->StrictEquals(v8::String::NewFromUtf8Literal(info.GetIsolate(), "name")))
+                info.GetReturnValue().Set(info.Data());
+        },
+                                              nullptr, nullptr, nullptr, nullptr, str("public")),
+        v8::IndexedPropertyHandlerConfiguration([](uint32_t index, const v8::PropertyCallbackInfo<v8::Value>& info) {
+            if (index == 2)
+                info.GetReturnValue().Set(42);
+        }),
+        payload);
+    auto other = v8::Context::New(isolate(), nullptr, shape);
+    ASSERT_FALSE(other.IsEmpty());
+    EXPECT_EQ(policy.checks, 0);
+    auto instance = shape->NewInstance(context).ToLocalChecked();
+    isolate()->SetFailedAccessCheckCallbackFunction([](v8::Local<v8::Object>, v8::AccessType, v8::Local<v8::Value> data) {
+        ++static_cast<Policy*>(data.As<v8::External>()->Value())->failures;
+    });
+    for (auto object : { instance, other->Global() }) {
+        expose("guarded", object);
+        EXPECT_EQ(text(eval("guarded.name + guarded[2]")), "public42");
+        EXPECT_TRUE(eval("Object.getPrototypeOf(guarded) === null && !Object.keys(guarded).length")->IsTrue());
+        EXPECT_TRUE(eval("try { guarded.secret; false } catch (e) { e instanceof TypeError }")->IsTrue());
+        policy.allowed = true;
+        EXPECT_EQ(text(eval("guarded.secret")), "private");
+        policy.allowed = false;
+    }
+    EXPECT_EQ(policy.failures, 2);
+    isolate()->SetFailedAccessCheckCallbackFunction(nullptr);
+    other->SetSecurityToken(context->GetSecurityToken());
+    EXPECT_EQ(text(eval("guarded.secret")), "private");
+    auto method = v8::FunctionTemplate::New(isolate(), [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        info.GetReturnValue().Set(7);
+    });
+    method->SetAcceptAnyReceiver(false);
+    auto function = method->GetFunction(context).ToLocalChecked();
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(function->Call(context, instance, 0, nullptr).IsEmpty());
+    ASSERT_TRUE(caught.HasCaught());
+    EXPECT_EQ(text(caught.Exception()), "TypeError: no access");
+}
+
+TEST_F(V8CompatSafety, AccessChecksApplyAgainWhenAnInterceptorReentersScript)
+{
+    bool blocked = false;
+    auto flag = v8::External::New(isolate(), &blocked);
+    auto shape = v8::ObjectTemplate::New(isolate());
+    shape->Set(str("answer"), v8::Integer::New(isolate(), 42));
+    shape->SetAccessCheckCallback([](v8::Local<v8::Context>, v8::Local<v8::Object>, v8::Local<v8::Value> data) {
+        return !*static_cast<bool*>(data.As<v8::External>()->Value());
+    },
+                                  flag);
+    shape->SetIndexedPropertyHandler([](uint32_t, const v8::PropertyCallbackInfo<v8::Value>& info) {
+        auto* blocked = static_cast<bool*>(info.Data().As<v8::External>()->Value());
+        *blocked = true;
+        auto ctx = info.GetIsolate()->GetCurrentContext();
+        auto code = v8::String::NewFromUtf8Literal(info.GetIsolate(), "try { guarded.answer } catch (e) { String(e) }");
+        auto script = v8::Script::Compile(ctx, code).ToLocalChecked();
+        info.GetReturnValue().Set(script->Run(ctx).ToLocalChecked());
+        *blocked = false;
+    },
+                                     nullptr, nullptr, nullptr, nullptr, flag);
+    expose("guarded", shape->NewInstance(context).ToLocalChecked());
+    EXPECT_EQ(text(eval("guarded[0]")), "TypeError: no access");
+    EXPECT_EQ(text(eval("guarded.answer")), "42");
+}
+
 TEST_F(V8CompatSafety, GlobalAccessFollowsTheCallingRealmAndTokenIdentity)
 {
     auto other = v8::Context::New(isolate());

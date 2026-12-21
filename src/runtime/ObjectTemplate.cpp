@@ -28,6 +28,9 @@
 #include "runtime/SandBox.h"
 #include "api/EscargotPublic.h"
 #include "api/internal/ValueAdapter.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/ObjectTemplateAccess.h"
+#endif
 #include "heap/Heap.h"
 
 namespace Escargot {
@@ -87,11 +90,18 @@ public:
         , m_indexedPropertyHandler(source->m_indexedPropertyHandler)
 #if defined(ESCARGOT_V8_COMPAT)
         , m_callHandler(source->m_callHandler)
+        , m_access(source->m_access)
 #endif
     {
     }
 
 #if defined(ESCARGOT_V8_COMPAT)
+    Optional<ObjectTemplateAccess*> deniedAccess(ExecutionState& state) override
+    {
+        auto access = m_access.get();
+        return access && !access->check(state, this) ? access : Optional<ObjectTemplateAccess*>();
+    }
+
     bool isCallableTemplateObject() const override { return m_callHandler.hasValue(); }
     bool isCallable() const override { return m_callHandler.hasValue(); }
     bool isConstructor() const override { return m_callHandler.hasValue(); }
@@ -352,6 +362,7 @@ private:
 #endif
 #if defined(ESCARGOT_V8_COMPAT)
     CompressibleHeapPointer<ObjectTemplateCallHandler> m_callHandler;
+    CompressibleHeapPointer<ObjectTemplateAccess> m_access;
 #endif
 };
 
@@ -365,6 +376,7 @@ void* ObjectWithPropertyHandler::operator new(size_t size)
         GC_set_bit(bitmap, offsetof(ObjectWithPropertyHandler, m_indexedPropertyHandler) / 4);
 #if defined(ESCARGOT_V8_COMPAT)
         GC_set_bit(bitmap, offsetof(ObjectWithPropertyHandler, m_callHandler) / 4);
+        GC_set_bit(bitmap, offsetof(ObjectWithPropertyHandler, m_access) / 4);
 #endif
         Heap::initializeCompressedType(Heap::CompressedType::ObjectWithPropertyHandler, size, bitmap, sizeof(ObjectWithPropertyHandler) / 4);
     }
@@ -386,6 +398,7 @@ void* ObjectTemplate::operator new(size_t size)
         GC_set_bit(objBitmap, GC_WORD_OFFSET(ObjectTemplate, m_indexedPropertyHandler));
 #if defined(ESCARGOT_V8_COMPAT)
         GC_set_bit(objBitmap, GC_WORD_OFFSET(ObjectTemplate, m_callHandler));
+        GC_set_bit(objBitmap, GC_WORD_OFFSET(ObjectTemplate, m_access));
 #endif
         descr = GC_make_descriptor(objBitmap, GC_WORD_LEN(ObjectTemplate));
         typeInited = true;
@@ -424,10 +437,18 @@ Object* ObjectTemplate::instantiate(Context* ctx)
 
     bool needsHandler = m_namedPropertyHandler || m_indexedPropertyHandler;
 #if defined(ESCARGOT_V8_COMPAT)
-    needsHandler |= m_callHandler.hasValue();
+    needsHandler |= m_callHandler.hasValue() || m_access.hasValue();
 #endif
     if (needsHandler) {
-        result = new ObjectWithPropertyHandler(m_cachedObjectStructure.m_objectStructure, std::move(objectPropertyValues), proto, this);
+#if defined(ESCARGOT_V8_COMPAT)
+        if (m_access) {
+            result = new AccessCheckedObject<ObjectWithPropertyHandler>(m_cachedObjectStructure.m_objectStructure, std::move(objectPropertyValues), proto, this);
+        } else {
+#endif
+            result = new ObjectWithPropertyHandler(m_cachedObjectStructure.m_objectStructure, std::move(objectPropertyValues), proto, this);
+#if defined(ESCARGOT_V8_COMPAT)
+        }
+#endif
     } else {
         result = new Object(m_cachedObjectStructure.m_objectStructure, std::move(objectPropertyValues), proto);
     }

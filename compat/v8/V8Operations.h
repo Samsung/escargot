@@ -13,6 +13,8 @@
 
 namespace Escargot {
 
+class ObjectTemplateAccess;
+
 // Adapter-only operations that need runtime types. No runtime or V8 objects
 // cross this boundary. Both sides use the same public Ref representation.
 class ESCARGOT_EXPORT V8Operations {
@@ -73,8 +75,15 @@ public:
     static uint32_t contextSlotCount(ContextRef* context);
     static void setSecurityToken(ContextRef* context, OptionalRef<ValueRef> token);
     static ValueRef* securityToken(ContextRef* context);
-    static bool canAccessGlobal(ExecutionStateRef* state, ObjectRef* proxy);
-    static bool attachGlobal(ExecutionStateRef* state, OptionalRef<ObjectRef> reuse);
+    using AccessCallback = bool (*)(ExecutionStateRef*, ObjectRef*, bool, void*);
+    static void setAccessCheck(ObjectTemplateRef* shape, AccessCallback callback, void* data,
+                               const ObjectTemplatePropertyHandlerConfiguration& named,
+                               const ObjectTemplatePropertyHandlerConfiguration& indexed);
+    static ValueRef* templatePrototype(ObjectRef* instance);
+    static void checkAccess(ExecutionStateRef* state, ObjectRef* receiver);
+    static bool shouldThrowOnError(ExecutionStateRef* state);
+    static OptionalRef<ObjectTemplateAccess> deniedGlobalAccess(ExecutionStateRef* state, GlobalObjectProxyObjectRef* proxy);
+    static bool attachGlobal(ExecutionStateRef* state, OptionalRef<ObjectRef> reuse, OptionalRef<ObjectTemplateRef> shape);
     static bool isGlobalAttached(ContextRef* context);
     static void detachGlobal(ContextRef* context);
     static ValueRef* contextSlot(ContextRef* context, uint32_t index);
