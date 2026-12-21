@@ -9461,6 +9461,61 @@ TEST_F(V8CompatSafety, NoOpDetectionDoesNotRunTheFunction)
     EXPECT_EQ(0, eval("touched")->Int32Value(context).FromJust());
 }
 
+#if defined(ENABLE_THREADING)
+TEST_F(V8CompatSafety, InterruptCallbackTerminatesWithoutRunningJavaScriptHandlers)
+{
+    struct Request {
+        std::thread::id owner;
+        int calls;
+    } request{ std::this_thread::get_id(), 0 };
+    auto start = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& args) {
+        auto* isolate = args.GetIsolate();
+        auto* data = args.Data().As<v8::External>()->Value();
+        std::thread worker([isolate, data] {
+            isolate->RequestInterrupt([](v8::Isolate* target, void* payload) {
+                auto& request = *static_cast<Request*>(payload);
+                EXPECT_EQ(request.owner, std::this_thread::get_id());
+                ++request.calls;
+                target->TerminateExecution();
+            }, data);
+        });
+        worker.join(); }, v8::External::New(isolate(), &request)).ToLocalChecked();
+    expose("start", start);
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(run("var handled = false; start(); try { for (let i = 0; i < 10000; ++i) {} } catch (e) { handled = true } finally { handled = true }", context).IsEmpty());
+    EXPECT_EQ(1, request.calls);
+    ASSERT_TRUE(caught.HasCaught());
+    EXPECT_TRUE(caught.HasTerminated());
+    EXPECT_FALSE(caught.CanContinue());
+    EXPECT_TRUE(caught.Exception()->IsNull());
+    EXPECT_TRUE(caught.Message().IsEmpty());
+    isolate()->CancelTerminateExecution();
+    caught.Reset();
+    EXPECT_TRUE(eval("!handled")->IsTrue());
+    EXPECT_TRUE(run("throw null", context).IsEmpty());
+    EXPECT_FALSE(caught.HasTerminated());
+    EXPECT_TRUE(caught.CanContinue());
+}
+
+#endif
+
+TEST_F(V8CompatSafety, TerminatedCheckpointsDropRemainingMicrotasks)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    auto terminate = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& args) {
+                         args.GetIsolate()->TerminateExecution();
+                     }).ToLocalChecked();
+    expose("stop", terminate);
+    eval("var later = false; Promise.resolve().then(() => { stop(); for (let n = 0; n < 1000; ++n) {} }); Promise.resolve().then(() => { later = true });");
+    v8::TryCatch caught(isolate());
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_TRUE(caught.HasTerminated());
+    isolate()->CancelTerminateExecution();
+    caught.Reset();
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_TRUE(eval("!later")->IsTrue());
+}
+
 TEST_F(V8CompatSafety, StackTraceIdFollowsTheCapturedError)
 {
     isolate()->SetCaptureStackTraceForUncaughtExceptions(true, 4);

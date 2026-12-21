@@ -41,6 +41,9 @@ public:
         job->m_nextJobFromFinalizer = m_jobsFromFinalizers;
         m_jobsFromFinalizers = job;
     }
+#if defined(ESCARGOT_V8_COMPAT)
+    void discardMicrotasks();
+#endif
     void clearJobRelatedWithSpecificContext(Context* context);
     bool hasNextJob()
     {

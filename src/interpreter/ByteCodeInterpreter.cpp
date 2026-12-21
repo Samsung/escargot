@@ -917,6 +917,26 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
 // below that can throw or call out; the out-of-line slow paths publish on their own entry.
 #define PUBLISH_PROGRAM_COUNTER() InterpreterSlowPath::publishProgramCounter(*state, programCounter.code())
 
+#if defined(ESCARGOT_V8_COMPAT)
+#define CHECK_EXECUTION_INTERRUPT()                \
+    do {                                           \
+        auto* vm = state->context()->vmInstance(); \
+        if (UNLIKELY(vm->interruptPending())) {    \
+            PUBLISH_PROGRAM_COUNTER();             \
+            vm->handleInterrupt();                 \
+        }                                          \
+    } while (0)
+#define CHECK_LOOP_INTERRUPT(target)                         \
+    do {                                                     \
+        if ((target) <= static_cast<size_t>(programCounter)) \
+            CHECK_EXECUTION_INTERRUPT();                     \
+    } while (0)
+    if (byteCodeBlock)
+        CHECK_EXECUTION_INTERRUPT();
+#else
+#define CHECK_EXECUTION_INTERRUPT() ((void)0)
+#define CHECK_LOOP_INTERRUPT(target) ((void)0)
+#endif
     PUBLISH_PROGRAM_COUNTER();
 #ifdef ESCARGOT_DEBUGGER
     try {
@@ -1782,6 +1802,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
         {
             Jump* code = (Jump*)programCounter;
             ASSERT(code->m_jumpPosition != SIZE_MAX);
+            CHECK_LOOP_INTERRUPT(code->m_jumpPosition);
             programCounter = code->m_jumpPosition;
             NEXT_INSTRUCTION();
         }
@@ -1813,6 +1834,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             if (result) {
                 ADD_PROGRAM_COUNTER(JumpIfNotFulfilled);
             } else {
+                CHECK_LOOP_INTERRUPT(code->m_jumpPosition);
                 programCounter = code->m_jumpPosition;
             }
             NEXT_INSTRUCTION();
@@ -1835,6 +1857,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             }
 
             if (result ^ code->m_shouldNegate) {
+                CHECK_LOOP_INTERRUPT(code->m_jumpPosition);
                 programCounter = code->m_jumpPosition;
             } else {
                 ADD_PROGRAM_COUNTER(JumpIfEqual);
@@ -1850,6 +1873,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             bool result = registerFile[code->m_registerIndex].toBoolean();
 
             if (result ^ code->m_shouldNegate) {
+                CHECK_LOOP_INTERRUPT(code->m_jumpPosition);
                 programCounter = code->m_jumpPosition;
             } else {
                 ADD_PROGRAM_COUNTER(JumpIfBoolean);
@@ -1865,6 +1889,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             bool result = registerFile[code->m_registerIndex].isUndefinedOrNull();
 
             if (result ^ code->m_shouldNegate) {
+                CHECK_LOOP_INTERRUPT(code->m_jumpPosition);
                 programCounter = code->m_jumpPosition;
             } else {
                 ADD_PROGRAM_COUNTER(JumpIfUndefinedOrNull);
@@ -2577,6 +2602,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             }
             if (UNLIKELY(done)) {
                 record->m_done = true;
+                CHECK_LOOP_INTERRUPT(code->m_jumpPosition);
                 programCounter = code->m_jumpPosition;
             } else {
                 ADD_PROGRAM_COUNTER(IteratorNextValue);
@@ -3008,6 +3034,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
         {
             JumpIfTypeof* code = (JumpIfTypeof*)programCounter;
             if (matchesTypeof(registerFile[code->m_srcIndex], code->m_kind) == code->m_jumpIfMatch) {
+                CHECK_LOOP_INTERRUPT(code->m_jumpPosition);
                 programCounter = code->m_jumpPosition;
                 NEXT_INSTRUCTION();
             }
@@ -3075,6 +3102,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             }
 
             // set programCounter
+            CHECK_EXECUTION_INTERRUPT();
             programCounter = reinterpret_cast<size_t>(byteCodeBlock->m_code.data());
 
             NEXT_INSTRUCTION();
@@ -3096,6 +3124,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
                 if (!prepared.thisValue.isEmpty()) {
                     state = prepared.state;
                     byteCodeBlock = prepared.byteCodeBlock;
+                    CHECK_EXECUTION_INTERRUPT();
                     programCounter = reinterpret_cast<size_t>(byteCodeBlock->m_code.data());
                     ASSERT(byteCodeBlock == calleeValue.asObject()->asScriptFunctionObject()->interpretedCodeBlock()->byteCodeBlock());
 
@@ -3264,6 +3293,8 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
     ASSERT_NOT_REACHED();
 
     return Value();
+#undef CHECK_EXECUTION_INTERRUPT
+#undef CHECK_LOOP_INTERRUPT
 #undef PUBLISH_PROGRAM_COUNTER
 #undef ADVANCE_AND_DISPATCH
 }

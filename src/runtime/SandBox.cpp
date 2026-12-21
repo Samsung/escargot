@@ -138,6 +138,13 @@ SandBox::SandBoxResult SandBox::run(Value (*scriptRunner)(ExecutionState&, void*
         result.result = runWithDependencyErrors(state, scriptRunner, data);
     } catch (const Value& err) {
         processCatch(err, result);
+#if defined(ESCARGOT_V8_COMPAT)
+    } catch (const VMInstance::ExecutionTerminated&) {
+        if (m_oldSandBox)
+            throw;
+        result.result = Value();
+        result.error = Value(Value::Null);
+#endif
     }
     return result;
 }
@@ -150,6 +157,13 @@ SandBox::SandBoxResult SandBox::run(ExecutionState& parentState, Value (*runner)
         result.result = runWithDependencyErrors(state, runner, data);
     } catch (const Value& err) {
         processCatch(err, result);
+#if defined(ESCARGOT_V8_COMPAT)
+    } catch (const VMInstance::ExecutionTerminated&) {
+        if (m_oldSandBox)
+            throw;
+        result.result = Value();
+        result.error = Value(Value::Null);
+#endif
     }
     return result;
 }

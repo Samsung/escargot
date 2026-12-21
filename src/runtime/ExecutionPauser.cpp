@@ -26,6 +26,9 @@
 #include "runtime/EnvironmentRecord.h"
 #include "runtime/IteratorObject.h"
 #include "runtime/PromiseObject.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/VMInstance.h"
+#endif
 #include "interpreter/ByteCodeInterpreter.h"
 
 namespace Escargot {
@@ -276,6 +279,13 @@ Value ExecutionPauser::start(ExecutionState& state, ExecutionPauser* self, Objec
             }
             self->release();
         }
+#if defined(ESCARGOT_V8_COMPAT)
+    } catch (const VMInstance::ExecutionTerminated&) {
+        // An interrupted generator cannot be resumed. Drop its saved
+        // interpreter state without resolving or rejecting async results.
+        self->release();
+        throw;
+#endif
     } catch (const Value& thrownValue) {
         auto promiseCapability = self->m_promiseCapability;
         self->release();

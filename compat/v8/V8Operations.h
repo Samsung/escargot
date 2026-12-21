@@ -165,6 +165,11 @@ public:
     static StringRef* detailString(ExecutionStateRef* state, ValueRef* value);
     static StringRef* functionToString(ExecutionStateRef* state, ValueRef* function);
     static bool isAsyncFunction(ValueRef* value);
+    using InterruptHandler = bool (*)(void*);
+    static void installInterruptHandler(VMInstanceRef* vm, InterruptHandler handler, void* data);
+    static void removeInterruptHandler(VMInstanceRef* vm);
+    static void discardMicrotasks(VMInstanceRef* vm);
+    static void requestInterrupt(VMInstanceRef* vm);
     static void preserveErrorStack(VMInstanceRef* vm, bool preserve);
     static int nextStackTraceId();
     static int stackTraceId(ErrorObjectRef* error);

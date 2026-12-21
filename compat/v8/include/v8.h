@@ -1662,6 +1662,7 @@ enum class PromiseHookType { kInit,
                              kResolve,
                              kBefore,
                              kAfter };
+using InterruptCallback = void (*)(Isolate*, void*);
 using PromiseHook = void (*)(PromiseHookType, Local<Promise>, Local<Value>);
 enum PromiseRejectEvent {
     kPromiseRejectWithNoHandler,
@@ -1889,6 +1890,10 @@ public:
                                  kMinorGarbageCollection };
     void RequestGarbageCollectionForTesting(GarbageCollectionType type);
     void LowMemoryNotification();
+    void RequestInterrupt(InterruptCallback callback, void* data);
+    void TerminateExecution();
+    void CancelTerminateExecution();
+    bool IsExecutionTerminating();
     void SetPromiseHook(PromiseHook hook);
     void SetPromiseRejectCallback(PromiseRejectCallback callback);
     void EnqueueMicrotask(Local<Function> microtask);

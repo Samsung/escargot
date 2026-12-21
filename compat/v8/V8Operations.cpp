@@ -22,6 +22,7 @@
 #include "runtime/GlobalObjectProxyObject.h"
 #include "runtime/VMInstance.h"
 #include "runtime/PromiseObject.h"
+#include "runtime/JobQueue.h"
 #include "runtime/ProxyObject.h"
 #include "runtime/ArrayObject.h"
 #include "runtime/ArrayBufferObject.h"
@@ -51,6 +52,26 @@ bool V8Operations::isAsyncFunction(ValueRef* value)
     auto v = toImpl(value);
     return v.isPointerValue() && v.asPointerValue()->isScriptFunctionObject()
         && v.asPointerValue()->asScriptFunctionObject()->interpretedCodeBlock()->isAsync();
+}
+
+void V8Operations::installInterruptHandler(VMInstanceRef* vm, InterruptHandler handler, void* data)
+{
+    toImpl(vm)->installInterruptHandler(handler, data);
+}
+
+void V8Operations::removeInterruptHandler(VMInstanceRef* vm)
+{
+    toImpl(vm)->removeInterruptHandler();
+}
+
+void V8Operations::discardMicrotasks(VMInstanceRef* vm)
+{
+    toImpl(vm)->jobQueue()->discardMicrotasks();
+}
+
+void V8Operations::requestInterrupt(VMInstanceRef* vm)
+{
+    toImpl(vm)->requestInterrupt();
 }
 
 void V8Operations::preserveErrorStack(VMInstanceRef* vm, bool preserve)

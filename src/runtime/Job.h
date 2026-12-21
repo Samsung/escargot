@@ -37,6 +37,9 @@ public:
     virtual ~Job() {}
 
     virtual SandBox::SandBoxResult run() = 0;
+#if defined(ESCARGOT_V8_COMPAT)
+    virtual bool isMicrotask() const { return true; }
+#endif
     Context* relatedContext() const
     {
         return m_relatedContext;
@@ -109,6 +112,9 @@ public:
     {
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    bool isMicrotask() const override { return false; }
+#endif
     SandBox::SandBoxResult run();
 
 private:
@@ -131,6 +137,9 @@ public:
     {
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    bool isMicrotask() const override { return false; }
+#endif
     SandBox::SandBoxResult run();
 
 private:

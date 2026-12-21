@@ -620,6 +620,33 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     }
     bool notifyingCallHooks = false;
     MicrotasksPolicy microtasksPolicy = MicrotasksPolicy::kAuto;
+    struct Interrupt {
+        InterruptCallback callback;
+        Optional<void*> data;
+    };
+    enum class Execution { Running,
+                           Requested,
+                           Terminating };
+    std::atomic<Execution> execution{ Execution::Running };
+    std::mutex interruptMutex;
+    std::vector<Interrupt> interrupts;
+
+    static bool deliverInterrupts(void* data)
+    {
+        auto* isolate = static_cast<Isolate*>(data);
+        auto& impl = *isolate->m_impl;
+        std::vector<Interrupt> tasks;
+        {
+            std::lock_guard<std::mutex> lock(impl.interruptMutex);
+            tasks.swap(impl.interrupts);
+        }
+        // Embedders may request more interrupts or termination from a callback.
+        for (const auto& task : tasks)
+            task.callback(isolate, task.data.value_or(nullptr));
+        auto requested = Execution::Requested;
+        return impl.execution.compare_exchange_strong(requested, Execution::Terminating);
+    }
+
     unsigned apiCallDepth = 0;
     unsigned microtasksScopeDepth = 0;
     bool runningMicrotasks = false;
@@ -629,6 +656,8 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
 
 struct TryCatch::Impl {
     bool captureMessage = true;
+    bool terminated = false;
+    bool canContinue = true;
     bool verbose = false;
     Escargot::PersistentRefHolder<Escargot::ValueRef> exception;
     Isolate::Impl::ExceptionInfo info;
@@ -657,6 +686,11 @@ public:
         , m_hooks(hooks)
     {
         auto& impl = *m_isolate->m_impl;
+        if (!impl.apiCallDepth && !impl.runningMicrotasks && m_hooks == kNotifyHooks
+            && impl.execution.load(std::memory_order_relaxed) == Isolate::Impl::Execution::Terminating) {
+            auto terminated = Isolate::Impl::Execution::Terminating;
+            impl.execution.compare_exchange_strong(terminated, Isolate::Impl::Execution::Running);
+        }
         if (impl.apiCallDepth && impl.exception.get()) {
             // A native constructor can schedule a throw, then enter another
             // callback while finishing its wrapper. Only its own callback
@@ -685,7 +719,7 @@ public:
                 if (impl.currentTryCatch.has_value()) {
                     m_isolate->takeException();
                 }
-            } else if (impl.microtasksPolicy == MicrotasksPolicy::kAuto) {
+            } else if (!m_isolate->IsExecutionTerminating() && impl.microtasksPolicy == MicrotasksPolicy::kAuto) {
                 m_isolate->PerformMicrotaskCheckpoint();
             }
             if (m_hooks == kNotifyHooks)
@@ -2830,6 +2864,7 @@ Isolate::Isolate(Optional<Escargot::VMInstanceRef*> vm)
     } else {
         m_impl->vm = Escargot::VMInstanceRef::create();
     }
+    Escargot::V8Operations::installInterruptHandler(escargotVM(), Impl::deliverInterrupts, this);
     Escargot::Memory::addGCMarkingListener(m_impl.get());
     Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_START, Impl::markStart, m_impl.get());
     Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_END, Impl::markEnd, m_impl.get());
@@ -2837,6 +2872,7 @@ Isolate::Isolate(Optional<Escargot::VMInstanceRef*> vm)
 
 Isolate::~Isolate()
 {
+    Escargot::V8Operations::removeInterruptHandler(escargotVM());
     if (m_impl->promiseHooksRegistered)
         escargotVM()->unregisterPromiseHook();
     if (m_impl->promiseRejection)
@@ -3420,6 +3456,34 @@ void Context::SetPromiseHooks(Local<Function> init, Local<Function> before, Loca
     m_isolate->updatePromiseHooks();
 }
 
+void Isolate::RequestInterrupt(InterruptCallback callback, void* data)
+{
+    if (!callback)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(m_impl->interruptMutex);
+        m_impl->interrupts.push_back({ callback, data ? Optional<void*>(data) : std::nullopt });
+    }
+    Escargot::V8Operations::requestInterrupt(escargotVM());
+}
+
+void Isolate::TerminateExecution()
+{
+    auto running = Impl::Execution::Running;
+    if (m_impl->execution.compare_exchange_strong(running, Impl::Execution::Requested))
+        Escargot::V8Operations::requestInterrupt(escargotVM());
+}
+
+void Isolate::CancelTerminateExecution()
+{
+    m_impl->execution.store(Impl::Execution::Running);
+}
+
+bool Isolate::IsExecutionTerminating()
+{
+    return m_impl->execution.load() == Impl::Execution::Terminating;
+}
+
 void Isolate::SetPromiseHook(PromiseHook hook)
 {
     m_impl->promiseHook = hook ? Optional<PromiseHook>(hook) : std::nullopt;
@@ -3587,6 +3651,8 @@ void Isolate::PerformMicrotaskCheckpoint()
     while (escargotVM()->hasPendingJob()) {
         auto result = escargotVM()->executePendingJob(Escargot::Evaluator::StackTraceSource::Deferred);
         if (!result.isSuccessful()) {
+            if (IsExecutionTerminating())
+                Escargot::V8Operations::discardMicrotasks(escargotVM());
             setException(result);
             break;
         }
@@ -3910,6 +3976,16 @@ void Isolate::reportParseError(Local<Context> context, Escargot::ScriptSourceRef
 
 void Isolate::setException(Escargot::Evaluator::EvaluatorResult& result)
 {
+    if (IsExecutionTerminating() && result.error.hasValue() && result.error.value()->isNull()) {
+        if (m_impl->currentTryCatch) {
+            auto& handler = *m_impl->currentTryCatch.value()->m_impl;
+            handler.exception.reset(result.error.value());
+            handler.info = {};
+            handler.terminated = true;
+            handler.canContinue = false;
+        }
+        return;
+    }
     setException(result.error.value());
     auto context = GetCurrentContext();
     if (!context.IsEmpty()) {
@@ -3977,6 +4053,8 @@ void Isolate::captureException()
         if (handler.captureMessage && m_impl->stackTraceLimit && !m_impl->exceptionInfo.trace)
             m_impl->exceptionInfo.trace = errorTrace(GetCurrentContext(), m_impl->exception.get(), m_impl->stackTraceLimit);
         handler.exception.reset(m_impl->exception.get());
+        handler.terminated = false;
+        handler.canContinue = true;
         handler.info = handler.captureMessage ? m_impl->exceptionInfo : Impl::ExceptionInfo{};
     }
 }
@@ -4788,8 +4866,8 @@ TryCatch::~TryCatch()
     }
 }
 
-bool TryCatch::CanContinue() const { return !HasTerminated(); }
-bool TryCatch::HasTerminated() const { return false; }
+bool TryCatch::CanContinue() const { return m_impl->canContinue; }
+bool TryCatch::HasTerminated() const { return m_impl->terminated; }
 
 bool TryCatch::IsVerbose() const { return m_impl->verbose; }
 void TryCatch::SetVerbose(bool verbose) { m_impl->verbose = verbose; }
@@ -4807,7 +4885,7 @@ Local<Value> TryCatch::Exception() const
 
 Local<v8::Message> TryCatch::Message() const
 {
-    if (!HasCaught() || !m_impl->captureMessage) {
+    if (!HasCaught() || HasTerminated() || !m_impl->captureMessage) {
         return {};
     }
     const auto& info = m_impl->info;
@@ -4846,6 +4924,7 @@ void TryCatch::Reset()
     }
     m_impl->exception.reset(nullptr);
     m_impl->info = {};
+    m_impl->terminated = false;
     m_rethrow = false;
 }
 

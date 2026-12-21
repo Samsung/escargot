@@ -27,6 +27,9 @@
 #include "runtime/ToStringRecursionPreventer.h"
 #include "runtime/SetAssociativeCache.h"
 #include "runtime/ExecutionState.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include <atomic>
+#endif
 
 namespace Escargot {
 
@@ -316,6 +319,22 @@ public:
     }
 
 #if defined(ESCARGOT_V8_COMPAT)
+    struct ExecutionTerminated {};
+    using InterruptHandler = bool (*)(void*);
+    void installInterruptHandler(InterruptHandler handler, void* data)
+    {
+        m_interruptHandler = handler;
+        m_interruptData = data;
+    }
+    void removeInterruptHandler()
+    {
+        m_interruptPending.store(false, std::memory_order_relaxed);
+        m_interruptHandler = nullptr;
+        m_interruptData = nullptr;
+    }
+    void requestInterrupt() { m_interruptPending.store(true, std::memory_order_release); }
+    bool interruptPending() const { return m_interruptPending.load(std::memory_order_relaxed); }
+    void handleInterrupt();
     bool preserveErrorStack() const { return m_preserveErrorStack; }
     void setPreserveErrorStack(bool preserve) { m_preserveErrorStack = preserve; }
     Optional<V8ContinuationData*> continuationData() const { return m_continuationData; }
@@ -688,6 +707,9 @@ private:
     // job queue
     JobQueue* m_jobQueue;
 #if defined(ESCARGOT_V8_COMPAT)
+    std::atomic<bool> m_interruptPending{ false };
+    Optional<InterruptHandler> m_interruptHandler;
+    Optional<void*> m_interruptData;
     bool m_preserveErrorStack = false;
     Optional<V8ContinuationData*> m_continuationData;
 #endif

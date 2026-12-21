@@ -1100,6 +1100,17 @@ void VMInstance::convertArraysWithDirtyPrototypeChainIntoNonFastMode(ExecutionSt
     }
 }
 
+#if defined(ESCARGOT_V8_COMPAT)
+void VMInstance::handleInterrupt()
+{
+    if (m_interruptPending.exchange(false, std::memory_order_acquire)
+        && m_interruptHandler && m_interruptData && m_interruptHandler.value()(m_interruptData.value())) {
+        // A host termination must bypass JavaScript catch/finally handlers.
+        throw ExecutionTerminated{};
+    }
+}
+#endif
+
 void VMInstance::enqueueJob(Job* job)
 {
     m_jobQueue->enqueueJob(job);
