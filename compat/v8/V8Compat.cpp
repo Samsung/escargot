@@ -839,6 +839,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::function<ModifyCodeGenerationFromStringsResult(Local<Context>, Local<Value>, bool)> modifyCodeGeneration;
     Optional<AllowWasmCodeGenerationCallback> allowWasmCodeGeneration;
     Optional<HostInitializeImportMetaObjectCallback> initializeImportMeta;
+    Optional<UseCounterCallback> useCounter;
     Optional<AtomicsWaitCallback> waitCallback;
     Optional<void*> waitCallbackData;
     Optional<HostCreateShadowRealmContextCallback> createShadowRealm;
@@ -3866,6 +3867,20 @@ void Isolate::SetAllowAtomicsWait(bool allow) { Escargot::V8Operations::setAllow
 void Isolate::AtomicsWaitWakeHandle::Wake()
 {
     Escargot::V8Operations::wakeWaiter(m_item);
+}
+
+void Isolate::SetUseCounterCallback(UseCounterCallback callback)
+{
+    m_impl->useCounter = callback ? Optional<UseCounterCallback>(callback) : std::nullopt;
+    if (!callback) {
+        Escargot::V8Operations::setUseCounterCallback(escargotVM(), nullptr);
+        return;
+    }
+    Escargot::V8Operations::setUseCounterCallback(escargotVM(), [](Escargot::VMInstanceRef* vm, unsigned feature) {
+        auto* isolate = GetCurrent();
+        if (isolate && isolate->escargotVM() == vm && isolate->m_impl->useCounter)
+            isolate->m_impl->useCounter.value()(isolate, static_cast<UseCounterFeature>(feature));
+    });
 }
 
 void Isolate::SetAtomicsWaitCallback(AtomicsWaitCallback callback, void* data)

@@ -972,6 +972,10 @@ InterpretedCodeBlock::InterpretedCodeBlock(Context* ctx, Script* script)
 void InterpretedCodeBlock::recordGlobalParsingInfo(ASTScopeContext* scopeCtx, bool isEvalCode, bool isEvalCodeInFunction)
 {
     mutableMetadata().m_isStrict = scopeCtx->m_isStrict;
+#if defined(ESCARGOT_V8_COMPAT)
+    m_v8EagerFunction = scopeCtx->m_v8EagerFunction;
+    m_v8ContainsClass = scopeCtx->m_v8ContainsClass;
+#endif
     mutableMetadata().m_isClassConstructor = scopeCtx->m_isClassConstructor;
     mutableMetadata().m_isDerivedClassConstructor = scopeCtx->m_isDerivedClassConstructor;
     mutableMetadata().m_isObjectMethod = scopeCtx->m_isObjectMethod;
@@ -1018,6 +1022,10 @@ void InterpretedCodeBlock::recordGlobalParsingInfo(ASTScopeContext* scopeCtx, bo
 void InterpretedCodeBlock::recordFunctionParsingInfo(ASTScopeContext* scopeCtx, bool isEvalCode, bool isEvalCodeInFunction)
 {
     mutableMetadata().m_isStrict = scopeCtx->m_isStrict;
+#if defined(ESCARGOT_V8_COMPAT)
+    m_v8EagerFunction = scopeCtx->m_v8EagerFunction;
+    m_v8ContainsClass = scopeCtx->m_v8ContainsClass;
+#endif
     mutableMetadata().m_hasEval = scopeCtx->m_hasEval;
     mutableMetadata().m_hasEvalInParameter = scopeCtx->m_hasEvalInParameter;
     mutableMetadata().m_hasWith = scopeCtx->m_hasWith;

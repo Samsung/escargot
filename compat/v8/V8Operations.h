@@ -222,6 +222,8 @@ public:
                            Terminated,
                            Stopped,
                            NotEqual };
+    using UseCounterCallback = void (*)(VMInstanceRef*, unsigned);
+    static void setUseCounterCallback(VMInstanceRef* vm, UseCounterCallback callback);
     using WaitCallback = std::shared_ptr<void> (*)(ExecutionStateRef*, WaitEvent, ValueRef*, size_t, int64_t, double, void*);
     static void setWaitCallback(VMInstanceRef* vm, WaitCallback callback);
     static void wakeWaiter(void* item);

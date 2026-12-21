@@ -24,6 +24,7 @@
 #include "runtime/Context.h"
 #if defined(ESCARGOT_V8_COMPAT)
 #include "runtime/V8SourcePolicy.h"
+#include "runtime/V8UseCounter.h"
 #endif
 #include "runtime/ReloadableString.h"
 #include "interpreter/ByteCode.h"
@@ -292,6 +293,10 @@ FunctionObject::FunctionSource FunctionObject::createDynamicFunctionScript(Execu
     InterpretedCodeBlock* cb = script->topCodeBlock()->childBlockAt(0);
     // mark it as dynamic code
     cb->setDynamicSourceCode();
+#if defined(ESCARGOT_V8_COMPAT)
+    if (!isInternalSource)
+        V8UseCounter::countParse(state.context(), cb);
+#endif
     LexicalEnvironment* globalEnvironment = new LexicalEnvironment(new GlobalEnvironmentRecord(state, script->topCodeBlock(), state.context()->globalObject(), state.context()->globalDeclarativeRecord(), state.context()->globalDeclarativeStorage()), nullptr);
 
     FunctionObject::FunctionSource fs;

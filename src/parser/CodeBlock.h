@@ -130,6 +130,10 @@ protected:
         : m_kind(kind)
         , m_metadataShared(false)
         , m_hasParentScope(false)
+#if defined(ESCARGOT_V8_COMPAT)
+        , m_v8EagerFunction(false)
+        , m_v8ContainsClass(false)
+#endif
         , m_constructedObjectPropertyCount(0)
         , m_pruningCount(0)
     {
@@ -138,6 +142,12 @@ protected:
     Kind m_kind : 2;
     bool m_metadataShared : 1;
     bool m_hasParentScope : 1;
+#if defined(ESCARGOT_V8_COMPAT)
+    // Parsing events only. These do not affect bytecode generation.
+    friend class V8UseCounter;
+    bool m_v8EagerFunction : 1;
+    bool m_v8ContainsClass : 1;
+#endif
     // The common header fits in four bytes. A top-level interpreted block
     // stores its Context in the slot used for the parent of nested functions.
     uint8_t m_constructedObjectPropertyCount;

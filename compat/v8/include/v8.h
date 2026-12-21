@@ -2267,6 +2267,12 @@ private:
 
 class Isolate {
 public:
+    enum UseCounterFeature {
+#include "v8-use-counter.inc"
+    };
+    using UseCounterCallback = void (*)(Isolate*, UseCounterFeature);
+    void SetUseCounterCallback(UseCounterCallback callback);
+
     using AbortOnUncaughtExceptionCallback = bool (*)(Isolate*);
     using MessageCallback = void (*)(Local<Message>, Local<Value>);
     using ModifyCodeGenerationFromStringsCallback = ModifyCodeGenerationFromStringsCallback2;

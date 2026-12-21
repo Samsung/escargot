@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/NumberObject.h"
@@ -267,6 +268,7 @@ static Value builtinNumberToString(ExecutionState& state, Value thisValue, size_
 
 static Value builtinNumberToLocaleString(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kNumberToLocaleString);
     Object* thisObject = thisValue.toObject(state);
     if (!thisObject->isNumberObject()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_ThisNotNumber);

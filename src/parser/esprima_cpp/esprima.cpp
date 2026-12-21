@@ -160,6 +160,9 @@ public:
 #if defined(ESCARGOT_V8_COMPAT)
     int moduleSpecifierOffset = -1;
     int moduleAttributeOffset = -1;
+    // V8 accounts for a function at the start of a grouping expression
+    // (or after "!") in the enclosing parse rather than the first call.
+    size_t eagerFunctionStart = SIZE_MAX;
     Optional<std::vector<NativeDeclaration>*> nativeDeclarations;
 #endif
 
@@ -2314,7 +2317,14 @@ public:
             } else {
                 bool arrow = false;
                 this->context->isBindingElement = true;
+#if defined(ESCARGOT_V8_COMPAT)
+                size_t previousStart = eagerFunctionStart;
+                eagerFunctionStart = this->createNode().index;
+#endif
                 exprNode = this->inheritCoverGrammar(builder, &Parser::parseAssignmentExpression<ASTBuilder, false>);
+#if defined(ESCARGOT_V8_COMPAT)
+                eagerFunctionStart = previousStart;
+#endif
 
                 if (this->match(Comma)) {
                     ASTNodeList expressions;
@@ -2937,7 +2947,15 @@ public:
             if (punctuatorsKind == Plus || punctuatorsKind == Minus || punctuatorsKind == Wave || punctuatorsKind == ExclamationMark) {
                 this->nextToken();
                 MetaNode node = this->startNode(&this->lookahead);
+#if defined(ESCARGOT_V8_COMPAT)
+                size_t previousStart = eagerFunctionStart;
+                if (punctuatorsKind == ExclamationMark)
+                    eagerFunctionStart = node.index;
+#endif
                 ASTNode subExpr = this->inheritCoverGrammar(builder, &Parser::parseUnaryExpression<ASTBuilder>);
+#if defined(ESCARGOT_V8_COMPAT)
+                eagerFunctionStart = previousStart;
+#endif
                 this->context->isAssignmentTarget = false;
                 this->context->isBindingElement = false;
 
@@ -3498,6 +3516,9 @@ public:
 
                 this->currentScopeContext->m_isArrowFunctionExpression = true;
                 this->currentScopeContext->m_nodeType = ASTNodeType::ArrowFunctionExpression;
+#if defined(ESCARGOT_V8_COMPAT)
+                this->currentScopeContext->m_v8EagerFunction = eagerFunctionStart == startNode.index;
+#endif
                 this->currentScopeContext->m_isGenerator = false;
 
                 END_FUNCTION_SCANNING();
@@ -5778,6 +5799,9 @@ public:
         this->expect(LeftParenthesis);
 
         BEGIN_FUNCTION_SCANNING(fnName);
+#if defined(ESCARGOT_V8_COMPAT)
+        this->currentScopeContext->m_v8EagerFunction = eagerFunctionStart == node.index;
+#endif
 
         if (id) {
             this->currentScopeContext->insertVarName(fnName, 0, false);
@@ -6597,6 +6621,9 @@ public:
     template <class ASTBuilder, typename ClassType>
     ASTNode classDeclaration(ASTBuilder& builder, bool isClassExpression)
     {
+#if defined(ESCARGOT_V8_COMPAT)
+        this->currentScopeContext->m_v8ContainsClass = true;
+#endif
         bool previousStrict = this->context->strict;
         this->context->strict = true;
         MetaNode startNode = this->createNode();

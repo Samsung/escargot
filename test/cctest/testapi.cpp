@@ -10817,6 +10817,29 @@ TEST_F(V8CompatSafety, CapturedStacksRespectTheCallerAndCacheCallbackValues)
     EXPECT_EQ(text(eval("new Error().stack")), "99");
 }
 
+TEST_F(V8CompatSafety, UseCountersFollowTheParseAndBuiltinEntryPoints)
+{
+    using I = v8::Isolate;
+    using Events = std::vector<I::UseCounterFeature>;
+    Events events;
+    isolate()->SetData(0, &events);
+    isolate()->SetUseCounterCallback([](I* isolate, I::UseCounterFeature feature) {
+        static_cast<Events*>(isolate->GetData(0))->push_back(feature);
+    });
+    auto script = v8::Script::Compile(context, str("function counted(){'use strict';return [2,1].toSorted()} counted(); counted()")).ToLocalChecked();
+    EXPECT_EQ(events, Events({ I::kSloppyMode }));
+    EXPECT_TRUE(script->Run(context).ToLocalChecked()->IsArray());
+    EXPECT_EQ(events, Events({ I::kSloppyMode, I::kStrictMode, I::kArrayByCopy, I::kArrayByCopy }));
+
+    events.clear();
+    eval("(() => { const f = String.prototype.replaceAll; f.call('xx','x','z') })()");
+    EXPECT_EQ(events, Events({ I::kStringReplaceAll }));
+    isolate()->SetUseCounterCallback(nullptr);
+    isolate()->SetData(0, nullptr);
+    eval("counted()");
+    EXPECT_EQ(events.size(), 1u);
+}
+
 TEST_F(V8CompatSafety, ErrorBrandCallbackOnlyAppliesToApiWrappers)
 {
     int count = 0;

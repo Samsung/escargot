@@ -43,6 +43,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/StringObject.h"
@@ -69,6 +70,7 @@ namespace Escargot {
 
 static Value builtinIntlCollatorConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kCollator);
     // https://www.ecma-international.org/ecma-402/6.0/index.html#sec-intl.collator
     Value locales, options;
     if (argc >= 1) {
@@ -166,6 +168,7 @@ static Value builtinIntlCollatorSupportedLocalesOf(ExecutionState& state, Value 
 
 static Value builtinIntlDateTimeFormatConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kDateTimeFormat);
     Value locales, options;
     if (argc >= 1) {
         locales = argv[0];
@@ -279,6 +282,7 @@ static Value builtinIntlDateTimeFormatFormatToParts(ExecutionState& state, Value
 
 static Value builtinIntlDateTimeFormatFormatRange(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kDateTimeFormatRange);
     if (!thisValue.isObject() || !thisValue.asObject()->isIntlDateTimeFormatObject()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Method called on incompatible receiver");
     }
@@ -294,6 +298,7 @@ static Value builtinIntlDateTimeFormatFormatRange(ExecutionState& state, Value t
 
 static Value builtinIntlDateTimeFormatFormatRangeToParts(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kDateTimeFormatRange);
     if (!thisValue.isObject() || !thisValue.asObject()->isIntlDateTimeFormatObject()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Method called on incompatible receiver");
     }
@@ -455,6 +460,7 @@ static Object* unwrapNumberFormat(ExecutionState& state, Value thisValue)
 
 static Value builtinIntlNumberFormatConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kNumberFormat);
     Value locales, options;
     if (argc >= 1) {
         locales = argv[0];
@@ -605,6 +611,7 @@ static Value builtinIntlNumberFormatSupportedLocalesOf(ExecutionState& state, Va
 #if defined(ENABLE_INTL_PLURALRULES)
 static Value builtinIntlPluralRulesConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kPluralRules);
     // If NewTarget is undefined, throw a TypeError exception.
     if (!newTarget) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_ConstructorRequiresNew);
@@ -784,6 +791,7 @@ static Value builtinIntlPluralRulesSupportedLocalesOf(ExecutionState& state, Val
 
 static Value builtinIntlLocaleConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kLocale);
     // If NewTarget is undefined, throw a TypeError exception.
     if (!newTarget) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_ConstructorRequiresNew);
@@ -1106,8 +1114,21 @@ static Value builtinIntlLocaleMinimize(ExecutionState& state, Value thisValue, s
     return new IntlLocaleObject(state, sb.finalize(), new Object(state, Object::PrototypeIsNull));
 }
 
+// ECMA-402 originally exposed these methods as accessors. Keep track of
+// the invoked entry point even if the public name has been redefined.
+template <AtomicString (StaticStrings::*getterName)()>
+static void countLocaleInfo(ExecutionState& state)
+{
+#if defined(ESCARGOT_V8_COMPAT)
+    auto name = state.resolveCallee()->codeBlock()->functionName();
+    bool getter = name == (state.context()->staticStrings().*getterName)();
+    V8UseCounter::count(state, getter ? V8UseCounter::kLocaleInfoObsoletedGetters : V8UseCounter::kLocaleInfoFunctions);
+#endif
+}
+
 static Value builtinIntlLocaleCalendarsGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    countLocaleInfo<&StaticStrings::lazyGetSpaceCalendars>(state);
     if (!thisValue.isObject() || !thisValue.asObject()->isIntlLocaleObject()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Method called on incompatible receiver");
     }
@@ -1116,6 +1137,7 @@ static Value builtinIntlLocaleCalendarsGetter(ExecutionState& state, Value thisV
 
 static Value builtinIntlLocaleCollationsGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    countLocaleInfo<&StaticStrings::lazyGetSpaceCollations>(state);
     if (!thisValue.isObject() || !thisValue.asObject()->isIntlLocaleObject()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Method called on incompatible receiver");
     }
@@ -1124,6 +1146,7 @@ static Value builtinIntlLocaleCollationsGetter(ExecutionState& state, Value this
 
 static Value builtinIntlLocaleHourCyclesGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    countLocaleInfo<&StaticStrings::lazyGetSpaceHourCycles>(state);
     if (!thisValue.isObject() || !thisValue.asObject()->isIntlLocaleObject()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Method called on incompatible receiver");
     }
@@ -1132,6 +1155,7 @@ static Value builtinIntlLocaleHourCyclesGetter(ExecutionState& state, Value this
 
 static Value builtinIntlLocaleNumberingSystemsGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    countLocaleInfo<&StaticStrings::lazyGetSpaceNumberingSystems>(state);
     if (!thisValue.isObject() || !thisValue.asObject()->isIntlLocaleObject()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Method called on incompatible receiver");
     }
@@ -1140,6 +1164,7 @@ static Value builtinIntlLocaleNumberingSystemsGetter(ExecutionState& state, Valu
 
 static Value builtinIntlLocaleTextInfoGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    countLocaleInfo<&StaticStrings::lazyGetSpaceTextInfo>(state);
     if (!thisValue.isObject() || !thisValue.asObject()->isIntlLocaleObject()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Method called on incompatible receiver");
     }
@@ -1148,6 +1173,7 @@ static Value builtinIntlLocaleTextInfoGetter(ExecutionState& state, Value thisVa
 
 static Value builtinIntlLocaleWeekInfoGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    countLocaleInfo<&StaticStrings::lazyGetSpaceWeekInfo>(state);
     if (!thisValue.isObject() || !thisValue.asObject()->isIntlLocaleObject()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Method called on incompatible receiver");
     }
@@ -1156,6 +1182,7 @@ static Value builtinIntlLocaleWeekInfoGetter(ExecutionState& state, Value thisVa
 
 static Value builtinIntlLocaleTimeZonesGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    countLocaleInfo<&StaticStrings::lazyGetSpaceTimeZones>(state);
     if (!thisValue.isObject() || !thisValue.asObject()->isIntlLocaleObject()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Method called on incompatible receiver");
     }
@@ -1165,6 +1192,7 @@ static Value builtinIntlLocaleTimeZonesGetter(ExecutionState& state, Value thisV
 #if defined(ENABLE_INTL_RELATIVETIMEFORMAT)
 static Value builtinIntlRelativeTimeFormatConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kRelativeTimeFormat);
     // If NewTarget is undefined, throw a TypeError exception.
     if (!newTarget) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_ConstructorRequiresNew);
@@ -1259,6 +1287,7 @@ static Value builtinIntlRelativeTimeFormatFormatToParts(ExecutionState& state, V
 #if defined(ENABLE_INTL_DISPLAYNAMES)
 static Value builtinIntlDisplayNamesConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kDisplayNames);
     // https://402.ecma-international.org/8.0/#sec-Intl.DisplayNames
     // If NewTarget is undefined, throw a TypeError exception.
     if (!newTarget) {
@@ -1305,6 +1334,7 @@ static Value builtinIntlDisplayNamesResolvedOptions(ExecutionState& state, Value
 #if defined(ENABLE_INTL_LISTFORMAT)
 static Value builtinIntlListFormatConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kListFormat);
     // If NewTarget is undefined, throw a TypeError exception.
     if (!newTarget) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_ConstructorRequiresNew);
@@ -1376,6 +1406,7 @@ static Value builtinIntlListFormatFormatToParts(ExecutionState& state, Value thi
 #if defined(ENABLE_INTL_DURATIONFORMAT)
 static Value builtinIntlDurationFormatConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kDurationFormat);
     // If NewTarget is undefined, throw a TypeError exception.
     if (!newTarget) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_ConstructorRequiresNew);
@@ -1440,6 +1471,7 @@ static Value builtinIntlDurationFormatSupportedLocalesOf(ExecutionState& state, 
 #if defined(ENABLE_INTL_SEGMENTER)
 static Value builtinIntlSegmenterConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kSegmenter);
     // If NewTarget is undefined, throw a TypeError exception.
     if (!newTarget) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_ConstructorRequiresNew);

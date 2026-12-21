@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "ScriptParser.h"
 #include "Script.h"
 #include "runtime/Context.h"
@@ -589,6 +590,10 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(Optional<Str
     GC_enable();
 
     source->compactUTF8(m_context->vmInstance());
+#if defined(ESCARGOT_V8_COMPAT)
+    if (needByteCodeGeneration)
+        V8UseCounter::countParse(m_context, topCodeBlock);
+#endif
 
     ScriptParser::InitializeScriptResult result;
     result.script = script;
@@ -679,6 +684,10 @@ void ScriptParser::generateFunctionByteCode(ExecutionState& state, InterpretedCo
     // reset ASTAllocator
     m_context->astAllocator().reset();
     GC_enable();
+#if defined(ESCARGOT_V8_COMPAT)
+    if (!codeBlock->hasDynamicSourceCode() || codeBlock->isClassConstructor())
+        V8UseCounter::countParse(m_context, codeBlock);
+#endif
 }
 
 Script* ScriptParser::initializeSyntheticModule(String* source, String* srcName, Platform::ModuleType type)
@@ -847,6 +856,9 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScriptWithDebugger(
     }
 
     source->compactUTF8(m_context->vmInstance());
+#if defined(ESCARGOT_V8_COMPAT)
+    V8UseCounter::countParse(m_context, topCodeBlock);
+#endif
 
     ScriptParser::InitializeScriptResult result;
     result.script = script;

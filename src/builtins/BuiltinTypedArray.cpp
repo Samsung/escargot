@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -432,7 +433,10 @@ static Value builtinConcreteTypedArrayConstructor(ExecutionState& state, size_t 
 template <TypedArrayType type>
 static Value builtinTypedArrayConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    return builtinConcreteTypedArrayConstructor(state, argc, argv, newTarget, type);
+    auto result = builtinConcreteTypedArrayConstructor(state, argc, argv, newTarget, type);
+    if (type == TypedArrayType::Float16)
+        ESCARGOT_COUNT_FEATURE(state, kFloat16Array);
+    return result;
 }
 
 // https://tc39.es/ecma262/#sec-%typedarray%.prototype.copywithin

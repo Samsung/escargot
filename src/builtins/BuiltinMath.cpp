@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -451,6 +452,7 @@ inline double half2float_impl(unsigned int value)
 // \date 2025-present
 static auto builtinMathF16round(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget) -> Value
 {
+    ESCARGOT_COUNT_FEATURE(state, kFloat16Array);
     // 1. Let n be ? ToNumber(x).
     auto x = double{ argv[0].toNumber(state) };
 

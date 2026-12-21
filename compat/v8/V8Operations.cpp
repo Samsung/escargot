@@ -19,6 +19,7 @@
 #include "runtime/Context.h"
 #include "runtime/V8SourcePolicy.h"
 #include "runtime/V8HostHooks.h"
+#include "runtime/V8UseCounter.h"
 #if defined(ESCARGOT_V8_COMPAT)
 #include "runtime/V8ErrorStack.h"
 #endif
@@ -73,6 +74,7 @@ struct V8VMData : public gc {
     GC_word bufferEpoch = 0;
     bool allowAtomicsWait = true;
     Optional<V8Operations::AsyncWaitCompletion> asyncWaitCompletion;
+    Optional<V8Operations::UseCounterCallback> useCounter;
     Optional<V8Operations::WaitCallback> waitCallback;
 #if defined(ENABLE_THREADING)
     Optional<Global::WaiterItem*> activeWait; // Protected by Global::g_waiterMutex.
@@ -233,6 +235,54 @@ void V8Operations::setAllowAtomicsWait(VMInstanceRef* vm, bool allow)
 {
     if (auto data = toImpl(vm)->v8Data())
         data->allowAtomicsWait = allow;
+}
+
+void V8Operations::setUseCounterCallback(VMInstanceRef* vm, UseCounterCallback callback)
+{
+    if (auto data = toImpl(vm)->v8Data())
+        data->useCounter = callback;
+}
+
+void V8UseCounter::count(ExecutionState& state, Feature feature)
+{
+    auto* vm = state.context()->vmInstance();
+    if (auto data = vm->v8Data()) {
+        if (data->useCounter)
+            data->useCounter.value()(toRef(vm), feature);
+    }
+}
+
+void V8UseCounter::countParse(Context* context, InterpretedCodeBlock* block)
+{
+    auto* vm = context->vmInstance();
+    auto data = vm->v8Data();
+    if (!data || !data->useCounter || block->m_v8EagerFunction
+        || block->isOneExpressionOnlyVirtualArrowFunctionExpression() || block->isFunctionBodyOnlyVirtualArrowFunctionExpression())
+        return;
+
+    // Report each language mode once per parse. Include the bodies V8
+    // parses eagerly here. Escargot still compiles those bodies lazily.
+    bool strict = block->isStrict();
+    bool sloppy = (block->hasDynamicSourceCode() && !block->isClassConstructor()) || (!strict && block->isKindOfFunction());
+    std::vector<InterpretedCodeBlock*> pending{ block };
+    while (!pending.empty() && !(strict && sloppy)) {
+        auto* current = pending.back();
+        pending.pop_back();
+        strict |= current->isStrict() || current->m_v8ContainsClass;
+        if (!current->hasChildren())
+            continue;
+        for (size_t i = 0; i < current->children().size(); ++i) {
+            auto* child = current->childBlockAt(i);
+            if (child->m_v8EagerFunction)
+                pending.push_back(child);
+            if (!current->isStrict() && !child->isPrivateClassContext() && !child->isArrowFunctionExpression())
+                sloppy = true;
+        }
+    }
+    if (sloppy)
+        data->useCounter.value()(toRef(vm), kSloppyMode);
+    if (strict && data->useCounter)
+        data->useCounter.value()(toRef(vm), kStrictMode);
 }
 
 void V8Operations::setWaitCallback(VMInstanceRef* vm, WaitCallback callback)
@@ -784,6 +834,8 @@ void V8ErrorStack::install(ExecutionState& state, Object* target, Optional<Funct
         return;
     }
     size_t maxFrames = static_cast<size_t>(V8Operations::stackTraceLimit(toRef(&state)));
+    if (maxFrames != 10)
+        V8UseCounter::count(state, V8UseCounter::kErrorStackTraceLimit);
     if (skip) {
         details->start = frames.size();
         for (size_t i = 0; i < frames.size(); ++i) {
@@ -807,6 +859,7 @@ void V8ErrorStack::install(ExecutionState& state, Object* target, Optional<Funct
 
 Value V8ErrorStack::capture(ExecutionState& state, Value, size_t argc, Value* argv, Optional<Object*>)
 {
+    ESCARGOT_COUNT_FEATURE(state, kErrorCaptureStackTrace);
     if (!argc || !argv[0].isObject())
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "invalid_argument");
     Optional<FunctionObject*> skip;

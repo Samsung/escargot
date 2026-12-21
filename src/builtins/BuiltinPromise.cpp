@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -678,6 +679,7 @@ static Value performPromiseAny(ExecutionState& state, IteratorRecord* iteratorRe
 // https://tc39.es/ecma262/#sec-promise.any
 static Value builtinPromiseAny(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kPromiseAny);
     const StaticStrings* strings = &state.context()->staticStrings();
 
     // Let C be the this value.
@@ -744,6 +746,7 @@ static Value builtinPromiseAny(ExecutionState& state, Value thisValue, size_t ar
 // https://tc39.es/ecma262/multipage/control-abstraction-objects.html#sec-promise.withResolvers
 static Value builtinPromiseWithResolvers(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kPromiseWithResolvers);
     // Let C be the this value.
     const Value& C = thisValue;
     // Let promiseCapability be ? NewPromiseCapability(C).
@@ -772,6 +775,7 @@ static Value builtinPromiseWithResolvers(ExecutionState& state, Value thisValue,
 // https://tc39.es/ecma262/#sec-promise.try
 static Value builtinPromiseTry(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kPromiseTry);
     // 1. Let C be the this value.
     const Value& C = thisValue;
     // 2. If C is not an Object, throw a TypeError exception.

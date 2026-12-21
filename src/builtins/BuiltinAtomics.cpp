@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
 #include "runtime/NativeFunctionObject.h"
@@ -554,6 +555,7 @@ static Value builtinAtomicsWait(ExecutionState& state, Value thisValue, size_t a
 
 static Value builtinAtomicsWaitAsync(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kAtomicsWaitAsync);
     return doWait(state, true, argv[0], argv[1], argv[2], argv[3]);
 }
 

@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -40,16 +41,22 @@ static Value builtinSharedArrayBufferConstructor(ExecutionState& state, Value th
         ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().SharedArrayBuffer.string(), false, String::emptyString(), ErrorObject::Messages::GlobalObject_FirstArgumentInvalidLength);
     }
 
-    Optional<uint64_t> maxByteLength;
     // Let requestedMaxByteLength be ? GetArrayBufferMaxByteLengthOption(options).
+    Value maxLengthValue;
     if (UNLIKELY((argc > 1) && argv[1].isObject())) {
         Object* options = argv[1].asObject();
-        Value maxLengthValue = options->get(state, ObjectPropertyName(state.context()->staticStrings().maxByteLength)).value(state, options);
-        if (!maxLengthValue.isUndefined()) {
-            maxByteLength = maxLengthValue.toIndex(state);
-            if (UNLIKELY((maxByteLength.value() == Value::InvalidIndexValue) || (byteLength > maxByteLength.value()))) {
-                ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().SharedArrayBuffer.string(), false, String::emptyString(), ErrorObject::Messages::GlobalObject_InvalidArrayLength);
-            }
+        maxLengthValue = options->get(state, ObjectPropertyName(state.context()->staticStrings().maxByteLength)).value(state, options);
+    }
+#if defined(ESCARGOT_V8_COMPAT)
+    if (!maxLengthValue.isUndefined())
+        ESCARGOT_COUNT_FEATURE(state, kGrowableSharedArrayBuffer);
+    ESCARGOT_COUNT_FEATURE(state, kSharedArrayBufferConstructed);
+#endif
+    Optional<uint64_t> maxByteLength;
+    if (!maxLengthValue.isUndefined()) {
+        maxByteLength = maxLengthValue.toIndex(state);
+        if (UNLIKELY((maxByteLength.value() == Value::InvalidIndexValue) || (byteLength > maxByteLength.value()))) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().SharedArrayBuffer.string(), false, String::emptyString(), ErrorObject::Messages::GlobalObject_InvalidArrayLength);
         }
     }
 

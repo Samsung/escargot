@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -709,6 +710,7 @@ static Value closeAsyncIterator(ExecutionState& state, IteratorRecord* iteratorR
 // Array.fromAsync ( asyncItems [ , mapper [ , thisArg ] ] )
 static Value builtinArrayFromAsync(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kArrayFromAsync);
     // Create promise capability first to ensure all errors are handled asynchronously
     auto promiseCapability = PromiseObject::newPromiseCapability(state, state.context()->globalObject()->promise());
 
@@ -1254,6 +1256,7 @@ static Value builtinArraySlice(ExecutionState& state, Value thisValue, size_t ar
 
 static Value builtinArrayToSorted(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kArrayByCopy);
     Value cmpfn = argv[0];
     if (!cmpfn.isUndefined() && !cmpfn.isCallable()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().Array.string(), true, state.context()->staticStrings().toSorted.string(), ErrorObject::Messages::GlobalObject_FirstArgumentNotCallable);
@@ -1288,6 +1291,7 @@ static Value builtinArrayToSorted(ExecutionState& state, Value thisValue, size_t
 
 static Value builtinArrayToSpliced(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kArrayByCopy);
     Object* O = thisValue.toObject(state);
 
     int64_t len = O->length(state);
@@ -1353,6 +1357,7 @@ static Value builtinArrayToSpliced(ExecutionState& state, Value thisValue, size_
 
 static Value builtinArrayToReversed(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kArrayByCopy);
     Object* O = thisValue.toObject(state);
     uint64_t len = O->length(state);
 
@@ -2580,6 +2585,7 @@ static Value builtinArrayAt(ExecutionState& state, Value thisValue, size_t argc,
 
 static Value builtinArrayFindLast(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kArrayFindLast);
     // https://tc39.es/proposal-array-find-from-last/index.html#sec-array.prototype.findlast
     Value predicate = argv[0];
     Value thisArg = argc > 1 ? argv[1] : Value();

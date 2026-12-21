@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -752,6 +753,7 @@ static Value builtinLookupSetter(ExecutionState& state, Value thisValue, size_t 
 // https://tc39.es/ecma262/multipage/fundamental-objects.html#sec-object.groupby
 static Value builtinObjectGroupBy(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kArrayGroup);
     // Let groups be ? GroupBy(items, callbackfn, PROPERTY).
     auto groups = IteratorObject::groupBy(state, argv[0], argv[1], IteratorObject::GroupByKeyCoercion::Property);
     // Let obj be OrdinaryObjectCreate(null).

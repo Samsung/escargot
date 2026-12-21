@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -245,6 +246,7 @@ static Value builtinErrorToString(ExecutionState& state, Value thisValue, size_t
 // https://tc39.es/ecma262/#sec-error.iserror
 static Value builtinErrorIsError(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kErrorIsError);
     // 1. If arg is not an Object, return false.
     // 2. If arg does not have an [[ErrorData]] internal slot, return false.
     if (!argv[0].isObject() || !argv[0].asObject()->isErrorObject()) {
