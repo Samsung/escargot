@@ -280,6 +280,9 @@ public:
     static std::string absolutePath(const std::string& src)
     {
         auto absPath = realpath(src.data(), nullptr);
+        if (!absPath) {
+            return std::string();
+        }
         std::string utf8AbsolutePath = absPath;
         free(absPath);
 
@@ -289,7 +292,7 @@ public:
     std::vector<std::tuple<std::string /* abs path */, ContextRef*, PersistentRefHolder<ScriptRef>>> loadedModules;
     virtual LoadModuleResult onLoadModule(ContextRef* relatedContext, ScriptRef* whereRequestFrom, StringRef* moduleSrc, ModuleType type) override
     {
-        std::string referrerPath = whereRequestFrom->src()->toStdUTF8String();
+        std::string referrerPath = whereRequestFrom ? whereRequestFrom->src()->toStdUTF8String() : std::string();
 
         for (size_t i = 0; i < loadedModules.size(); i++) {
             if (std::get<2>(loadedModules[i]) == whereRequestFrom) {
@@ -298,7 +301,8 @@ public:
             }
         }
 
-        std::string absPath = absolutePath(referrerPath, moduleSrc->toStdUTF8String());
+        std::string src = moduleSrc->toStdUTF8String();
+        std::string absPath = whereRequestFrom ? absolutePath(referrerPath, src) : absolutePath(src);
         if (absPath.length() == 0) {
             std::string s = "Error reading : " + moduleSrc->toStdUTF8String();
             return LoadModuleResult(ErrorObjectRef::Code::None, StringRef::createFromUTF8(s.data(), s.length()));
@@ -6901,6 +6905,19 @@ TEST(Evaluator, StringComputedPropertyConvertsObjectKeyOnce)
     )JS";
     auto context = ContextRef::create(g_instance.get());
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1837.js"), false), "true");
+}
+
+TEST(Evaluator, DynamicImportFromIndirectEval)
+{
+    auto context = ContextRef::create(g_instance.get());
+    const char source[] = R"JS(
+        var importRejected = false;
+        (0, eval)("import('./missing-indirect-eval-module.js')").then(
+            () => {}, error => { importRejected = error instanceof Error; });
+    )JS";
+    auto* filename = StringRef::createFromASCII("indirect-eval-import.js");
+    evalScript(context.get(), StringRef::createFromASCII(source), filename, false);
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("importRejected"), filename, false), "true");
 }
 
 TEST(Evaluator, MathPowNegativeSubnormalBase)

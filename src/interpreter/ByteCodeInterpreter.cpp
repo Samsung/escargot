@@ -6347,8 +6347,12 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
         // Let referencingScriptOrModule be ! GetActiveScriptOrModule().
         Script* referencingScriptOrModule = byteCodeBlock->m_codeBlock->script();
 
-        while (referencingScriptOrModule->topCodeBlock()->isEvalCode() || referencingScriptOrModule->topCodeBlock()->isEvalCodeInFunction()) {
-            referencingScriptOrModule = referencingScriptOrModule->topCodeBlock()->parent()->script();
+        while (referencingScriptOrModule
+               && (referencingScriptOrModule->topCodeBlock()->isEvalCode()
+                   || referencingScriptOrModule->topCodeBlock()->isEvalCodeInFunction())) {
+            // Indirect eval has no surrounding script or module in its realm.
+            auto parent = referencingScriptOrModule->topCodeBlock()->parent();
+            referencingScriptOrModule = parent ? parent->script() : nullptr;
         }
 
         // Let argRef be the result of evaluating AssignmentExpression.

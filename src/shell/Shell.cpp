@@ -836,7 +836,7 @@ public:
 
     virtual LoadModuleResult onLoadModule(ContextRef* relatedContext, ScriptRef* whereRequestFrom, StringRef* moduleSrc, ModuleType type) override
     {
-        std::string referrerPath = whereRequestFrom->src()->toStdUTF8String();
+        std::string referrerPath = whereRequestFrom ? whereRequestFrom->src()->toStdUTF8String() : std::string();
         auto& loadedModules = *reinterpret_cast<std::vector<std::tuple<std::string, ContextRef*, PersistentRefHolder<ScriptRef>>>*>(threadLocalCustomData());
 
         for (size_t i = 0; i < loadedModules.size(); i++) {
@@ -846,7 +846,8 @@ public:
             }
         }
 
-        std::string absPath = absolutePath(referrerPath, moduleSrc->toStdUTF8String());
+        std::string src = moduleSrc->toStdUTF8String();
+        std::string absPath = whereRequestFrom ? absolutePath(referrerPath, src) : absolutePath(src);
         if (absPath.length() == 0) {
             std::string s = "Error reading : " + moduleSrc->toStdUTF8String();
             return LoadModuleResult(ErrorObjectRef::Code::None, StringRef::createFromUTF8(s.data(), s.length()));
