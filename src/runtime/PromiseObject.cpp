@@ -157,13 +157,13 @@ void PromiseObject::fulfill(ExecutionState& state, Value value)
 }
 
 // https://www.ecma-international.org/ecma-262/10.0/#sec-rejectpromise
-void PromiseObject::reject(ExecutionState& state, Value reason)
+void PromiseObject::reject(ExecutionState& state, Value reason, bool reportUnhandled)
 {
     m_state = PromiseState::Rejected;
     m_promiseResult = reason;
     if (LIKELY(hasRejectHandlers())) {
         triggerPromiseReactions(state, m_rejectReactions.vector());
-    } else if (state.context()->vmInstance()->isPromiseRejectCallbackRegistered()) {
+    } else if (reportUnhandled && state.context()->vmInstance()->isPromiseRejectCallbackRegistered()) {
         state.context()->vmInstance()->triggerPromiseRejectCallback(state, this, reason, VMInstance::PromiseRejectEvent::PromiseRejectWithNoHandler);
     }
 

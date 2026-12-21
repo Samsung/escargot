@@ -698,7 +698,13 @@ Script::ModuleExecutionResult Script::moduleLinking(ExecutionState& state)
     // Let stack be a new empty List.
     std::vector<Script*> stack;
     // Let result be InnerModuleInstantiation(module, stack, 0).
-    ModuleExecutionResult result = innerModuleLinking(state, stack, 0);
+    ModuleExecutionResult result = [&]() {
+        try {
+            return innerModuleLinking(state, stack, 0);
+        } catch (const Value& error) {
+            return ModuleExecutionResult(true, error);
+        }
+    }();
     // If result is an abrupt completion, then
     if (result.gotException) {
         // For each module m in stack, do
@@ -855,8 +861,9 @@ Script::ModuleExecutionResult Script::moduleEvaluation(ExecutionState& state)
             stack[i]->moduleData()->m_evaluationError = EncodedValue(result.value);
         }
         // Perform ! Call(capability.[[Reject]], undefined, « result.[[Value]] »).
-        Value arg = result.value;
-        Object::call(state, capability.m_rejectFunction, Value(), 1, &arg);
+        // The host reports this error or rejects the public import() promise.
+        // The internal module evaluation promise does not enter host tracking.
+        capability.m_promise->asPromiseObject()->reject(state, result.value, false);
     } else {
         // Otherwise,
         // Assert: module.[[Status]] is "evaluated" and module.[[EvaluationError]] is undefined.
