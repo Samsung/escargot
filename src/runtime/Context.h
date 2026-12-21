@@ -320,6 +320,8 @@ public:
 
 #if defined(ESCARGOT_V8_COMPAT)
     Optional<JobQueue*> microtaskQueue() const { return m_microtaskQueue; }
+    using ScriptAbortCallback = void (*)(class ContextRef*);
+    Optional<ScriptAbortCallback> scriptAbortCallback() const { return m_scriptAbortCallback; }
 #endif
 
     bool useV8SourcePositions() const
@@ -480,6 +482,7 @@ private:
     Optional<struct V8ContextData*> m_embedderData;
     bool m_v8SourcePositions = false;
     Optional<JobQueue*> m_microtaskQueue;
+    Optional<ScriptAbortCallback> m_scriptAbortCallback;
 #endif
 
 #ifdef ESCARGOT_DEBUGGER

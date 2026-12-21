@@ -1950,6 +1950,7 @@ public:
     Local<Context> GetCurrentContext() const;
     Local<Context> GetEnteredContext() const { return GetEnteredOrMicrotaskContext(); }
     Local<Context> GetEnteredOrMicrotaskContext() const;
+    Local<Context> GetIncumbentContext();
     static int GetNumberOfDataSlots();
     void SetData(uint32_t slot, void* data);
     void* GetData(uint32_t slot) const;
@@ -2211,6 +2212,22 @@ public:
     Local<Value> GetSecurityToken();
     void UseDefaultSecurityToken();
     void DetachGlobal();
+    using AbortScriptExecutionCallback = void (*)(Isolate*, Local<Context>);
+    void SetAbortScriptExecution(AbortScriptExecutionCallback callback);
+    class BackupIncumbentScope final {
+    public:
+        explicit BackupIncumbentScope(Local<Context> context);
+        ~BackupIncumbentScope();
+        BackupIncumbentScope(const BackupIncumbentScope&) = delete;
+        BackupIncumbentScope& operator=(const BackupIncumbentScope&) = delete;
+        uintptr_t JSStackComparableAddress() const { return reinterpret_cast<uintptr_t>(this); }
+
+    private:
+        friend class Isolate;
+        Local<Context> m_context;
+        Optional<BackupIncumbentScope*> m_previous;
+        size_t m_callbackDepth;
+    };
     bool HasTemplateLiteralObject(Local<Value> object);
     void SetPromiseHooks(Local<Function> init, Local<Function> before, Local<Function> after, Local<Function> resolve);
     enum EmbedderDataFields { kDebugIdIndex = 0 };
@@ -3206,6 +3223,7 @@ Local<T> Local<T>::New(Isolate* isolate, const TracedGlobal<U>& global)
 class TryCatch {
 public:
     explicit TryCatch(Isolate* isolate);
+    uintptr_t JSStackComparableAddress() const { return reinterpret_cast<uintptr_t>(this); }
     ~TryCatch();
     bool CanContinue() const;
     bool HasTerminated() const;

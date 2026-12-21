@@ -81,6 +81,9 @@ public:
                                const ObjectTemplatePropertyHandlerConfiguration& indexed);
     static ValueRef* templatePrototype(ObjectRef* instance);
     static void checkAccess(ExecutionStateRef* state, ObjectRef* receiver);
+    using ScriptAbort = void(ContextRef*);
+    static void setScriptAbort(ContextRef* context, OptionalRef<ScriptAbort> callback);
+    static OptionalRef<ContextRef> incumbentContext(ExecutionStateRef* state);
     static bool shouldThrowOnError(ExecutionStateRef* state);
     static OptionalRef<ObjectTemplateAccess> deniedGlobalAccess(ExecutionStateRef* state, GlobalObjectProxyObjectRef* proxy);
     static bool attachGlobal(ExecutionStateRef* state, OptionalRef<ObjectRef> reuse, OptionalRef<ObjectTemplateRef> shape);

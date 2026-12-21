@@ -136,6 +136,7 @@ thread_local Optional<Isolate*> g_currentIsolate;
 thread_local unsigned g_threadIsolateCount = 0;
 thread_local bool g_ownsThreadInitialization = false;
 thread_local Optional<Escargot::ExecutionStateRef*> g_callbackState;
+thread_local size_t g_callbackDepth = 0;
 std::atomic<unsigned> g_isolateCount{ 0 };
 std::atomic<bool> g_lockerActive{ false };
 
@@ -155,8 +156,13 @@ public:
         : m_previous(g_callbackState)
     {
         g_callbackState = state;
+        ++g_callbackDepth;
     }
-    ~CallbackStateScope() { g_callbackState = m_previous; }
+    ~CallbackStateScope()
+    {
+        g_callbackState = m_previous;
+        --g_callbackDepth;
+    }
 
 private:
     Optional<Escargot::ExecutionStateRef*> m_previous;
@@ -556,6 +562,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         Escargot::PersistentRefHolder<Escargot::ContextRef> owner;
         bool allowCodeGeneration = true;
         bool hasPromiseHooks = false;
+        Optional<Context::AbortScriptExecutionCallback> abortScript;
         Optional<MicrotaskQueue*> queue;
         std::string codeGenerationError = "Code generation from strings disallowed";
     };
@@ -582,6 +589,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::vector<Optional<Isolate*>> previousIsolates;
     Optional<Context*> currentContext;
     Optional<Context*> enteredContext;
+    Optional<Context::BackupIncumbentScope*> incumbent;
     Escargot::PersistentRefHolder<Escargot::ValueRef> exception;
     ExceptionInfo exceptionInfo;
     std::array<Optional<void*>, 4> dataSlots;
@@ -3105,6 +3113,33 @@ Local<Context> Isolate::GetEnteredOrMicrotaskContext() const
                                      : Local<Context>(m_impl->enteredContext.value_or(nullptr));
 }
 
+Local<Context> Isolate::GetIncumbentContext()
+{
+    auto backup = m_impl->incumbent;
+    if (g_callbackState && (!backup || g_callbackDepth > backup.value()->m_callbackDepth)) {
+        auto context = Escargot::V8Operations::incumbentContext(g_callbackState.value());
+        if (context && context.value()->vmInstance() == escargotVM())
+            return makeLocal<Context>(this, context.value());
+    }
+    return backup ? backup.value()->m_context : GetEnteredOrMicrotaskContext();
+}
+
+Context::BackupIncumbentScope::BackupIncumbentScope(Local<Context> context)
+    : m_context(context)
+    , m_previous(context->GetIsolate()->m_impl->incumbent)
+    , m_callbackDepth(g_callbackDepth)
+{
+    context->GetIsolate()->m_impl->incumbent = this;
+}
+
+Context::BackupIncumbentScope::~BackupIncumbentScope()
+{
+    auto& incumbent = m_context->GetIsolate()->m_impl->incumbent;
+    if (incumbent != this)
+        std::abort();
+    incumbent = m_previous;
+}
+
 int Isolate::GetNumberOfDataSlots()
 {
     return 4;
@@ -4571,6 +4606,31 @@ Local<Value> Context::GetSecurityToken()
 void Context::UseDefaultSecurityToken()
 {
     Escargot::V8Operations::setSecurityToken(escargotContext(), {});
+}
+
+void Context::SetAbortScriptExecution(AbortScriptExecutionCallback callback)
+{
+    auto* target = escargotContext();
+    auto& settings = m_isolate->m_impl->contextSettings.try_emplace(target, target).first->second;
+    if (!callback) {
+        settings.abortScript.reset();
+        Escargot::V8Operations::setScriptAbort(target, {});
+        return;
+    }
+    settings.abortScript = callback;
+    Escargot::V8Operations::setScriptAbort(target, +[](Escargot::ContextRef* target) {
+        auto* isolate = Isolate::GetCurrent();
+        if (!isolate || target->vmInstance() != isolate->escargotVM())
+            return;
+        auto& contexts = isolate->m_impl->contextSettings;
+        auto it = contexts.find(target);
+        if (it == contexts.end() || !it->second.abortScript)
+            return;
+        auto callback = it->second.abortScript.value();
+        HandleScope handles(isolate);
+        auto context = isolate->makeLocal<Context>(isolate, target);
+        ExecutionContextScope scope(isolate, context);
+        callback(isolate, context); });
 }
 
 void Context::AllowCodeGenerationFromStrings(bool allow)

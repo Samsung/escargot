@@ -931,8 +931,14 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
         if ((target) <= static_cast<size_t>(programCounter)) \
             CHECK_EXECUTION_INTERRUPT();                     \
     } while (0)
-    if (byteCodeBlock)
+    if (byteCodeBlock) {
         CHECK_EXECUTION_INTERRUPT();
+        Optional<SandBox*> entry = state->context()->vmInstance()->currentSandBox();
+        if (UNLIKELY(entry && entry->blocksScriptEntry())) {
+            PUBLISH_PROGRAM_COUNTER();
+            entry->abortScriptEntry(*state);
+        }
+    }
 #else
 #define CHECK_EXECUTION_INTERRUPT() ((void)0)
 #define CHECK_LOOP_INTERRUPT(target) ((void)0)

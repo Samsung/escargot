@@ -45,7 +45,22 @@ SandBox::SandBox(Context* s)
 {
     m_oldSandBox = m_context->vmInstance()->m_currentSandBox;
     m_context->vmInstance()->m_currentSandBox = this;
+#if defined(ESCARGOT_V8_COMPAT)
+    // Capture the policy of the embedder entry, not the callee's realm.
+    m_blocksScriptEntry = m_context->scriptAbortCallback().hasValue();
+#endif
 }
+
+#if defined(ESCARGOT_V8_COMPAT)
+void SandBox::abortScriptEntry(ExecutionState& state)
+{
+    auto callback = m_context->scriptAbortCallback();
+    if (callback) {
+        callback.value()(reinterpret_cast<ContextRef*>(m_context));
+        state.throwException(Value(String::fromASCII("illegal access")));
+    }
+}
+#endif
 
 SandBox::~SandBox()
 {

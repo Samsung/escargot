@@ -1338,6 +1338,22 @@ void V8Operations::checkAccess(ExecutionStateRef* state, ObjectRef* receiver)
         denied->reject(exec, object);
 }
 
+void V8Operations::setScriptAbort(ContextRef* context, OptionalRef<ScriptAbort> callback)
+{
+    toImpl(context)->m_scriptAbortCallback = callback.get();
+}
+
+OptionalRef<ContextRef> V8Operations::incumbentContext(ExecutionStateRef* state)
+{
+    Optional<ExecutionState*> current = toImpl(state);
+    while (current) {
+        if (!current->isNativeFunctionObjectExecutionContext() && current->lexicalEnvironment())
+            return toRef(current->context());
+        current = current->parent();
+    }
+    return {};
+}
+
 bool V8Operations::shouldThrowOnError(ExecutionStateRef* state)
 {
     return !toImpl(state)->isNativeFunctionObjectExecutionContext() && toImpl(state)->inStrictMode();

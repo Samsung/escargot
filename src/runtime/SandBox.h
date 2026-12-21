@@ -104,6 +104,11 @@ public:
     explicit SandBox(Context* s);
     ~SandBox();
 
+#if defined(ESCARGOT_V8_COMPAT)
+    bool blocksScriptEntry() const { return m_blocksScriptEntry; }
+    void abortScriptEntry(ExecutionState& state);
+#endif
+
     struct SandBoxResult {
         Value result;
         Value error;
@@ -154,6 +159,9 @@ protected:
 private:
     Context* m_context;
     SandBox* m_oldSandBox;
+#if defined(ESCARGOT_V8_COMPAT)
+    bool m_blocksScriptEntry;
+#endif
     StackTraceDataOnStackVector m_stackTraceDataVector;
     // The StackTraceData most recently built from m_stackTraceDataVector and attached to the
     // ErrorObject it names. An exception unwinding through nested try/finally blocks is caught

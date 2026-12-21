@@ -11589,6 +11589,60 @@ TEST_F(V8CompatSafety, ThrownObjectIsFormattedOnlyWhenReporting)
     EXPECT_EQ(text(caught.Message()->Get()), "Uncaught outside JavaScript");
 }
 
+TEST_F(V8CompatSafety, IncumbentContextFollowsScriptAndBackupScopes)
+{
+    auto other = v8::Context::New(isolate());
+    auto callback = v8::Function::New(other, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                        auto* isolate = info.GetIsolate();
+                        auto incumbent = isolate->GetIncumbentContext();
+                        auto current = isolate->GetCurrentContext();
+                        {
+                            v8::Context::BackupIncumbentScope fallback(current);
+                            EXPECT_EQ(isolate->GetIncumbentContext(), current);
+                        }
+                        EXPECT_EQ(isolate->GetIncumbentContext(), incumbent);
+                        info.GetReturnValue().Set(incumbent->Global());
+                    }).ToLocalChecked();
+    expose("incumbent", callback);
+    EXPECT_EQ(isolate()->GetIncumbentContext(), context);
+    {
+        v8::Context::BackupIncumbentScope backup(other);
+        EXPECT_EQ(isolate()->GetIncumbentContext(), other);
+        EXPECT_EQ(callback->Call(context, context->Global(), 0, nullptr).ToLocalChecked(), other->Global());
+        EXPECT_EQ(eval("incumbent()"), context->Global());
+    }
+    EXPECT_EQ(isolate()->GetIncumbentContext(), context);
+}
+
+TEST_F(V8CompatSafety, AbortScriptExecutionUsesTheEntryContext)
+{
+    auto other = v8::Context::New(isolate());
+    auto function = eval("globalThis.calls = 0; (() => ++calls)").As<v8::Function>();
+    auto object = eval("({ value: 42, get answer() { return ++calls } })").As<v8::Object>();
+    int aborted = 0;
+    isolate()->SetData(0, &aborted);
+    context->SetAbortScriptExecution([](v8::Isolate* isolate, v8::Local<v8::Context> target) {
+        EXPECT_EQ(isolate->GetCurrentContext(), target);
+        ++*static_cast<int*>(isolate->GetData(0));
+    });
+    {
+        v8::TryCatch caught(isolate());
+        EXPECT_TRUE(run("++calls", context).IsEmpty());
+        ASSERT_TRUE(caught.HasCaught());
+        EXPECT_FALSE(caught.HasTerminated());
+        EXPECT_EQ(text(caught.Exception()), "illegal access");
+        caught.Reset();
+        EXPECT_TRUE(object->Get(context, str("answer")).IsEmpty());
+        EXPECT_TRUE(caught.HasCaught());
+    }
+    EXPECT_EQ(text(object->Get(context, str("value")).ToLocalChecked()), "42");
+    EXPECT_EQ(text(function->Call(other, object, 0, nullptr).ToLocalChecked()), "1");
+    EXPECT_EQ(aborted, 2);
+    context->SetAbortScriptExecution(nullptr);
+    isolate()->SetData(0, nullptr);
+    EXPECT_EQ(text(eval("++calls")), "2");
+}
+
 TEST_F(V8CompatSafety, TemplateAccessChecksAndCrossRealmInterceptors)
 {
     struct Policy {
