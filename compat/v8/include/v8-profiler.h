@@ -14,6 +14,7 @@
 namespace v8 {
 
 using SnapshotObjectId = uint32_t;
+using NativeObject = void*;
 
 struct HeapStatsUpdate {
     HeapStatsUpdate(uint32_t index, uint32_t count, uint32_t size)
@@ -50,6 +51,36 @@ public:
     virtual int GetChunkSize() { return 1024; }
     virtual WriteResult WriteAsciiChunk(char* data, int size) = 0;
     virtual WriteResult WriteHeapStatsChunk(HeapStatsUpdate*, int) { return kAbort; }
+};
+
+class EmbedderGraph {
+public:
+    class Node {
+    public:
+        enum class Detachedness : uint8_t { kUnknown,
+                                            kAttached,
+                                            kDetached };
+        Node() = default;
+        virtual ~Node() = default;
+        Node(const Node&) = delete;
+        Node& operator=(const Node&) = delete;
+        virtual const char* Name() = 0;
+        virtual size_t SizeInBytes() = 0;
+        virtual Node* WrapperNode() { return nullptr; }
+        virtual bool IsRootNode() { return false; }
+        virtual bool IsEmbedderNode() { return true; }
+        virtual const char* NamePrefix() { return nullptr; }
+        virtual NativeObject GetNativeObject() { return nullptr; }
+        virtual Detachedness GetDetachedness() { return Detachedness::kUnknown; }
+        virtual const void* GetAddress() { return nullptr; }
+    };
+
+    virtual ~EmbedderGraph() = default;
+    virtual Node* V8Node(const Local<Value>& value) = 0;
+    virtual Node* V8Node(const Local<Data>& data);
+    virtual Node* AddNode(std::unique_ptr<Node> node) = 0;
+    virtual void AddEdge(Node* from, Node* to, const char* name = nullptr) = 0;
+    virtual void AddNativeSize(size_t size) {}
 };
 
 class HeapGraphNode;
@@ -130,6 +161,7 @@ private:
     SnapshotObjectId m_id;
     uint32_t m_name;
     size_t m_size;
+    EmbedderGraph::Node::Detachedness m_detachedness = EmbedderGraph::Node::Detachedness::kUnknown;
     std::vector<HeapGraphEdge> m_edges;
 };
 
@@ -156,6 +188,7 @@ private:
     Local<String> stringAt(uint32_t index) const;
     HeapProfiler* m_profiler;
     SnapshotObjectId m_maxId = 1;
+    size_t m_extraNativeBytes = 0;
     std::vector<HeapGraphNode> m_nodes;
     std::vector<std::string> m_strings;
     std::vector<std::pair<int64_t, SnapshotObjectId>> m_samples;
@@ -166,6 +199,12 @@ public:
     ~HeapProfiler();
     static constexpr SnapshotObjectId kUnknownObjectId = 0;
     static constexpr uint16_t kPersistentHandleNoClassId = 0;
+    using BuildEmbedderGraphCallback = void (*)(Isolate*, EmbedderGraph*, void*);
+    using GetDetachednessCallback = EmbedderGraph::Node::Detachedness (*)(Isolate*, const Local<Value>&, uint16_t, void*);
+    void AddBuildEmbedderGraphCallback(BuildEmbedderGraphCallback callback, void* data);
+    void RemoveBuildEmbedderGraphCallback(BuildEmbedderGraphCallback callback, void* data);
+    void SetGetDetachednessCallback(GetDetachednessCallback callback, void* data);
+    std::vector<Local<Value>> GetDetachedJSWrapperObjects();
     void QueryObjects(Local<Context> context, QueryObjectPredicate* predicate, std::vector<Global<Object>>* objects);
     void StartTrackingHeapObjects(bool trackAllocations = false);
     SnapshotObjectId GetHeapStats(OutputStream* stream, int64_t* timestampUs = nullptr);
@@ -198,6 +237,7 @@ public:
     const char* CopyNameForHeapSnapshot(const char* name);
     void DeleteAllHeapSnapshots();
     SnapshotObjectId GetObjectId(Local<Value> value);
+    SnapshotObjectId GetObjectId(NativeObject value);
     Local<Value> FindObjectById(SnapshotObjectId id);
     void ClearObjectIds();
 

@@ -12300,6 +12300,77 @@ TEST_F(V8CompatSafety, HeapSnapshotOptionsControlCollectionAndExposeInternalFiel
     EXPECT_TRUE(labelled);
 }
 
+TEST_F(V8CompatSafety, HeapGraphsMergeWrappersAndExpireNativeOnlyIds)
+{
+    using Graph = v8::EmbedderGraph;
+    struct Native final : Graph::Node {
+        Native(void* address, Graph::Node* wrapper)
+            : address(address)
+            , wrapper(wrapper ? v8::Optional<Graph::Node*>(wrapper) : std::nullopt)
+        {
+        }
+        const char* Name() override { return wrapper ? "wrapper" : "root"; }
+        const char* NamePrefix() override { return "native"; }
+        size_t SizeInBytes() override { return 40; }
+        bool IsRootNode() override { return !wrapper; }
+        void* GetNativeObject() override { return address; }
+        Graph::Node* WrapperNode() override { return wrapper.value_or(nullptr); }
+        void* address;
+        v8::Optional<Graph::Node*> wrapper;
+    };
+    struct State {
+        v8::Local<v8::Value> object;
+        int root = 0;
+        int wrapped = 0;
+    } state;
+    auto shape = v8::ObjectTemplate::New(isolate());
+    shape->SetInternalFieldCount(1);
+    state.object = shape->NewInstance(context).ToLocalChecked();
+    state.object.As<v8::Object>()->SetAlignedPointerInInternalField(0, &state.wrapped);
+    auto build = +[](v8::Isolate*, Graph* graph, void* data) {
+        auto& state = *static_cast<State*>(data);
+        auto* root = graph->AddNode(std::make_unique<Native>(&state.root, nullptr));
+        auto* child = graph->AddNode(std::make_unique<Native>(&state.wrapped, graph->V8Node(state.object)));
+        graph->AddEdge(root, child, "item");
+        graph->AddEdge(child, root);
+        graph->AddNativeSize(45);
+    };
+    auto* profiler = isolate()->GetHeapProfiler();
+    profiler->AddBuildEmbedderGraphCallback(build, &state);
+    auto* first = profiler->TakeHeapSnapshot();
+    auto root = profiler->GetObjectId(&state.root);
+    auto wrapped = profiler->GetObjectId(&state.wrapped);
+    auto* again = profiler->TakeHeapSnapshot();
+    profiler->RemoveBuildEmbedderGraphCallback(build, &state);
+    EXPECT_EQ(profiler->GetObjectId(state.object), wrapped);
+    EXPECT_EQ(profiler->GetObjectId(&state.root), root);
+    auto* owner = first->GetNodeById(root);
+    auto* child = again->GetNodeById(wrapped);
+    ASSERT_NE(nullptr, owner);
+    ASSERT_NE(nullptr, child);
+    EXPECT_EQ(v8::HeapGraphNode::kNative, child->GetType());
+    EXPECT_EQ("native wrapper", text(child->GetName()));
+    EXPECT_GT(child->GetShallowSize(), 40u);
+    ASSERT_EQ(1, owner->GetChildrenCount());
+    EXPECT_EQ(wrapped, owner->GetChild(0)->GetToNode()->GetId());
+    EXPECT_EQ("item", text(owner->GetChild(0)->GetName()));
+    EXPECT_TRUE(profiler->FindObjectById(root).IsEmpty());
+    EXPECT_TRUE(profiler->FindObjectById(wrapped) == state.object);
+
+    profiler->TakeHeapSnapshot();
+    EXPECT_EQ(0u, profiler->GetObjectId(&state.root));
+    EXPECT_EQ(wrapped, profiler->GetObjectId(&state.wrapped));
+    profiler->SetGetDetachednessCallback([](v8::Isolate*, const v8::Local<v8::Value>& value, uint16_t, void* data) {
+        using Status = Graph::Node::Detachedness;
+        return value == static_cast<State*>(data)->object ? Status::kDetached : Status::kAttached;
+    },
+                                         &state);
+    auto detached = profiler->GetDetachedJSWrapperObjects();
+    profiler->SetGetDetachednessCallback(nullptr, nullptr);
+    ASSERT_EQ(1u, detached.size());
+    EXPECT_TRUE(detached[0] == state.object);
+}
+
 TEST_F(V8CompatSafety, HeapSnapshotsKeepEdgesWithoutInvokingUserCode)
 {
     auto* profiler = isolate()->GetHeapProfiler();

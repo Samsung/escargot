@@ -2215,6 +2215,19 @@ void* Object::GetAlignedPointerFromInternalField(int index) const
     return slot.kind == InternalSlot::Pointer ? slot.pointer.value_or(nullptr) : nullptr;
 }
 
+bool detail::hasNativeWrapper(Escargot::ObjectRef* object)
+{
+    auto* fields = static_cast<ObjectFieldsData*>(object->extraData());
+    if (extraDataMagic(fields) != kObjectFieldsMagic || usesBufferFields(object))
+        return false;
+    for (int i = 0; i < fields->count; ++i) {
+        const auto& slot = fields->slots()[i];
+        if (slot.kind == InternalSlot::Pointer && slot.pointer)
+            return true;
+    }
+    return false;
+}
+
 void detail::visitHeapObject(Escargot::ObjectRef* object, Escargot::V8Operations::HeapVisitor& visitor)
 {
     Escargot::V8Operations::visitObjectEdges(object, visitor);

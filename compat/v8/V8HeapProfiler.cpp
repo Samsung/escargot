@@ -39,6 +39,20 @@ struct HeapProfiler::IdTable {
     };
 
     std::unordered_map<NativeValue*, Entry> objects;
+    std::unordered_map<const void*, SnapshotObjectId> native;
+    struct Alias {
+        NativeValue* target;
+        SnapshotObjectId id;
+    };
+    std::unordered_map<void*, Alias> merged;
+
+    struct Callback {
+        BuildEmbedderGraphCallback build;
+        Optional<void*> data;
+    };
+    std::vector<Callback> callbacks;
+    Optional<GetDetachednessCallback> detachedness;
+    Optional<void*> detachednessData;
     SnapshotObjectId next = kFirstObject + 1;
 
     struct Interval {
@@ -53,11 +67,27 @@ struct HeapProfiler::IdTable {
     };
     std::shared_ptr<Tracking> tracking;
 
+    bool alive(const Alias& alias)
+    {
+        auto it = objects.find(alias.target);
+        return it != objects.end() && it->second.id == alias.id && it->second.ref.get();
+    }
+
     void prune()
     {
         for (auto it = objects.begin(); it != objects.end();) {
             if (!it->second.ref.get())
                 it = objects.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    void pruneAliases()
+    {
+        for (auto it = merged.begin(); it != merged.end();) {
+            if (!alive(it->second))
+                it = merged.erase(it);
             else
                 ++it;
         }
@@ -84,6 +114,33 @@ HeapProfiler::HeapProfiler(Isolate* isolate)
 }
 
 HeapProfiler::~HeapProfiler() = default;
+
+EmbedderGraph::Node* EmbedderGraph::V8Node(const Local<Data>& data)
+{
+    return !data.IsEmpty() && data->IsValue() ? V8Node(data.As<Value>()) : nullptr;
+}
+
+void HeapProfiler::AddBuildEmbedderGraphCallback(BuildEmbedderGraphCallback callback, void* data)
+{
+    if (callback)
+        m_ids->callbacks.push_back({ callback, data ? Optional<void*>(data) : std::nullopt });
+}
+
+void HeapProfiler::RemoveBuildEmbedderGraphCallback(BuildEmbedderGraphCallback callback, void* data)
+{
+    auto& callbacks = m_ids->callbacks;
+    auto it = std::find_if(callbacks.begin(), callbacks.end(), [&](const auto& item) {
+        return item.build == callback && item.data.value_or(nullptr) == data;
+    });
+    if (it != callbacks.end())
+        callbacks.erase(it);
+}
+
+void HeapProfiler::SetGetDetachednessCallback(GetDetachednessCallback callback, void* data)
+{
+    m_ids->detachedness = callback ? Optional<GetDetachednessCallback>(callback) : std::nullopt;
+    m_ids->detachednessData = callback && data ? Optional<void*>(data) : std::nullopt;
+}
 
 // Keep the traversal separate from snapshots. A query must not issue IDs,
 // and reading statistics must not create names, edges or a saved snapshot.
@@ -147,6 +204,25 @@ void HeapProfiler::QueryObjects(Local<Context> context, QueryObjectPredicate* pr
         if (!local->IsExternal() && predicate->Filter(local.As<Object>()))
             objects->emplace_back(m_isolate, local.As<Object>());
     });
+}
+
+std::vector<Local<Value>> HeapProfiler::GetDetachedJSWrapperObjects()
+{
+    std::vector<Local<Value>> result;
+    if (!m_ids->detachedness)
+        return result;
+    // Escargot wrappers store native addresses in template fields. Do not
+    // ask the host to unwrap ordinary objects or uninitialized templates.
+    ReachableObjects(m_isolate).forEach([&](NativeValue* value) {
+        if (!m_ids->detachedness || !value->isObject() || !detail::hasNativeWrapper(value->asObject()))
+            return;
+        EscapableHandleScope scope(m_isolate);
+        auto wrapper = m_isolate->wrapValue(value);
+        if (m_ids->detachedness.value()(m_isolate, wrapper, kPersistentHandleNoClassId, m_ids->detachednessData.value_or(nullptr))
+            == EmbedderGraph::Node::Detachedness::kDetached)
+            result.push_back(scope.Escape(wrapper));
+    });
+    return result;
 }
 
 void HeapProfiler::StartTrackingHeapObjects(bool)
@@ -222,7 +298,7 @@ void HeapProfiler::StopTrackingHeapObjects()
 
 // Hold a traced work list only while scanning. Snapshots keep copied names,
 // sizes and numeric edges, and never retain any of the original JS objects.
-class HeapSnapshotBuilder final : public Ops::HeapVisitor {
+class HeapSnapshotBuilder final : public Ops::HeapVisitor, public EmbedderGraph {
 public:
     HeapSnapshotBuilder(HeapSnapshot* snapshot, const HeapProfiler::HeapSnapshotOptions& options)
         : m_snapshot(*snapshot)
@@ -297,10 +373,166 @@ public:
                     HeapGraphEdge(&m_snapshot, HeapGraphEdge::kWeak, kGlobalHandleRoot, target->second, weak.name));
             }
         }
-        return report(m_pending.get()->size());
+        buildEmbedderGraph();
+        if (!report(m_pending.get()->size()))
+            return false;
+        // Publish identities only for a completed snapshot. A standalone
+        // native node must be reported again to remain visible. A merged
+        // node instead follows the lifetime of its JavaScript wrapper.
+        auto& ids = *m_snapshot.m_profiler->m_ids;
+        ids.native = std::move(m_nativeIds);
+        ids.pruneAliases();
+        for (const auto& item : m_aliases)
+            ids.merged.insert_or_assign(item.first, item.second);
+        return true;
     }
 
 private:
+    struct ScriptNode final : public Node {
+        const char* Name() override { return ""; }
+        size_t SizeInBytes() override { return 0; }
+        bool IsEmbedderNode() override { return false; }
+    };
+
+    struct Edge {
+        Node* from;
+        Node* to;
+        Optional<uint32_t> name;
+    };
+    using Alias = HeapProfiler::IdTable::Alias;
+    std::vector<std::unique_ptr<Node>> m_embedderNodes;
+    std::vector<Edge> m_embedderEdges;
+    std::unordered_map<Node*, uint32_t> m_indices;
+    std::unordered_map<Node*, NativeValue*> m_wrappers;
+    std::unordered_map<const void*, SnapshotObjectId> m_nativeIds;
+    std::unordered_map<void*, Alias> m_aliases;
+
+    Node* V8Node(const Local<Value>& value) override
+    {
+        auto* node = AddNode(std::make_unique<ScriptNode>());
+        if (!value.IsEmpty() && value->owner() == m_snapshot.m_profiler->m_isolate) {
+            auto* native = value->escargotValue();
+            auto it = m_nodes.find(native);
+            if (it != m_nodes.end()) {
+                m_indices.emplace(node, it->second);
+                m_wrappers.emplace(node, native);
+            }
+        }
+        return node;
+    }
+
+    Node* V8Node(const Local<Data>& data) override
+    {
+        if (!data.IsEmpty() && data->IsContext()) {
+            auto* node = AddNode(std::make_unique<ScriptNode>());
+            auto* global = data.As<Context>()->escargotContext()->globalObject();
+            auto it = m_nodes.find(global);
+            if (it != m_nodes.end())
+                m_indices.emplace(node, it->second);
+            return node;
+        }
+        return EmbedderGraph::V8Node(data);
+    }
+
+    Node* AddNode(std::unique_ptr<Node> node) override
+    {
+        if (!node)
+            return nullptr;
+        m_embedderNodes.emplace_back(std::move(node));
+        return m_embedderNodes.back().get();
+    }
+
+    void AddEdge(Node* from, Node* to, const char* name) override
+    {
+        if (from && to)
+            m_embedderEdges.push_back({ from, to, name ? Optional<uint32_t>(intern(name)) : std::nullopt });
+    }
+
+    void AddNativeSize(size_t size) override { m_snapshot.m_extraNativeBytes += size; }
+
+    void link(uint32_t from, uint32_t to, Optional<uint32_t> name)
+    {
+        auto& edges = m_snapshot.m_nodes[from].m_edges;
+        auto type = name ? HeapGraphEdge::kInternal : HeapGraphEdge::kElement;
+        edges.push_back(HeapGraphEdge(&m_snapshot, type, from, to, name.value_or(static_cast<uint32_t>(edges.size() + 1))));
+    }
+
+    void addNative(Node& node)
+    {
+        auto& ids = *m_snapshot.m_profiler->m_ids;
+        Optional<const void*> key;
+        if (auto* object = node.GetNativeObject())
+            key = object;
+        else if (auto* address = node.GetAddress())
+            key = address;
+        auto it = ids.native.find(key.value_or(nullptr));
+        auto id = it == ids.native.end() ? ids.next++ : it->second;
+        if (key)
+            m_nativeIds.emplace(key.value(), id);
+        auto index = static_cast<uint32_t>(m_snapshot.m_nodes.size());
+        m_indices.emplace(&node, index);
+        m_snapshot.m_nodes.push_back(HeapGraphNode(&m_snapshot, HeapGraphNode::kNative, id, 0, 0));
+    }
+
+    void buildEmbedderGraph()
+    {
+        auto* profiler = m_snapshot.m_profiler;
+        if (profiler->m_ids->callbacks.empty())
+            return;
+        HandleScope scope(profiler->m_isolate);
+        const auto callbacks = profiler->m_ids->callbacks;
+        for (const auto& item : callbacks)
+            item.build(profiler->m_isolate, this, item.data.value_or(nullptr));
+
+        // Establish all independent nodes first. A wrapper may be added
+        // after its native owner, and edges can form cycles.
+        for (const auto& node : m_embedderNodes) {
+            if (node->IsEmbedderNode() && !node->WrapperNode())
+                addNative(*node);
+        }
+        for (const auto& node : m_embedderNodes) {
+            if (!node->IsEmbedderNode())
+                continue;
+            if (auto* wrapper = node->WrapperNode()) {
+                auto existing = m_indices.find(wrapper);
+                if (existing == m_indices.end())
+                    continue;
+                auto index = existing->second;
+                m_indices.emplace(node.get(), index);
+                auto target = m_wrappers.find(wrapper);
+                if (target != m_wrappers.end()) {
+                    if (auto* address = node->GetNativeObject())
+                        m_aliases.emplace(address, Alias{ target->second, m_snapshot.m_nodes[index].m_id });
+                }
+            }
+            auto index = m_indices.at(node.get());
+            auto& entry = m_snapshot.m_nodes[index];
+            std::string name;
+            if (auto* prefix = node->NamePrefix())
+                name = std::string(prefix) + " ";
+            name += node->Name();
+            const auto& old = m_snapshot.m_strings[entry.m_name];
+            auto suffix = old.find('/');
+            if (suffix != std::string::npos)
+                name += " " + old.substr(suffix);
+            entry.m_name = intern(name);
+            entry.m_size += node->SizeInBytes();
+            entry.m_detachedness = node->GetDetachedness();
+            if (node->IsRootNode()) {
+                entry.m_type = HeapGraphNode::kSynthetic;
+                link(0, index, {});
+            } else {
+                entry.m_type = HeapGraphNode::kNative;
+            }
+        }
+        for (const auto& edge : m_embedderEdges) {
+            auto from = m_indices.find(edge.from);
+            auto to = m_indices.find(edge.to);
+            if (from != m_indices.end() && to != m_indices.end())
+                link(from->second, to->second, edge.name);
+        }
+    }
+
     bool report(size_t done)
     {
         return !m_options.control || m_options.control->ReportProgressValue(static_cast<uint32_t>(done), static_cast<uint32_t>(m_pending.get()->size())) == ActivityControl::kContinue;
@@ -499,6 +731,15 @@ SnapshotObjectId HeapProfiler::GetObjectId(Local<Value> value)
     return kUnknownObjectId;
 }
 
+SnapshotObjectId HeapProfiler::GetObjectId(NativeObject value)
+{
+    auto it = m_ids->native.find(value);
+    if (it != m_ids->native.end())
+        return it->second;
+    auto alias = m_ids->merged.find(value);
+    return alias != m_ids->merged.end() && m_ids->alive(alias->second) ? alias->second.id : kUnknownObjectId;
+}
+
 Local<Value> HeapProfiler::FindObjectById(SnapshotObjectId id)
 {
     for (auto& item : m_ids->objects) {
@@ -512,6 +753,8 @@ void HeapProfiler::ClearObjectIds()
 {
     StopTrackingHeapObjects();
     m_ids->objects.clear();
+    m_ids->native.clear();
+    m_ids->merged.clear();
 }
 
 void HeapSnapshot::Delete()
@@ -659,6 +902,8 @@ void HeapSnapshot::Serialize(OutputStream* stream, SerializationFormat format) c
     writer.Uint64(edgeCount);
     writer.Key("trace_function_count");
     writer.Uint(0);
+    writer.Key("extra_native_bytes");
+    writer.Uint64(m_extraNativeBytes);
     writer.EndObject();
 
     writer.Key("nodes");
@@ -672,7 +917,7 @@ void HeapSnapshot::Serialize(OutputStream* stream, SerializationFormat format) c
         writer.Uint64(node.m_size);
         writer.Uint64(node.m_edges.size());
         writer.Uint(0);
-        writer.Uint(0);
+        writer.Uint(static_cast<uint8_t>(node.m_detachedness));
     }
     writer.EndArray();
     writer.Key("edges");
