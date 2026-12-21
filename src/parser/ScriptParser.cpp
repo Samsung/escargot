@@ -19,6 +19,9 @@
 
 #include "Escargot.h"
 #include "runtime/V8UseCounter.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "../../compat/v8/V8Activity.h"
+#endif
 #include "ScriptParser.h"
 #include "Script.h"
 #include "runtime/Context.h"
@@ -475,6 +478,10 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(Optional<Str
     }
 #endif
 
+#if defined(ESCARGOT_V8_COMPAT)
+    V8Activity activity(m_context, isEvalMode || !needByteCodeGeneration ? V8Activity::Kind::Eval : V8Activity::Kind::Script);
+#endif
+
 #ifdef ESCARGOT_DEBUGGER
     if (LIKELY(needByteCodeGeneration) && m_context->debuggerEnabled() && srcName->length() && !m_context->debugger()->skipSourceCode(srcName)) {
         return initializeScriptWithDebugger(originSource, originLineOffset, source, srcName, parentCodeBlock, isModule, isEvalMode, isEvalCodeInFunction, inWithOperation, strictFromOutside, allowSuperCall, allowSuperProperty, allowNewTarget);
@@ -602,6 +609,9 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(Optional<Str
 
 void ScriptParser::generateFunctionByteCode(ExecutionState& state, InterpretedCodeBlock* codeBlock)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    V8Activity activity(m_context, V8Activity::Kind::Lazy);
+#endif
     if (m_context->vmInstance()->optimizeForSize()) {
         m_context->vmInstance()->collectGarbageForExternalAllocation(sizeof(ByteCode));
     }

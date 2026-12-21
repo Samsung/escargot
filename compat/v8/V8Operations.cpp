@@ -74,6 +74,8 @@ struct V8VMData : public gc {
     GC_word bufferEpoch = 0;
     bool allowAtomicsWait = true;
     Optional<V8Operations::AsyncWaitCompletion> asyncWaitCompletion;
+    Optional<V8Activity::Listener> listener;
+    Optional<void*> listenerData;
     Optional<V8Operations::UseCounterCallback> useCounter;
     Optional<V8Operations::WaitCallback> waitCallback;
 #if defined(ENABLE_THREADING)
@@ -235,6 +237,41 @@ void V8Operations::setAllowAtomicsWait(VMInstanceRef* vm, bool allow)
 {
     if (auto data = toImpl(vm)->v8Data())
         data->allowAtomicsWait = allow;
+}
+
+void V8Operations::setActivityListener(VMInstanceRef* vm, V8Activity::Listener listener, void* data)
+{
+    if (auto entry = toImpl(vm)->v8Data()) {
+        entry->listener = listener;
+        entry->listenerData = data;
+    }
+}
+
+V8Activity::V8Activity(Context* context, Kind kind)
+    : V8Activity(toRef(context->vmInstance()), kind)
+{
+}
+
+V8Activity::V8Activity(VMInstanceRef* vm, Kind kind)
+    : m_vm(vm)
+    , m_kind(kind)
+{
+    auto data = toImpl(vm)->v8Data();
+    if (data && data->listener && data->listenerData) {
+        m_active = data->listener.value()(data->listenerData.value(), kind, true, 0);
+        if (m_active)
+            m_start = Clock::now();
+    }
+}
+
+V8Activity::~V8Activity()
+{
+    if (!m_active)
+        return;
+    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - m_start);
+    auto data = toImpl(m_vm)->v8Data();
+    if (data && data->listener && data->listenerData)
+        data->listener.value()(data->listenerData.value(), m_kind, false, elapsed.count());
 }
 
 void V8Operations::setUseCounterCallback(VMInstanceRef* vm, UseCounterCallback callback)

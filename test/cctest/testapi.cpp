@@ -33,6 +33,7 @@ using namespace Escargot;
 #include "v8.h"
 #include "libplatform/libplatform.h"
 #include <atomic>
+#include <cstring>
 #include <future>
 #include <optional>
 #endif
@@ -10815,6 +10816,57 @@ TEST_F(V8CompatSafety, CapturedStacksRespectTheCallerAndCacheCallbackValues)
     EXPECT_TRUE(eval("new Error().stack.length === 0")->IsTrue());
     isolate()->SetPrepareStackTraceCallback(nullptr);
     EXPECT_EQ(text(eval("new Error().stack")), "99");
+}
+
+TEST_F(V8CompatSafety, HostStatisticsKeepSlotsUntilTheCallbacksChange)
+{
+    struct Counts {
+        int misses = 0;
+        int lookups = 0;
+        int factories = 0;
+        int samples = 0;
+        static Counts& current()
+        {
+            return *static_cast<Counts*>(v8::Isolate::GetCurrent()->GetData(0));
+        }
+    } first, second;
+    auto lookup = [](const char* name) -> int* {
+        if (std::strcmp(name, "c:V8.CompilationCacheMisses"))
+            return nullptr;
+        ++Counts::current().lookups;
+        return &Counts::current().misses;
+    };
+    auto create = [](const char* name, int min, int max, size_t buckets) -> void* {
+        if (std::strcmp(name, "V8.CompileScriptMicroSeconds"))
+            return nullptr;
+        EXPECT_EQ(min, 0);
+        EXPECT_EQ(max, 1000000);
+        EXPECT_EQ(buckets, 50u);
+        ++Counts::current().factories;
+        return &Counts::current().samples;
+    };
+    isolate()->SetAddHistogramSampleFunction([](void* slot, int sample) {
+        EXPECT_GE(sample, 0);
+        ++*static_cast<int*>(slot);
+    });
+    for (auto* counts : { &first, &second }) {
+        isolate()->SetData(0, counts);
+        isolate()->SetCounterFunction(lookup);
+        isolate()->SetCreateHistogramFunction(create);
+        eval("30 + 1");
+        eval("30 + 2");
+        EXPECT_EQ(counts->lookups, 1);
+        EXPECT_EQ(counts->factories, 1);
+    }
+    isolate()->SetCounterFunction(nullptr);
+    isolate()->SetCreateHistogramFunction(nullptr);
+    isolate()->SetAddHistogramSampleFunction(nullptr);
+    isolate()->SetData(0, nullptr);
+    eval("30 + 3");
+    EXPECT_EQ(first.misses, 2);
+    EXPECT_EQ(second.misses, 2);
+    EXPECT_EQ(first.samples, 2);
+    EXPECT_EQ(second.samples, 2);
 }
 
 TEST_F(V8CompatSafety, UseCountersFollowTheParseAndBuiltinEntryPoints)

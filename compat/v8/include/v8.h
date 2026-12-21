@@ -2052,6 +2052,14 @@ private:
     Local<Value> m_value;
 };
 
+using CounterLookupCallback = int* (*)(const char*);
+using CreateHistogramCallback = void* (*)(const char*, int, int, size_t);
+using AddHistogramSampleCallback = void (*)(void*, int);
+enum LogEventStatus : int { kStart = 0,
+                            kEnd = 1,
+                            kLog = 2,
+                            kStamp = kLog };
+using LogEventCallback = void (*)(const char*, int);
 using MicrotaskCallback = void (*)(void*);
 using MicrotasksCompletedCallbackWithData = void (*)(Isolate*, void*);
 using MicrotasksCompletedCallback = void (*)(Isolate*);
@@ -2072,6 +2080,7 @@ using AllowWasmCodeGenerationCallback = bool (*)(Local<Context>, Local<String>);
 // V8 clients read, assign and delete these public pointer fields directly.
 // Keep nullability explicit in the adapter and convert at the API boundary.
 namespace detail {
+struct RuntimeStats;
 template <typename T>
 class PointerField {
 public:
@@ -2272,6 +2281,13 @@ public:
     };
     using UseCounterCallback = void (*)(Isolate*, UseCounterFeature);
     void SetUseCounterCallback(UseCounterCallback callback);
+    using GetExternallyAllocatedMemoryInBytesCallback = size_t (*)();
+    void SetGetExternallyAllocatedMemoryInBytesCallback(GetExternallyAllocatedMemoryInBytesCallback callback);
+    void SetEventLogger(LogEventCallback callback);
+    void SetCounterFunction(CounterLookupCallback callback);
+    void SetCreateHistogramFunction(CreateHistogramCallback callback);
+    void SetAddHistogramSampleFunction(AddHistogramSampleCallback callback);
+    void DumpAndResetStats();
 
     using AbortOnUncaughtExceptionCallback = bool (*)(Isolate*);
     using MessageCallback = void (*)(Local<Message>, Local<Value>);
@@ -2284,6 +2300,9 @@ public:
         }
         bool allow_atomics_wait;
         ResourceConstraints constraints;
+        detail::PointerField<std::remove_pointer_t<CounterLookupCallback>> counter_lookup_callback;
+        detail::PointerField<std::remove_pointer_t<CreateHistogramCallback>> create_histogram_callback;
+        detail::PointerField<std::remove_pointer_t<AddHistogramSampleCallback>> add_histogram_sample_callback;
         detail::PointerField<ArrayBuffer::Allocator> array_buffer_allocator;
         std::shared_ptr<ArrayBuffer::Allocator> array_buffer_allocator_shared;
     };
@@ -2567,6 +2586,7 @@ private:
     void scheduleMeasurements();
     void completeMeasurements();
     void collectObjectStatistics();
+    detail::RuntimeStats& runtimeStats();
     void configureHeapBudget(const ResourceConstraints& constraints);
     friend class Locker;
     friend class Unlocker;

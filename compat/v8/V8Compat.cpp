@@ -7,6 +7,7 @@
  */
 
 #include "V8CompatInternal.h"
+#include "V8Statistics.h"
 #include "v8-profiler.h"
 #include "internal/PlatformLifecycle.h"
 #include "internal/JobQueueRef.h"
@@ -809,6 +810,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         return heapBudget + std::min(youngBudget, SIZE_MAX - heapBudget);
     }
     bool measurementPosted = false;
+    std::unique_ptr<detail::RuntimeStats> stats;
     bool trackHeapObjects = g_trackHeapObjects.load(std::memory_order_relaxed);
     std::vector<detail::HeapClass> objectStats;
     size_t globalSlots = 0;
@@ -2467,6 +2469,7 @@ MaybeLocal<Value> Function::Call(Local<Context> context, Local<Value> receiver,
                                  int argc, Local<Value> argv[])
 {
     ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
+    Escargot::V8Activity activity(context->GetIsolate()->escargotVM(), Escargot::V8Activity::Kind::Execute);
     if (argc < 0 || (argc != 0 && argv == nullptr)) {
         return {};
     }
@@ -2495,6 +2498,7 @@ MaybeLocal<Object> Function::NewInstance(Local<Context> context, int argc, Local
         return {};
     }
     ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
+    Escargot::V8Activity activity(context->GetIsolate()->escargotVM(), Escargot::V8Activity::Kind::Execute);
     if (argc < 0 || (argc != 0 && argv == nullptr))
         return {};
     std::vector<Escargot::ValueRef*> arguments;
@@ -3353,6 +3357,8 @@ void Isolate::initializeVM(Optional<Escargot::VMInstanceRef*> vm)
     Escargot::Memory::addGCMarkingListener(m_impl.get());
     Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_START, Impl::markStart, m_impl.get());
     Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_END, Impl::collectionFinished, m_impl.get());
+    if (detail::RuntimeStats::enabled())
+        runtimeStats();
 }
 
 void Isolate::Deinitialize()
@@ -3361,6 +3367,10 @@ void Isolate::Deinitialize()
         return;
     if (IsInUse() || ownerThread() != std::this_thread::get_id())
         std::abort();
+    if (m_impl->stats) {
+        Escargot::V8Operations::setActivityListener(escargotVM(), nullptr, nullptr);
+        DumpAndResetStats();
+    }
     m_impl->taskTarget.reset();
     if (!m_impl->borrowedVM && escargotVM()->hasPendingJobFromAnotherThread())
         Escargot::V8Operations::cancelAsyncWaiters(escargotVM());
@@ -3468,6 +3478,12 @@ void Isolate::Initialize(Isolate* isolate, const CreateParams& params)
     ++g_threadIsolateCount;
     isolate->initializeVM({});
     isolate->SetAllowAtomicsWait(params.allow_atomics_wait);
+    if (auto callback = params.counter_lookup_callback.unwrap())
+        isolate->SetCounterFunction(callback);
+    if (auto callback = params.create_histogram_callback.unwrap())
+        isolate->SetCreateHistogramFunction(callback);
+    if (auto callback = params.add_histogram_sample_callback.unwrap())
+        isolate->SetAddHistogramSampleFunction(callback);
     isolate->SetStackLimit(reinterpret_cast<uintptr_t>(params.constraints.stack_limit()));
     isolate->configureHeapBudget(params.constraints);
     if (optimizeForSize) {
@@ -3869,6 +3885,46 @@ void Isolate::AtomicsWaitWakeHandle::Wake()
     Escargot::V8Operations::wakeWaiter(m_item);
 }
 
+detail::RuntimeStats& Isolate::runtimeStats()
+{
+    if (!m_impl->stats) {
+        m_impl->stats = std::make_unique<detail::RuntimeStats>();
+        Escargot::V8Operations::setActivityListener(escargotVM(), detail::RuntimeStats::activity, m_impl->stats.get());
+    }
+    return *m_impl->stats;
+}
+
+void Isolate::SetGetExternallyAllocatedMemoryInBytesCallback(GetExternallyAllocatedMemoryInBytesCallback callback)
+{
+    runtimeStats().external = callback;
+}
+
+void Isolate::SetEventLogger(LogEventCallback callback)
+{
+    runtimeStats().logger = callback;
+}
+
+void Isolate::SetCounterFunction(CounterLookupCallback callback)
+{
+    runtimeStats().setLookup(callback);
+}
+
+void Isolate::SetCreateHistogramFunction(CreateHistogramCallback callback)
+{
+    runtimeStats().setFactory(callback);
+}
+
+void Isolate::SetAddHistogramSampleFunction(AddHistogramSampleCallback callback)
+{
+    runtimeStats().addSample = callback;
+}
+
+void Isolate::DumpAndResetStats()
+{
+    if (m_impl->stats)
+        m_impl->stats->dump();
+}
+
 void Isolate::SetUseCounterCallback(UseCounterCallback callback)
 {
     m_impl->useCounter = callback ? Optional<UseCounterCallback>(callback) : std::nullopt;
@@ -4042,6 +4098,7 @@ void Isolate::RequestGarbageCollectionForTesting(GarbageCollectionType)
 
 void Isolate::LowMemoryNotification()
 {
+    Escargot::V8Activity activity(escargotVM(), Escargot::V8Activity::Kind::LowMemory);
     for (GCCallback callback : m_impl->gcPrologueCallbacks) {
         callback(this, kGCTypeMarkSweepCompact, kNoGCCallbackFlags);
     }
@@ -4522,6 +4579,8 @@ void Isolate::drainWeakSecondPasses()
             collectObjectStatistics();
         else
             m_impl->statsEpoch = m_impl->gcEpoch;
+        if (m_impl->stats)
+            m_impl->stats->afterGC();
     }
     if (!m_impl->measurements.empty())
         scheduleMeasurements();
@@ -5912,6 +5971,7 @@ MaybeLocal<Value> Script::Run(Local<Context> context)
         return fresh->Run(context);
     }
     ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
+    Escargot::V8Activity activity(context->GetIsolate()->escargotVM(), Escargot::V8Activity::Kind::Execute);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
         [](Escargot::ExecutionStateRef* state, Escargot::ScriptRef* script) {
@@ -6627,7 +6687,7 @@ static bool applyFlag(std::string flag)
     else if (flag == "--nooptimize-for-size" || flag == "--no-optimize-for-size")
         g_optimizeForSize = false;
     else
-        return false;
+        return detail::RuntimeStats::setFlag(flag);
     return true;
 }
 
@@ -6683,6 +6743,7 @@ bool V8::Dispose()
     }
     g_trackHeapObjects = false;
     g_perContextSharedArrayBuffer = false;
+    detail::RuntimeStats::resetFlags();
     g_optimizeForSize = false;
     lock.unlock();
     detail::clearExtensions();

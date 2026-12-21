@@ -248,6 +248,7 @@ MaybeLocal<Value> Module::Evaluate(Local<Context> context)
     if (context.IsEmpty() || context->escargotContext() != m_script.get()->context()
         || (status != kInstantiated && status != kEvaluated && status != kErrored))
         return {};
+    Escargot::V8Activity activity(context->GetIsolate()->escargotVM(), Escargot::V8Activity::Kind::Execute);
     return detail::evaluateLocal<Value>(context, [&](Escargot::ExecutionStateRef* state) {
         return V8Operations::evaluateModule(state, m_script.get());
     });

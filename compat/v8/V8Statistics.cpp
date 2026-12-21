@@ -1,0 +1,238 @@
+/*
+ * Copyright (c) 2026-present Samsung Electronics Co., Ltd
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License, version 2.1 or
+ * (at your option) any later version.
+ */
+
+#include "V8Statistics.h"
+#include "V8Operations.h"
+#include <algorithm>
+#include <atomic>
+#include <climits>
+#include <cstdio>
+
+namespace v8 {
+namespace detail {
+
+namespace {
+std::atomic<bool> logTimers{ false };
+std::atomic<bool> runtimeCalls{ false };
+std::atomic<bool> verboseGC{ false };
+
+struct Dispatch {
+    explicit Dispatch(bool& active)
+        : flag(active)
+    {
+        flag = true;
+    }
+    ~Dispatch() { flag = false; }
+    bool& flag;
+};
+} // namespace
+
+bool RuntimeStats::setFlag(const std::string& flag)
+{
+    if (flag.compare(0, 2, "--") != 0)
+        return false;
+    bool enable = flag.compare(0, 4, "--no") != 0;
+    auto option = flag.substr(enable ? 2 : flag[4] == '-' ? 5
+                                                          : 4);
+    if (option == "log-timer-events")
+        logTimers = enable;
+    else if (option == "runtime-call-stats" || option == "rcs")
+        runtimeCalls = enable;
+    else if (option == "trace-gc-verbose")
+        verboseGC = enable;
+    else
+        return false;
+    return true;
+}
+
+void RuntimeStats::resetFlags()
+{
+    logTimers = false;
+    runtimeCalls = false;
+    verboseGC = false;
+}
+
+bool RuntimeStats::enabled()
+{
+    return runtimeCalls || verboseGC;
+}
+
+void RuntimeStats::setLookup(CounterLookupCallback callback)
+{
+    m_lookup = callback;
+    m_counters.clear();
+    ++m_revision;
+}
+
+void RuntimeStats::setFactory(CreateHistogramCallback callback)
+{
+    m_create = callback;
+    m_histograms.clear();
+    ++m_revision;
+}
+
+// Host-owned counter slots, including unavailable counters, stay cached
+// until the lookup changes. The callback may itself replace the lookup.
+Optional<int*> RuntimeStats::counter(const char* name)
+{
+    auto lookup = m_lookup.unwrap();
+    if (!lookup)
+        return {};
+    auto it = m_counters.find(name);
+    if (it != m_counters.end())
+        return it->second;
+    size_t revision = m_revision;
+    auto* slot = lookup(name);
+    if (revision != m_revision)
+        return {};
+    auto& result = m_counters[name];
+    if (slot)
+        result = slot;
+    return result;
+}
+
+// Retry missing histograms on the next measurement. Do not deliver an
+// old sample to a new factory if the host changes it inside a timer.
+void RuntimeStats::prepare(const char* name, int min, int max, size_t buckets)
+{
+    auto create = m_create.unwrap();
+    if (!create || m_histograms.find(name) != m_histograms.end())
+        return;
+    size_t revision = m_revision;
+    auto* handle = create(name, min, max, buckets);
+    if (handle && revision == m_revision)
+        m_histograms.emplace(name, handle);
+}
+
+void RuntimeStats::sample(const char* name, size_t value)
+{
+    auto it = m_histograms.find(name);
+    if (it != m_histograms.end()) {
+        if (auto add = addSample.unwrap())
+            add(it->second, static_cast<int>(std::min<size_t>(value, INT_MAX)));
+    }
+}
+
+void RuntimeStats::event(const char* name, bool start)
+{
+    if (logTimers) {
+        if (auto notify = logger.unwrap())
+            notify(name, start ? kStart : kEnd);
+    }
+}
+
+bool RuntimeStats::activity(void* data, Kind kind, bool start, int64_t micros)
+{
+    auto& stats = *static_cast<RuntimeStats*>(data);
+    if (stats.m_dispatching)
+        return false;
+    if (start && !runtimeCalls && !(logTimers && stats.logger.unwrap())
+        && !(kind == Kind::Script && stats.m_lookup.unwrap())
+        && !(kind != Kind::Execute && stats.m_create.unwrap()))
+        return false;
+    Dispatch guard(stats.m_dispatching);
+    stats.record(kind, start, micros);
+    return true;
+}
+
+void RuntimeStats::record(Kind kind, bool start, int64_t micros)
+{
+    if (!start && runtimeCalls) {
+        auto& total = m_totals[static_cast<size_t>(kind)];
+        ++total.calls;
+        total.micros += micros;
+    }
+    auto measure = [&](const char* name, int max = 1000000, bool log = true) {
+        if (start)
+            prepare(name, 0, max);
+        else
+            sample(name, micros);
+        if (log)
+            event(name, start);
+    };
+    switch (kind) {
+    case Kind::Script:
+        if (start) {
+            measure("V8.CompileScriptMicroSeconds");
+            auto misses = counter("c:V8.CompilationCacheMisses");
+            if (misses && *misses.value() < INT_MAX)
+                ++*misses.value();
+            event("V8.CompileCode", true);
+        }
+        measure("V8.CompileMicroSeconds");
+        if (!start) {
+            event("V8.CompileCode", false);
+            measure("V8.CompileScriptMicroSeconds");
+        }
+        break;
+    case Kind::Eval:
+    case Kind::Lazy:
+        if (start)
+            event("V8.CompileCode", true);
+        if (kind == Kind::Eval)
+            measure("V8.CompileEvalMicroSeconds");
+        else
+            measure("V8.CompileLazyMicroSeconds", 10000000, false);
+        if (!start)
+            event("V8.CompileCode", false);
+        break;
+    case Kind::Execute:
+        event(start ? "V8.Execute" : "V8.ExecuteMicroSeconds", start);
+        event(start ? "V8.ExecuteMicroSeconds" : "V8.Execute", start);
+        break;
+    case Kind::LowMemory:
+        if (start)
+            prepare("V8.GCLowMemoryNotification", 0, 10000);
+        else
+            sample("V8.GCLowMemoryNotification", micros / 1000);
+        event("V8.GCLowMemoryNotification", start);
+        break;
+    case Kind::Count:
+        break;
+    }
+}
+
+void RuntimeStats::afterGC()
+{
+    if (m_dispatching || (!m_create.unwrap() && !m_lookup.unwrap() && !verboseGC))
+        return;
+    Dispatch guard(m_dispatching);
+    size_t capacity, free;
+    Escargot::V8Operations::heapUsage(capacity, free);
+    size_t used = capacity - free;
+    if (auto alive = counter("c:V8.AliveAfterLastGC"))
+        *alive.value() = static_cast<int>(std::min<size_t>(used, INT_MAX));
+    m_peakCommitted = std::max(m_peakCommitted, capacity);
+    auto memory = [&](const char* name, size_t bytes) {
+        prepare(name, 1000, 500000);
+        sample(name, bytes / 1024);
+    };
+    memory("V8.MemoryHeapSampleTotalCommitted", capacity);
+    memory("V8.MemoryHeapSampleMaximumCommitted", m_peakCommitted);
+    memory("V8.MemoryHeapSampleTotalUsed", used);
+    if (verboseGC) {
+        std::fprintf(stderr, "Escargot heap %zu KiB used, %zu KiB committed\n", used / 1024, capacity / 1024);
+        if (auto readExternal = external.unwrap())
+            std::fprintf(stderr, "External memory global %zu KB\n", readExternal() / 1024);
+    }
+}
+
+void RuntimeStats::dump()
+{
+    const char* names[] = { "CompileScript", "CompileEval", "CompileLazy", "Execute", "GCLowMemoryNotification" };
+    static_assert(sizeof(names) / sizeof(names[0]) == static_cast<size_t>(Kind::Count));
+    for (size_t i = 0; i < m_totals.size(); ++i) {
+        auto& total = m_totals[i];
+        if (total.calls)
+            std::fprintf(stdout, "%s %.3f ms %llu calls\n", names[i], total.micros / 1000.0, static_cast<unsigned long long>(total.calls));
+        total = {};
+    }
+}
+
+} // namespace detail
+} // namespace v8

@@ -10,6 +10,7 @@
 #define ESCARGOT_V8_OPERATIONS_H
 
 #include <EscargotPublic.h>
+#include "V8Activity.h"
 #include <functional>
 #include <memory>
 #include <vector>
@@ -222,6 +223,7 @@ public:
                            Terminated,
                            Stopped,
                            NotEqual };
+    static void setActivityListener(VMInstanceRef* vm, V8Activity::Listener listener, void* data);
     using UseCounterCallback = void (*)(VMInstanceRef*, unsigned);
     static void setUseCounterCallback(VMInstanceRef* vm, UseCounterCallback callback);
     using WaitCallback = std::shared_ptr<void> (*)(ExecutionStateRef*, WaitEvent, ValueRef*, size_t, int64_t, double, void*);
