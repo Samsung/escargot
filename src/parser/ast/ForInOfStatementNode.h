@@ -333,7 +333,12 @@ public:
                 data.m_dstIndex = iteratorNextData.m_returnRegisterIndex;
                 data.m_dstStateIndex = REGISTER_LIMIT;
                 data.m_tailDataLength = tailDataLength;
-                codeBlock->pushCode(ExecutionPause(ByteCodeLOC(m_loc.index), data), &newContext, this->m_loc.index);
+                size_t index = m_loc.index;
+                if (codeBlock->m_codeBlock->context()->useV8SourcePositions()) {
+                    Node* binding = m_left->type() == VariableDeclaration ? m_left->asVariableDeclaration()->bindingForIteration() : m_left;
+                    index = binding->m_loc.index;
+                }
+                codeBlock->pushCode(ExecutionPause(ByteCodeLOC(index), data), &newContext, index);
 
                 // If Type(nextResult) is not Object, throw a TypeError exception.
                 IteratorOperation::IteratorTestResultIsObjectData iteratorTestResultIsObjectData;

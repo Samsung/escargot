@@ -153,23 +153,7 @@ void initializePlatformIfNeeded()
     }
 }
 
-class CallbackStateScope {
-public:
-    explicit CallbackStateScope(Escargot::ExecutionStateRef* state)
-        : m_previous(g_callbackState)
-    {
-        g_callbackState = state;
-        ++g_callbackDepth;
-    }
-    ~CallbackStateScope()
-    {
-        g_callbackState = m_previous;
-        --g_callbackDepth;
-    }
-
-private:
-    Optional<Escargot::ExecutionStateRef*> m_previous;
-};
+using detail::CallbackStateScope;
 
 using ScriptHolder = Escargot::PersistentRefHolder<Escargot::ScriptRef>;
 
@@ -509,6 +493,19 @@ Escargot::ValueRef* runFunctionTemplateCallback(
 }
 
 } // namespace
+
+detail::CallbackStateScope::CallbackStateScope(Escargot::ExecutionStateRef* state)
+    : m_previous(g_callbackState)
+{
+    g_callbackState = state;
+    ++g_callbackDepth;
+}
+
+detail::CallbackStateScope::~CallbackStateScope()
+{
+    g_callbackState = m_previous;
+    --g_callbackDepth;
+}
 
 // A failed parse has no ScriptRef. Retain the source and origin independently
 // of the handles used to compile it, just as for a successfully parsed script.
@@ -6040,13 +6037,14 @@ Local<StackFrame> StackTrace::GetFrame(Isolate* isolate, int index) const
 
 Message::Message(Isolate* isolate, std::string text, std::string sourceName,
                  Source source, int line, int column,
-                 StackTrace::Capture trace)
+                 StackTrace::Capture trace, bool uncaught)
     : m_isolate(isolate)
     , m_text(std::move(text))
     , m_sourceName(std::move(sourceName))
     , m_source(std::move(source))
     , m_line(line)
     , m_column(column)
+    , m_uncaught(uncaught)
     , m_trace(std::move(trace))
 {
 }
@@ -6055,7 +6053,7 @@ Data* Message::clone() const { return new Message(*this); }
 
 Local<String> Message::Get() const
 {
-    return String::NewFromUtf8(m_isolate, ("Uncaught " + m_text).c_str()).ToLocalChecked();
+    return String::NewFromUtf8(m_isolate, (m_uncaught ? "Uncaught " + m_text : m_text).c_str()).ToLocalChecked();
 }
 
 ScriptOrigin Message::GetScriptOrigin() const

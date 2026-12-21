@@ -9292,6 +9292,41 @@ TEST_F(V8CompatModules, ErrorsReachTheHostAtTheRightStage)
     EXPECT_TRUE(main->GetException()->StrictEquals(promise->Result()));
 }
 
+TEST_F(V8CompatModules, ReportOnlyTheCurrentSuspendedModuleInAnAsyncGraph)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    first = compile("first", "await 0;\n  await new Promise(resolve => globalThis.finish = resolve);");
+    second = compile("second", "import 'first'; await 1;");
+    main = compile("main", "import 'second'; import 'first'");
+    ASSERT_TRUE(main->InstantiateModule(context, resolve).FromJust());
+    EXPECT_TRUE(main->GetStalledTopLevelAwaitMessages(isolate()).first.empty());
+    auto result = main->Evaluate(context).ToLocalChecked().As<v8::Promise>();
+    auto before = main->GetStalledTopLevelAwaitMessages(isolate());
+    ASSERT_EQ(1u, before.first.size());
+    ASSERT_EQ(1u, before.second.size());
+    EXPECT_TRUE(first == before.first.front());
+    EXPECT_EQ(0, before.second.front()->GetStartPosition());
+
+    isolate()->PerformMicrotaskCheckpoint();
+    isolate()->LowMemoryNotification();
+    auto after = main->GetStalledTopLevelAwaitMessages(isolate());
+    ASSERT_EQ(1u, after.first.size());
+    ASSERT_EQ(1u, after.second.size());
+    EXPECT_TRUE(first == after.first.front());
+    auto message = after.second.front();
+    EXPECT_EQ("Top-level await promise never resolved", text(message->Get()));
+    EXPECT_EQ("first", text(message->GetScriptResourceName()));
+    EXPECT_EQ(2, message->GetLineNumber(context).FromJust());
+    EXPECT_EQ(2, message->GetStartColumn());
+    EXPECT_EQ(11, message->GetStartPosition());
+    EXPECT_EQ(12, message->GetEndPosition());
+    EXPECT_EQ(0, before.second.front()->GetStartPosition());
+    eval("finish()");
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(v8::Promise::kFulfilled, result->State());
+    EXPECT_TRUE(main->GetStalledTopLevelAwaitMessages(isolate()).first.empty());
+}
+
 TEST_F(V8CompatModules, CyclesAndAsyncDependenciesKeepLiveBindings)
 {
     main = compile("main", "import { f } from 'first'; import { y } from 'second';"

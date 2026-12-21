@@ -17,6 +17,15 @@
 namespace v8 {
 namespace detail {
 
+class CallbackStateScope {
+public:
+    explicit CallbackStateScope(Escargot::ExecutionStateRef* state);
+    ~CallbackStateScope();
+
+private:
+    Optional<Escargot::ExecutionStateRef*> m_previous;
+};
+
 class CompilationTimer {
     using Clock = std::chrono::steady_clock;
 

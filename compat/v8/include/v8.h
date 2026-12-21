@@ -2942,6 +2942,7 @@ public:
     }
     bool HasTopLevelAwait() const;
     bool IsGraphAsync() const;
+    std::pair<LocalVector<Module>, LocalVector<Message>> GetStalledTopLevelAwaitMessages(Isolate* isolate);
     bool IsSourceTextModule() const;
     bool IsSyntheticModule() const;
     Maybe<bool> InstantiateModule(Local<Context> context, ResolveCallback callback);
@@ -3206,7 +3207,7 @@ public:
 
     Message(Isolate* isolate, std::string text, std::string sourceName,
             Source source, int line, int column,
-            StackTrace::Capture trace);
+            StackTrace::Capture trace, bool uncaught = true);
     Data* clone() const override;
     const void* identity() const override { return this; }
     Isolate* GetIsolate() const { return m_isolate; }
@@ -3239,6 +3240,7 @@ private:
     Source m_source;
     int m_line;
     int m_column;
+    bool m_uncaught;
     StackTrace::Capture m_trace;
 };
 

@@ -156,6 +156,11 @@ public:
         Vector<Script*, GCUtil::gc_malloc_allocator<Script*>> m_asyncParentModules;
         // [[PendingAsyncDependencies]]
         Optional<size_t> m_pendingAsyncDependencies;
+#if defined(ESCARGOT_V8_COMPAT)
+        // A suspended module can resume at another await before diagnostics
+        // are requested. Resolve this offset lazily against the live code.
+        size_t m_awaitByteCodePosition = SIZE_MAX;
+#endif
 
         Vector<PromiseObject*, GCUtil::gc_malloc_allocator<PromiseObject*>> m_asyncPendingPromises;
 

@@ -80,6 +80,7 @@ public:
     static ModuleRequestInfo moduleRequest(ScriptRef* script, size_t index);
     static void resolveModule(ScriptRef* script, size_t index, OptionalRef<ScriptRef> target);
     static bool hasTopLevelAwait(ScriptRef* script);
+    static Evaluator::LOC stalledAwait(ScriptRef* script);
     static ValueRef* evaluateModule(ExecutionStateRef* state, ScriptRef* script);
     static ValueRef* continuationData(VMInstanceRef* vm);
     static void setContinuationData(VMInstanceRef* vm, ValueRef* value);

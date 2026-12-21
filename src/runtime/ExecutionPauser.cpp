@@ -27,6 +27,7 @@
 #include "runtime/IteratorObject.h"
 #include "runtime/PromiseObject.h"
 #if defined(ESCARGOT_V8_COMPAT)
+#include "parser/Script.h"
 #include "runtime/VMInstance.h"
 #endif
 #include "interpreter/ByteCodeInterpreter.h"
@@ -342,6 +343,16 @@ void ExecutionPauser::pause(ExecutionState& state, Value returnValue, size_t tai
     Object* pauser = self->m_sourceObject;
     self->m_executionState = &state;
     self->m_byteCodePosition = nextProgramCounter;
+#if defined(ESCARGOT_V8_COMPAT)
+    if (reason == PauseReason::Await && self->m_byteCodeBlock->codeBlock()->isGlobalCodeBlock()) {
+        auto* block = self->m_byteCodeBlock;
+        auto* script = block->codeBlock()->script();
+        if (script->isModule() && script->topCodeBlock() == block->codeBlock()) {
+            size_t offset = state.m_programCounter - reinterpret_cast<size_t>(block->m_code.data());
+            script->moduleData()->m_awaitByteCodePosition = offset < block->m_code.size() ? offset : SIZE_MAX;
+        }
+    }
+#endif
     self->m_resumeValueStore = resumeValueStore;
     self->m_resumeStateStore = resumeStateStore;
 

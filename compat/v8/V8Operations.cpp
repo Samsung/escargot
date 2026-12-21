@@ -1810,6 +1810,22 @@ bool V8Operations::hasTopLevelAwait(ScriptRef* script)
     return native->topCodeBlock() && native->topCodeBlock()->isAsync();
 }
 
+Evaluator::LOC V8Operations::stalledAwait(ScriptRef* script)
+{
+    auto* native = toImpl(script);
+    auto* data = native->moduleData();
+    if (data->m_asyncEvaluating && data->m_awaitByteCodePosition != SIZE_MAX && hasTopLevelAwait(script)) {
+        auto* code = native->topCodeBlock();
+        Optional<ByteCodeBlock*> block = code->byteCodeBlock();
+        if (block && data->m_awaitByteCodePosition < block->m_code.size()) {
+            ByteCodeLOCData locations;
+            auto loc = block->computeNodeLOCFromByteCode(code->context(), data->m_awaitByteCodePosition, code, &locations);
+            return { loc.line, loc.column, loc.index };
+        }
+    }
+    return { 0, 0, SIZE_MAX };
+}
+
 ValueRef* V8Operations::evaluateModule(ExecutionStateRef* state, ScriptRef* script)
 {
     auto* native = toImpl(script);

@@ -29,6 +29,7 @@ struct SyntheticModuleSteps final : V8Operations::SyntheticModuleData {
     {
         auto* isolate = Isolate::GetCurrent();
         HandleScope handles(isolate);
+        detail::CallbackStateScope callback(state);
         auto context = isolate->GetCurrentContext();
         auto result = static_cast<SyntheticModuleSteps*>(data)->steps(context, isolate->makeLocal<Module>(script));
         if (auto error = isolate->takeException())
@@ -202,6 +203,38 @@ bool Module::IsGraphAsync() const
         }
     }
     return false;
+}
+
+std::pair<LocalVector<Module>, LocalVector<Message>> Module::GetStalledTopLevelAwaitMessages(Isolate* isolate)
+{
+    LocalVector<Module> modules(isolate);
+    LocalVector<Message> messages(isolate);
+    std::unordered_set<Escargot::ScriptRef*> visited;
+    std::vector<Escargot::ScriptRef*> pending{ m_script.get() };
+    while (!pending.empty()) {
+        auto* script = pending.back();
+        pending.pop_back();
+        if (!visited.insert(script).second)
+            continue;
+        auto location = V8Operations::stalledAwait(script);
+        if (location.index != SIZE_MAX) {
+            Message::Source source;
+            source.script = std::make_shared<Escargot::PersistentRefHolder<Escargot::ScriptRef>>(script);
+            source.index = location.index;
+            modules.push_back(isolate->makeLocal<Module>(script));
+            messages.push_back(isolate->makeLocal<Message>(isolate, "Top-level await promise never resolved", std::string(),
+                                                           std::move(source), location.line, location.column - 1, StackTrace::Capture(), false));
+            continue;
+        }
+        // Visit dependencies in source order and report only the modules
+        // actually suspended, excluding parents waiting for their imports.
+        for (size_t i = script->moduleRequestsLength(); i > 0; --i) {
+            auto target = V8Operations::moduleRequest(script, i - 1).resolved;
+            if (target.hasValue())
+                pending.push_back(target.value());
+        }
+    }
+    return { std::move(modules), std::move(messages) };
 }
 
 Local<UnboundModuleScript> Module::GetUnboundModuleScript()
