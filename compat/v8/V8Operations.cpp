@@ -18,6 +18,9 @@
 #include "parser/ast/CommonASTData.h"
 #include "runtime/Context.h"
 #include "runtime/V8SourcePolicy.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8ErrorStack.h"
+#endif
 #include "runtime/Environment.h"
 #include "runtime/DateObject.h"
 #include "runtime/GlobalObject.h"
@@ -41,6 +44,7 @@
 #include "runtime/NativeFunctionObject.h"
 #include "runtime/BoundFunctionObject.h"
 #include "runtime/ScriptFunctionObject.h"
+#include "runtime/ScriptClassConstructorFunctionObject.h"
 #include "runtime/BigInt.h"
 #include "runtime/ErrorObject.h"
 #include "api/internal/ValueAdapter.h"
@@ -66,6 +70,8 @@ struct V8VMData : public gc {
     GC_word bufferEpoch = 0;
     bool allowAtomicsWait = true;
     Optional<V8Operations::SourcePolicy> policy;
+    Optional<V8Operations::StackFormatter> formatter;
+    bool formattingStack = false;
     HashSet<PointerValue*, std::hash<PointerValue*>, std::equal_to<PointerValue*>, GCUtil::gc_malloc_allocator<PointerValue*>> keptObjects;
 
     // Compact only after a collection. The collector clears the stable
@@ -375,6 +381,243 @@ static String* errorDetail(ExecutionState& state, Object* object)
     builder.appendString(": ");
     builder.appendString(message.asString());
     return builder.finalize(&state);
+}
+
+ValueRef* V8Operations::stackHeader(ExecutionStateRef* state, ObjectRef* object)
+{
+    return toRef(errorDetail(*toImpl(state), toImpl(object)));
+}
+
+struct V8StackDetails : public gc {
+    struct Frame {
+        Optional<FunctionObject*> function;
+        Value receiver;
+        bool constructor;
+    };
+    Vector<Frame, GCUtil::gc_malloc_allocator<Frame>> frames;
+    Value formatted{ Value::EmptyValue };
+    size_t start = 0;
+    size_t count = 0;
+};
+
+void V8Operations::setStackFormatter(VMInstanceRef* vm, StackFormatter formatter)
+{
+    if (auto data = toImpl(vm)->v8Data())
+        data->formatter = formatter;
+}
+
+static Optional<StackTraceData*> findCapturedStack(Value receiver, Optional<Object*>& owner)
+{
+    if (!receiver.isObject())
+        return nullptr;
+    owner = receiver.asObject();
+    while (owner && !owner->isProxyObject()) {
+        if (owner->isErrorObject())
+            return owner->asErrorObject()->stackTraceData();
+        if (owner->hasExtendedExtraData() && owner->ensureExtendedExtraData()->m_capturedStack)
+            return owner->ensureExtendedExtraData()->m_capturedStack;
+        owner = owner->rawInternalPrototypeObject();
+    }
+    return nullptr;
+}
+
+static Value setCapturedStack(ExecutionState&, Value receiver, size_t argc, Value* argv, Optional<Object*>)
+{
+    Optional<Object*> owner;
+    auto trace = findCapturedStack(receiver, owner);
+    if (trace && trace->v8Details) {
+        auto* details = trace->v8Details.value();
+        details->formatted = argc ? argv[0] : Value();
+        details->frames.clear();
+    }
+    return Value();
+}
+
+OptionalRef<StringRef> V8Operations::stackMethodName(ObjectRef* receiver, FunctionObjectRef* callee, StringRef* functionName)
+{
+    OptionalRef<StringRef> found;
+    Optional<Object*> current = toImpl(receiver);
+    while (current && !current->isProxyObject()) {
+        auto* holder = current.value();
+        if (holder->isGlobalObjectProxyObject()) {
+            current = holder->asGlobalObjectProxyObject()->target().unwrap();
+            continue;
+        }
+        auto* shape = holder->structure();
+        for (size_t i = 0; i < shape->propertyCount(); ++i) {
+            if (shape->isIndexProperty(i) || !shape->propertyDescriptor(i).isPlainDataProperty()
+                || Value(holder->m_values[i]) != Value(toImpl(callee)))
+                continue;
+            auto key = shape->nonIndexPropertyName(i).toValue();
+            if (!key.isString())
+                continue;
+            if (key.asString()->equals(toImpl(functionName)))
+                return functionName;
+            if (!shape->propertyDescriptor(i).isEnumerable())
+                continue;
+            if (found)
+                return nullptr;
+            found = toRef(key.asString());
+        }
+        current = holder->rawInternalPrototypeObject();
+    }
+    return found;
+}
+
+static Value getCapturedStack(ExecutionState& state, Value receiver, size_t, Value*, Optional<Object*>)
+{
+    Optional<Object*> owner;
+    auto trace = findCapturedStack(receiver, owner);
+    if (!trace || !trace->v8Details || !owner)
+        return Value();
+    auto* details = trace->v8Details.value();
+    if (!details->formatted.isEmpty())
+        return details->formatted;
+    auto* context = state.context();
+    auto data = context->vmInstance()->v8Data();
+    if (!data || !data->formatter)
+        return errorDetail(state, owner.value());
+
+    GCManagedVector<V8Operations::CallSite> sites(details->count);
+    bool strict = false;
+    size_t index = 0;
+    for (size_t i = details->start; i < trace->gcValues.size() && index < sites.size(); ++i) {
+        size_t pc = trace->nonGCValues[i].byteCodePosition;
+        if (pc == SIZE_MAX)
+            continue;
+        auto* block = trace->gcValues[i].byteCodeBlock;
+        auto* code = block->codeBlock();
+        if (code->context() != context)
+            continue;
+        auto& saved = details->frames[i];
+        auto& site = sites[index++];
+        ByteCodeLOCData locData;
+        auto loc = block->computeNodeLOCFromByteCode(context, pc, code, &locData);
+        auto& frame = site.frame;
+        frame.script = toRef(code->script());
+        frame.srcName = toRef(code->script()->srcName());
+        frame.functionName = toRef(code->functionName().string());
+        frame.loc.index = loc.index;
+        frame.loc.line = loc.line;
+        frame.loc.column = loc.column;
+        frame.isAssociatedWithJavaScriptCode = true;
+        frame.isEval = code->isEvalCode();
+        frame.isFunction = saved.function.hasValue();
+        if (saved.function) {
+            auto start = code->functionStart();
+            site.enclosingLine = static_cast<int>(start.line);
+            site.enclosingColumn = static_cast<int>(start.column) + 1;
+        }
+        frame.isConstructor = saved.constructor;
+        if (saved.function) {
+            auto* debugName = V8Operations::functionName(toRef(&state), toRef(saved.function.value()), V8Operations::FunctionName::Debug);
+            if (debugName->isString())
+                frame.functionName = debugName->asString();
+        }
+        if (saved.receiver.isObject()) {
+            auto* object = saved.receiver.asObject();
+            site.topLevel = !saved.constructor && (object->isGlobalObjectProxyObject() || object->isGlobalObject());
+            if (!saved.constructor && !site.topLevel && !object->isProxyObject())
+                site.typeName = toRef(object->constructorName(state, false));
+            if (saved.function)
+                site.methodName = V8Operations::stackMethodName(toRef(object), toRef(saved.function.value()), frame.functionName);
+        } else {
+            site.topLevel = saved.receiver.isUndefinedOrNull();
+        }
+        // A strict frame hides both itself and its callers from the
+        // getFunction() and getThis() reflection APIs.
+        strict |= code->isStrict();
+        if (!strict) {
+            if (saved.function)
+                frame.callee = toRef(saved.function.value());
+            site.receiver = toRef(saved.receiver);
+        }
+    }
+    struct FormatScope {
+        bool& active;
+        bool previous;
+        explicit FormatScope(bool& active)
+            : active(active)
+            , previous(active)
+        {
+            active = true;
+        }
+        ~FormatScope() { active = previous; }
+    } scope(data->formattingStack);
+    Value result = toImpl(data->formatter.value()(toRef(&state), toRef(owner.value()), toRef(context->globalObject()->error()), sites, scope.previous));
+    if (!scope.previous) {
+        details->formatted = result;
+        details->frames.clear();
+    }
+    return result;
+}
+
+void V8ErrorStack::install(ExecutionState& state, Object* target, Optional<FunctionObject*> skip)
+{
+    auto* ctx = state.context();
+    if (!target->isExtensible(state))
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Cannot define property stack, object is not extensible");
+    auto name = ObjectPropertyName(ctx->staticStrings().stack);
+    auto current = target->getOwnProperty(state, name);
+    if (current.hasValue() && !current.isConfigurable())
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Cannot redefine property: stack");
+    auto empty = AtomicString::fromLiteral(state, "");
+    JSGetterSetter accessors(
+        new NativeFunctionObject(state, NativeFunctionInfo(empty, getCapturedStack, 0, NativeFunctionInfo::Strict)),
+        new NativeFunctionObject(state, NativeFunctionInfo(empty, setCapturedStack, 1, NativeFunctionInfo::Strict)));
+    target->defineOwnPropertyThrowsException(state, name, ObjectPropertyDescriptor(accessors, static_cast<ObjectPropertyDescriptor::PresentAttribute>(ObjectPropertyDescriptor::ConfigurablePresent | ObjectPropertyDescriptor::NonEnumerablePresent)));
+
+    StackTraceDataOnStackVector frames;
+    SandBox::createStackTrace(frames, state);
+    auto* trace = StackTraceData::create(frames);
+    auto* details = new V8StackDetails();
+    trace->v8Details = details;
+    if (target->isErrorObject())
+        target->asErrorObject()->setStackTraceData(trace);
+    else
+        target->ensureExtendedExtraData()->m_capturedStack = trace;
+
+    auto limit = dataProperty(state, ctx->globalObject()->error(), ObjectPropertyName(state, String::fromASCII("stackTraceLimit")));
+    if (!limit.isNumber()) {
+        details->formatted = Value();
+        return;
+    }
+    size_t maxFrames = static_cast<size_t>(V8Operations::stackTraceLimit(toRef(&state)));
+    if (skip) {
+        details->start = frames.size();
+        for (size_t i = 0; i < frames.size(); ++i) {
+            if (frames[i].callee.unwrap() == skip.value()) {
+                details->start = i + 1;
+                break;
+            }
+        }
+    }
+    for (size_t i = 0; i < frames.size() && details->count < maxFrames; ++i) {
+        const auto& frame = frames[i];
+        if (i < details->start || trace->nonGCValues[i].byteCodePosition == SIZE_MAX
+            || trace->gcValues[i].byteCodeBlock->codeBlock()->context() != ctx) {
+            details->frames.pushBack({ nullptr, Value(), false });
+            continue;
+        }
+        ++details->count;
+        details->frames.pushBack({ frame.callee, frame.receiver, frame.isConstructor });
+    }
+}
+
+Value V8ErrorStack::capture(ExecutionState& state, Value, size_t argc, Value* argv, Optional<Object*>)
+{
+    if (!argc || !argv[0].isObject())
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "invalid_argument");
+    Optional<FunctionObject*> skip;
+    if (argc > 1 && argv[1].isObject() && argv[1].asObject()->isFunctionObject())
+        skip = argv[1].asObject()->asFunctionObject();
+    install(state, argv[0].asObject(), skip);
+    return Value();
+}
+
+void V8Operations::captureStack(ExecutionStateRef* state, ObjectRef* object)
+{
+    V8ErrorStack::install(*toImpl(state), toImpl(object));
 }
 
 static String* objectTag(ExecutionState& state, Object* object)
@@ -1226,6 +1469,116 @@ ValueRef* V8Operations::boundFunction(ValueRef* function)
     return ValueRef::createUndefined();
 }
 
+// Recover the assignment path lazily. This is debug metadata and must
+// not affect the function's JavaScript name or add fields to every closure.
+static String* inferredName(String* source, size_t pos, String* fallback)
+{
+    if (!pos || pos > source->length())
+        return fallback;
+    auto previous = [&]() -> char16_t {
+        while (pos && EscargotLexer::isWhiteSpaceOrLineTerminator(source->charAt(pos - 1)))
+            --pos;
+        return pos ? source->charAt(pos - 1) : 0;
+    };
+    auto word = [&]() -> Optional<String*> {
+        previous();
+        auto end = pos;
+        while (pos) {
+            auto c = source->charAt(pos - 1);
+            if (c < 128 ? !(EscargotLexer::g_asciiRangeCharMap[c] & EscargotLexer::LexerIsCharIdent) : EscargotLexer::isWhiteSpaceOrLineTerminator(c))
+                break;
+            --pos;
+        }
+        if (end == pos)
+            return nullptr;
+        return source->substring(pos, end);
+    };
+    Vector<String*, GCUtil::gc_malloc_allocator<String*>> names;
+    auto readName = [&]() -> bool {
+        auto c = previous();
+        if (c == u']') {
+            --pos;
+            auto quote = previous();
+            if (quote != u'\'' && quote != u'"') {
+                if (!word() || previous() != u'[')
+                    return false;
+                --pos;
+                return true;
+            }
+            auto end = --pos;
+            while (pos && source->charAt(pos - 1) != quote)
+                --pos;
+            if (!pos)
+                return false;
+            names.pushBack(source->substring(pos, end));
+            --pos;
+            if (previous() != u'[')
+                return false;
+            --pos;
+            return true;
+        }
+        if (auto name = word()) {
+            if (names.empty() || !name->equals("prototype"))
+                names.pushBack(name.value());
+            return true;
+        }
+        return false;
+    };
+    // Walk over completed siblings in a literal without matching braces
+    // inside quoted strings. Stop at the first unambiguous container.
+    auto container = [&]() -> char16_t {
+        int depth = 0;
+        char16_t quote = 0;
+        while (pos) {
+            auto c = source->charAt(--pos);
+            if (quote) {
+                if (c == quote && (!pos || source->charAt(pos - 1) != u'\\'))
+                    quote = 0;
+            } else if (c == u'\'' || c == u'"' || c == u'`') {
+                quote = c;
+            } else if (c == u')' || c == u']' || c == u'}') {
+                ++depth;
+            } else if (c == u'(' || c == u'[' || c == u'{') {
+                if (!depth)
+                    return c;
+                --depth;
+            } else if (!depth && c == u';') {
+                break;
+            }
+        }
+        return 0;
+    };
+    while (previous() == u':') {
+        --pos;
+        if (!readName() || container() != u'{')
+            break;
+    }
+    bool assignment = previous() == u'=';
+    if (assignment || (previous() == u',' && container() == u'(')) {
+        if (assignment)
+            --pos;
+        while (pos) {
+            bool computed = previous() == u']';
+            if (!readName())
+                break;
+            if (computed)
+                continue;
+            if (previous() != u'.')
+                break;
+            --pos;
+        }
+    }
+    if (names.empty())
+        return fallback;
+    StringBuilder builder;
+    for (size_t i = names.size(); i > 0; --i) {
+        if (i < names.size())
+            builder.appendString(".");
+        builder.appendString(names[i - 1]);
+    }
+    return builder.finalize();
+}
+
 ValueRef* V8Operations::functionName(ExecutionStateRef* state, ValueRef* function, FunctionName kind)
 {
     auto& exec = *toImpl(state);
@@ -1251,17 +1604,20 @@ ValueRef* V8Operations::functionName(ExecutionStateRef* state, ValueRef* functio
     } else if (!object->isFunctionObject()) {
         return ValueRef::createUndefined();
     }
-    if (kind == FunctionName::Display || kind == FunctionName::Debug) {
+    if (kind == FunctionName::Display) {
         auto display = dataProperty(exec, object, AtomicString::fromLiteral(exec, "displayName"));
-        if (display.isString() && display.asString()->length()) {
-            return toRef(display);
-        }
-        if (kind == FunctionName::Display) {
-            return ValueRef::createUndefined();
-        }
+        return display.isString() && display.asString()->length() ? toRef(display) : ValueRef::createUndefined();
     }
     Value name = dataProperty(exec, object, exec.context()->staticStrings().name);
     if (kind == FunctionName::Inferred) {
+        if (object->isScriptClassConstructorFunctionObject()) {
+            auto* text = object->asScriptClassConstructorFunctionObject()->classSourceCode();
+            if (text->isStringView()) {
+                auto* view = static_cast<StringView*>(text);
+                if (view->hasUnderlyingString())
+                    return toRef(inferredName(view->underlyingString(), view->start(), String::emptyString()));
+            }
+        }
         if (object->isScriptFunctionObject()) {
             auto* code = object->asScriptFunctionObject()->interpretedCodeBlock();
             if (!code->isObjectMethod() && !code->isClassMethod() && !code->isClassStaticMethod() && !code->isClassConstructor()
@@ -1274,10 +1630,25 @@ ValueRef* V8Operations::functionName(ExecutionStateRef* state, ValueRef* functio
                             return toRef(String::emptyString());
                     }
                 }
-                return toRef(code->functionName().string());
+                return toRef(inferredName(code->script()->sourceCode(), code->functionStart().index, code->functionName().string()));
             }
         }
         return toRef(String::emptyString());
+    }
+    if (object->isScriptFunctionObject()) {
+        auto* code = object->asScriptFunctionObject()->interpretedCodeBlock();
+        // CompileFunction wraps a body in a synthetic anonymous function.
+        // Nested closures have their own names and start after this prefix.
+        auto metadata = code->script()->m_embedderMetadata;
+        if (metadata && metadata->info.functionBodyOffset > 0 && code->functionStart().index < static_cast<size_t>(metadata->info.functionBodyOffset))
+            return toRef(name.isString() ? name.asString() : String::emptyString());
+        if (kind == FunctionName::Name && !code->isClassConstructor())
+            return toRef(code->functionName().string());
+        if (kind == FunctionName::Debug && (!name.isString() || !name.asString()->length())) {
+            if (!code->isClassConstructor() && code->functionName().string()->length())
+                return toRef(code->functionName().string());
+            return functionName(state, function, FunctionName::Inferred);
+        }
     }
     if (name.isString()) {
         return toRef(name);

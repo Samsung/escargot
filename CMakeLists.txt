@@ -349,6 +349,7 @@ IF (ESCARGOT_V8_COMPAT)
         compat/v8/V8Scripts.cpp
         compat/v8/V8Extensions.cpp
         compat/v8/V8Strings.cpp
+        compat/v8/V8Stack.cpp
         compat/v8/V8HeapProfiler.cpp
         compat/v8/V8Platform.cpp
         compat/v8/V8Serialization.cpp)

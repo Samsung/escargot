@@ -233,6 +233,19 @@ CallbackData* makeCallbackData(Isolate* isolate, FunctionCallback callback, Loca
     };
 }
 
+// A host callback can synchronously re-enter JS or capture the current
+// stack. Keep its caller chain while still using the requested realm.
+template <typename F>
+Escargot::Evaluator::EvaluatorResult executeWithCaller(Local<Context> context, F action)
+{
+    auto run = [](Escargot::ExecutionStateRef* state, void* data, void*) -> Escargot::ValueRef* {
+        return (*static_cast<F*>(data))(state);
+    };
+    if (g_callbackState)
+        return Escargot::Evaluator::executeFunction(context->escargotContext(), g_callbackState.value(), run, &action, nullptr);
+    return Escargot::Evaluator::executeWithDeferredSource(context->escargotContext(), run, static_cast<void*>(&action), static_cast<void*>(nullptr));
+}
+
 Local<Value> makeError(Local<String> message, Isolate* isolate,
                        Escargot::ErrorObjectRef::Code code)
 {
@@ -246,13 +259,9 @@ Local<Value> makeError(Local<String> message, Isolate* isolate,
     if (context.IsEmpty()) {
         return {};
     }
-    auto result = Escargot::Evaluator::executeWithDeferredSource(
-        context->escargotContext(),
-        [](Escargot::ExecutionStateRef* state, Escargot::ErrorObjectRef::Code errorCode,
-           Escargot::StringRef* text) -> Escargot::ValueRef* {
-            return Escargot::ErrorObjectRef::create(state, errorCode, text);
-        },
-        code, message->escargotValue()->asString());
+    auto result = executeWithCaller(context, [&](Escargot::ExecutionStateRef* state) {
+        return Escargot::ErrorObjectRef::create(state, code, message->escargotValue()->asString());
+    });
     if (!result.isSuccessful()) {
         isolate->setException(result);
         return {};
@@ -626,6 +635,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     };
     std::vector<Listener> messageListeners;
     int stackTraceLimit = 0;
+    Optional<PrepareStackTraceCallback> prepareStackTrace;
     Optional<TryCatch*> currentTryCatch;
     std::vector<GCCallback> gcPrologueCallbacks;
     std::vector<GCCallback> gcEpilogueCallbacks;
@@ -2245,8 +2255,12 @@ void Function::SetName(Local<String> name)
     auto* isolate = GetIsolate();
     auto context = isolate->GetCurrentContext();
     if (!context.IsEmpty() && !name.IsEmpty()) {
-        DefineOwnProperty(context, String::NewFromUtf8Literal(isolate, "name"), name,
-                          static_cast<PropertyAttribute>(ReadOnly | DontEnum));
+        if (DefineOwnProperty(context, String::NewFromUtf8Literal(isolate, "name"), name,
+                              static_cast<PropertyAttribute>(ReadOnly | DontEnum))
+                .FromMaybe(false)
+            && Escargot::V8Operations::functionInfo(escargotValue()).script) {
+            SetPrivate(context, Private::ForApi(isolate, String::NewFromUtf8Literal(isolate, "v8.Function.name")), name);
+        }
     }
 }
 
@@ -2277,16 +2291,10 @@ MaybeLocal<Value> Function::Call(Local<Context> context, Local<Value> receiver,
                                 ? Escargot::ValueRef::createUndefined()
                                 : argv[i]->escargotValue());
     }
-    auto result = Escargot::Evaluator::executeWithDeferredSource(
-        context->escargotContext(),
-        [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* function,
-           Escargot::ValueRef* thisValue, size_t count,
-           Escargot::ValueRef** values) -> Escargot::ValueRef* {
-            return function->call(state, thisValue, count, values);
-        },
-        escargotValue(),
-        receiver.IsEmpty() ? Escargot::ValueRef::createUndefined() : receiver->escargotValue(),
-        arguments.size(), arguments.data());
+    auto result = executeWithCaller(context, [&](Escargot::ExecutionStateRef* state) {
+        return escargotValue()->call(state, receiver.IsEmpty() ? Escargot::ValueRef::createUndefined() : receiver->escargotValue(),
+                                     arguments.size(), arguments.data());
+    });
     if (!result.isSuccessful()) {
         context->GetIsolate()->setException(result);
         return {};
@@ -3058,6 +3066,22 @@ void Isolate::initializeVM(Optional<Escargot::VMInstanceRef*> vm)
     m_impl->defaultQueue.reset(new MicrotaskQueue(this, MicrotasksPolicy::kAuto, true));
     Escargot::V8Operations::installInterruptHandler(escargotVM(), Impl::deliverInterrupts, this);
     Escargot::V8Operations::setSourcePolicy(escargotVM(), &Isolate::checkGeneratedSource);
+    Escargot::V8Operations::setStackFormatter(escargotVM(), [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object, Escargot::ObjectRef* constructor, const Escargot::GCManagedVector<Escargot::V8Operations::CallSite>& sites, bool nested) -> Escargot::ValueRef* {
+        auto* isolate = Isolate::GetCurrent();
+        if (!isolate)
+            return Escargot::ValueRef::createUndefined();
+        HandleScope handles(isolate);
+        CallbackStateScope callbackState(state);
+        auto context = isolate->makeLocal<Context>(isolate, state->context());
+        ExecutionContextScope entered(isolate, context);
+        Local<Value> result;
+        bool ok = detail::formatStack(state, context, isolate->wrapValue(object).As<Object>(), isolate->wrapValue(constructor).As<Object>(),
+                                      sites, isolate->m_impl->prepareStackTrace, nested)
+                      .ToLocal(&result);
+        if (auto exception = isolate->takeException())
+            state->throwException(exception.value());
+        return ok ? result->escargotValue() : Escargot::ValueRef::createUndefined();
+    });
     Escargot::Memory::addGCMarkingListener(m_impl.get());
     Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_START, Impl::markStart, m_impl.get());
     Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_END, Impl::markEnd, m_impl.get());
@@ -4311,6 +4335,11 @@ Local<Value> Isolate::ThrowException(Local<Value> exception)
     }
     setException(exception->escargotValue());
     return Undefined(this);
+}
+
+void Isolate::SetPrepareStackTraceCallback(PrepareStackTraceCallback callback)
+{
+    m_impl->prepareStackTrace = callback ? Optional<PrepareStackTraceCallback>(callback) : std::nullopt;
 }
 
 void Isolate::SetCaptureStackTraceForUncaughtExceptions(bool capture, int frameLimit, StackTrace::StackTraceOptions)
@@ -5727,6 +5756,22 @@ Local<Message> Exception::CreateMessage(Isolate* isolate, Local<Value> exception
     auto text = value->toStringWithoutException(context->escargotContext())->toStdUTF8String();
     return isolate->makeLocal<Message>(isolate, std::move(text), std::string(), Message::Source(),
                                        0, 0, errorTrace(context, value, isolate->m_impl->stackTraceLimit));
+}
+
+Maybe<bool> Exception::CaptureStackTrace(Local<Context> context, Local<Object> object)
+{
+    if (context.IsEmpty() || object.IsEmpty())
+        return Nothing<bool>();
+    ApiCallScope scope(context);
+    auto result = executeWithCaller(context, [&](Escargot::ExecutionStateRef* state) {
+        Escargot::V8Operations::captureStack(state, object->escargotValue()->asObject());
+        return Escargot::ValueRef::createUndefined();
+    });
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return Nothing<bool>();
+    }
+    return Just(true);
 }
 
 Local<StackTrace> Exception::GetStackTrace(Local<Value> exception)

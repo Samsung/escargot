@@ -2197,6 +2197,7 @@ public:
     {
         return ThrowError(String::NewFromUtf8Literal(this, message));
     }
+    void SetPrepareStackTraceCallback(PrepareStackTraceCallback callback);
     void SetCaptureStackTraceForUncaughtExceptions(bool capture, int frameLimit = 10,
                                                    StackTrace::StackTraceOptions options = StackTrace::kOverview);
     void SetEmbedderHeapTracer(EmbedderHeapTracer* tracer);
@@ -3710,6 +3711,7 @@ class Exception {
 public:
     static Local<Message> CreateMessage(Isolate* isolate, Local<Value> exception);
     static Local<StackTrace> GetStackTrace(Local<Value> exception);
+    static Maybe<bool> CaptureStackTrace(Local<Context> context, Local<Object> object);
     static Local<Value> Error(Local<String> message) { return Error(message, Isolate::GetCurrent()); }
     static Local<Value> Error(Local<String> message, Isolate* isolate);
     static Local<Value> TypeError(Local<String> message) { return TypeError(message, Isolate::GetCurrent()); }

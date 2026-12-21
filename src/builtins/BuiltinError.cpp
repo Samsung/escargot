@@ -22,6 +22,9 @@
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
 #include "runtime/ErrorObject.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8ErrorStack.h"
+#endif
 #include "runtime/ArrayObject.h"
 #include "runtime/NativeFunctionObject.h"
 #include "runtime/ToStringRecursionPreventer.h"
@@ -285,6 +288,8 @@ void GlobalObject::installError(ExecutionState& state)
     if (state.context()->vmInstance()->v8Data()) {
         m_error->directDefineOwnProperty(state, ObjectPropertyName(state, String::fromASCII("stackTraceLimit")),
                                          ObjectPropertyDescriptor(Value(10), ObjectPropertyDescriptor::AllPresent));
+        AtomicString capture = AtomicString::fromLiteral(state, "captureStackTrace");
+        m_error->directDefineOwnProperty(state, capture, ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(capture, V8ErrorStack::capture, 2, NativeFunctionInfo::Strict)), static_cast<ObjectPropertyDescriptor::PresentAttribute>(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
     }
 #endif
 

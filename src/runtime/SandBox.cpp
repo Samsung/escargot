@@ -307,6 +307,12 @@ bool SandBox::createStackTrace(StackTraceDataOnStackVector& stackTraceDataVector
             data.functionName = cb->functionName().string();
             data.isEval = false;
             data.isFunction = isFunction;
+#if defined(ESCARGOT_V8_COMPAT)
+            if (isFunction && pState->m_stackReceiver)
+                data.receiver = *pState->m_stackReceiver.value();
+            else if (!isFunction && record->isGlobalEnvironmentRecord())
+                data.receiver = Value(pState->context()->globalObjectProxy());
+#endif
             data.callee = isFunction ? record->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord()->functionObject() : nullptr;
             data.isAssociatedWithJavaScriptCode = true;
             data.isConstructor = isFunction && record->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord()->newTarget();
@@ -531,9 +537,9 @@ void SandBox::fillStackDataIntoErrorObject(const Value& e)
         // A V8 Message describes the throw, but an Error retains the trace
         // from its construction. The sandbox already records the throw site
         // separately in m_stackTraceDataVector.
-        if (m_context->vmInstance()->preserveErrorStack()) {
+        if (m_context->vmInstance()->v8Data() || m_context->vmInstance()->preserveErrorStack()) {
             auto trace = e.asObject()->asErrorObject()->stackTraceData();
-            if (trace && trace->gcValues.size()) {
+            if (trace && (trace->v8Details || (m_context->vmInstance()->preserveErrorStack() && trace->gcValues.size()))) {
                 trace->exception = e;
                 return;
             }

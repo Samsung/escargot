@@ -209,6 +209,20 @@ public:
     static void clearKeptObjects(VMInstanceRef* vm);
     using SourcePolicy = ValueRef* (*)(ExecutionStateRef*, ValueRef*, bool, bool);
     static void setSourcePolicy(VMInstanceRef* vm, SourcePolicy policy);
+    struct CallSite {
+        Evaluator::StackTraceData frame;
+        ValueRef* receiver = ValueRef::createUndefined();
+        OptionalRef<StringRef> typeName;
+        OptionalRef<StringRef> methodName;
+        bool topLevel = true;
+        int enclosingLine = 1;
+        int enclosingColumn = 1;
+    };
+    using StackFormatter = ValueRef* (*)(ExecutionStateRef*, ObjectRef*, ObjectRef*, const GCManagedVector<CallSite>&, bool);
+    static void setStackFormatter(VMInstanceRef* vm, StackFormatter formatter);
+    static OptionalRef<StringRef> stackMethodName(ObjectRef* receiver, FunctionObjectRef* callee, StringRef* functionName);
+    static void captureStack(ExecutionStateRef* state, ObjectRef* object);
+    static ValueRef* stackHeader(ExecutionStateRef* state, ObjectRef* object);
     static void installInterruptHandler(VMInstanceRef* vm, InterruptHandler handler, void* data);
     static void removeInterruptHandler(VMInstanceRef* vm);
     static void requestInterrupt(VMInstanceRef* vm);

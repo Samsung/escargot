@@ -19,6 +19,9 @@
 
 #include "Escargot.h"
 #include "ErrorObject.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8ErrorStack.h"
+#endif
 #include "heap/Heap.h"
 #include "Context.h"
 #include "SandBox.h"
@@ -227,6 +230,13 @@ ErrorObject::ErrorObject(ExecutionState& state, Object* proto, String* errorMess
             // we just ignore adding `stack` data here
             return;
         }
+    }
+#endif
+
+#if defined(ESCARGOT_V8_COMPAT)
+    if (context->vmInstance()->v8Data()) {
+        V8ErrorStack::install(state, this);
+        return;
     }
 #endif
 

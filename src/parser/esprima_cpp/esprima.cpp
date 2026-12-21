@@ -2614,6 +2614,7 @@ public:
         }
 
         bool hasOptional = false;
+        size_t methodIndex = SIZE_MAX;
         while (true) {
             // If the just-parsed base carries a pending CoverInitializedName (e.g. `{ a = 0 }`)
             // and we are about to apply a member access / call / computed access / tagged
@@ -2658,6 +2659,15 @@ public:
                 bool asyncArrow = maybeAsync && (startToken->lineNumber == this->lookahead.lineNumber);
                 this->context->isBindingElement = false;
                 this->context->isAssignmentTarget = false;
+                auto callStart = this->startNode(startToken);
+                if (escargotContext->useV8SourcePositions()) {
+                    // V8 points at the property for obj.f(), and the opening
+                    // parenthesis for computed and optional calls.
+                    if (!optional && methodIndex != SIZE_MAX)
+                        callStart.index = methodIndex;
+                    else if (optional || !exprNode->isIdentifier())
+                        callStart = this->createNode();
+                }
                 ASTNodeList args = asyncArrow ? this->parseAsyncArguments(builder) : this->parseArguments(builder);
                 // check callee of CallExpressionNode
                 if (exprNode->isIdentifier() && exprNode->asIdentifier()->name() == escargotContext->staticStrings().eval) {
@@ -2666,7 +2676,7 @@ public:
                         this->currentScopeContext->m_hasEvalInParameter = true;
                     }
                 }
-                exprNode = this->finalize(this->startNode(startToken), builder.createCallExpressionNode(exprNode, args, optional));
+                exprNode = this->finalize(callStart, builder.createCallExpressionNode(exprNode, args, optional));
                 if (asyncArrow && this->match(Arrow)) {
                     for (ASTSentinelNode arg = args.begin(); arg != args.end(); arg = arg->next()) {
                         arg->setASTNode(builder.reinterpretExpressionAsPattern(arg->astNode()));
@@ -2699,14 +2709,19 @@ public:
                 this->context->isBindingElement = false;
                 this->context->isAssignmentTarget = !hasOptional;
                 this->nextToken();
+                methodIndex = this->createNode().index;
                 exprNode = parseMemberExpressionPreComputedCase<ASTBuilder>(builder, this->startNode(startToken), exprNode, optional);
+                continue;
             } else if (optional) {
                 this->context->isBindingElement = false;
                 this->context->isAssignmentTarget = !hasOptional;
+                methodIndex = this->createNode().index;
                 exprNode = parseMemberExpressionPreComputedCase<ASTBuilder>(builder, this->startNode(startToken), exprNode, optional);
+                continue;
             } else {
                 break;
             }
+            methodIndex = SIZE_MAX;
         }
 
         this->context->allowIn = previousAllowIn;

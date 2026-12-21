@@ -932,6 +932,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             CHECK_EXECUTION_INTERRUPT();                     \
     } while (0)
     if (byteCodeBlock) {
+        state->m_stackReceiver = registerFile + byteCodeBlock->m_requiredOperandRegisterNumber;
         CHECK_EXECUTION_INTERRUPT();
         Optional<SandBox*> entry = state->context()->vmInstance()->currentSandBox();
         if (UNLIKELY(entry && entry->blocksScriptEntry())) {
@@ -3149,6 +3150,9 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
 
                     // set this value
                     registerFile[byteCodeBlock->m_requiredOperandRegisterNumber] = prepared.thisValue;
+#if defined(ESCARGOT_V8_COMPAT)
+                    state->m_stackReceiver = registerFile + byteCodeBlock->m_requiredOperandRegisterNumber;
+#endif
 
                     // directly jump to the first bytecode of callee
                     NEXT_INSTRUCTION();

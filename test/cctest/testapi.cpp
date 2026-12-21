@@ -10677,6 +10677,72 @@ TEST_F(V8CompatSafety, NativeFunctionsRespectConstructorBehaviorAndTemplateHandl
     EXPECT_TRUE(bound->GetBoundFunction()->StrictEquals(eval("target")));
 }
 
+TEST_F(V8CompatSafety, CapturedStacksRespectTheCallerAndCacheCallbackValues)
+{
+    isolate()->SetPrepareStackTraceCallback([](v8::Local<v8::Context> context, v8::Local<v8::Value> error, v8::Local<v8::Array> sites) -> v8::MaybeLocal<v8::Value> {
+        EXPECT_TRUE(error->IsObject());
+        EXPECT_EQ(context->GetIsolate(), v8::Isolate::GetCurrent());
+        return sites;
+    });
+    auto capture = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                       auto* isolate = info.GetIsolate();
+                       auto context = isolate->GetCurrentContext();
+                       auto target = v8::Object::New(isolate);
+                       EXPECT_TRUE(v8::Exception::CaptureStackTrace(context, target).FromJust());
+                       v8::Local<v8::Value> pair[] = { target, v8::Exception::TypeError(v8::String::NewFromUtf8Literal(isolate, "native")) };
+                       info.GetReturnValue().Set(v8::Array::New(isolate, pair, 2));
+                   }).ToLocalChecked();
+    expose("capture", capture);
+    eval("Error.prepareStackTrace = () => 99; Error.stackTraceLimit = 1;"
+         "var obj = {callHost(){return capture()}}; var pair = obj.callHost();"
+         "Error.stackTraceLimit = 0; var retained = pair[0].stack;");
+    collectV8WeakObjects(isolate());
+    EXPECT_TRUE(eval("retained === pair[0].stack && retained.length === 1 && pair[1].stack.length === 1")->IsTrue());
+    EXPECT_TRUE(eval("retained[0].getThis() === obj && retained[0].getFunction() === obj.callHost")->IsTrue());
+    EXPECT_EQ(text(eval("retained[0].getMethodName()")), "callHost");
+    EXPECT_EQ(text(eval("pair[1].stack[0].getFunctionName()")), "callHost");
+    EXPECT_TRUE(eval("new Error().stack.length === 0")->IsTrue());
+    isolate()->SetPrepareStackTraceCallback(nullptr);
+    EXPECT_EQ(text(eval("new Error().stack")), "99");
+}
+
+TEST_F(V8CompatSafety, JavaScriptStackFormattingPreservesPrivacyAndReentrancy)
+{
+    eval("var calls = 0, target = {};"
+         "Error.prepareStackTrace = (e, sites) => { ++calls; return sites };"
+         "function skip() { Error.captureStackTrace(target, skip) }"
+         "function caller() { 'use strict'; skip() } caller()");
+    EXPECT_TRUE(eval("calls === 0 && target.stack === target.stack && calls === 1")->IsTrue());
+    EXPECT_EQ(text(eval("target.stack[0].getFunctionName()")), "caller");
+    EXPECT_TRUE(eval("target.stack.every(s => s.getFunction() === undefined && s.getThis() === undefined)")->IsTrue());
+    EXPECT_TRUE(eval("Error.prepareStackTrace = () => new Error('nested').stack;"
+                     "new Error().stack.startsWith('Error: nested\\n    at Error.prepareStackTrace')")
+                    ->IsTrue());
+    EXPECT_TRUE(eval("Error.prepareStackTrace = () => {throw 4}; var e = new Error();"
+                     "try {e.stack} catch {} Error.prepareStackTrace = () => 12; e.stack === 12")
+                    ->IsTrue());
+    EXPECT_TRUE(eval("Error.stackTraceLimit = null; new Error().stack === undefined")->IsTrue());
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(v8::Exception::CaptureStackTrace(context, eval("Object.freeze({})").As<v8::Object>()).IsNothing());
+    EXPECT_TRUE(caught.HasCaught());
+}
+
+TEST_F(V8CompatSafety, InferredNamesDoNotChangeTheJavaScriptName)
+{
+    auto fn = eval("var api = {}; api.method = () => 8; api.method").As<v8::Function>();
+    EXPECT_EQ(text(fn->GetInferredName()), "api.method");
+    EXPECT_EQ(text(fn->GetDebugName()), "api.method");
+    EXPECT_EQ(text(fn->GetName()), "");
+    EXPECT_EQ(text(eval("api.method.name")), "");
+    auto nested = eval("var ns = { x: { y: function() {} } }; ns.x.y").As<v8::Function>();
+    EXPECT_EQ(text(nested->GetInferredName()), "ns.x.y");
+    eval("Object.defineProperty(ns.x.y, 'name', {value: 'renamed'})");
+    EXPECT_EQ(text(nested->GetName()), "y");
+    EXPECT_EQ(text(nested->GetDebugName()), "renamed");
+    nested->SetName(str("explicit"));
+    EXPECT_EQ(text(nested->GetName()), "explicit");
+}
+
 TEST_F(V8CompatSafety, FunctionNamesAndReportedStack)
 {
     v8::Local<v8::Function> function;

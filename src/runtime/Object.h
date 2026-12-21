@@ -171,6 +171,7 @@ struct ObjectExtendedExtraData : public gc {
     Optional<FunctionObject*> m_meaningfulConstructor;
 #if defined(ESCARGOT_V8_COMPAT)
     Value m_arrayBufferDetachKey;
+    Optional<struct StackTraceData*> m_capturedStack;
     size_t m_detachedMaxByteLength = 0;
     bool m_isExternalArrayBuffer = false;
 #endif

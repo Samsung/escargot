@@ -475,7 +475,19 @@ static Local<Value> readFunctionName(const Function* function, V8Operations::Fun
         .FromMaybe({});
 }
 
-Local<Value> Function::GetName() const { return readFunctionName(this, V8Operations::FunctionName::Name); }
+Local<Value> Function::GetName() const
+{
+    auto* isolate = GetIsolate();
+    auto context = isolate->GetCurrentContext();
+    if (!context.IsEmpty()) {
+        auto self = isolate->wrapValue(escargotValue()).As<Object>();
+        Local<Value> overrideName;
+        if (self->GetPrivate(context, Private::ForApi(isolate, String::NewFromUtf8Literal(isolate, "v8.Function.name"))).ToLocal(&overrideName)
+            && overrideName->IsString())
+            return overrideName;
+    }
+    return readFunctionName(this, V8Operations::FunctionName::Name);
+}
 Local<Value> Function::GetInferredName() const { return readFunctionName(this, V8Operations::FunctionName::Inferred); }
 Local<Value> Function::GetDebugName() const { return readFunctionName(this, V8Operations::FunctionName::Debug); }
 Local<Value> Function::GetDisplayName() const { return readFunctionName(this, V8Operations::FunctionName::Display); }

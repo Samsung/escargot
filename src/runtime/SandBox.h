@@ -40,6 +40,9 @@ struct StackTraceDataOnStack : public gc {
     LexicalEnvironment* lexicalEnvironment;
 #endif /* ESCARGOT_DEBUGGER */
     Optional<FunctionObject*> callee;
+#if defined(ESCARGOT_V8_COMPAT)
+    Value receiver;
+#endif
     bool isFunction;
     bool isConstructor;
     bool isAssociatedWithJavaScriptCode;
@@ -86,6 +89,7 @@ struct StackTraceData : public gc {
     Value exception;
 #if defined(ESCARGOT_V8_COMPAT)
     int embedderTraceId = 0;
+    Optional<struct V8StackDetails*> v8Details;
 #endif
 
     void buildStackTrace(Context* context, StringBuilder& builder, bool includeException = true);
@@ -99,6 +103,9 @@ private:
 class SandBox : public gc {
     friend class InterpreterSlowPath;
     friend class ErrorObject;
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8ErrorStack;
+#endif
 
 public:
     explicit SandBox(Context* s);

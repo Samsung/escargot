@@ -41,6 +41,10 @@ using ExtensionTemplates = std::map<std::pair<Extension*, std::string>, Escargot
 bool installExtensions(Local<Context> context, ExtensionConfiguration* configuration, ExtensionTemplates& templates);
 void clearExtensions();
 
+MaybeLocal<Value> formatStack(Escargot::ExecutionStateRef* state, Local<Context> context, Local<Object> error, Local<Object> constructor,
+                              const Escargot::GCManagedVector<Escargot::V8Operations::CallSite>& sites,
+                              Optional<PrepareStackTraceCallback> callback, bool nested);
+
 void attachScriptOrigin(Escargot::ScriptRef* script, const ScriptOrigin* origin);
 ScriptOrigin scriptOrigin(Isolate* isolate, Escargot::ScriptRef* script);
 
