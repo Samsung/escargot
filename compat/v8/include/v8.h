@@ -2844,7 +2844,7 @@ private:
                                                                     Escargot::ValueRef* receiver, bool create);
     void setClassId(Value* handle, uint16_t id);
     uint32_t registerGlobal(Data* handle);
-    void unregisterGlobal(uint32_t slot);
+    void releaseGlobal(uint32_t slot, bool tagged);
     void annotateGlobal(Data* handle, const char* label);
     void recordPhantomReset();
     void handleMemoryPressure();
@@ -3788,14 +3788,11 @@ public:
     void Reset()
     {
         detachFinalizer();
-        if constexpr (std::is_base_of<Value, T>::value) {
-            if (m_classId)
-                SetWrapperClassId(0);
+        if (!m_value.IsEmpty()) {
+            auto* isolate = m_value->owner();
+            m_value.Clear();
+            isolate->releaseGlobal(m_slot, std::exchange(m_classId, 0) != 0);
         }
-        if (!m_value.IsEmpty())
-            m_value->owner()->unregisterGlobal(m_slot);
-        delete m_value.get();
-        m_value.Clear();
     }
     void Reset(Isolate* isolate, Local<T> value)
     {

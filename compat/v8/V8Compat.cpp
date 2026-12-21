@@ -244,6 +244,8 @@ struct ApiExceptionScope {
     Isolate* isolate;
     ExceptionContext context;
     Optional<CallbackData*> function;
+    size_t lastEscape = SIZE_MAX;
+    std::unique_ptr<Data> returnedHandle;
     Optional<Escargot::ObjectRef*> holder;
     Optional<Escargot::ValueRef*> key;
 
@@ -1041,16 +1043,21 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::atomic<Execution> execution{ Execution::Running };
     std::mutex interruptMutex;
     std::vector<Interrupt> interrupts;
+    std::vector<std::pair<uint32_t, bool>> globalReleases;
 
     static bool deliverInterrupts(void* data)
     {
         auto* isolate = static_cast<Isolate*>(data);
         auto& impl = *isolate->m_impl;
         std::vector<Interrupt> tasks;
+        std::vector<std::pair<uint32_t, bool>> releases;
         {
             std::lock_guard<std::mutex> lock(impl.interruptMutex);
             tasks.swap(impl.interrupts);
+            releases.swap(impl.globalReleases);
         }
+        for (auto release : releases)
+            isolate->releaseGlobal(release.first, release.second);
         // Embedders may request more interrupts or termination from a callback.
         isolate->updateMemoryPolicy();
         isolate->handleMemoryPressure();
@@ -1430,6 +1437,10 @@ MaybeLocal<Object> Value::ToObject(Local<Context> context) const
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
         [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* value) {
+            if (value->isUndefined() || value->isNull()) {
+                state->throwException(Escargot::ErrorObjectRef::create(state, Escargot::ErrorObjectRef::Code::TypeError,
+                                                                       Escargot::StringRef::createFromASCII("Cannot convert undefined or null to object")));
+            }
             return static_cast<Escargot::ValueRef*>(value->toObject(state));
         },
         escargotValue());
@@ -4284,12 +4295,28 @@ uint32_t Isolate::registerGlobal(Data* handle)
     return static_cast<uint32_t>(slots.size() - 1);
 }
 
-void Isolate::unregisterGlobal(uint32_t slot)
+void Isolate::releaseGlobal(uint32_t slot, bool tagged)
 {
+    // A worker can replace a shared native reference while its owning
+    // isolate is suspended. Only the owner's thread can free its GC slot.
+    // The global table retains the clone until the interrupt or disposal.
+    if (ownerThread() != std::this_thread::get_id()) {
+        {
+            std::lock_guard<std::mutex> lock(m_impl->interruptMutex);
+            m_impl->globalReleases.emplace_back(slot, tagged);
+        }
+        Escargot::V8Operations::requestInterrupt(escargotVM());
+        return;
+    }
     auto& slots = m_impl->globals;
     auto& free = m_impl->freeGlobals;
+    if (slot >= slots.size() || !slots[slot].unwrap())
+        detail::Failure::fatal(__FILE__, __LINE__, "Invalid global handle slot");
+    std::unique_ptr<Data> handle(slots[slot].unwrap());
+    if (tagged)
+        setClassId(static_cast<Value*>(handle.get()), 0);
     if (!m_impl->retainerLabels.empty())
-        m_impl->retainerLabels.erase(slots[slot].unwrap());
+        m_impl->retainerLabels.erase(handle.get());
     if (slot == slots.size() - 1) {
         slots.pop_back();
     } else {
@@ -6074,7 +6101,18 @@ size_t Isolate::handleCount() const
 
 void Isolate::closeHandles(size_t count)
 {
-    m_impl->handles.resize(count);
+    auto& handles = m_impl->handles;
+    if (g_apiExceptionScope) {
+        auto* entry = g_apiExceptionScope.value();
+        // Node-API copies a callback's returned napi_value to ReturnValue
+        // after local C++ scopes have unwound. An escaped value forwarded
+        // across that boundary must keep its wrapper through the copy.
+        if (entry->lastEscape >= count && entry->lastEscape < handles.size() && entry->isolate == this && entry->depth == g_callbackDepth) {
+            entry->returnedHandle = std::move(handles[entry->lastEscape]);
+            entry->lastEscape = SIZE_MAX;
+        }
+    }
+    handles.resize(count);
 }
 
 void Isolate::enterContext(Context* context, bool retain)
@@ -6099,6 +6137,11 @@ Data* Isolate::escapeHandle(Data* value, size_t& boundary)
     Data* escaped = copy.get();
     escaped->setOwner(this);
     m_impl->handles.insert(m_impl->handles.begin() + boundary, std::move(copy));
+    if (g_apiExceptionScope && escaped->IsValue()) {
+        auto* entry = g_apiExceptionScope.value();
+        if (entry->isolate == this && entry->depth == g_callbackDepth)
+            entry->lastEscape = boundary;
+    }
     ++boundary;
     return escaped;
 }

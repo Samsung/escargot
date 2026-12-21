@@ -9706,6 +9706,21 @@ TEST_F(V8CompatSafety, NoOpDetectionDoesNotRunTheFunction)
 }
 
 #if defined(ENABLE_THREADING)
+TEST_F(V8CompatSafety, WorkerReleasesStrongGlobalOnOwningThread)
+{
+    v8::HeapStatistics before;
+    isolate()->GetHeapStatistics(&before);
+    v8::Global<v8::Object> root(isolate(), v8::Object::New(isolate()));
+    root.SetWrapperClassId(4);
+    std::thread worker([&] { root.Reset(); });
+    worker.join();
+    EXPECT_TRUE(root.IsEmpty());
+    EXPECT_TRUE(eval("true")->IsTrue());
+    v8::HeapStatistics after;
+    isolate()->GetHeapStatistics(&after);
+    EXPECT_EQ(before.used_global_handles_size(), after.used_global_handles_size());
+}
+
 TEST_F(V8CompatSafety, InterruptCallbackTerminatesWithoutRunningJavaScriptHandlers)
 {
     struct Request {
