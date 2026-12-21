@@ -330,6 +330,13 @@ public:
         loadedModules.push_back(std::make_tuple(path, relatedContext, PersistentRefHolder<ScriptRef>(loadedModule)));
     }
 
+    void finalizeImportMeta(ExecutionStateRef* state, ScriptRef* script, ObjectRef* importMeta) override
+    {
+        if (script->src()->equals(StringRef::createFromASCII(__FILE__))) {
+            importMeta->defineDataProperty(state, StringRef::createFromASCII("hostValue"), ValueRef::create(42), true, true, true);
+        }
+    }
+
     virtual void hostImportModuleDynamically(ContextRef* relatedContext, ScriptRef* referrer, StringRef* src, ModuleType type, PromiseObjectRef* promise) override
     {
         LoadModuleResult loadedModuleResult = onLoadModule(relatedContext, referrer, src, type);
@@ -6670,6 +6677,18 @@ TEST(Evaluator, DynamicImportFromIndirectEval)
     auto* filename = StringRef::createFromASCII("indirect-eval-import.js");
     evalScript(context.get(), StringRef::createFromASCII(source), filename, false);
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("importRejected"), filename, false), "true");
+}
+
+TEST(Evaluator, HostFinalizesImportMeta)
+{
+    auto context = ContextRef::create(g_instance.get());
+    const char source[] = R"JS(
+        globalThis.hostImportMetaResult = import.meta.hostValue === 42
+            && import.meta.url.endsWith("testapi.cpp");
+    )JS";
+    auto* filename = StringRef::createFromASCII(__FILE__);
+    evalScript(context.get(), StringRef::createFromASCII(source), filename, true);
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("hostImportMetaResult"), StringRef::createFromASCII("verify.js"), false), "true");
 }
 
 TEST(Evaluator, MathPowNegativeSubnormalBase)

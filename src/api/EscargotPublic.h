@@ -2572,6 +2572,11 @@ public:
 #endif
 
     void* threadLocalCustomData();
+
+    // Add host-defined properties to a module's newly created import.meta.
+    virtual void finalizeImportMeta(ExecutionStateRef*, ScriptRef*, ObjectRef*)
+    {
+    }
 };
 
 class ESCARGOT_EXPORT WASMOperationsRef {
