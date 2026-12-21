@@ -1688,6 +1688,31 @@ public:
     virtual void VisitPersistentHandle(Persistent<Value>*, uint16_t) {}
 };
 
+class Locker {
+public:
+    explicit Locker(Isolate* isolate);
+    ~Locker();
+    Locker(const Locker&) = delete;
+    Locker& operator=(const Locker&) = delete;
+    static bool IsLocked(Isolate* isolate);
+    static bool IsActive();
+
+private:
+    Isolate* m_isolate;
+};
+
+class Unlocker {
+public:
+    explicit Unlocker(Isolate* isolate);
+    ~Unlocker();
+    Unlocker(const Unlocker&) = delete;
+    Unlocker& operator=(const Unlocker&) = delete;
+
+private:
+    Isolate* m_isolate;
+    size_t m_depth = 0;
+};
+
 class Isolate {
 public:
     using AbortOnUncaughtExceptionCallback = bool (*)(Isolate*);
@@ -1722,6 +1747,8 @@ public:
     static Isolate* NewFromEscargot(Escargot::VMInstanceRef* vm);
     static Isolate* GetCurrent();
     static Isolate* TryGetCurrent() { return GetCurrent(); }
+    bool IsCurrent() const { return GetCurrent() == this; }
+    bool HasPendingException() const { return peekException().has_value(); }
     void Enter();
     void Exit();
     bool IsInUse() const;
@@ -1855,6 +1882,8 @@ private:
     friend class Context;
     friend class Script;
     friend class EmbedderHeapTracer;
+    friend class Locker;
+    friend class Unlocker;
     friend class ApiCallScope;
     friend class MicrotasksScope;
     friend class TryCatch;

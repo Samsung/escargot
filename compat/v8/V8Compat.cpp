@@ -133,6 +133,7 @@ thread_local unsigned g_threadIsolateCount = 0;
 thread_local bool g_ownsThreadInitialization = false;
 thread_local Optional<Escargot::ExecutionStateRef*> g_callbackState;
 std::atomic<unsigned> g_isolateCount{ 0 };
+std::atomic<bool> g_lockerActive{ false };
 
 // Cobalt creates its platform on a web module thread and disposes it on
 // shutdown on a different thread. Each isolate thread owns its own GC state.
@@ -384,6 +385,8 @@ Escargot::ValueRef* runFunctionTemplateCallback(
 
 struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::thread::id ownerThread = std::this_thread::get_id();
+    std::recursive_mutex lockerMutex;
+    size_t lockerDepth = 0;
     // The registry itself is native memory, and every entry is weak. A JS
     // wrapper is reported only after the native collector has marked it.
     // Each object is registered once, when its template fields are materialized.
@@ -3730,6 +3733,58 @@ Local<Message> Isolate::exceptionMessage()
     const auto& info = m_impl->exceptionInfo;
     return makeLocal<Message>(this, info.text, info.sourceName,
                               info.source, info.line, info.column, info.frames);
+}
+
+// Serialize host access without transferring the VM's thread-local GC,
+// handles or foreground runner. Isolate::Enter still checks the owner.
+Locker::Locker(Isolate* isolate)
+    : m_isolate(isolate)
+{
+    auto& impl = *isolate->m_impl;
+    impl.lockerMutex.lock();
+    ++impl.lockerDepth;
+    g_lockerActive.store(true, std::memory_order_relaxed);
+}
+
+Locker::~Locker()
+{
+    auto& impl = *m_isolate->m_impl;
+    --impl.lockerDepth;
+    impl.lockerMutex.unlock();
+}
+
+bool Locker::IsActive()
+{
+    return g_lockerActive.load(std::memory_order_relaxed);
+}
+
+bool Locker::IsLocked(Isolate* isolate)
+{
+    auto& impl = *isolate->m_impl;
+    std::unique_lock<std::recursive_mutex> guard(impl.lockerMutex, std::try_to_lock);
+    return guard.owns_lock() && impl.lockerDepth;
+}
+
+Unlocker::Unlocker(Isolate* isolate)
+    : m_isolate(isolate)
+{
+    if (!Locker::IsLocked(isolate))
+        return;
+    auto& impl = *isolate->m_impl;
+    m_depth = impl.lockerDepth;
+    impl.lockerDepth = 0;
+    for (size_t i = 0; i < m_depth; ++i)
+        impl.lockerMutex.unlock();
+}
+
+Unlocker::~Unlocker()
+{
+    if (!m_depth)
+        return;
+    auto& impl = *m_isolate->m_impl;
+    for (size_t i = 0; i < m_depth; ++i)
+        impl.lockerMutex.lock();
+    impl.lockerDepth += m_depth;
 }
 
 void Isolate::Enter()

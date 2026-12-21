@@ -9566,6 +9566,43 @@ TEST_F(V8CompatSafety, JsonUsesIntrinsicsAndPreservesErrors)
     EXPECT_TRUE(caught.HasCaught());
 }
 
+TEST_F(V8CompatSafety, NestedLockersReleaseAndRestoreTheParentLock)
+{
+    auto* parent = isolate();
+    auto backing = v8::SharedArrayBuffer::New(parent, 16)->GetBackingStore();
+    EXPECT_FALSE(v8::Locker::IsLocked(parent));
+    {
+        v8::Locker first(parent);
+        {
+            v8::Locker second(parent);
+            EXPECT_TRUE(v8::Locker::IsLocked(parent));
+            std::thread([parent] { EXPECT_FALSE(v8::Locker::IsLocked(parent)); }).join();
+            v8::Unlocker release(parent);
+            EXPECT_FALSE(v8::Locker::IsLocked(parent));
+            std::thread([parent] {
+                v8::Locker other(parent);
+                EXPECT_TRUE(v8::Locker::IsLocked(parent));
+            }).join();
+
+            std::unique_ptr<v8::Isolate, DisposeIsolate> child(v8::Isolate::New());
+            v8::Locker lock(child.get());
+            v8::Isolate::Scope enter(child.get());
+            v8::HandleScope handles(child.get());
+            auto local = v8::Context::New(child.get());
+            v8::Context::Scope scope(local);
+            EXPECT_TRUE(child->IsCurrent());
+            EXPECT_FALSE(parent->IsCurrent());
+            auto buffer = v8::SharedArrayBuffer::New(child.get(), backing);
+            auto view = v8::Uint8Array::New(buffer, 0, 16);
+            ASSERT_TRUE(view->Set(local, 5, v8::Integer::New(child.get(), 72)).FromJust());
+        }
+        EXPECT_TRUE(parent->IsCurrent());
+        EXPECT_TRUE(v8::Locker::IsLocked(parent));
+        EXPECT_EQ(72, static_cast<uint8_t*>(backing->Data())[5]);
+    }
+    EXPECT_FALSE(v8::Locker::IsLocked(parent));
+}
+
 TEST_F(V8CompatSafety, IsolateEntryAndTaggedHandleLifetime)
 {
     std::unique_ptr<v8::Isolate, DisposeIsolate> child(v8::Isolate::New());
