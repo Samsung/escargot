@@ -10,6 +10,8 @@
 #define ESCARGOT_V8_OPERATIONS_H
 
 #include <EscargotPublic.h>
+#include <functional>
+#include <memory>
 #include <vector>
 
 namespace Escargot {
@@ -214,6 +216,18 @@ public:
     static size_t externalMemory(VMInstanceRef* vm);
     static size_t bytecodeMemory(VMInstanceRef* vm);
     static void setAllowAtomicsWait(VMInstanceRef* vm, bool allow);
+    enum class WaitEvent { Start,
+                           Woken,
+                           Timeout,
+                           Terminated,
+                           Stopped,
+                           NotEqual };
+    using WaitCallback = std::shared_ptr<void> (*)(ExecutionStateRef*, WaitEvent, ValueRef*, size_t, int64_t, double, void*);
+    static void setWaitCallback(VMInstanceRef* vm, WaitCallback callback);
+    static void wakeWaiter(void* item);
+    using AsyncWaitCompletion = std::function<void()> (*)();
+    static void setAsyncWaitCompletion(VMInstanceRef* vm, AsyncWaitCompletion completion);
+    static void cancelAsyncWaiters(VMInstanceRef* vm);
     static void clearKeptObjects(VMInstanceRef* vm);
     using SourcePolicy = ValueRef* (*)(ExecutionStateRef*, ValueRef*, bool, bool);
     static void setSourcePolicy(VMInstanceRef* vm, SourcePolicy policy);

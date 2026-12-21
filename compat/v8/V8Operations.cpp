@@ -24,6 +24,8 @@
 #endif
 #include "runtime/Environment.h"
 #include "runtime/DateObject.h"
+#include "runtime/Global.h"
+#include "runtime/BigInt.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/GlobalObjectProxyObject.h"
 #include "runtime/VMInstance.h"
@@ -70,6 +72,11 @@ struct V8VMData : public gc {
     Vector<WeakBuffer*, GCUtil::gc_malloc_allocator<WeakBuffer*>> buffers;
     GC_word bufferEpoch = 0;
     bool allowAtomicsWait = true;
+    Optional<V8Operations::AsyncWaitCompletion> asyncWaitCompletion;
+    Optional<V8Operations::WaitCallback> waitCallback;
+#if defined(ENABLE_THREADING)
+    Optional<Global::WaiterItem*> activeWait; // Protected by Global::g_waiterMutex.
+#endif
     Optional<V8Operations::SourcePolicy> policy;
     Optional<V8Operations::CreateRealm> createRealm;
     Optional<V8Operations::WrapperError> wrapperError;
@@ -247,6 +254,142 @@ void V8Operations::setAllowAtomicsWait(VMInstanceRef* vm, bool allow)
         data->allowAtomicsWait = allow;
 }
 
+void V8Operations::setWaitCallback(VMInstanceRef* vm, WaitCallback callback)
+{
+    if (auto data = toImpl(vm)->v8Data())
+        data->waitCallback = callback;
+}
+
+void V8Operations::wakeWaiter(void* item)
+{
+#if defined(ENABLE_THREADING)
+    auto* waiter = static_cast<Global::WaiterItem*>(item);
+    std::lock_guard<std::mutex> lock(waiter->m_waiter->m_mutex);
+    waiter->m_cancelled = true;
+    waiter->m_conditionVariable.notify_one();
+#endif
+}
+
+#if defined(ENABLE_THREADING)
+namespace {
+using WaitEvent = V8Operations::WaitEvent;
+
+class ActiveWait {
+public:
+    ActiveWait(V8VMData* data, Global::WaiterItem* item)
+        : m_data(data)
+    {
+        std::lock_guard<std::mutex> lock(Global::g_waiterMutex);
+        m_previous = data->activeWait;
+        data->activeWait = item;
+    }
+    ~ActiveWait()
+    {
+        std::lock_guard<std::mutex> lock(Global::g_waiterMutex);
+        m_data->activeWait = m_previous;
+    }
+
+private:
+    V8VMData* m_data;
+    Optional<Global::WaiterItem*> m_previous;
+};
+
+WaitEvent suspendWaiter(ExecutionState& state, ArrayBuffer* buffer, size_t offset, TypedArrayType type,
+                        int64_t expected, double timeout, const std::shared_ptr<Global::WaiterItem>& item)
+{
+    using Clock = std::chrono::steady_clock;
+    using Milliseconds = std::chrono::duration<double, std::milli>;
+    auto* vm = state.context()->vmInstance();
+    auto& list = *item->m_waiter;
+    std::unique_lock<std::mutex> lock(list.m_mutex);
+    auto actual = buffer->getValueFromBuffer(state, offset, type);
+    if ((actual.isBigInt() ? actual.asBigInt()->toInt64() : actual.toInt32(state)) != expected)
+        return WaitEvent::NotEqual;
+
+    auto now = Clock::now();
+    auto deadline = Clock::time_point::max();
+    if (Milliseconds(timeout) < deadline - now)
+        deadline = now + std::chrono::duration_cast<Clock::duration>(Milliseconds(timeout));
+    list.m_waiterList.push_back(item);
+    auto ready = [&] { return item->m_notified || item->m_cancelled || vm->interruptPending(); };
+    WaitEvent result = WaitEvent::Timeout;
+    while (true) {
+        if (deadline == Clock::time_point::max())
+            item->m_conditionVariable.wait(lock, ready);
+        else if (!item->m_conditionVariable.wait_until(lock, deadline, ready))
+            break;
+        if (vm->interruptPending()) {
+            // The interrupt callback may itself wake this waiter.
+            lock.unlock();
+            try {
+                vm->handleInterrupt();
+            } catch (const VMInstance::ExecutionTerminated&) {
+                result = WaitEvent::Terminated;
+            }
+            lock.lock();
+            if (result == WaitEvent::Terminated)
+                break;
+        }
+        if (item->m_cancelled || item->m_notified) {
+            result = item->m_cancelled ? WaitEvent::Stopped : WaitEvent::Woken;
+            break;
+        }
+    }
+    auto& waiters = list.m_waiterList;
+    waiters.erase(std::remove(waiters.begin(), waiters.end(), item), waiters.end());
+    return result;
+}
+} // namespace
+
+Value V8HostHooks::atomicsWait(ExecutionState& state, V8VMData& data, ArrayBuffer* buffer, size_t offset, const Value& value, double timeout)
+{
+    auto item = std::make_shared<Global::WaiterItem>(state.context(), Global::waiter(buffer->data() + offset));
+    int64_t expected = value.isBigInt() ? value.asBigInt()->toInt64() : value.toInt32(state);
+    auto type = value.isBigInt() ? TypedArrayType::BigInt64 : TypedArrayType::Int32;
+    auto notify = [&](WaitEvent event) -> std::shared_ptr<void> {
+        if (!data.waitCallback)
+            return {};
+        return data.waitCallback.value()(toRef(&state), event, toRef(Value(buffer)), offset, expected, timeout, item.get());
+    };
+    // Neither callback runs under a waiter lock. The start callback may
+    // signal the handle before the initial atomic comparison.
+    auto handle = notify(WaitEvent::Start);
+    WaitEvent event;
+    {
+        ActiveWait active(&data, item.get());
+        event = suspendWaiter(state, buffer, offset, type, expected, timeout, item);
+    }
+    notify(event);
+    if (event == WaitEvent::Terminated)
+        throw VMInstance::ExecutionTerminated{};
+    auto& strings = state.context()->staticStrings();
+    if (event == WaitEvent::NotEqual)
+        return Value(strings.lazyNotEqual().string());
+    return Value(event == WaitEvent::Timeout ? strings.lazyTimedOut().string() : strings.lazyOk().string());
+}
+#endif
+
+void V8Operations::setAsyncWaitCompletion(VMInstanceRef* vm, AsyncWaitCompletion completion)
+{
+    if (auto data = toImpl(vm)->v8Data())
+        data->asyncWaitCompletion = completion;
+}
+
+std::function<void()> V8HostHooks::asyncWaitCompletion(ExecutionState& state)
+{
+    auto data = state.context()->vmInstance()->v8Data();
+    if (data && data->asyncWaitCompletion)
+        return data->asyncWaitCompletion.value()();
+    return {};
+}
+
+void V8Operations::cancelAsyncWaiters(VMInstanceRef* vm)
+{
+#if defined(ENABLE_THREADING)
+    toImpl(vm)->cancelAsyncWaiters();
+#endif
+}
+
 void V8Operations::installInterruptHandler(VMInstanceRef* vm, InterruptHandler handler, void* data)
 {
     toImpl(vm)->installInterruptHandler(handler, data);
@@ -261,7 +404,19 @@ void V8Operations::removeInterruptHandler(VMInstanceRef* vm)
 
 void V8Operations::requestInterrupt(VMInstanceRef* vm)
 {
-    toImpl(vm)->requestInterrupt();
+    auto* native = toImpl(vm);
+    native->requestInterrupt();
+#if defined(ENABLE_THREADING)
+    // Serialize registration and lock the same mutex as the wait predicate
+    // so an interrupt between the predicate and sleep cannot be lost.
+    std::lock_guard<std::mutex> registration(Global::g_waiterMutex);
+    auto data = native->v8Data();
+    if (data && data->activeWait) {
+        auto* item = data->activeWait.value();
+        std::lock_guard<std::mutex> lock(item->m_waiter->m_mutex);
+        item->m_conditionVariable.notify_one();
+    }
+#endif
 }
 
 void V8Operations::preserveErrorStack(VMInstanceRef* vm, bool preserve)

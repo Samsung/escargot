@@ -11957,6 +11957,60 @@ TEST_F(V8CompatSafety, KeepWeakTargetsUntilAnExplicitCheckpoint)
 }
 
 #if defined(ENABLE_THREADING)
+TEST_F(V8CompatSafety, AsyncWaitSettlesAtTheNextCheckpoint)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    auto promise = eval("var view = new Int32Array(new SharedArrayBuffer(16), 4);"
+                        "Atomics.waitAsync(view, 1, 0).value.then(v => v + '!')")
+                       .As<v8::Promise>();
+    EXPECT_TRUE(isolate()->HasPendingBackgroundTasks());
+    EXPECT_EQ("1", text(eval("Atomics.notify(view, 1)")));
+    ASSERT_TRUE(isolate()->escargotVM()->waitEventFromAnotherThread(5000));
+    EXPECT_EQ(v8::Promise::kPending, promise->State());
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(v8::Promise::kFulfilled, promise->State());
+    EXPECT_EQ("ok!", text(promise->Result()));
+    EXPECT_FALSE(isolate()->HasPendingBackgroundTasks());
+    eval("Atomics.waitAsync(view, 0, 0)");
+    EXPECT_TRUE(isolate()->HasPendingBackgroundTasks());
+}
+
+TEST_F(V8CompatSafety, WaitCallbacksReportByteOffsetsAndWakeOnlyTheirWaiter)
+{
+    using Event = v8::Isolate::AtomicsWaitEvent;
+    using Handle = v8::Isolate::AtomicsWaitWakeHandle;
+    struct Observer {
+        std::vector<Event> events;
+        bool stop = false;
+    } observer;
+    isolate()->SetAtomicsWaitCallback([](Event event, v8::Local<v8::SharedArrayBuffer> buffer,
+                                         size_t offset, int64_t value, double timeout, Handle* handle, void* data) {
+        auto& observer = *static_cast<Observer*>(data);
+        observer.events.push_back(event);
+        EXPECT_EQ(24u, buffer->ByteLength());
+        EXPECT_EQ(16u, offset);
+        EXPECT_EQ(-1, value);
+        EXPECT_EQ(0, timeout);
+        EXPECT_EQ(event == Event::kStartWait, !!handle);
+        if (handle && observer.stop) {
+            std::thread wake([handle] { handle->Wake(); });
+            wake.join();
+        }
+    },
+                                      &observer);
+    eval("var view = new BigInt64Array(new SharedArrayBuffer(24), 8)");
+    EXPECT_EQ("not-equal", text(eval("Atomics.wait(view, 1, -1n, 0)")));
+    eval("view[1] = -1n");
+    EXPECT_EQ("timed-out", text(eval("Atomics.wait(view, 1, -1n, 0)")));
+    observer.stop = true;
+    EXPECT_EQ("ok", text(eval("Atomics.wait(view, 1, 18446744073709551615n, 0)")));
+    EXPECT_EQ(0, eval("Atomics.notify(view, 1)")->Int32Value(context).FromJust());
+    isolate()->SetAtomicsWaitCallback(nullptr, nullptr);
+    EXPECT_EQ("timed-out", text(eval("Atomics.wait(view, 1, -1n, 0)")));
+    std::vector<Event> expected{ Event::kStartWait, Event::kNotEqual, Event::kStartWait, Event::kTimedOut, Event::kStartWait, Event::kAPIStopped };
+    EXPECT_EQ(expected, observer.events);
+}
+
 TEST_F(V8CompatSafety, AtomicsWaitCanBeDisabledForAnIsolate)
 {
     auto wait = [&]() { return text(eval("try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 0) } catch (e) { e.name }")); };

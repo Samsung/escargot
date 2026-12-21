@@ -2373,6 +2373,26 @@ public:
     void ContextDisposedNotification(ContextDependants dependants);
     void ClearKeptObjects();
     void SetAllowAtomicsWait(bool allow);
+    enum class AtomicsWaitEvent { kStartWait,
+                                  kWokenUp,
+                                  kTimedOut,
+                                  kTerminatedExecution,
+                                  kAPIStopped,
+                                  kNotEqual };
+    class AtomicsWaitWakeHandle {
+    public:
+        void Wake();
+
+    private:
+        friend class Isolate;
+        explicit AtomicsWaitWakeHandle(void* item)
+            : m_item(item)
+        {
+        }
+        void* m_item;
+    };
+    using AtomicsWaitCallback = void (*)(AtomicsWaitEvent, Local<SharedArrayBuffer>, size_t, int64_t, double, AtomicsWaitWakeHandle*, void*);
+    void SetAtomicsWaitCallback(AtomicsWaitCallback callback, void* data);
     void RunMicrotasks() { PerformMicrotaskCheckpoint(); }
     void AddGCPrologueCallback(GCCallback callback);
     void AddGCEpilogueCallback(GCCallback callback);

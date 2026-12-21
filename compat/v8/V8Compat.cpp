@@ -727,10 +727,71 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         size_t epoch;
     };
     std::vector<Measurement> measurements;
-    struct MeasurementTarget {
+    struct TaskTarget {
         Isolate* isolate;
     };
-    std::shared_ptr<MeasurementTarget> measurementTarget;
+    std::shared_ptr<TaskTarget> taskTarget;
+    const std::shared_ptr<TaskTarget>& targetFor(Isolate* isolate)
+    {
+        if (!taskTarget)
+            taskTarget = std::make_shared<TaskTarget>(TaskTarget{ isolate });
+        return taskTarget;
+    }
+
+    std::shared_ptr<TaskRunner> foregroundRunner(Isolate* isolate)
+    {
+        std::shared_ptr<TaskRunner> runner;
+        if (g_v8Platform) {
+            auto priority = this->priority.load();
+            if (batterySaver || frozen || (idle && !loading))
+                priority = Priority::kBestEffort;
+            if (priority != Priority::kUserBlocking)
+                runner = g_v8Platform.value()->GetForegroundTaskRunner(isolate, priority == Priority::kBestEffort ? TaskPriority::kBestEffort : TaskPriority::kUserVisible);
+            // Older embedders implement only the single-argument overload.
+            if (!runner)
+                runner = g_v8Platform.value()->GetForegroundTaskRunner(isolate);
+        }
+        return runner;
+    }
+
+    bool waitsUseTaskRunner = false;
+    static std::function<void()> asyncWaitCompletion()
+    {
+        auto* isolate = Isolate::GetCurrent();
+        if (!isolate)
+            return {};
+        auto runner = isolate->m_impl->foregroundRunner(isolate);
+        isolate->m_impl->waitsUseTaskRunner = !!runner;
+        if (!runner)
+            return {};
+        struct Completion final : Task {
+            explicit Completion(const std::weak_ptr<TaskTarget>& owner)
+                : owner(owner)
+            {
+            }
+            void Run() override
+            {
+                auto target = owner.lock();
+                if (!target || target->isolate->ownerThread() != std::this_thread::get_id())
+                    return;
+                auto* isolate = target->isolate;
+                auto* vm = isolate->escargotVM();
+                if (!vm->hasCompletedJobFromAnotherThread())
+                    return;
+                Isolate::Scope entered(isolate);
+                HandleScope handles(isolate);
+                // Settle the wait now. Promise reactions belong to the
+                // context's next normal microtask checkpoint.
+                vm->executePendingJobFromAnotherThread();
+            }
+            std::weak_ptr<TaskTarget> owner;
+        };
+        // Capture the runner on the owner thread. The waiting worker must
+        // never enter the VM or dereference a potentially disposed isolate.
+        std::weak_ptr<TaskTarget> owner = isolate->m_impl->targetFor(isolate);
+        return [runner, owner] { runner->PostTask(std::make_unique<Completion>(owner)); };
+    }
+
     size_t gcEpoch = 0;
     size_t statsEpoch = 0;
     struct LimitCallback {
@@ -778,6 +839,8 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::function<ModifyCodeGenerationFromStringsResult(Local<Context>, Local<Value>, bool)> modifyCodeGeneration;
     Optional<AllowWasmCodeGenerationCallback> allowWasmCodeGeneration;
     Optional<HostInitializeImportMetaObjectCallback> initializeImportMeta;
+    Optional<AtomicsWaitCallback> waitCallback;
+    Optional<void*> waitCallbackData;
     Optional<HostCreateShadowRealmContextCallback> createShadowRealm;
     Optional<IsJSApiWrapperNativeErrorCallback> wrapperError;
     Optional<SharedArrayBufferConstructorEnabledCallback> sharedArrayBufferEnabled;
@@ -3238,6 +3301,8 @@ void Isolate::initializeVM(Optional<Escargot::VMInstanceRef*> vm)
     }
     m_impl->defaultQueue.reset(new MicrotaskQueue(this, MicrotasksPolicy::kAuto, true));
     Escargot::V8Operations::installInterruptHandler(escargotVM(), Impl::deliverInterrupts, this);
+    if (!m_impl->borrowedVM)
+        Escargot::V8Operations::setAsyncWaitCompletion(escargotVM(), Impl::asyncWaitCompletion);
     Escargot::V8Operations::setSourcePolicy(escargotVM(), &Isolate::checkGeneratedSource);
     Escargot::V8Operations::setHostHooks(escargotVM(), [](Escargot::ExecutionStateRef* state) -> Escargot::OptionalRef<Escargot::ContextRef> {
         auto* isolate = Isolate::GetCurrent();
@@ -3295,7 +3360,9 @@ void Isolate::Deinitialize()
         return;
     if (IsInUse() || ownerThread() != std::this_thread::get_id())
         std::abort();
-    m_impl->measurementTarget.reset();
+    m_impl->taskTarget.reset();
+    if (!m_impl->borrowedVM && escargotVM()->hasPendingJobFromAnotherThread())
+        Escargot::V8Operations::cancelAsyncWaiters(escargotVM());
     m_impl->limitCallbacks.clear();
     m_impl->trackHeapObjects = false;
     m_impl->restoreThreshold = 0;
@@ -3628,17 +3695,7 @@ void Isolate::scheduleMeasurements()
         }))
         return;
     m_impl->measurementPosted = true;
-    std::shared_ptr<TaskRunner> runner;
-    if (g_v8Platform) {
-        auto priority = m_impl->priority.load();
-        if (m_impl->batterySaver || m_impl->frozen || (m_impl->idle && !m_impl->loading))
-            priority = Priority::kBestEffort;
-        if (priority != Priority::kUserBlocking)
-            runner = g_v8Platform.value()->GetForegroundTaskRunner(this, priority == Priority::kBestEffort ? TaskPriority::kBestEffort : TaskPriority::kUserVisible);
-        // Older embedders implement only the single-argument overload.
-        if (!runner)
-            runner = g_v8Platform.value()->GetForegroundTaskRunner(this);
-    }
+    auto runner = m_impl->foregroundRunner(this);
     if (!runner) {
         // Hosts without a foreground runner drive completion at a checkpoint.
         EnqueueMicrotask([](void*) {
@@ -3648,7 +3705,7 @@ void Isolate::scheduleMeasurements()
         return;
     }
     struct Completion final : public Task {
-        explicit Completion(const std::shared_ptr<Impl::MeasurementTarget>& owner)
+        explicit Completion(const std::shared_ptr<Impl::TaskTarget>& owner)
             : owner(owner)
         {
         }
@@ -3657,11 +3714,9 @@ void Isolate::scheduleMeasurements()
             if (auto target = owner.lock())
                 target->isolate->completeMeasurements();
         }
-        std::weak_ptr<Impl::MeasurementTarget> owner;
+        std::weak_ptr<Impl::TaskTarget> owner;
     };
-    if (!m_impl->measurementTarget)
-        m_impl->measurementTarget = std::make_shared<Impl::MeasurementTarget>(Impl::MeasurementTarget{ this });
-    runner->PostTask(std::make_unique<Completion>(m_impl->measurementTarget));
+    runner->PostTask(std::make_unique<Completion>(m_impl->targetFor(this)));
 }
 
 void Isolate::completeMeasurements()
@@ -3807,6 +3862,39 @@ void Isolate::recordPhantomReset() { ++m_impl->phantomResets; }
 size_t Isolate::NumberOfPhantomHandleResetsSinceLastCall() { return std::exchange(m_impl->phantomResets, 0); }
 void Isolate::ClearKeptObjects() { Escargot::V8Operations::clearKeptObjects(escargotVM()); }
 void Isolate::SetAllowAtomicsWait(bool allow) { Escargot::V8Operations::setAllowAtomicsWait(escargotVM(), allow); }
+
+void Isolate::AtomicsWaitWakeHandle::Wake()
+{
+    Escargot::V8Operations::wakeWaiter(m_item);
+}
+
+void Isolate::SetAtomicsWaitCallback(AtomicsWaitCallback callback, void* data)
+{
+    using Operations = Escargot::V8Operations;
+    m_impl->waitCallback = callback ? Optional<AtomicsWaitCallback>(callback) : std::nullopt;
+    m_impl->waitCallbackData = data ? Optional<void*>(data) : std::nullopt;
+    if (!callback) {
+        Operations::setWaitCallback(escargotVM(), nullptr);
+        return;
+    }
+    Operations::setWaitCallback(escargotVM(), [](Escargot::ExecutionStateRef* state, Operations::WaitEvent event, Escargot::ValueRef* buffer, size_t offset, int64_t expected, double timeout, void* item) -> std::shared_ptr<void> {
+        auto* isolate = Isolate::GetCurrent();
+        if (!isolate || !isolate->m_impl->waitCallback)
+            return {};
+        HandleScope handles(isolate);
+        CallbackStateScope callbackState(state);
+        std::shared_ptr<AtomicsWaitWakeHandle> handle;
+        if (event == Operations::WaitEvent::Start)
+            handle.reset(new AtomicsWaitWakeHandle(item));
+        auto invoke = isolate->m_impl->waitCallback.value();
+        invoke(static_cast<AtomicsWaitEvent>(event), isolate->wrapValue(buffer).As<SharedArrayBuffer>(),
+               offset, expected, timeout, handle.get(), isolate->m_impl->waitCallbackData.value_or(nullptr));
+        auto exception = isolate->takeException();
+        if (exception && event != Operations::WaitEvent::Terminated)
+            state->throwException(exception.value());
+        return handle;
+    });
+}
 
 void Isolate::SetPriority(Priority priority)
 {
@@ -4769,7 +4857,9 @@ void MicrotaskQueue::PerformCheckpoint(Isolate* isolate)
     isolate->drainWeakSecondPasses();
     HandleScope handles(isolate);
     auto* vm = isolate->escargotVM();
-    if (vm->hasPendingJobFromAnotherThread() && vm->hasCompletedJobFromAnotherThread())
+    // A foreground completion must run as a task, after the checkpoint
+    // of the script that issued Atomics.notify().
+    if (!isolate->m_impl->waitsUseTaskRunner && vm->hasPendingJobFromAnotherThread() && vm->hasCompletedJobFromAnotherThread())
         vm->executePendingJobFromAnotherThread();
     auto* queue = m_impl->queue.get();
     while (queue->hasNextJob()) {

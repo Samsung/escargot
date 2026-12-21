@@ -9,12 +9,21 @@
 #ifndef ESCARGOT_V8_HOST_HOOKS_H
 #define ESCARGOT_V8_HOST_HOOKS_H
 
+#include <functional>
+
 namespace Escargot {
+
+class ArrayBuffer;
+struct V8VMData;
 
 class V8HostHooks {
 public:
     static Context* createShadowRealm(ExecutionState& state);
     static bool isWrapperError(ExecutionState& state, Object* object);
+    static std::function<void()> asyncWaitCompletion(ExecutionState& state);
+#if defined(ENABLE_THREADING)
+    static Value atomicsWait(ExecutionState& state, V8VMData& data, ArrayBuffer* buffer, size_t offset, const Value& expected, double timeout);
+#endif
 };
 
 } // namespace Escargot
