@@ -50,6 +50,7 @@ void* Script::operator new(size_t size)
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_source));
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_topCodeBlock));
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_moduleData));
+        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_hostDefinedData));
         descr = GC_make_descriptor(obj_bitmap, GC_WORD_LEN(Script));
         typeInited = true;
     }

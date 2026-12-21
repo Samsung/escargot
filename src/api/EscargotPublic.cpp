@@ -3777,6 +3777,12 @@ GCManagedVector<FunctionObjectRef*> ExecutionStateRef::resolveCallstack()
     return result;
 }
 
+OptionalRef<ScriptRef> ExecutionStateRef::resolveOuterScript()
+{
+    auto script = toImpl(this)->resolveOuterScript();
+    return script ? toRef(script.value()) : nullptr;
+}
+
 GlobalObjectRef* ExecutionStateRef::resolveCallerLexicalGlobalObject()
 {
     ASSERT(toImpl(this)->parent());
@@ -5477,6 +5483,16 @@ StringRef* ScriptRef::sourceCode()
 ScriptSourceRef* ScriptRef::source()
 {
     return toRef(toImpl(this)->source());
+}
+
+void ScriptRef::setHostDefinedData(void* data)
+{
+    toImpl(this)->setHostDefinedData(data);
+}
+
+void* ScriptRef::hostDefinedData()
+{
+    return toImpl(this)->hostDefinedData();
 }
 
 ContextRef* ScriptRef::context()
