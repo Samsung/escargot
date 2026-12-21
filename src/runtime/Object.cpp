@@ -1904,6 +1904,25 @@ void Object::throwCannotDefineError(ExecutionState& state, const ObjectStructure
 
 void Object::throwCannotWriteError(ExecutionState& state, Object* object, const ObjectStructurePropertyName& P, bool isGetterOnlyAccessor)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    if (!isGetterOnlyAccessor && state.context()->vmInstance()->v8Data() && !object->Object::isExtensible(state)) {
+        // Inspect stored descriptors only. Looking up the property again could
+        // call a proxy trap a second time while formatting the exception.
+        Optional<Object*> current = object;
+        while (current && current->isOrdinary() && !current->isGlobalObjectProxyObject()) {
+            auto desc = current->structure()->findProperty(P).second;
+            if (desc) {
+                if (current.value() != object && desc->isDataProperty() && desc->isWritable())
+                    current = nullptr;
+                break;
+            }
+            current = current->rawInternalPrototypeObject();
+        }
+        if (!current) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Cannot add property %s, object is not extensible", P.toExceptionString());
+        }
+    }
+#endif
     String* tag = object->classTag(state);
     if (isGetterOnlyAccessor) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::Assign_ToGetterOnlyProperty, P.toExceptionString(), tag);
@@ -1914,6 +1933,11 @@ void Object::throwCannotWriteError(ExecutionState& state, Object* object, const 
 
 void Object::throwCannotDeleteError(ExecutionState& state, const ObjectStructurePropertyName& P)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    if (state.context()->vmInstance()->v8Data() && isOrdinary() && !isGlobalObjectProxyObject()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Cannot delete property '%s' of %s", P.toExceptionString(), classTag(state));
+    }
+#endif
     ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, P.toExceptionString(), false, String::emptyString(), ErrorObject::Messages::DefineProperty_NotConfigurable);
 }
 

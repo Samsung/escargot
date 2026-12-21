@@ -4016,7 +4016,7 @@ NEVER_INLINE void InterpreterSlowPath::deleteOperation(ExecutionState& state, Le
 
         bool result = obj->deleteOwnProperty(state, name);
         if (!result && state.inStrictMode())
-            Object::throwCannotDeleteError(state, name.toObjectStructurePropertyName(state));
+            obj->throwCannotDeleteError(state, name.toObjectStructurePropertyName(state));
         registerFile[code->m_dstIndex] = Value(result);
     }
 }

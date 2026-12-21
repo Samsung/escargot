@@ -11808,6 +11808,58 @@ TEST_F(V8CompatSafety, ErrorSettingsReadDataWithoutCallingAccessors)
     EXPECT_EQ(text(caught.Exception()), "Error: error");
 }
 
+TEST_F(V8CompatSafety, NumericHandlesSupportContextFreeExtraction)
+{
+    auto number = v8::Number::New(isolate(), -4294967297.5);
+    EXPECT_DOUBLE_EQ(number->NumberValue({}).FromJust(), -4294967297.5);
+    EXPECT_EQ(number->Int32Value({}).FromJust(), -1);
+    EXPECT_EQ(number->Uint32Value({}).FromJust(), UINT32_MAX);
+    EXPECT_EQ(number->IntegerValue({}).FromJust(), -4294967297LL);
+    EXPECT_EQ(v8::Number::New(isolate(), 1e100)->IntegerValue({}).FromJust(), INT64_MAX);
+    EXPECT_EQ(v8::Number::New(isolate(), -1e100)->IntegerValue({}).FromJust(), INT64_MIN);
+    EXPECT_EQ(eval("NaN")->IntegerValue({}).FromJust(), 0);
+    EXPECT_EQ(v8::Array::New(isolate(), -1)->Length(), 0u);
+}
+
+TEST_F(V8CompatSafety, NativeHandlersDoNotInterceptAnEnclosingJavaScriptCatch)
+{
+    auto callback = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                        auto* isolate = info.GetIsolate();
+                        v8::TryCatch outer(isolate);
+                        {
+                            v8::TryCatch inner(isolate);
+                            isolate->ThrowException(info[0]);
+                            ASSERT_TRUE(inner.HasCaught());
+                            inner.ReThrow();
+                        }
+                        ASSERT_TRUE(outer.HasCaught());
+                        if (info[1]->IsTrue()) {
+                            outer.ReThrow();
+                            return;
+                        }
+                        auto value = outer.Exception();
+                        outer.Reset();
+                        info.GetReturnValue().Set(value);
+                    }).ToLocalChecked();
+    expose("nativeThrow", callback);
+    v8::TryCatch top(isolate());
+    EXPECT_EQ(text(eval("nativeThrow('handled', false)")), "handled");
+    EXPECT_EQ(text(eval("try { nativeThrow('rethrown', true) } catch (e) { e }")), "rethrown");
+    EXPECT_FALSE(top.HasCaught());
+    EXPECT_TRUE(run("nativeThrow('uncaught', true)", context).IsEmpty());
+    ASSERT_TRUE(top.HasCaught());
+    EXPECT_EQ(text(top.Exception()), "uncaught");
+}
+
+TEST_F(V8CompatSafety, StrictPropertyErrorsDistinguishMissingAndReadOnly)
+{
+    eval("var frozen = Object.freeze({ x: 1 })");
+    EXPECT_EQ(text(eval("'use strict'; try { frozen.y = 2 } catch (e) { e.message }")), "Cannot add property y, object is not extensible");
+    EXPECT_EQ(text(eval("'use strict'; try { delete frozen.x } catch (e) { e.message }")), "Cannot delete property 'x' of #<Object>");
+    eval("var child = Object.preventExtensions(Object.create(frozen))");
+    EXPECT_EQ(text(eval("'use strict'; try { child.x = 2 } catch (e) { e.message }")), "Cannot assign to read only property 'x' of object '#<Object>'");
+}
+
 TEST_F(V8CompatSafety, ThrownObjectIsFormattedOnlyWhenReporting)
 {
     expose("throwNative", v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {

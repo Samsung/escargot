@@ -1348,7 +1348,7 @@ public:
     // getter but no setter) - both are strict-mode ASSIGNMENT failures, never
     // Object.defineProperty/TypedArray-index failures (those keep DefineProperty_NotWritable).
     static void throwCannotWriteError(ExecutionState& state, Object* object, const ObjectStructurePropertyName& P, bool isGetterOnlyAccessor = false);
-    static void throwCannotDeleteError(ExecutionState& state, const ObjectStructurePropertyName& P);
+    void throwCannotDeleteError(ExecutionState& state, const ObjectStructurePropertyName& P);
     // Checks stored descriptors for an accessor without invoking internal methods on proxies.
     static bool isGetterOnlyAccessorProperty(ExecutionState& state, Object* object, const ObjectPropertyName& P);
     static ArrayObject* createArrayFromList(ExecutionState& state, const uint64_t& size, const Value* buffer);

@@ -127,15 +127,34 @@ using BasicTracedReference = TracedGlobal<T>;
 template <typename T>
 using TracedReference = TracedGlobal<T>;
 
+namespace internal {
+// Node-API passes Locals through a single pointer-sized slot and copies the
+// slot as bytes. A separate engagement flag would change that representation.
+template <typename T>
+class Optional;
+
+template <typename T>
+class Optional<T*> {
+public:
+    constexpr Optional() = default;
+    constexpr explicit Optional(T* ptr)
+        : m_ptr(ptr)
+    {
+    }
+    constexpr T* unwrap() const { return m_ptr; }
+
+private:
+    T* m_ptr = nullptr;
+};
+} // namespace internal
+
 template <typename T>
 class Local {
 public:
     Local() = default;
     explicit Local(T* value)
+        : m_value(value)
     {
-        if (value != nullptr) {
-            m_value = value;
-        }
     }
 
     template <typename U, typename = typename std::enable_if<std::is_convertible<U*, T*>::value>::type>
@@ -144,11 +163,11 @@ public:
     {
     }
 
-    bool IsEmpty() const { return !m_value.has_value(); }
-    void Clear() { m_value.reset(); }
-    T* operator->() const { return m_value.value(); }
-    T* operator*() const { return m_value.value(); }
-    T* get() const { return m_value.value_or(nullptr); }
+    bool IsEmpty() const { return get() == nullptr; }
+    void Clear() { m_value = {}; }
+    T* operator->() const { return get(); }
+    T* operator*() const { return get(); }
+    T* get() const { return m_value.unwrap(); }
 
     template <typename U>
     Local<U> As() const
@@ -170,7 +189,7 @@ public:
         if (IsEmpty() || other.IsEmpty()) {
             return IsEmpty() && other.IsEmpty();
         }
-        return m_value.value()->identity() == other->identity();
+        return get()->identity() == other->identity();
     }
 
     template <typename U>
@@ -192,8 +211,11 @@ public:
     static Local<T> New(Isolate* isolate, Local<T> value);
 
 private:
-    Optional<T*> m_value;
+    internal::Optional<T*> m_value;
 };
+
+static_assert(sizeof(Local<Value>) == sizeof(void*) && std::is_trivially_copyable_v<Local<Value>>,
+              "Node-API requires a trivially copyable one-word local handle");
 
 // Local handles are already rooted by the surrounding HandleScope.
 template <typename T>

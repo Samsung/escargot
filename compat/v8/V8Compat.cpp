@@ -717,6 +717,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
 };
 
 struct TryCatch::Impl {
+    size_t callbackDepth = g_callbackDepth;
     bool captureMessage = true;
     bool terminated = false;
     bool canContinue = true;
@@ -903,8 +904,36 @@ bool Value::IsExternal() const
         && extraDataMagic(escargotValue()->asObject()->extraData()) == kExternalMagic;
 }
 
+// A numeric handle needs no context or JS entry for primitive conversions.
+static int32_t numberToInt32(double number)
+{
+    if (!std::isfinite(number))
+        return 0;
+    double value = std::fmod(std::trunc(number), 4294967296.0);
+    if (value >= 2147483648.0)
+        value -= 4294967296.0;
+    else if (value < -2147483648.0)
+        value += 4294967296.0;
+    return static_cast<int32_t>(value);
+}
+
+static int64_t numberToInt64(double number)
+{
+    if (std::isnan(number))
+        return 0;
+    if (number >= 0x1p63)
+        return std::numeric_limits<int64_t>::max();
+    if (number <= -0x1p63)
+        return std::numeric_limits<int64_t>::min();
+    return static_cast<int64_t>(number);
+}
+
 Maybe<double> Value::NumberValue(Local<Context> context) const
 {
+    if (IsNumber())
+        return escargotValue()->asNumber();
+    if (context.IsEmpty())
+        return {};
     ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
@@ -921,6 +950,10 @@ Maybe<double> Value::NumberValue(Local<Context> context) const
 
 Maybe<int32_t> Value::Int32Value(Local<Context> context) const
 {
+    if (IsNumber())
+        return numberToInt32(escargotValue()->asNumber());
+    if (context.IsEmpty())
+        return {};
     ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
@@ -937,6 +970,10 @@ Maybe<int32_t> Value::Int32Value(Local<Context> context) const
 
 Maybe<uint32_t> Value::Uint32Value(Local<Context> context) const
 {
+    if (IsNumber())
+        return static_cast<uint32_t>(numberToInt32(escargotValue()->asNumber()));
+    if (context.IsEmpty())
+        return {};
     auto result = evaluate(context, [&](Escargot::ExecutionStateRef* state) {
         auto* value = escargotValue();
         if (!value->isNumber()) {
@@ -955,6 +992,10 @@ Maybe<uint32_t> Value::Uint32Value(Local<Context> context) const
 
 Maybe<int64_t> Value::IntegerValue(Local<Context> context) const
 {
+    if (IsNumber())
+        return numberToInt64(escargotValue()->asNumber());
+    if (context.IsEmpty())
+        return {};
     ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
@@ -966,17 +1007,7 @@ Maybe<int64_t> Value::IntegerValue(Local<Context> context) const
         context->GetIsolate()->setException(result);
         return {};
     }
-    double integer = result.result->asNumber();
-    if (!std::isfinite(integer)) {
-        return int64_t{ 0 };
-    }
-    double wrapped = std::fmod(integer, 18446744073709551616.0);
-    if (wrapped >= 9223372036854775808.0) {
-        wrapped -= 18446744073709551616.0;
-    } else if (wrapped < -9223372036854775808.0) {
-        wrapped += 18446744073709551616.0;
-    }
-    return static_cast<int64_t>(wrapped);
+    return numberToInt64(result.result->asNumber());
 }
 
 Local<Boolean> Value::ToBoolean(Isolate* isolate) const
@@ -1857,9 +1888,9 @@ Data* Array::clone() const { return new Array(escargotValue()->asArrayObject());
 Local<Array> Array::New(Isolate* isolate, int length)
 {
     Local<Context> context = isolate->GetCurrentContext();
-    if (context.IsEmpty() || length < 0) {
+    if (context.IsEmpty())
         return {};
-    }
+    length = std::max(length, 0);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
         [](Escargot::ExecutionStateRef* state, uint64_t size) -> Escargot::ValueRef* {
@@ -4387,7 +4418,10 @@ void Isolate::setException(Escargot::ValueRef* value)
     // ThrowException only schedules the value. Formatting here can invoke
     // user getters, whose callback exit would consume this pending exception
     // before the surrounding JavaScript catch has a chance to see it.
-    if (m_impl->apiCallDepth == 0 && !m_impl->runningMicrotasks) {
+    // A TryCatch inside this native callback sees ThrowException immediately.
+    // Handlers outside the callback must wait until JavaScript has unwound.
+    auto handler = m_impl->currentTryCatch;
+    if (handler && handler.value()->m_impl->callbackDepth == g_callbackDepth) {
         captureException();
     }
 }
@@ -5461,9 +5495,8 @@ TryCatch::~TryCatch()
         isolate.exceptionInfo = m_impl->info;
         // During JavaScript execution, a surrounding JS catch may still handle
         // the rethrow before it reaches the next external C++ handler.
-        if (isolate.apiCallDepth == 0) {
+        if (m_previous && m_previous.value()->m_impl->callbackDepth == g_callbackDepth)
             m_isolate->captureException();
-        }
     } else if (m_impl->previousException.get()) {
         isolate.exception.reset(m_impl->previousException.get());
         isolate.exceptionInfo = m_impl->previousInfo;
