@@ -1046,7 +1046,13 @@ Value Script::moduleInitializeEnvironment(ExecutionState& state)
             StringBuilder builder;
             builder.appendString("The export binding '");
             builder.appendString(e.m_exportName.value().string());
-            builder.appendString("' is ambiguous");
+            builder.appendString("' in module '");
+            builder.appendString(srcName());
+            if (resolution.m_type == ResolveExportResult::Null) {
+                builder.appendString("' cannot be resolved");
+            } else {
+                builder.appendString("' is ambiguous");
+            }
             return ErrorObject::createBuiltinError(state, ErrorCode::SyntaxError, builder.finalize(&state)->toNonGCUTF8StringData().data());
         }
         // Assert: resolution is a ResolvedBinding Record.
