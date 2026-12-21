@@ -431,7 +431,11 @@ Value GlobalObject::eval(ExecutionState& state, const Value& arg)
         }
         ScriptParser parser(state.context());
         bool strictFromOutside = false;
-        Script* script = parser.initializeScript(nullptr, 0, ScriptSource::createFromString(arg.asString()), state.context()->staticStrings().lazyEvalCode().string(), nullptr, false, true, false, false, strictFromOutside, false, false, false, true).scriptThrowsExceptionIfParseError(state);
+        auto outer = state.resolveOuterScript();
+        auto* data = outer && outer->context() == m_context ? outer->hostDefinedData() : nullptr;
+        auto* sourceName = data ? outer->srcName() : state.context()->staticStrings().lazyEvalCode().string();
+        Script* script = parser.initializeScript(nullptr, 0, ScriptSource::createFromString(arg.asString()), sourceName, nullptr, false, true, false, false, strictFromOutside, false, false, false, true).scriptThrowsExceptionIfParseError(state);
+        script->setHostDefinedData(data);
         // In case of indirect call, use global execution context
         ExtendedExecutionState stateForNewGlobal(m_context);
         return script->execute(stateForNewGlobal, true, script->topCodeBlock()->isStrict());

@@ -6306,8 +6306,11 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
         while (referencingScriptOrModule
                && (referencingScriptOrModule->topCodeBlock()->isEvalCode()
                    || referencingScriptOrModule->topCodeBlock()->isEvalCodeInFunction())) {
-            // Indirect eval has no surrounding script or module in its realm.
+            // Indirect eval can carry host data from the script that compiled it.
             auto parent = referencingScriptOrModule->topCodeBlock()->parent();
+            if (!parent && referencingScriptOrModule->hostDefinedData()) {
+                break;
+            }
             referencingScriptOrModule = parent ? parent->script() : nullptr;
         }
 
