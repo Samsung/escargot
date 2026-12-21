@@ -44,6 +44,7 @@ PromiseObject::PromiseObject(ExecutionState& state)
 PromiseObject::PromiseObject(ExecutionState& state, Object* proto)
     : DerivedObject(state, proto)
     , m_state(PromiseState::Pending)
+    , m_hasHandler(false)
 {
 }
 
@@ -170,7 +171,7 @@ void PromiseObject::reject(ExecutionState& state, Value reason, Optional<JobChec
     m_promiseResult = reason;
     if (LIKELY(hasRejectHandlers())) {
         triggerPromiseReactions(state, m_rejectReactions.vector(), checkpoint);
-    } else if (state.context()->vmInstance()->isPromiseRejectCallbackRegistered()) {
+    } else if (!m_hasHandler && state.context()->vmInstance()->isPromiseRejectCallbackRegistered()) {
         state.context()->vmInstance()->triggerPromiseRejectCallback(state, this, reason, VMInstance::PromiseRejectEvent::PromiseRejectWithNoHandler);
     }
 
@@ -223,7 +224,7 @@ Optional<Object*> PromiseObject::then(ExecutionState& state, Value onFulfilledVa
         Job* job = new PromiseReactionJob(state.context(), PromiseReaction(onRejected, capability), promiseResult());
         state.context()->vmInstance()->enqueueJob(job);
 
-        if (UNLIKELY(state.context()->vmInstance()->isPromiseRejectCallbackRegistered())) {
+        if (UNLIKELY(!m_hasHandler && state.context()->vmInstance()->isPromiseRejectCallbackRegistered())) {
             state.context()->vmInstance()->triggerPromiseRejectCallback(state, this, promiseResult(), VMInstance::PromiseRejectEvent::PromiseHandlerAddedAfterReject);
         }
         break;
@@ -232,6 +233,7 @@ Optional<Object*> PromiseObject::then(ExecutionState& state, Value onFulfilledVa
         break;
     }
 
+    markAsHandled();
     if (resultCapability) {
         return capability.m_promise;
     } else {
@@ -322,6 +324,9 @@ static Value promiseResolveFunctions(ExecutionState& state, Value thisValue, siz
 
     // If alreadyResolved.[[Value]] is true, return undefined.
     if (alreadyResolved->getOwnProperty(state, strings->value).value(state, alreadyResolved).isTrue()) {
+        auto* vm = state.context()->vmInstance();
+        if (UNLIKELY(vm->isPromiseRejectCallbackRegistered()))
+            vm->triggerPromiseRejectCallback(state, promise, argc ? argv[0] : Value(), VMInstance::PromiseRejectEvent::PromiseResolveAfterResolved);
         return Value();
     }
     // Set alreadyResolved.[[Value]] to true.
@@ -390,6 +395,9 @@ static Value promiseRejectFunctions(ExecutionState& state, Value thisValue, size
 
     // If alreadyResolved.[[Value]] is true, return undefined.
     if (alreadyResolved->getOwnProperty(state, strings->value).value(state, alreadyResolved).isTrue()) {
+        auto* vm = state.context()->vmInstance();
+        if (UNLIKELY(vm->isPromiseRejectCallbackRegistered()))
+            vm->triggerPromiseRejectCallback(state, promise, argc ? argv[0] : Value(), VMInstance::PromiseRejectEvent::PromiseRejectAfterResolved);
         return Value();
     }
 

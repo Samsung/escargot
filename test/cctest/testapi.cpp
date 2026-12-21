@@ -8772,6 +8772,87 @@ TEST_F(V8Compat, PromiseThenCallbacksAndRejectionChains)
     EXPECT_EQ(text(recovered->Result()), "handled");
 }
 
+TEST_F(V8Compat, NativeMicrotasksShareThePromiseQueue)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    std::string events;
+    isolate()->SetData(0, &events);
+    auto completed = [](v8::Isolate* isolate, void* data) {
+        EXPECT_TRUE(v8::MicrotasksScope::IsRunningMicrotasks(isolate));
+        static_cast<std::string*>(data)->push_back('D');
+    };
+    isolate()->AddMicrotasksCompletedCallback(completed, &events);
+    auto task = [](void* data) {
+        auto* isolate = v8::Isolate::GetCurrent();
+        EXPECT_TRUE(v8::MicrotasksScope::IsRunningMicrotasks(isolate));
+        static_cast<std::string*>(isolate->GetData(0))->push_back(*static_cast<char*>(data));
+    };
+    char first = 'A';
+    char last = 'B';
+    isolate()->EnqueueMicrotask(task, &first);
+    {
+        v8::HandleScope scope(isolate());
+        auto f = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& args) {
+                     static_cast<std::string*>(args.GetIsolate()->GetData(0))->push_back('F');
+                 }).ToLocalChecked();
+        expose("f", f);
+        eval("Promise.resolve(1).then(f)");
+        isolate()->EnqueueMicrotask(f);
+    }
+    isolate()->EnqueueMicrotask(task, &last);
+    isolate()->LowMemoryNotification();
+    EXPECT_TRUE(events.empty());
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(events, "AFFBD");
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(events, "AFFBDD");
+    isolate()->RemoveMicrotasksCompletedCallback(completed, &events);
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(events, "AFFBDD");
+    isolate()->SetData(0, nullptr);
+}
+
+TEST_F(V8Compat, PromiseCallbacksTrackResolutionAndLateHandlers)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    std::string events;
+    isolate()->SetData(0, &events);
+    isolate()->SetPromiseRejectCallback([](v8::PromiseRejectMessage message) {
+        auto* isolate = message.GetPromise()->GetIsolate();
+        auto& events = *static_cast<std::string*>(isolate->GetData(0));
+        events.push_back('0' + static_cast<int>(message.GetEvent()));
+        EXPECT_EQ(message.GetValue().IsEmpty(), message.GetEvent() == v8::kPromiseHandlerAddedAfterReject);
+    });
+    auto p = eval("Promise.reject(8)").As<v8::Promise>();
+    EXPECT_FALSE(p->HasHandler());
+    auto handler = eval("() => 0").As<v8::Function>();
+    auto q = p->Catch(context, handler).ToLocalChecked();
+    auto other = p->Catch(context, handler).ToLocalChecked();
+    EXPECT_TRUE(p->HasHandler());
+    EXPECT_FALSE(q->HasHandler());
+    auto r = v8::Promise::Resolver::New(context).ToLocalChecked();
+    r->GetPromise()->MarkAsHandled();
+    r->Reject(context, str("quiet")).Check();
+    EXPECT_TRUE(r->GetPromise()->HasHandler());
+    eval("new Promise((resolve, reject) => { resolve(1); reject(2); resolve(3) })");
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(other->State(), v8::Promise::kFulfilled);
+    EXPECT_EQ(events, "0123");
+    isolate()->SetPromiseRejectCallback(nullptr);
+    events.clear();
+    isolate()->SetPromiseHook([](v8::PromiseHookType type, v8::Local<v8::Promise> promise, v8::Local<v8::Value> parent) {
+        auto& events = *static_cast<std::string*>(promise->GetIsolate()->GetData(0));
+        events.push_back("irba"[static_cast<int>(type)]);
+        if (!parent.IsEmpty() && parent->IsPromise())
+            events.push_back('p');
+    });
+    eval("Promise.resolve(1).then(x => x + 1)");
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(events, "iripbra");
+    isolate()->SetPromiseHook(nullptr);
+    isolate()->SetData(0, nullptr);
+}
+
 TEST_F(V8Compat, AutomaticMicrotasksWaitForOutermostApiCall)
 {
     EXPECT_EQ(isolate()->GetMicrotasksPolicy(), v8::MicrotasksPolicy::kAuto);

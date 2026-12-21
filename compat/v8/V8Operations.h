@@ -55,6 +55,8 @@ public:
     static void resolveModule(ScriptRef* script, size_t index, OptionalRef<ScriptRef> target);
     static bool hasTopLevelAwait(ScriptRef* script);
     static ValueRef* evaluateModule(ExecutionStateRef* state, ScriptRef* script);
+    static bool promiseHasHandler(PromiseObjectRef* promise);
+    static void markPromiseAsHandled(PromiseObjectRef* promise);
     struct FunctionInfo {
         OptionalRef<ScriptRef> script;
         int line = -1;

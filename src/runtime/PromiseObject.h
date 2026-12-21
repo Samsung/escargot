@@ -163,6 +163,8 @@ public:
 
     bool hasResolveHandlers() const { return m_fulfillReactions.size() > 0; }
     bool hasRejectHandlers() const { return m_rejectReactions.size() > 0; }
+    bool hasHandler() const { return m_hasHandler; }
+    void markAsHandled() { m_hasHandler = true; }
 
 protected:
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
@@ -182,7 +184,8 @@ protected:
         GC_set_bit(desc, GC_WORD_OFFSET(PromiseObject, m_rejectReactions));
     }
 
-    PromiseState m_state;
+    PromiseState m_state : 2;
+    bool m_hasHandler : 1;
     HeapEncodedValue m_promiseResult;
     CompressibleHeapVectorOwner<Reactions, PromiseReaction> m_fulfillReactions;
     CompressibleHeapVectorOwner<Reactions, PromiseReaction> m_rejectReactions;

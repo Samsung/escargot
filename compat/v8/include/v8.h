@@ -1208,6 +1208,9 @@ public:
     explicit Promise(Escargot::PromiseObjectRef* value);
     Data* clone() const override;
     PromiseState State() const;
+    bool HasHandler() const;
+    void MarkAsHandled();
+    MaybeLocal<Promise> Catch(Local<Context> context, Local<Function> handler);
     Local<Value> Result() const;
     MaybeLocal<Promise> Then(Local<Context> context, Local<Function> onFulfilled,
                              Local<Function> onRejected = Local<Function>());
@@ -1615,6 +1618,41 @@ enum class MicrotasksPolicy { kExplicit,
 using FatalErrorCallback = void (*)(const char*, const char*);
 using OOMErrorCallback = void (*)(const char*, const OOMDetails&);
 using PrepareStackTraceCallback = MaybeLocal<Value> (*)(Local<Context>, Local<Value>, Local<Array>);
+enum class PromiseHookType { kInit,
+                             kResolve,
+                             kBefore,
+                             kAfter };
+using PromiseHook = void (*)(PromiseHookType, Local<Promise>, Local<Value>);
+enum PromiseRejectEvent {
+    kPromiseRejectWithNoHandler,
+    kPromiseHandlerAddedAfterReject,
+    kPromiseRejectAfterResolved,
+    kPromiseResolveAfterResolved
+};
+
+class PromiseRejectMessage {
+public:
+    PromiseRejectMessage(Local<Promise> promise, PromiseRejectEvent event, Local<Value> value)
+        : m_promise(promise)
+        , m_event(event)
+        , m_value(value)
+    {
+    }
+    Local<Promise> GetPromise() const { return m_promise; }
+    PromiseRejectEvent GetEvent() const { return m_event; }
+    Local<Value> GetValue() const { return m_value; }
+
+private:
+    Local<Promise> m_promise;
+    PromiseRejectEvent m_event;
+    Local<Value> m_value;
+};
+
+using MicrotaskCallback = void (*)(void*);
+using MicrotasksCompletedCallbackWithData = void (*)(Isolate*, void*);
+using MicrotasksCompletedCallback = void (*)(Isolate*);
+using BeforeCallEnteredCallback = void (*)(Isolate*);
+using CallCompletedCallback = void (*)(Isolate*);
 using PromiseRejectCallback = void (*)(PromiseRejectMessage);
 using HostInitializeImportMetaObjectCallback = void (*)(Local<Context>, Local<Module>, Local<Object>);
 using HostImportModuleDynamicallyCallback = MaybeLocal<Promise> (*)(Local<Context>, Local<Data>, Local<Value>, Local<String>, Local<FixedArray>);
@@ -1712,6 +1750,18 @@ public:
                                  kMinorGarbageCollection };
     void RequestGarbageCollectionForTesting(GarbageCollectionType type);
     void LowMemoryNotification();
+    void SetPromiseHook(PromiseHook hook);
+    void SetPromiseRejectCallback(PromiseRejectCallback callback);
+    void EnqueueMicrotask(Local<Function> microtask);
+    void EnqueueMicrotask(MicrotaskCallback callback, void* data = nullptr);
+    void AddMicrotasksCompletedCallback(MicrotasksCompletedCallback callback);
+    void AddMicrotasksCompletedCallback(MicrotasksCompletedCallbackWithData callback, void* data = nullptr);
+    void RemoveMicrotasksCompletedCallback(MicrotasksCompletedCallback callback);
+    void RemoveMicrotasksCompletedCallback(MicrotasksCompletedCallbackWithData callback, void* data = nullptr);
+    void AddBeforeCallEnteredCallback(BeforeCallEnteredCallback callback);
+    void RemoveBeforeCallEnteredCallback(BeforeCallEnteredCallback callback);
+    void AddCallCompletedCallback(CallCompletedCallback callback);
+    void RemoveCallCompletedCallback(CallCompletedCallback callback);
     void PerformMicrotaskCheckpoint();
     void SetHostInitializeImportMetaObjectCallback(HostInitializeImportMetaObjectCallback callback);
     void SetHostImportModuleDynamicallyCallback(HostImportModuleDynamicallyCallback callback);
@@ -2955,6 +3005,8 @@ public:
     ~MicrotasksScope();
     MicrotasksScope(const MicrotasksScope&) = delete;
     MicrotasksScope& operator=(const MicrotasksScope&) = delete;
+    static int GetCurrentDepth(Isolate* isolate);
+    static bool IsRunningMicrotasks(Isolate* isolate);
     static void PerformCheckpoint(Isolate* isolate);
 
 private:

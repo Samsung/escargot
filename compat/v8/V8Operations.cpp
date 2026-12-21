@@ -964,4 +964,14 @@ Optional<PromiseObject*> Script::importDynamically(ExecutionState& state, String
     return nullptr;
 }
 
+bool V8Operations::promiseHasHandler(PromiseObjectRef* promise)
+{
+    return toImpl(promise)->hasHandler();
+}
+
+void V8Operations::markPromiseAsHandled(PromiseObjectRef* promise)
+{
+    toImpl(promise)->markAsHandled();
+}
+
 } // namespace Escargot
