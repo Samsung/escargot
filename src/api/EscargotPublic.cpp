@@ -816,16 +816,25 @@ GC_ms_entry* tracePublicHeap(GC_ms_entry* top, GC_ms_entry* limit, void* data)
     static_cast<Memory::GCMarkingListener*>(data)->trace(context);
     return context.top();
 }
+
+GC_ms_entry* retainPublicFinalizers(GC_ms_entry* top, GC_ms_entry* limit, void* data)
+{
+    PublicGCMarkingContext context(top, limit);
+    static_cast<Memory::GCMarkingListener*>(data)->retainFinalizers(context);
+    return context.top();
+}
 } // namespace
 
 void Memory::addGCMarkingListener(GCMarkingListener* listener)
 {
     ThreadLocal::gcEventListenerSet().addMarkStackEmptyListener(tracePublicHeap, listener);
+    ThreadLocal::gcEventListenerSet().addMarkStackEmptyListener(retainPublicFinalizers, listener, GCEventListenerSet::RetainFinalizers);
 }
 
 void Memory::removeGCMarkingListener(GCMarkingListener* listener)
 {
     ThreadLocal::gcEventListenerSet().removeMarkStackEmptyListener(tracePublicHeap, listener);
+    ThreadLocal::gcEventListenerSet().removeMarkStackEmptyListener(retainPublicFinalizers, listener, GCEventListenerSet::RetainFinalizers);
 }
 
 #define GC_ATOMIC_UNCOLLECTABLE_KIND 3 // see mark.c

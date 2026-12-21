@@ -258,42 +258,28 @@ GCEventListenerSet::EventListenerVector* GCEventListenerSet::ensureReclaimEndLis
     return m_reclaimEndListeners.value();
 }
 
-GCEventListenerSet::MarkStackEmptyListenerVector* GCEventListenerSet::ensureMarkStackEmptyListeners()
+bool GCEventListenerSet::addMarkStackEmptyListener(OnMarkStackEmptyListener listener, void* data, MarkingPhase phase)
 {
-    if (!m_markStackEmptyListeners) {
-        m_markStackEmptyListeners = new GCEventListenerSet::MarkStackEmptyListenerVector();
-    }
-    return m_markStackEmptyListeners.value();
-}
-
-bool GCEventListenerSet::hasMarkStackEmptyListener(OnMarkStackEmptyListener listener, void* data) const
-{
-    if (!m_markStackEmptyListeners) {
+    auto& slots = m_markStackEmptyListeners[phase];
+    if (!slots)
+        slots = new MarkStackEmptyListenerVector();
+    auto& listeners = *slots.value();
+    auto entry = std::make_pair(listener, data);
+    if (std::find(listeners.begin(), listeners.end(), entry) != listeners.end())
         return false;
-    }
-    auto& listeners = *m_markStackEmptyListeners.value();
-    return std::find(listeners.begin(), listeners.end(), std::make_pair(listener, data)) != listeners.end();
-}
-
-bool GCEventListenerSet::addMarkStackEmptyListener(OnMarkStackEmptyListener listener, void* data)
-{
-    if (hasMarkStackEmptyListener(listener, data)) {
-        return false;
-    }
-    ensureMarkStackEmptyListeners()->push_back(std::make_pair(listener, data));
+    listeners.push_back(entry);
     return true;
 }
 
-bool GCEventListenerSet::removeMarkStackEmptyListener(OnMarkStackEmptyListener listener, void* data)
+bool GCEventListenerSet::removeMarkStackEmptyListener(OnMarkStackEmptyListener listener, void* data, MarkingPhase phase)
 {
-    if (!m_markStackEmptyListeners) {
+    auto slots = m_markStackEmptyListeners[phase];
+    if (!slots)
         return false;
-    }
-    auto& listeners = *m_markStackEmptyListeners.value();
+    auto& listeners = *slots.value();
     auto iter = std::find(listeners.begin(), listeners.end(), std::make_pair(listener, data));
-    if (iter == listeners.end()) {
+    if (iter == listeners.end())
         return false;
-    }
     listeners.erase(iter);
     return true;
 }
@@ -316,9 +302,11 @@ void GCEventListenerSet::reset()
         delete m_reclaimEndListeners.value();
         m_reclaimEndListeners.reset();
     }
-    if (m_markStackEmptyListeners) {
-        delete m_markStackEmptyListeners.value();
-        m_markStackEmptyListeners.reset();
+    for (auto& slots : m_markStackEmptyListeners) {
+        if (slots) {
+            delete slots.value();
+            slots.reset();
+        }
     }
 }
 
@@ -370,6 +358,7 @@ static void genericGCEventListener(GC_EventType evtType)
 
 static GC_ms_entry* genericGCMarkStackEmptyListener(GC_ms_entry* markStackTop, GC_ms_entry* markStackLimit)
 {
+    auto* initialTop = markStackTop;
     if (g_previousMarkStackEmptyListener != nullptr) {
         markStackTop = g_previousMarkStackEmptyListener(markStackTop, markStackLimit);
     }
@@ -377,10 +366,19 @@ static GC_ms_entry* genericGCMarkStackEmptyListener(GC_ms_entry* markStackTop, G
         return markStackTop;
     }
 
-    auto listeners = ThreadLocal::gcEventListenerSet().markStackEmptyListeners();
+    auto listeners = ThreadLocal::gcEventListenerSet().markStackEmptyListeners(GCEventListenerSet::TraceEdges);
     if (listeners) {
         for (auto& listener : *listeners.value()) {
             markStackTop = listener.first(markStackTop, markStackLimit, listener.second);
+        }
+    }
+    // A newly discovered ephemeron or embedder edge may still lead to
+    // the target of a weak finalizer. Drain it before testing reachability.
+    if (initialTop == markStackTop) {
+        auto pending = ThreadLocal::gcEventListenerSet().markStackEmptyListeners(GCEventListenerSet::RetainFinalizers);
+        if (pending) {
+            for (auto& listener : *pending.value())
+                markStackTop = listener.first(markStackTop, markStackLimit, listener.second);
         }
     }
     return markStackTop;

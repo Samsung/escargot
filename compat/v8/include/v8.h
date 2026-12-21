@@ -2676,6 +2676,9 @@ private:
     void initializeVM(Optional<Escargot::VMInstanceRef*> vm);
     ~Isolate();
     void track(Data* value);
+    void registerFinalizer(Escargot::ValueRef* target, void* data, void (*invoke)(void*, bool));
+    void unregisterFinalizer(void* data);
+    void drainFinalizers();
     friend class metrics::Recorder;
     friend struct metrics::LongTaskStats;
     template <typename T>
@@ -3584,7 +3587,7 @@ public:
         if (!m_value.IsEmpty() && !IsWeak())
             m_value->owner()->annotateGlobal(m_value.get(), label);
     }
-    bool IsWeak() const { return m_finalizer.has_value(); }
+    bool IsWeak() const { return m_finalizer.has_value() && !m_finalizer.value()->running; }
     uint16_t WrapperClassId() const { return m_classId; }
     void SetWrapperClassId(uint16_t id)
     {
@@ -3650,11 +3653,11 @@ public:
         if (parameter != nullptr) {
             savedParameter = parameter;
         }
-        record->invoke = [savedParameter, callback](Isolate* isolate,
-                                                    WeakCallbackFields fields) {
+        record->invoke = [savedParameter, callback, type](Isolate* isolate,
+                                                          WeakCallbackFields fields) {
             typename WeakCallbackInfo<P>::Callback secondPass = nullptr;
             WeakCallbackInfo<P> info(isolate, savedParameter.value_or(nullptr), fields,
-                                     &secondPass);
+                                     type == WeakCallbackType::kFinalizer ? nullptr : &secondPass);
             callback(info);
             if (secondPass != nullptr) {
                 isolate->enqueueWeakSecondPass([isolate, savedParameter, fields, secondPass] {
@@ -3712,10 +3715,6 @@ private:
         if (m_value.IsEmpty()) {
             return nullptr;
         }
-        // Native object/resource finalizers are not resurrection-safe yet.
-        if (type == WeakCallbackType::kFinalizer) {
-            detail::Failure::fatal(__FILE__, __LINE__, "Resurrecting native finalizers is unsupported");
-        }
         ClearWeak();
         auto* target = m_value->escargotValue();
         if (target == nullptr || !(target->isObject() || target->isSymbol() || target->isString())) {
@@ -3723,7 +3722,10 @@ private:
         }
         auto* record = new Finalizer{ this, m_value->owner(), target, {}, {}, type };
         m_finalizer = record;
-        Escargot::Memory::gcRegisterFinalizer(target, finalizerCallback, record);
+        if (type == WeakCallbackType::kFinalizer)
+            record->isolate->registerFinalizer(target, record, invokeFinalizer);
+        else
+            Escargot::Memory::gcRegisterFinalizer(target, finalizerCallback, record);
         return record;
     }
     void detachFinalizer()
@@ -3734,10 +3736,25 @@ private:
         auto* record = m_finalizer.value();
         m_finalizer.reset();
         record->detached = true;
-        if (!record->running) {
+        if (record->type == WeakCallbackType::kFinalizer)
+            record->isolate->unregisterFinalizer(record);
+        else if (!record->running)
             Escargot::Memory::gcUnregisterFinalizer(record->target, finalizerCallback, record);
+        if (!record->running)
             delete record;
+    }
+    static void invokeFinalizer(void* data, bool cancel)
+    {
+        auto* record = static_cast<Finalizer*>(data);
+        if (cancel) {
+            record->owner->Reset();
+            return;
         }
+        record->running = true;
+        record->invoke(record->isolate, {});
+        if (!record->detached)
+            detail::Failure::fatal(__FILE__, __LINE__, "Finalizer must reset the handle or clear its weakness");
+        delete record;
     }
     static void finalizerCallback(void*, void* data)
     {

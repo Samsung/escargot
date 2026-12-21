@@ -64,10 +64,10 @@ public:
     EventListenerVector* ensureReclaimStartListeners();
     EventListenerVector* ensureReclaimEndListeners();
     typedef std::vector<std::pair<OnMarkStackEmptyListener, void*>> MarkStackEmptyListenerVector;
-    MarkStackEmptyListenerVector* ensureMarkStackEmptyListeners();
-    bool hasMarkStackEmptyListener(OnMarkStackEmptyListener listener, void* data) const;
-    bool addMarkStackEmptyListener(OnMarkStackEmptyListener listener, void* data);
-    bool removeMarkStackEmptyListener(OnMarkStackEmptyListener listener, void* data);
+    enum MarkingPhase { TraceEdges,
+                        RetainFinalizers };
+    bool addMarkStackEmptyListener(OnMarkStackEmptyListener listener, void* data, MarkingPhase phase = TraceEdges);
+    bool removeMarkStackEmptyListener(OnMarkStackEmptyListener listener, void* data, MarkingPhase phase = TraceEdges);
 
     Optional<EventListenerVector*> markStartListeners() const
     {
@@ -84,9 +84,9 @@ public:
         return m_reclaimStartListeners;
     }
 
-    Optional<MarkStackEmptyListenerVector*> markStackEmptyListeners() const
+    Optional<MarkStackEmptyListenerVector*> markStackEmptyListeners(MarkingPhase phase) const
     {
-        return m_markStackEmptyListeners;
+        return m_markStackEmptyListeners[phase];
     }
 
     Optional<EventListenerVector*> reclaimEndListeners() const
@@ -119,7 +119,7 @@ private:
     Optional<EventListenerVector*> m_markEndListeners;
     Optional<EventListenerVector*> m_reclaimStartListeners;
     Optional<EventListenerVector*> m_reclaimEndListeners;
-    Optional<MarkStackEmptyListenerVector*> m_markStackEmptyListeners;
+    Optional<MarkStackEmptyListenerVector*> m_markStackEmptyListeners[2];
     bool m_isFullGC;
 };
 

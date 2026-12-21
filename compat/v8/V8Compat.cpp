@@ -595,6 +595,10 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
             int reason = self->collecting ? (self->traceFlags == EmbedderHeapTracer::kReduceMemory ? 14 : 21) : -1;
             self->metrics.begin(reason, self->priority.load(), id);
         }
+        for (auto& slot : self->finalizers) {
+            if (slot.state == Finalizable::Candidate)
+                slot.state = Finalizable::Weak;
+        }
         for (auto& wrapper : self->wrappers) {
             wrapper.reported = false;
         }
@@ -604,6 +608,10 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     {
         ++static_cast<Impl*>(data)->gcEpoch;
         static_cast<Impl*>(data)->metrics.marked();
+        for (auto& slot : static_cast<Impl*>(data)->finalizers) {
+            if (slot.state == Finalizable::Candidate)
+                slot.state = Finalizable::Pending;
+        }
         markEnd(data);
     }
 
@@ -644,8 +652,19 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
                        wrappers.end());
     }
 
-    void trace(Escargot::Memory::GCMarkingContext& context) override
+    void retainFinalizers(Escargot::Memory::GCMarkingContext& context) override
     {
+        // Classify all aliases before retaining any object. A pending
+        // target and its native resources must survive every collection
+        // until the host can decide whether to resurrect it.
+        for (auto& slot : finalizers) {
+            if (slot.state == Finalizable::Weak && !context.isMarked(slot.target))
+                slot.state = Finalizable::Candidate;
+        }
+        for (auto& slot : finalizers) {
+            if (slot.state != Finalizable::Weak && !context.isMarked(slot.target))
+                context.mark(slot.target);
+        }
         if (checkingRoots) {
             using State = TracedGlobalBase::RootState;
             // Classify aliases together, before marking any candidate. Retain
@@ -665,8 +684,11 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
                         context.mark(value.value());
                 }
             }
-            return;
         }
+    }
+
+    void trace(Escargot::Memory::GCMarkingContext& context) override
+    {
         if (!embedderHeapTracer.has_value()) {
             return;
         }
@@ -1027,6 +1049,16 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
 
     unsigned apiCallDepth = 0;
     unsigned runningMicrotasks = 0;
+    struct Finalizable {
+        Escargot::ValueRef* target;
+        void* data;
+        void (*invoke)(void*, bool);
+        enum State { Weak,
+                     Candidate,
+                     Pending };
+        State state = Weak;
+    };
+    std::vector<Finalizable> finalizers;
     bool runningWeakSecondPasses = false;
     std::vector<std::function<void()>> weakSecondPasses;
 };
@@ -3569,6 +3601,10 @@ void Isolate::Deinitialize()
     // collection. Their native finalizers must run while this isolate still
     // exists, rather than during an unrelated isolate's later collection.
     Escargot::Memory::disableGC();
+    while (!m_impl->finalizers.empty()) {
+        auto& last = m_impl->finalizers.back();
+        last.invoke(last.data, true);
+    }
     while (!m_impl->tracedGlobals.empty()) {
         m_impl->tracedGlobals.back()->dispose();
     }
@@ -5191,6 +5227,37 @@ void Isolate::unregisterTracedGlobal(TracedGlobalBase* handle)
     }
 }
 
+void Isolate::registerFinalizer(Escargot::ValueRef* target, void* data, void (*invoke)(void*, bool))
+{
+    m_impl->finalizers.push_back({ target, data, invoke });
+}
+
+void Isolate::unregisterFinalizer(void* data)
+{
+    auto& entries = m_impl->finalizers;
+    auto it = std::find_if(entries.begin(), entries.end(), [data](const auto& item) { return item.data == data; });
+    if (it != entries.end()) {
+        *it = entries.back();
+        entries.pop_back();
+    }
+}
+
+void Isolate::drainFinalizers()
+{
+    auto& entries = m_impl->finalizers;
+    // A callback can remove a different handle, move it or trigger another
+    // GC. Never use a saved slot or iterator after calling into the host.
+    for (;;) {
+        auto it = std::find_if(entries.begin(), entries.end(), [](const auto& slot) {
+            return slot.state == Impl::Finalizable::Pending;
+        });
+        if (it == entries.end())
+            return;
+        HandleScope handles(this);
+        it->invoke(it->data, false);
+    }
+}
+
 void Isolate::enqueueWeakSecondPass(std::function<void()> callback)
 {
     m_impl->weakSecondPasses.push_back(std::move(callback));
@@ -5202,6 +5269,8 @@ void Isolate::drainWeakSecondPasses()
         return;
     }
     m_impl->runningWeakSecondPasses = true;
+    if (!m_impl->finalizers.empty() && g_currentIsolate == this)
+        drainFinalizers();
     m_impl->pruneWrappers();
     if (m_impl->contextsNeedPrune) {
         m_impl->contextsNeedPrune = false;

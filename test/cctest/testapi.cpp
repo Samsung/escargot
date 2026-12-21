@@ -8043,6 +8043,61 @@ TEST_F(V8Compat, WeakGlobalsOnSameObjectCancelIndependently)
     EXPECT_TRUE(first.IsEmpty());
 }
 
+struct V8Revival {
+    v8::Global<v8::Object> slot;
+    int calls = 0;
+    bool revive = false;
+
+    static void finalize(const v8::WeakCallbackInfo<V8Revival>& info)
+    {
+        auto* state = info.GetParameter();
+        ++state->calls;
+        EXPECT_FALSE(state->slot.IsWeak());
+        EXPECT_EQ(info.GetInternalField(0), nullptr);
+        auto object = state->slot.Get(info.GetIsolate());
+        ASSERT_FALSE(object.IsEmpty());
+        EXPECT_EQ(object->InternalFieldCount(), 1);
+        EXPECT_EQ(object->GetInternalField(0).As<v8::Integer>()->Value(), 42);
+        if (state->revive)
+            EXPECT_EQ(state->slot.ClearWeak<V8Revival>(), state);
+        else
+            state->slot.Reset();
+    }
+};
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+createFinalizablePair(v8::Isolate* isolate, V8Revival& first, V8Revival& second)
+{
+    v8::HandleScope handles(isolate);
+    auto shape = v8::ObjectTemplate::New(isolate);
+    shape->SetInternalFieldCount(1);
+    auto value = shape->NewInstance(isolate->GetCurrentContext()).ToLocalChecked();
+    value->SetInternalField(0, v8::Integer::New(isolate, 42));
+    for (auto* state : { &first, &second }) {
+        v8::Global<v8::Object> original(isolate, value);
+        original.SetWeak(state, V8Revival::finalize, v8::WeakCallbackType::kFinalizer);
+        state->slot = std::move(original);
+    }
+}
+
+TEST_F(V8Compat, FinalizersKeepNativeFieldsAliveAndCanRestoreAStrongHandle)
+{
+    V8Revival first, second;
+    first.revive = true;
+    createFinalizablePair(isolate(), first, second);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(first.calls, 1);
+    EXPECT_EQ(second.calls, 1);
+    EXPECT_TRUE(second.slot.IsEmpty());
+    EXPECT_FALSE(first.slot.IsWeak());
+    auto value = first.slot.Get(isolate());
+    ASSERT_FALSE(value.IsEmpty());
+    EXPECT_EQ(value->GetInternalField(0).As<v8::Integer>()->Value(), 42);
+}
+
 TEST_F(V8Compat, WeakSecondPassRunsAfterAllFirstPasses)
 {
     v8::Global<v8::Object> first, second;

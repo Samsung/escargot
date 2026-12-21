@@ -256,7 +256,7 @@ public:
     // empty, until marking reaches a fixed point. These callbacks run under
     // the collector lock: do not allocate GC memory, execute JavaScript, or
     // change persistent holders/listeners. The context is valid only during
-    // trace(). A listener is not a GC root and must outlive its registration.
+    // the callback. A listener is not a GC root and must outlive registration.
     class GCMarkingContext {
     public:
         virtual ~GCMarkingContext() = default;
@@ -267,6 +267,9 @@ public:
     public:
         virtual ~GCMarkingListener() = default;
         virtual void trace(GCMarkingContext& context) = 0;
+        // Called only once ordinary tracing and WeakMap edges have reached
+        // a fixed point. Marking here can start another tracing round.
+        virtual void retainFinalizers(GCMarkingContext& context) {}
     };
     static void addGCMarkingListener(GCMarkingListener* listener);
     static void removeGCMarkingListener(GCMarkingListener* listener);
