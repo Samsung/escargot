@@ -130,6 +130,7 @@ public:
 
 bool g_ownsPlatform = false;
 bool g_optimizeForSize = false;
+std::atomic<bool> g_perContextSharedArrayBuffer{ false };
 Optional<Platform*> g_v8Platform;
 std::mutex g_platformMutex;
 thread_local Optional<Isolate*> g_currentIsolate;
@@ -661,6 +662,10 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::function<ModifyCodeGenerationFromStringsResult(Local<Context>, Local<Value>, bool)> modifyCodeGeneration;
     Optional<AllowWasmCodeGenerationCallback> allowWasmCodeGeneration;
     Optional<HostInitializeImportMetaObjectCallback> initializeImportMeta;
+    Optional<HostCreateShadowRealmContextCallback> createShadowRealm;
+    Optional<IsJSApiWrapperNativeErrorCallback> wrapperError;
+    Optional<SharedArrayBufferConstructorEnabledCallback> sharedArrayBufferEnabled;
+    bool perContextSharedArrayBuffer = g_perContextSharedArrayBuffer.load(std::memory_order_relaxed);
     Optional<HostImportModuleDynamicallyCallback> dynamicImport;
     Optional<LegacyHostImportModuleDynamicallyCallback> legacyDynamicImport;
     Optional<PromiseHook> promiseHook;
@@ -3066,6 +3071,35 @@ void Isolate::initializeVM(Optional<Escargot::VMInstanceRef*> vm)
     m_impl->defaultQueue.reset(new MicrotaskQueue(this, MicrotasksPolicy::kAuto, true));
     Escargot::V8Operations::installInterruptHandler(escargotVM(), Impl::deliverInterrupts, this);
     Escargot::V8Operations::setSourcePolicy(escargotVM(), &Isolate::checkGeneratedSource);
+    Escargot::V8Operations::setHostHooks(escargotVM(), [](Escargot::ExecutionStateRef* state) -> Escargot::OptionalRef<Escargot::ContextRef> {
+        auto* isolate = Isolate::GetCurrent();
+        if (!isolate || state->context()->vmInstance() != isolate->escargotVM())
+            return {};
+        HandleScope handles(isolate);
+        CallbackStateScope callbackState(state);
+        auto context = isolate->makeLocal<Context>(isolate, state->context());
+        ExecutionContextScope entered(isolate, context);
+        auto callback = isolate->m_impl->createShadowRealm;
+        auto realm = callback ? callback.value()(context).FromMaybe({}) : Context::New(isolate);
+        if (auto exception = isolate->takeException())
+            state->throwException(exception.value());
+        if (realm.IsEmpty() || realm->GetIsolate() != isolate)
+            return {};
+        return realm->escargotContext(); }, [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object) {
+        auto* isolate = Isolate::GetCurrent();
+        if (!isolate || state->context()->vmInstance() != isolate->escargotVM() || !isolate->m_impl->wrapperError)
+            return false;
+        HandleScope handles(isolate);
+        CallbackStateScope callbackState(state);
+        auto wrapper = isolate->wrapValue(object).As<Object>();
+        if (!wrapper->IsApiWrapper())
+            return false;
+        auto context = isolate->makeLocal<Context>(isolate, state->context());
+        ExecutionContextScope entered(isolate, context);
+        bool result = isolate->m_impl->wrapperError.value()(isolate, wrapper);
+        if (auto exception = isolate->takeException())
+            state->throwException(exception.value());
+        return result; });
     Escargot::V8Operations::setStackFormatter(escargotVM(), [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object, Escargot::ObjectRef* constructor, const Escargot::GCManagedVector<Escargot::V8Operations::CallSite>& sites, bool nested) -> Escargot::ValueRef* {
         auto* isolate = Isolate::GetCurrent();
         if (!isolate)
@@ -4248,6 +4282,37 @@ Escargot::PromiseObjectRef* Isolate::importDynamically(Escargot::ExecutionStateR
     return rejected;
 }
 
+void Isolate::SetHostCreateShadowRealmContextCallback(HostCreateShadowRealmContextCallback callback)
+{
+    m_impl->createShadowRealm = callback ? Optional<HostCreateShadowRealmContextCallback>(callback) : std::nullopt;
+}
+
+void Isolate::SetIsJSApiWrapperNativeErrorCallback(IsJSApiWrapperNativeErrorCallback callback)
+{
+    m_impl->wrapperError = callback ? Optional<IsJSApiWrapperNativeErrorCallback>(callback) : std::nullopt;
+}
+
+void Isolate::SetSharedArrayBufferConstructorEnabledCallback(SharedArrayBufferConstructorEnabledCallback callback)
+{
+    m_impl->sharedArrayBufferEnabled = callback ? Optional<SharedArrayBufferConstructorEnabledCallback>(callback) : std::nullopt;
+}
+
+void Isolate::InstallConditionalFeatures(Local<Context> context)
+{
+    if (context.IsEmpty() || context->GetIsolate() != this)
+        return;
+    HandleScope handles(this);
+    if (m_impl->perContextSharedArrayBuffer) {
+        auto callback = m_impl->sharedArrayBufferEnabled;
+        if (!callback || !callback.value()(context))
+            return;
+    }
+    detail::evaluate(context, [](Escargot::ExecutionStateRef* state) {
+        Escargot::V8Operations::exposeSharedArrayBuffer(state, true);
+        return Escargot::ValueRef::createUndefined();
+    });
+}
+
 void Isolate::SetHostInitializeImportMetaObjectCallback(HostInitializeImportMetaObjectCallback callback)
 {
     m_impl->initializeImportMeta = callback ? Optional<HostInitializeImportMetaObjectCallback>(callback) : std::nullopt;
@@ -4827,6 +4892,16 @@ Local<Context> Context::New(Isolate* isolate, ExtensionConfiguration* extensions
     if (!builtins.isSuccessful()) {
         isolate->setException(builtins);
         return {};
+    }
+    if (isolate->m_impl->perContextSharedArrayBuffer) {
+        auto result = Escargot::Evaluator::executeWithDeferredSource(context.get(), [](Escargot::ExecutionStateRef* state) {
+            Escargot::V8Operations::exposeSharedArrayBuffer(state, false);
+            return Escargot::ValueRef::createUndefined();
+        });
+        if (!result.isSuccessful()) {
+            isolate->setException(result);
+            return {};
+        }
     }
     if (!globalTemplate.IsEmpty()) {
         auto* objectTemplate = globalTemplate->escargotObjectTemplate();
@@ -5857,6 +5932,10 @@ static bool applyFlag(std::string flag)
     std::replace(flag.begin(), flag.end(), '_', '-');
     if (flag == "--optimize-for-size")
         g_optimizeForSize = true;
+    else if (flag == "--enable-sharedarraybuffer-per-context")
+        g_perContextSharedArrayBuffer = true;
+    else if (flag == "--no-enable-sharedarraybuffer-per-context" || flag == "--noenable-sharedarraybuffer-per-context")
+        g_perContextSharedArrayBuffer = false;
     else if (flag == "--nooptimize-for-size" || flag == "--no-optimize-for-size")
         g_optimizeForSize = false;
     else
@@ -5914,6 +5993,7 @@ bool V8::Dispose()
         Escargot::PlatformLifecycle::finalize();
         g_ownsPlatform = false;
     }
+    g_perContextSharedArrayBuffer = false;
     g_optimizeForSize = false;
     lock.unlock();
     detail::clearExtensions();

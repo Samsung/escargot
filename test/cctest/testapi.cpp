@@ -10706,6 +10706,51 @@ TEST_F(V8CompatSafety, CapturedStacksRespectTheCallerAndCacheCallbackValues)
     EXPECT_EQ(text(eval("new Error().stack")), "99");
 }
 
+TEST_F(V8CompatSafety, ErrorBrandCallbackOnlyAppliesToApiWrappers)
+{
+    int count = 0;
+    isolate()->SetData(0, &count);
+    isolate()->SetIsJSApiWrapperNativeErrorCallback([](v8::Isolate* isolate, v8::Local<v8::Object> object) {
+        ++*static_cast<int*>(isolate->GetData(0));
+        return object->InternalFieldCount() == 1;
+    });
+    auto shape = v8::ObjectTemplate::New(isolate());
+    shape->SetInternalFieldCount(1);
+    auto wrapper = shape->NewInstance(context).ToLocalChecked();
+    expose("wrapper", wrapper);
+    EXPECT_FALSE(wrapper->IsNativeError());
+    EXPECT_TRUE(eval("Error.isError(wrapper) && Error.isError(new Error) && !Error.isError({})")->IsTrue());
+    EXPECT_EQ(count, 1);
+    isolate()->SetIsJSApiWrapperNativeErrorCallback(nullptr);
+    isolate()->SetData(0, nullptr);
+    EXPECT_FALSE(eval("Error.isError(wrapper)")->IsTrue());
+}
+
+#if defined(ENABLE_SHADOWREALM)
+TEST_F(V8CompatSafety, ShadowRealmUsesTheHostContextAndPropagatesFailure)
+{
+    isolate()->SetHostCreateShadowRealmContextCallback([](v8::Local<v8::Context> caller) -> v8::MaybeLocal<v8::Context> {
+        auto* isolate = caller->GetIsolate();
+        EXPECT_EQ(caller, isolate->GetCurrentContext());
+        auto child = v8::Context::New(isolate);
+        v8::Context::Scope scope(child);
+        child->Global()->Set(child, v8::String::NewFromUtf8Literal(isolate, "marker"), v8::Integer::New(isolate, 42)).Check();
+        return child;
+    });
+    EXPECT_EQ(text(eval("new ShadowRealm().evaluate('marker')")), "42");
+    EXPECT_TRUE(eval("typeof marker === 'undefined'")->IsTrue());
+    isolate()->SetHostCreateShadowRealmContextCallback([](v8::Local<v8::Context> caller) -> v8::MaybeLocal<v8::Context> {
+        auto* isolate = caller->GetIsolate();
+        isolate->ThrowException(v8::Exception::TypeError(v8::String::NewFromUtf8Literal(isolate, "rejected")));
+        return {};
+    });
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(run("new ShadowRealm()", context).IsEmpty());
+    ASSERT_TRUE(caught.HasCaught());
+    EXPECT_EQ(text(caught.Exception()), "TypeError: rejected");
+}
+#endif
+
 TEST_F(V8CompatSafety, JavaScriptStackFormattingPreservesPrivacyAndReentrancy)
 {
     eval("var calls = 0, target = {};"
@@ -10827,6 +10872,36 @@ TEST(V8CompatLifecycle, CommandLineFlagsPreserveApplicationOptions)
 }
 
 #if defined(ENABLE_THREADING)
+TEST(V8CompatLifecycle, SharedArrayBufferCanBeEnabledPerContext)
+{
+    v8::V8::SetFlagsFromString("--enable-sharedarraybuffer-per-context");
+    auto* isolate = v8::Isolate::New(v8::Isolate::CreateParams());
+    v8::V8::SetFlagsFromString("--no-enable-sharedarraybuffer-per-context");
+    {
+        v8::Isolate::Scope scope(isolate);
+        v8::HandleScope handles(isolate);
+        auto key = v8::String::NewFromUtf8Literal(isolate, "SharedArrayBuffer");
+        isolate->SetSharedArrayBufferConstructorEnabledCallback([](v8::Local<v8::Context> context) {
+            return context->GetNumberOfEmbedderDataFields() && context->GetEmbedderData(0)->IsTrue();
+        });
+        auto first = v8::Context::New(isolate);
+        auto second = v8::Context::New(isolate);
+        v8::Context::Scope enter(first);
+        EXPECT_FALSE(first->Global()->Has(first, key).FromJust());
+        auto buffer = v8::SharedArrayBuffer::New(isolate, 4);
+        EXPECT_EQ(buffer->ByteLength(), 4u);
+        first->SetEmbedderData(0, v8::True(isolate));
+        isolate->InstallConditionalFeatures(first);
+        isolate->InstallConditionalFeatures(second);
+        EXPECT_TRUE(first->Global()->Get(first, key).ToLocalChecked()->IsFunction());
+        EXPECT_FALSE(second->Global()->Has(second, key).FromJust());
+        first->Global()->Delete(first, key).Check();
+        isolate->InstallConditionalFeatures(first);
+        EXPECT_TRUE(first->Global()->Has(first, key).FromJust());
+    }
+    isolate->Dispose();
+}
+
 TEST(V8CompatLifecycle, SizeFlagRespectsThreadOwnership)
 {
     constexpr auto sizeFlag = static_cast<size_t>(VMInstanceRef::ConfigFlag::OptimizeForSize);

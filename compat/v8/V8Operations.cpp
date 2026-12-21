@@ -18,6 +18,7 @@
 #include "parser/ast/CommonASTData.h"
 #include "runtime/Context.h"
 #include "runtime/V8SourcePolicy.h"
+#include "runtime/V8HostHooks.h"
 #if defined(ESCARGOT_V8_COMPAT)
 #include "runtime/V8ErrorStack.h"
 #endif
@@ -70,6 +71,8 @@ struct V8VMData : public gc {
     GC_word bufferEpoch = 0;
     bool allowAtomicsWait = true;
     Optional<V8Operations::SourcePolicy> policy;
+    Optional<V8Operations::CreateRealm> createRealm;
+    Optional<V8Operations::WrapperError> wrapperError;
     Optional<V8Operations::StackFormatter> formatter;
     bool formattingStack = false;
     HashSet<PointerValue*, std::hash<PointerValue*>, std::equal_to<PointerValue*>, GCUtil::gc_malloc_allocator<PointerValue*>> keptObjects;
@@ -93,6 +96,49 @@ struct V8VMData : public gc {
         }
     }
 };
+
+void V8Operations::setHostHooks(VMInstanceRef* vm, CreateRealm realm, WrapperError error)
+{
+    if (auto data = toImpl(vm)->v8Data()) {
+        data->createRealm = realm;
+        data->wrapperError = error;
+    }
+}
+
+Context* V8HostHooks::createShadowRealm(ExecutionState& state)
+{
+    auto* vm = state.context()->vmInstance();
+    auto data = vm->v8Data();
+    if (!data || !data->createRealm)
+        return new Context(vm);
+    auto context = data->createRealm.value()(toRef(&state));
+    if (!context || toImpl(context.value())->vmInstance() != vm || toImpl(context.value()) == state.context())
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Cannot create ShadowRealm context");
+    return toImpl(context.value());
+}
+
+bool V8HostHooks::isWrapperError(ExecutionState& state, Object* object)
+{
+    auto data = state.context()->vmInstance()->v8Data();
+    return data && data->wrapperError && data->wrapperError.value()(toRef(&state), toRef(object));
+}
+
+void V8Operations::exposeSharedArrayBuffer(ExecutionStateRef* state, bool enabled)
+{
+#if defined(ENABLE_THREADING)
+    auto& exec = *toImpl(state);
+    auto* global = exec.context()->globalObject();
+    auto key = ObjectPropertyName(exec.context()->staticStrings().SharedArrayBuffer);
+    // Keep the intrinsic available to the C++ API even in a realm that
+    // omits the constructor from the global object.
+    auto* constructor = global->sharedArrayBuffer();
+    if (!enabled) {
+        global->deleteOwnProperty(exec, key);
+    } else if (!global->hasOwnProperty(exec, key)) {
+        global->defineOwnProperty(exec, key, ObjectPropertyDescriptor(constructor, static_cast<ObjectPropertyDescriptor::PresentAttribute>(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
+    }
+#endif
+}
 
 void V8Operations::setSourcePolicy(VMInstanceRef* vm, SourcePolicy policy)
 {

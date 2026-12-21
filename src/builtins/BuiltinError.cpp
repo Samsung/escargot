@@ -24,6 +24,7 @@
 #include "runtime/ErrorObject.h"
 #if defined(ESCARGOT_V8_COMPAT)
 #include "runtime/V8ErrorStack.h"
+#include "runtime/V8HostHooks.h"
 #endif
 #include "runtime/ArrayObject.h"
 #include "runtime/NativeFunctionObject.h"
@@ -247,6 +248,10 @@ static Value builtinErrorIsError(ExecutionState& state, Value thisValue, size_t 
     // 1. If arg is not an Object, return false.
     // 2. If arg does not have an [[ErrorData]] internal slot, return false.
     if (!argv[0].isObject() || !argv[0].asObject()->isErrorObject()) {
+#if defined(ESCARGOT_V8_COMPAT)
+        if (argv[0].isObject())
+            return Value(V8HostHooks::isWrapperError(state, argv[0].asObject()));
+#endif
         return Value(false);
     }
     // 3. Return true.

@@ -209,6 +209,10 @@ public:
     static void clearKeptObjects(VMInstanceRef* vm);
     using SourcePolicy = ValueRef* (*)(ExecutionStateRef*, ValueRef*, bool, bool);
     static void setSourcePolicy(VMInstanceRef* vm, SourcePolicy policy);
+    using CreateRealm = OptionalRef<ContextRef> (*)(ExecutionStateRef*);
+    using WrapperError = bool (*)(ExecutionStateRef*, ObjectRef*);
+    static void setHostHooks(VMInstanceRef* vm, CreateRealm realm, WrapperError error);
+    static void exposeSharedArrayBuffer(ExecutionStateRef* state, bool enabled);
     struct CallSite {
         Evaluator::StackTraceData frame;
         ValueRef* receiver = ValueRef::createUndefined();
