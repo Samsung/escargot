@@ -11,6 +11,7 @@
 
 #include <EscargotPublic.h>
 #include "v8-source-location.h"
+#include "v8-version.h"
 
 #include <array>
 #include <atomic>
@@ -133,7 +134,7 @@ struct CopyablePersistentTraits;
 template <typename T, typename M = NonCopyablePersistentTraits<T>>
 class Persistent;
 template <typename T>
-using PersistentBase = Global<T>;
+class PersistentBase;
 template <typename T, bool reference = false>
 class TracedGlobal;
 using TracedReferenceBase = TracedGlobalBase;
@@ -200,13 +201,18 @@ public:
     }
 
     template <typename U>
+    bool operator==(const PersistentBase<U>& other) const { return other == *this; }
+    template <typename U>
+    bool operator!=(const PersistentBase<U>& other) const { return !(*this == other); }
+
+    template <typename U>
     static Local<T> Cast(Local<U> other)
     {
         return other.template As<T>();
     }
 
     template <typename U>
-    static Local<T> New(Isolate* isolate, const Global<U>& global);
+    static Local<T> New(Isolate* isolate, const PersistentBase<U>& global);
     template <typename U, bool reference>
     static Local<T> New(Isolate* isolate, const TracedGlobal<U, reference>& global);
     static Local<T> New(Isolate* isolate, Local<T> value);
@@ -1401,7 +1407,7 @@ public:
     }
 
     template <typename U>
-    void Set(const Global<U>& handle) const { Set(handle.Get(m_isolate)); }
+    void Set(const PersistentBase<U>& handle) const { Set(handle.Get(m_isolate)); }
     template <typename U, bool reference>
     void Set(const TracedGlobal<U, reference>& handle) const { Set(handle.Get(m_isolate)); }
     template <typename Handle>
@@ -2812,11 +2818,13 @@ private:
     void track(Data* value);
     void registerFinalizer(Escargot::ValueRef* target, void* data, void (*invoke)(void*, bool));
     void unregisterFinalizer(void* data);
+    void registerWeakHandle(void* data, void (*cancel)(void*));
+    void unregisterWeakHandle(void* data);
     void drainFinalizers();
     friend class metrics::Recorder;
     friend struct metrics::LongTaskStats;
     template <typename T>
-    friend class Global;
+    friend class PersistentBase;
     friend class Object;
     friend class Symbol;
     friend class String;
@@ -2935,6 +2943,7 @@ class EscapableHandleScope {
 public:
     explicit EscapableHandleScope(Isolate* isolate);
     ~EscapableHandleScope();
+    static int NumberOfHandles(Isolate* isolate) { return HandleScope::NumberOfHandles(isolate); }
     Isolate* GetIsolate() const { return m_isolate; }
 
     template <typename T>
@@ -3734,21 +3743,22 @@ private:
 };
 
 template <typename T>
-class Global {
+class PersistentBase {
 public:
-    Global() = default;
-    Global(Isolate* isolate, Local<T> value) { Reset(isolate, value); }
+    PersistentBase() = default;
+    PersistentBase(Isolate* isolate, Local<T> value) { Reset(isolate, value); }
     template <typename S>
-    Global(Isolate* isolate, const Global<S>& source)
+    PersistentBase(Isolate* isolate, const PersistentBase<S>& source)
     {
         Reset(isolate, source);
     }
-    ~Global() { Reset(); }
-    Global(const Global&) = delete;
-    Global&& Pass() { return std::move(*this); }
-    Global& operator=(const Global&) = delete;
-    Global(Global&& other) { moveFrom(other); }
-    Global& operator=(Global&& other)
+
+protected:
+    ~PersistentBase() = default;
+    PersistentBase(const PersistentBase&) = delete;
+    PersistentBase& operator=(const PersistentBase&) = delete;
+    PersistentBase(PersistentBase&& other) { moveFrom(other); }
+    PersistentBase& operator=(PersistentBase&& other)
     {
         if (this != &other) {
             Reset();
@@ -3757,6 +3767,7 @@ public:
         return *this;
     }
 
+public:
     bool IsEmpty() const { return m_value.IsEmpty(); }
     bool Empty() const { return IsEmpty(); }
     void AnnotateStrongRetainer(const char* label)
@@ -3800,7 +3811,7 @@ public:
             m_slot = isolate->registerGlobal(m_value.get());
     }
     template <typename S>
-    void Reset(Isolate* isolate, const Global<S>& source)
+    void Reset(Isolate* isolate, const PersistentBase<S>& source)
     {
         // Materialize a strong handle before resetting a possibly aliased source.
         Reset(isolate, source.Get(isolate));
@@ -3874,9 +3885,16 @@ public:
                                   : other.IsEmpty();
     }
 
+    template <typename U>
+    bool operator!=(Local<U> other) const { return !(*this == other); }
+    template <typename U>
+    bool operator==(const PersistentBase<U>& other) const { return other == m_value; }
+    template <typename U>
+    bool operator!=(const PersistentBase<U>& other) const { return !(*this == other); }
+
 private:
     struct Finalizer {
-        Global* owner;
+        PersistentBase* owner;
         Isolate* isolate;
         Escargot::ValueRef* target;
         Optional<void*> parameter;
@@ -3901,8 +3919,10 @@ private:
         m_finalizer = record;
         if (type == WeakCallbackType::kFinalizer)
             record->isolate->registerFinalizer(target, record, invokeFinalizer);
-        else
+        else {
+            record->isolate->registerWeakHandle(record, cancelWeakHandle);
             Escargot::Memory::gcRegisterFinalizer(target, finalizerCallback, record);
+        }
         return record;
     }
     void detachFinalizer()
@@ -3915,16 +3935,25 @@ private:
         record->detached = true;
         if (record->type == WeakCallbackType::kFinalizer)
             record->isolate->unregisterFinalizer(record);
-        else if (!record->running)
-            Escargot::Memory::gcUnregisterFinalizer(record->target, finalizerCallback, record);
+        else {
+            record->isolate->unregisterWeakHandle(record);
+            if (!record->running)
+                Escargot::Memory::gcUnregisterFinalizer(record->target, finalizerCallback, record);
+        }
         if (!record->running)
             delete record;
+    }
+    static void cancelWeakHandle(void* data)
+    {
+        auto* record = static_cast<Finalizer*>(data);
+        Escargot::Memory::gcUnregisterFinalizer(record->target, finalizerCallback, record);
+        delete record;
     }
     static void invokeFinalizer(void* data, bool cancel)
     {
         auto* record = static_cast<Finalizer*>(data);
         if (cancel) {
-            record->owner->Reset();
+            delete record;
             return;
         }
         record->running = true;
@@ -3953,7 +3982,7 @@ private:
         }
         delete record;
     }
-    void moveFrom(Global& other)
+    void moveFrom(PersistentBase& other)
     {
         m_slot = std::exchange(other.m_slot, 0);
         m_classId = std::exchange(other.m_classId, 0);
@@ -3970,11 +3999,22 @@ private:
     friend class Persistent;
     friend class Object;
     // Some source embedders borrow the leading Local for a strong handle.
-    // The Global owns this clone independently of any HandleScope.
+    // The PersistentBase owns this clone independently of any HandleScope.
     Local<T> m_value;
     uint16_t m_classId = 0;
     uint32_t m_slot = 0;
     Optional<Finalizer*> m_finalizer;
+};
+
+template <typename T>
+class Global : public PersistentBase<T> {
+public:
+    using PersistentBase<T>::PersistentBase;
+    Global() = default;
+    Global(Global&&) = default;
+    Global& operator=(Global&&) = default;
+    ~Global() { this->Reset(); }
+    Global Pass() { return std::move(*this); }
 };
 
 template <typename T>
@@ -3995,12 +4035,17 @@ struct CopyablePersistentTraits {
 };
 
 template <typename T, typename M>
-class Persistent : public Global<T> {
+class Persistent : public PersistentBase<T> {
 public:
-    using Global<T>::Global;
+    using PersistentBase<T>::PersistentBase;
     Persistent() = default;
+    ~Persistent()
+    {
+        if constexpr (M::kResetInDestructor)
+            this->Reset();
+    }
     Persistent(const Persistent& source)
-        : Global<T>()
+        : PersistentBase<T>()
     {
         copyFrom(source);
     }
@@ -4437,7 +4482,7 @@ Local<T> Local<T>::New(Isolate* isolate, Local<T> value)
 
 template <typename T>
 template <typename U>
-Local<T> Local<T>::New(Isolate* isolate, const Global<U>& global)
+Local<T> Local<T>::New(Isolate* isolate, const PersistentBase<U>& global)
 {
     return Local<T>::Cast(global.Get(isolate));
 }

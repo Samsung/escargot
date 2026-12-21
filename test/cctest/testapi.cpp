@@ -13614,6 +13614,29 @@ TEST_F(V8CompatSafety, DictionaryInstancesPreserveAbsentKeysAndShapes)
     EXPECT_FALSE(witness.Matches(eval("new Proxy({}, { getPrototypeOf() { throw 42 } })")));
 }
 
+TEST_F(V8CompatSafety, PersistentTraitsControlSlotLifetime)
+{
+    auto used = [&]() {
+        v8::HeapStatistics stats;
+        isolate()->GetHeapStatistics(&stats);
+        return stats.used_global_handles_size();
+    };
+    auto value = v8::Object::New(isolate());
+    auto initial = used();
+    {
+        v8::Persistent<v8::Object> manual(isolate(), value);
+        const v8::PersistentBase<v8::Object>& base = manual;
+        EXPECT_TRUE(value == base);
+        v8::Global<v8::Object> automatic(isolate(), base);
+        v8::Persistent<v8::Object, v8::CopyablePersistentTraits<v8::Object>> copy(manual);
+        EXPECT_TRUE(automatic == copy);
+        EXPECT_TRUE(copy == value);
+        EXPECT_EQ(used(), initial + 3 * sizeof(void*));
+    }
+    // The non-resetting handle's slot survives until isolate disposal.
+    EXPECT_EQ(used(), initial + sizeof(void*));
+}
+
 TEST_F(V8CompatSafety, CopiedPersistentAndTracedHandlesOwnSeparateSlots)
 {
     auto value = v8::Object::New(isolate());

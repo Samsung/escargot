@@ -1072,6 +1072,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         State state = Weak;
     };
     std::vector<Finalizable> finalizers;
+    std::unordered_map<void*, void (*)(void*)> weakHandles;
     bool runningWeakSecondPasses = false;
     std::vector<std::function<void()>> weakSecondPasses;
 };
@@ -3723,10 +3724,6 @@ void Isolate::Deinitialize()
     // collection. Their native finalizers must run while this isolate still
     // exists, rather than during an unrelated isolate's later collection.
     Escargot::Memory::disableGC();
-    while (!m_impl->finalizers.empty()) {
-        auto& last = m_impl->finalizers.back();
-        last.invoke(last.data, true);
-    }
     while (!m_impl->tracedGlobals.empty()) {
         m_impl->tracedGlobals.back()->dispose();
     }
@@ -3763,6 +3760,22 @@ void Isolate::Deinitialize()
             finalizeExternalString(string, entry);
         }
     }
+    // A Persistent with non-resetting traits leaves the slot owned by the
+    // isolate. Its C++ wrapper may already be gone. Cancel GC callbacks before
+    // releasing the remaining slots without touching the original wrappers.
+    Escargot::Memory::disableGC();
+    for (auto& item : m_impl->finalizers)
+        item.invoke(item.data, true);
+    m_impl->finalizers.clear();
+    for (auto& item : m_impl->weakHandles)
+        item.second(item.first);
+    m_impl->weakHandles.clear();
+    while (!m_impl->globals.empty()) {
+        auto handle = m_impl->globals.back();
+        m_impl->globals.pop_back();
+        delete handle.unwrap();
+    }
+    Escargot::Memory::enableGC();
     if (m_impl->stackTraceLimit)
         Escargot::V8Operations::preserveErrorStack(m_impl->vm.get(), false);
     m_impl->vm.reset(nullptr);
@@ -5327,6 +5340,7 @@ void Isolate::visitHandles(PersistentHandleVisitor* visitor, bool weakOnly)
             view.SetWeak();
         view.m_classId = item.second.id;
         visitor->VisitPersistentHandle(&view, item.second.id);
+        view.Reset();
     }
 }
 
@@ -5386,6 +5400,16 @@ void Isolate::unregisterFinalizer(void* data)
         *it = entries.back();
         entries.pop_back();
     }
+}
+
+void Isolate::registerWeakHandle(void* data, void (*cancel)(void*))
+{
+    m_impl->weakHandles.emplace(data, cancel);
+}
+
+void Isolate::unregisterWeakHandle(void* data)
+{
+    m_impl->weakHandles.erase(data);
 }
 
 void Isolate::drainFinalizers()
