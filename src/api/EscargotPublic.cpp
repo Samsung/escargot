@@ -3599,7 +3599,7 @@ GlobalObjectProxyObjectRef* GlobalObjectProxyObjectRef::createWithSecurityCheckR
 
 GlobalObjectRef* GlobalObjectProxyObjectRef::target()
 {
-    return toRef(toImpl(this)->target());
+    return toRef(toImpl(this)->target().unwrap());
 }
 
 void GlobalObjectProxyObjectRef::setTarget(GlobalObjectRef* target)

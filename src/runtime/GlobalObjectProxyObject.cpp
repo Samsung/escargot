@@ -19,9 +19,19 @@
 
 #include "Escargot.h"
 #include "GlobalObjectProxyObject.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/ErrorObject.h"
+#endif
 #include "heap/Heap.h"
 
 namespace Escargot {
+
+#if defined(ESCARGOT_V8_COMPAT)
+void GlobalObjectProxyObject::throwDetached(ExecutionState& state)
+{
+    ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "no access");
+}
+#endif
 
 void* GlobalObjectProxyObject::operator new(size_t size)
 {

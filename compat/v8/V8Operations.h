@@ -71,6 +71,12 @@ public:
     static void setContextPromiseHooks(ContextRef* context, ValueRef* const (&hooks)[4]);
     static OptionalRef<ValueRef> contextPromiseHook(ContextRef* context, VMInstanceRef::PromiseHookType type);
     static uint32_t contextSlotCount(ContextRef* context);
+    static void setSecurityToken(ContextRef* context, OptionalRef<ValueRef> token);
+    static ValueRef* securityToken(ContextRef* context);
+    static bool canAccessGlobal(ExecutionStateRef* state, ObjectRef* proxy);
+    static bool attachGlobal(ExecutionStateRef* state, OptionalRef<ObjectRef> reuse);
+    static bool isGlobalAttached(ContextRef* context);
+    static void detachGlobal(ContextRef* context);
     static ValueRef* contextSlot(ContextRef* context, uint32_t index);
     static OptionalRef<void> contextPointer(ContextRef* context, uint32_t index);
     static void setContextSlot(ContextRef* context, uint32_t index, ValueRef* value, OptionalRef<void> pointer);

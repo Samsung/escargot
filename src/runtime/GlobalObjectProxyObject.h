@@ -45,10 +45,17 @@ public:
     {
     }
 
-    GlobalObject* target()
+    Optional<GlobalObject*> target()
     {
-        return m_target;
+        return m_target.get();
     }
+
+#if defined(ESCARGOT_V8_COMPAT)
+    void detach()
+    {
+        m_target.reset();
+    }
+#endif
 
     void setTarget(GlobalObject* target)
     {
@@ -113,9 +120,18 @@ protected:
     };
     bool m_returnsProperty;
 
+#if defined(ESCARGOT_V8_COMPAT)
+    static void throwDetached(ExecutionState& state);
+#endif
     Optional<GlobalObjectProxyObject*> checkSecurity(ExecutionState& state, GlobalObjectProxyObjectRef::AccessOperationType type, Optional<AtomicString> name)
     {
         auto key = name ? OptionalRef<AtomicStringRef>(reinterpret_cast<AtomicStringRef*>(name.value().string())) : OptionalRef<AtomicStringRef>();
+#if defined(ESCARGOT_V8_COMPAT)
+        if (UNLIKELY(!m_target.hasValue())) {
+            throwDetached(state);
+            return {};
+        }
+#endif
         GlobalObject* target = m_target;
         if (m_returnsProperty) {
             auto result = m_securityCheckWithResult((ExecutionStateRef*)&state, (GlobalObjectProxyObjectRef*)this, (GlobalObjectRef*)target, type, key);

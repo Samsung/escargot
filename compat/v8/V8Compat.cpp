@@ -1431,8 +1431,12 @@ MaybeLocal<Context> Object::GetCreationContext()
 {
     auto* object = escargotValue()->asObject();
     // Global proxies do not inherit from their target's Object prototype.
-    if (object->isGlobalObjectProxyObject())
-        object = object->asGlobalObjectProxyObject()->target()->object();
+    if (object->isGlobalObjectProxyObject()) {
+        Escargot::OptionalRef<Escargot::GlobalObjectRef> target = object->asGlobalObjectProxyObject()->target();
+        if (!target)
+            return {};
+        object = target.value()->object();
+    }
     auto context = object->creationContext();
     if (!context.hasValue())
         return {};
@@ -1709,7 +1713,8 @@ Local<Value> Object::GetPrototype()
     // V8 exposes its hidden global object through the C++ API, while JS
     // Object.getPrototypeOf(globalThis) observes the global template prototype.
     if (object->isGlobalObjectProxyObject()) {
-        return isolate->wrapValue(object->asGlobalObjectProxyObject()->target());
+        Escargot::OptionalRef<Escargot::GlobalObjectRef> target = object->asGlobalObjectProxyObject()->target();
+        return target ? isolate->wrapValue(target.value()) : Local<Value>(Null(isolate));
     }
     auto result = Escargot::Evaluator::executeWithDeferredSource(isolate->GetCurrentContext()->escargotContext(), [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object) -> Escargot::ValueRef* { return object->getPrototype(state); }, object);
     if (!result.isSuccessful()) {
@@ -4383,9 +4388,16 @@ Local<Context> Context::New(Isolate* isolate, void* extensions,
                             MaybeLocal<ObjectTemplate> shape, MaybeLocal<Value> globalObject,
                             DeserializeInternalFieldsCallback deserialize, MicrotaskQueue* queue)
 {
-    if (extensions || !globalObject.IsEmpty() || deserialize.callback.unwrap()
+    if (extensions || deserialize.callback.unwrap()
         || (queue && queue->m_impl->owner != isolate))
         return {};
+    Escargot::OptionalRef<Escargot::ObjectRef> reuse;
+    if (!globalObject.IsEmpty()) {
+        auto value = globalObject.ToLocalChecked();
+        if (value->owner() != isolate || !value->IsObject())
+            return {};
+        reuse = value->escargotValue()->asObject();
+    }
     auto globalTemplate = shape.FromMaybe({});
     auto context = Escargot::ContextRef::create(isolate->escargotVM());
     isolate->registerContext(context.get());
@@ -4410,18 +4422,20 @@ Local<Context> Context::New(Isolate* isolate, void* extensions,
         auto result = Escargot::Evaluator::executeWithDeferredSource(context.get(), [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* instance) -> Escargot::ValueRef* {
                 auto* global = state->context()->globalObject();
                 global->setObjectPrototype(state, instance->getPrototype(state));
-                auto* proxy = Escargot::GlobalObjectProxyObjectRef::create(state, global,
-                    [](Escargot::ExecutionStateRef*, Escargot::GlobalObjectProxyObjectRef*,
-                       Escargot::GlobalObjectRef*, Escargot::GlobalObjectProxyObjectRef::AccessOperationType,
-                       Escargot::OptionalRef<Escargot::AtomicStringRef>) { });
-                proxy->setExtraData(global->extraData());
-                state->context()->setGlobalObjectProxy(proxy);
-                return proxy; }, instance);
+                return global; }, instance);
         if (!result.isSuccessful()) {
             isolate->setException(result);
             return {};
         }
     }
+    auto attached = Escargot::Evaluator::executeWithDeferredSource(context.get(), [](Escargot::ExecutionStateRef* state, Escargot::OptionalRef<Escargot::ObjectRef> reuse) -> Escargot::ValueRef* { return Escargot::ValueRef::create(Escargot::V8Operations::attachGlobal(state, reuse)); }, reuse);
+    if (!attached.isSuccessful()) {
+        isolate->setException(attached);
+        return {};
+    }
+    if (!attached.result->asBoolean())
+        return {};
+    context->globalObjectProxy()->setExtraData(context->globalObject()->extraData());
     auto local = isolate->makeLocal<Context>(isolate, context.get());
     if (queue)
         local->SetMicrotaskQueue(queue);
@@ -4480,7 +4494,29 @@ bool Context::HasTemplateLiteralObject(Local<Value> object)
 
 Local<Object> Context::Global()
 {
-    return m_isolate->makeLocal<Object>(escargotContext()->globalObjectProxy());
+    auto* ctx = escargotContext();
+    return m_isolate->makeLocal<Object>(Escargot::V8Operations::isGlobalAttached(ctx) ? ctx->globalObjectProxy() : ctx->globalObject());
+}
+
+void Context::DetachGlobal()
+{
+    Escargot::V8Operations::detachGlobal(escargotContext());
+}
+
+void Context::SetSecurityToken(Local<Value> token)
+{
+    if (!token.IsEmpty() && token->owner() == m_isolate)
+        Escargot::V8Operations::setSecurityToken(escargotContext(), token->escargotValue());
+}
+
+Local<Value> Context::GetSecurityToken()
+{
+    return m_isolate->wrapValue(Escargot::V8Operations::securityToken(escargotContext()));
+}
+
+void Context::UseDefaultSecurityToken()
+{
+    Escargot::V8Operations::setSecurityToken(escargotContext(), {});
 }
 
 void Context::AllowCodeGenerationFromStrings(bool allow)

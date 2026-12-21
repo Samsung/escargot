@@ -2165,6 +2165,10 @@ public:
     void Enter();
     void Exit();
     Local<Object> Global();
+    void SetSecurityToken(Local<Value> token);
+    Local<Value> GetSecurityToken();
+    void UseDefaultSecurityToken();
+    void DetachGlobal();
     bool HasTemplateLiteralObject(Local<Value> object);
     void SetPromiseHooks(Local<Function> init, Local<Function> before, Local<Function> after, Local<Function> resolve);
     enum EmbedderDataFields { kDebugIdIndex = 0 };

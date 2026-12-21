@@ -11589,6 +11589,56 @@ TEST_F(V8CompatSafety, ThrownObjectIsFormattedOnlyWhenReporting)
     EXPECT_EQ(text(caught.Message()->Get()), "Uncaught outside JavaScript");
 }
 
+TEST_F(V8CompatSafety, GlobalAccessFollowsTheCallingRealmAndTokenIdentity)
+{
+    auto other = v8::Context::New(isolate());
+    auto proxy = other->Global();
+    auto original = other->GetSecurityToken();
+    ASSERT_EQ(proxy->GetPrototype(), original);
+    EXPECT_NE(original, context->GetSecurityToken());
+    expose("foreign", proxy);
+    run("globalThis.answer = 42", other).ToLocalChecked();
+    {
+        v8::TryCatch caught(isolate());
+        EXPECT_TRUE(proxy->Get(context, str("answer")).IsEmpty());
+        ASSERT_TRUE(caught.HasCaught());
+        EXPECT_EQ(text(caught.Exception()), "TypeError: no access");
+    }
+    EXPECT_EQ(text(eval("Object.keys(foreign).length + '/' + Object.getPrototypeOf(foreign)")), "0/null");
+    EXPECT_EQ(proxy->Get(other, str("answer")).ToLocalChecked()->Int32Value(other).FromJust(), 42);
+    auto token = v8::Object::New(isolate());
+    context->SetSecurityToken(token);
+    other->SetSecurityToken(token);
+    isolate()->LowMemoryNotification();
+    EXPECT_TRUE(eval("foreign.answer === 42 && foreign.globalThis === foreign")->IsTrue());
+    other->UseDefaultSecurityToken();
+    EXPECT_EQ(other->GetSecurityToken(), original);
+    EXPECT_TRUE(eval("try { foreign.answer = 1; false } catch (e) { e instanceof TypeError }")->IsTrue());
+}
+
+TEST_F(V8CompatSafety, DetachedGlobalCanBeReusedWithoutTransferringTheOldRealm)
+{
+    auto other = v8::Context::New(isolate());
+    auto proxy = other->Global();
+    auto original = other->GetSecurityToken();
+    run("var oldValue = 7", other).ToLocalChecked();
+    other->DetachGlobal();
+    EXPECT_EQ(other->Global(), original);
+    EXPECT_TRUE(proxy->GetPrototype()->IsNull());
+    EXPECT_TRUE(proxy->GetCreationContext().IsEmpty());
+    EXPECT_TRUE(run("oldValue === 7", other).ToLocalChecked()->IsTrue());
+    ASSERT_TRUE(run("try { globalThis.oldValue; false } catch (e) { e instanceof TypeError }", other).ToLocalChecked()->IsTrue());
+
+    auto fresh = v8::Context::New(isolate(), nullptr, {}, proxy);
+    ASSERT_FALSE(fresh.IsEmpty());
+    EXPECT_EQ(fresh->Global(), proxy);
+    EXPECT_NE(fresh->GetSecurityToken(), original);
+    EXPECT_EQ(proxy->GetCreationContext().ToLocalChecked(), fresh);
+    EXPECT_TRUE(run("typeof oldValue === 'undefined' && globalThis === this", fresh).ToLocalChecked()->IsTrue());
+    other->DetachGlobal();
+    EXPECT_EQ(fresh->Global(), proxy);
+}
+
 TEST_F(V8CompatSafety, GlobalTemplateHasSeparateProxyAndGlobalFields)
 {
     auto constructor = v8::FunctionTemplate::New(isolate());

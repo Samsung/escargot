@@ -732,9 +732,14 @@ ValueRef* V8Operations::realProperty(ExecutionStateRef* state, ObjectRef* object
     auto& exec = *toImpl(state);
     auto* receiver = toImpl(object);
     ObjectPropertyName name(exec, toImpl(key));
-    Optional<Object*> current = receiver->isGlobalObjectProxyObject()
-        ? static_cast<Object*>(receiver->asGlobalObjectProxyObject()->target())
-        : receiver;
+    Optional<Object*> current = receiver;
+    if (receiver->isGlobalObjectProxyObject()) {
+        if (!canAccessGlobal(state, object)) {
+            ErrorObject::throwBuiltinError(exec, ErrorCode::TypeError, "no access");
+            return ValueRef::createUndefined();
+        }
+        current = receiver->asGlobalObjectProxyObject()->target().unwrap();
+    }
     if (search == PropertySearch::Prototype) {
         current = current->rawInternalPrototypeObject();
     }
@@ -1260,6 +1265,7 @@ struct V8ContextData : public gc {
     Vector<Optional<void*>, GCUtil::gc_malloc_atomic_allocator<Optional<void*>>> pointers;
     Optional<Object*> extras;
     Value promiseHooks[4];
+    Value securityToken = Value(Value::EmptyValue);
 
     static V8ContextData* ensure(Optional<V8ContextData*>& data)
     {
@@ -1268,6 +1274,126 @@ struct V8ContextData : public gc {
         return data.value();
     }
 };
+
+void V8Operations::setSecurityToken(ContextRef* context, OptionalRef<ValueRef> token)
+{
+    auto* data = V8ContextData::ensure(toImpl(context)->m_embedderData);
+    data->securityToken = token ? toImpl(token.value()) : Value(Value::EmptyValue);
+}
+
+ValueRef* V8Operations::securityToken(ContextRef* context)
+{
+    auto* ctx = toImpl(context);
+    auto data = ctx->m_embedderData;
+    return data && !data->securityToken.isEmpty() ? toRef(data->securityToken) : toRef(ctx->globalObject());
+}
+
+bool V8Operations::canAccessGlobal(ExecutionStateRef* state, ObjectRef* proxy)
+{
+    auto target = toImpl(proxy)->asGlobalObjectProxyObject()->target();
+    if (!target)
+        return false;
+    auto* caller = toImpl(state)->context();
+    if (caller->globalObject() == target.value())
+        return true;
+    auto* owner = target->object()->codeBlock()->context();
+    return securityToken(toRef(caller)) == securityToken(toRef(owner));
+}
+
+// V8 exposes a filtered view across realms. Ordinary property reads and
+// writes throw on denial, while key enumeration and prototype lookup see
+// an empty object. Keep the same layout as the native compressed proxy.
+class V8GlobalProxy final : public GlobalObjectProxyObject {
+public:
+    explicit V8GlobalProxy(ExecutionState& state)
+        : GlobalObjectProxyObject(state, state.context()->globalObject(), check)
+    {
+    }
+
+    static void check(ExecutionStateRef* state, GlobalObjectProxyObjectRef* proxy, GlobalObjectRef*,
+                      GlobalObjectProxyObjectRef::AccessOperationType, OptionalRef<AtomicStringRef>)
+    {
+        if (!V8Operations::canAccessGlobal(state, proxy))
+            ErrorObject::throwBuiltinError(*toImpl(state), ErrorCode::TypeError, "no access");
+    }
+
+    bool allowed(ExecutionState& state)
+    {
+        return V8Operations::canAccessGlobal(toRef(&state), toRef(static_cast<Object*>(this)));
+    }
+
+    ObjectGetResult get(ExecutionState& state, const ObjectPropertyName& name, const Value& receiver) override
+    {
+        if (name.toPlainValue() == Value(state.context()->vmInstance()->globalSymbols().toStringTag)) {
+            if (!allowed(state))
+                return {};
+            return m_target->get(state, name, receiver);
+        }
+        return GlobalObjectProxyObject::get(state, name, receiver);
+    }
+
+    Value getPrototype(ExecutionState& state) override
+    {
+        return allowed(state) ? m_target->getPrototype(state) : Value(Value::Null);
+    }
+
+    Object* getPrototypeObject(ExecutionState& state) override
+    {
+        return allowed(state) ? m_target->getPrototypeObject(state) : nullptr;
+    }
+
+    OwnPropertyKeyVector ownPropertyKeys(ExecutionState& state) override
+    {
+        return allowed(state) ? m_target->ownPropertyKeys(state) : OwnPropertyKeyVector();
+    }
+
+    void enumeration(ExecutionState& state, bool (*callback)(ExecutionState&, Object*, const ObjectPropertyName&, const ObjectStructurePropertyDescriptor&, void*), void* data, bool skipSymbols) override
+    {
+        if (allowed(state))
+            m_target->enumeration(state, callback, data, skipSymbols);
+    }
+
+    bool isExtensible(ExecutionState& state) override
+    {
+        return !allowed(state) || m_target->isExtensible(state);
+    }
+};
+
+static_assert(sizeof(V8GlobalProxy) == sizeof(GlobalObjectProxyObject), "Global proxy must use the native GC descriptor");
+
+bool V8Operations::attachGlobal(ExecutionStateRef* state, OptionalRef<ObjectRef> reuse)
+{
+    auto& exec = *toImpl(state);
+    auto* ctx = exec.context();
+    auto* global = ctx->globalObject();
+    Optional<GlobalObjectProxyObject*> proxy;
+    if (reuse) {
+        auto* object = toImpl(reuse.value());
+        if (!object->isGlobalObjectProxyObject() || object->asGlobalObjectProxyObject()->target())
+            return false;
+        proxy = object->asGlobalObjectProxyObject();
+        proxy->setTarget(global);
+    } else {
+        proxy = new V8GlobalProxy(exec);
+    }
+    ctx->setGlobalObjectProxy(proxy.value());
+    return true;
+}
+
+bool V8Operations::isGlobalAttached(ContextRef* context)
+{
+    auto* ctx = toImpl(context);
+    auto* proxy = ctx->globalObjectProxy();
+    return !proxy->isGlobalObjectProxyObject() || proxy->asGlobalObjectProxyObject()->target().unwrap() == ctx->globalObject();
+}
+
+void V8Operations::detachGlobal(ContextRef* context)
+{
+    auto* proxy = toImpl(context)->globalObjectProxy();
+    if (proxy->isGlobalObjectProxyObject() && isGlobalAttached(context)) {
+        proxy->asGlobalObjectProxyObject()->detach();
+    }
+}
 
 void V8Operations::setContextPromiseHooks(ContextRef* context, ValueRef* const (&hooks)[4])
 {
@@ -1364,6 +1490,8 @@ void V8Operations::visitContextRoots(ContextRef* context, HeapVisitor& visitor)
         }
     }
     if (auto data = ctx->m_embedderData) {
+        if (data->securityToken.isPointerValue())
+            visitor.internal("security token", toRef(data->securityToken));
         for (Value value : data->slots) {
             if (value.isPointerValue()) {
                 visitor.internal("embedder data", toRef(value));
