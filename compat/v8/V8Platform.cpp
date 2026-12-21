@@ -15,6 +15,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <cmath>
+#include <cstring>
+#include <limits>
+#include <random>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <mutex>
 #include <unordered_map>
 #include <ostream>
@@ -411,6 +418,201 @@ private:
     std::shared_ptr<JobState> m_job;
 };
 
+#if defined(__linux__)
+class LinuxPageAllocator final : public PageAllocator {
+    static int protection(Permission permission)
+    {
+        switch (permission) {
+        case kNoAccess:
+        case kNoAccessWillJitLater:
+            return PROT_NONE;
+        case kRead:
+            return PROT_READ;
+        case kReadWrite:
+            return PROT_READ | PROT_WRITE;
+        case kReadWriteExecute:
+            return PROT_READ | PROT_WRITE | PROT_EXEC;
+        case kReadExecute:
+            return PROT_READ | PROT_EXEC;
+        }
+        return PROT_NONE;
+    }
+
+    bool validRange(void* address, size_t length) const
+    {
+        return address && !(reinterpret_cast<uintptr_t>(address) % m_pageSize) && length && !(length % m_pageSize);
+    }
+
+public:
+    size_t AllocatePageSize() override { return m_pageSize; }
+    size_t CommitPageSize() override { return m_pageSize; }
+
+    void SetRandomMmapSeed(int64_t seed) override
+    {
+        std::lock_guard<std::mutex> lock(m_randomMutex);
+        m_random.seed(seed);
+    }
+
+    void* GetRandomMmapAddr() override
+    {
+        std::lock_guard<std::mutex> lock(m_randomMutex);
+        // This address is a hint. mmap always chooses an unused range.
+        constexpr uintptr_t limit = sizeof(void*) == 8 ? UINT64_C(1) << 45 : UINT32_C(1) << 30;
+        std::uniform_int_distribution<uintptr_t> page((1 << 26) / m_pageSize, limit / m_pageSize - 1);
+        return reinterpret_cast<void*>(page(m_random) * m_pageSize);
+    }
+
+    void* AllocatePages(void* address, size_t length, size_t alignment, Permission permissions) override
+    {
+        if (!length || length % m_pageSize || alignment < m_pageSize || (alignment & (alignment - 1)))
+            return nullptr;
+        const size_t extra = alignment - m_pageSize;
+        if (length > SIZE_MAX - extra)
+            return nullptr;
+        auto* mapping = mmap(address, length + extra, protection(permissions), MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapping == MAP_FAILED)
+            return nullptr;
+        size_t prefix = (0 - reinterpret_cast<uintptr_t>(mapping)) & (alignment - 1);
+        auto* result = static_cast<uint8_t*>(mapping) + prefix;
+        if (prefix)
+            munmap(mapping, prefix);
+        if (prefix < extra)
+            munmap(result + length, extra - prefix);
+        return result;
+    }
+
+    bool FreePages(void* address, size_t length) override
+    {
+        return validRange(address, length) && !munmap(address, length);
+    }
+    bool ReleasePages(void* address, size_t length, size_t newLength) override
+    {
+        if (!validRange(address, length) || newLength > length)
+            return false;
+        return newLength == length || FreePages(static_cast<uint8_t*>(address) + newLength, length - newLength);
+    }
+    bool SetPermissions(void* address, size_t length, Permission permissions) override
+    {
+        return validRange(address, length) && !mprotect(address, length, protection(permissions));
+    }
+    bool DiscardSystemPages(void* address, size_t length) override
+    {
+        return validRange(address, length) && !madvise(address, length, MADV_DONTNEED);
+    }
+
+#if defined(MFD_CLOEXEC)
+private:
+    struct Reservations {
+        std::mutex mutex;
+        std::unordered_map<void*, size_t> ranges;
+        ~Reservations()
+        {
+            for (auto& range : ranges)
+                munmap(range.first, range.second);
+        }
+    };
+
+    class Mapping final : public SharedMemoryMapping {
+    public:
+        Mapping(void* address, size_t size)
+            : m_address(address)
+            , m_size(size)
+        {
+        }
+        ~Mapping() override { munmap(m_address, m_size); }
+        void* GetMemory() const override { return m_address; }
+
+    private:
+        void* m_address;
+        size_t m_size;
+    };
+
+    class Shared final : public SharedMemory {
+    public:
+        Shared(std::shared_ptr<Reservations> reservations, int file, void* address, size_t size)
+            : m_reservations(std::move(reservations))
+            , m_file(file)
+            , m_mapping(address, size)
+            , m_size(size)
+        {
+        }
+        ~Shared() override { close(m_file); }
+        void* GetMemory() const override { return m_mapping.GetMemory(); }
+        size_t GetSize() const override { return m_size; }
+        std::unique_ptr<SharedMemoryMapping> RemapTo(void* address) const override
+        {
+            // Replace only a reservation made by this allocator for this
+            // exact range. Never replace an unrelated mapping.
+            std::lock_guard<std::mutex> lock(m_reservations->mutex);
+            auto it = m_reservations->ranges.find(address);
+            if (it == m_reservations->ranges.end() || it->second != m_size)
+                return {};
+            if (mmap(address, m_size, PROT_READ, MAP_SHARED | MAP_FIXED, m_file, 0) == MAP_FAILED)
+                return {};
+            m_reservations->ranges.erase(it);
+            return std::make_unique<Mapping>(address, m_size);
+        }
+
+    private:
+        std::shared_ptr<Reservations> m_reservations;
+        int m_file;
+        Mapping m_mapping;
+        size_t m_size;
+    };
+
+public:
+    bool CanAllocateSharedPages() override { return true; }
+
+    bool ReserveForSharedMemoryMapping(void* address, size_t length) override
+    {
+        if (!validRange(address, length))
+            return false;
+        std::lock_guard<std::mutex> lock(m_reservations->mutex);
+        auto* reserved = mmap(address, length, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+        if (reserved == MAP_FAILED)
+            return false;
+        if (reserved != address) {
+            munmap(reserved, length);
+            return false;
+        }
+        m_reservations->ranges.emplace(address, length);
+        return true;
+    }
+
+    std::unique_ptr<SharedMemory> AllocateSharedPages(size_t length, const void* original) override
+    {
+        if (!original || !length || length % m_pageSize || length > static_cast<size_t>(std::numeric_limits<off_t>::max()))
+            return {};
+        int file = memfd_create("escargot-pages", MFD_CLOEXEC);
+        if (file == -1)
+            return {};
+        if (ftruncate(file, static_cast<off_t>(length))) {
+            close(file);
+            return {};
+        }
+        auto* address = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+        if (address == MAP_FAILED) {
+            close(file);
+            return {};
+        }
+        auto shared = std::make_unique<Shared>(m_reservations, file, address, length);
+        std::memcpy(address, original, length);
+        if (mprotect(address, length, PROT_READ))
+            return {};
+        return shared;
+    }
+
+private:
+    std::shared_ptr<Reservations> m_reservations = std::make_shared<Reservations>();
+#endif
+
+private:
+    const size_t m_pageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    std::mutex m_randomMutex;
+    std::minstd_rand m_random{ static_cast<unsigned>(Clock::now().time_since_epoch().count()) };
+};
+#endif
+
 class DefaultPlatform;
 std::mutex g_platformsMutex;
 std::unordered_map<Platform*, DefaultPlatform*> g_platforms;
@@ -447,7 +649,9 @@ public:
         for (auto& entry : m_runners)
             entry.second->shutdown();
     }
-    PageAllocator* GetPageAllocator() override { return nullptr; }
+#if defined(__linux__)
+    PageAllocator* GetPageAllocator() override { return &m_pageAllocator; }
+#endif
     int NumberOfWorkerThreads() override { return m_workerCount; }
     std::shared_ptr<DefaultTaskRunner> runner(Isolate* isolate)
     {
@@ -505,6 +709,9 @@ public:
     }
 
 private:
+#if defined(__linux__)
+    LinuxPageAllocator m_pageAllocator;
+#endif
     int m_workerCount;
     std::unique_ptr<TracingController> m_tracingController;
     bool m_idle;

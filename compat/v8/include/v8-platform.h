@@ -105,7 +105,48 @@ protected:
 
 class PageAllocator {
 public:
+    enum Permission { kNoAccess,
+                      kRead,
+                      kReadWrite,
+                      kReadWriteExecute,
+                      kReadExecute,
+                      kNoAccessWillJitLater };
+
     virtual ~PageAllocator() = default;
+    virtual size_t AllocatePageSize() = 0;
+    virtual size_t CommitPageSize() = 0;
+    virtual void SetRandomMmapSeed(int64_t seed) = 0;
+    virtual void* GetRandomMmapAddr() = 0;
+    virtual void* AllocatePages(void* address, size_t length, size_t alignment, Permission permissions) = 0;
+    virtual bool FreePages(void* address, size_t length) = 0;
+    virtual bool ReleasePages(void* address, size_t length, size_t newLength) = 0;
+    virtual bool SetPermissions(void* address, size_t length, Permission permissions) = 0;
+    virtual bool RecommitPages(void* address, size_t length, Permission permissions)
+    {
+        return SetPermissions(address, length, permissions);
+    }
+    virtual bool DiscardSystemPages(void*, size_t) { return false; }
+    virtual bool DecommitPages(void* address, size_t length)
+    {
+        return SetPermissions(address, length, kNoAccess) && DiscardSystemPages(address, length);
+    }
+    virtual bool SealPages(void*, size_t) { return false; }
+
+    class SharedMemoryMapping {
+    public:
+        virtual ~SharedMemoryMapping() = default;
+        virtual void* GetMemory() const = 0;
+    };
+    class SharedMemory {
+    public:
+        virtual ~SharedMemory() = default;
+        virtual std::unique_ptr<SharedMemoryMapping> RemapTo(void* address) const = 0;
+        virtual void* GetMemory() const = 0;
+        virtual size_t GetSize() const = 0;
+    };
+    virtual bool ReserveForSharedMemoryMapping(void*, size_t) { return false; }
+    virtual std::unique_ptr<SharedMemory> AllocateSharedPages(size_t, const void*) { return {}; }
+    virtual bool CanAllocateSharedPages() { return false; }
 };
 
 enum class TaskPriority { kBestEffort,

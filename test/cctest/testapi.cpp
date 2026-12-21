@@ -11718,6 +11718,52 @@ TEST_F(V8CompatSafety, ForegroundTasksRespectThreadAndNesting)
     EXPECT_FALSE(v8::platform::PumpMessageLoop(platform.get(), instance));
 }
 
+#if defined(__linux__)
+TEST_F(V8CompatSafety, PageAllocatorPreservesAdjacentAndSharedMappings)
+{
+    auto platform = v8::platform::NewDefaultPlatform(1);
+    auto* allocator = platform->GetPageAllocator();
+    ASSERT_NE(allocator, nullptr);
+    using Pages = v8::PageAllocator;
+    const auto unit = allocator->AllocatePageSize();
+    ASSERT_NE(unit, 0u);
+    EXPECT_EQ(unit % allocator->CommitPageSize(), 0u);
+    const auto length = 3 * unit;
+    v8::Optional<void*> storage;
+    if (auto* pages = allocator->AllocatePages(nullptr, length, 8 * unit, Pages::kNoAccess))
+        storage = pages;
+    ASSERT_TRUE(storage);
+    auto* bytes = static_cast<uint8_t*>(storage.value());
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(bytes) % (8 * unit), 0u);
+    ASSERT_TRUE(allocator->SetPermissions(bytes, length, Pages::kReadWrite));
+    bytes[0] = 17;
+    bytes[unit] = 35;
+    ASSERT_TRUE(allocator->DecommitPages(bytes, unit));
+    ASSERT_TRUE(allocator->SetPermissions(bytes, unit, Pages::kReadWrite));
+    EXPECT_EQ(bytes[0], 0);
+    EXPECT_EQ(bytes[unit], 35);
+    ASSERT_TRUE(allocator->ReleasePages(bytes, length, 2 * unit));
+    if (allocator->CanAllocateSharedPages()) {
+        auto shared = allocator->AllocateSharedPages(unit, bytes + unit);
+        ASSERT_TRUE(shared);
+        EXPECT_EQ(shared->GetSize(), unit);
+        EXPECT_FALSE(shared->RemapTo(bytes + unit));
+        EXPECT_FALSE(allocator->ReserveForSharedMemoryMapping(bytes + unit, unit));
+        bytes[unit] = 7;
+        EXPECT_EQ(static_cast<uint8_t*>(shared->GetMemory())[0], 35);
+        // Reuse the released tail only if it is still free.
+        if (allocator->ReserveForSharedMemoryMapping(bytes + unit * 2, unit)) {
+            auto mapping = shared->RemapTo(bytes + unit * 2);
+            ASSERT_TRUE(mapping);
+            shared.reset();
+            EXPECT_EQ(mapping->GetMemory(), bytes + unit * 2);
+            EXPECT_EQ(static_cast<uint8_t*>(mapping->GetMemory())[0], 35);
+        }
+    }
+    EXPECT_TRUE(allocator->FreePages(bytes, unit * 2));
+}
+#endif
+
 TEST_F(V8CompatSafety, PlatformRunsIdleWorkerAndJobTasks)
 {
     auto platform = v8::platform::NewDefaultPlatform(2, v8::platform::IdleTaskSupport::kEnabled);
