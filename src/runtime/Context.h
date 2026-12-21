@@ -92,6 +92,7 @@ class Context : public gc {
     friend class ContextRef;
 #if defined(ESCARGOT_V8_COMPAT)
     friend class V8Operations;
+    friend class V8HostHooks;
     friend class JobQueueRef;
 #endif
     friend class VirtualIdDisabler;

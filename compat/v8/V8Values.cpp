@@ -218,7 +218,7 @@ void BigInt::ToWordsArray(int* signBit, int* wordCount, uint64_t* words) const
 
 uint32_t Value::GetHash() const
 {
-    return V8Operations::hash(escargotValue());
+    return V8Operations::hash(escargotValue(), owner()->GetHashSeed());
 }
 
 MaybeLocal<Primitive> Value::ToPrimitive(Local<Context> context) const

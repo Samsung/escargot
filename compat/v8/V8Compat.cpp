@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -23,6 +24,7 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#include <random>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -132,10 +134,14 @@ public:
 
 bool g_ownsPlatform = false;
 bool g_optimizeForSize = false;
+std::atomic<bool> g_sharedArrayBufferEnabled{ true };
 std::atomic<bool> g_perContextSharedArrayBuffer{ false };
 std::atomic<bool> g_trackHeapObjects{ false };
 std::atomic<bool> g_reclaimUnmodifiedWrappers{ true };
 std::atomic<bool> g_abortOnUncaughtException{ false };
+std::atomic<internal::Optional<EntropySource>> g_entropySource{};
+std::atomic<int> g_randomSeed{ 0 };
+std::atomic<uint64_t> g_hashSeed{ 0 };
 std::atomic<internal::Optional<DcheckErrorCallback>> g_dcheckHandler{};
 std::atomic<internal::Optional<V8FatalErrorCallback>> g_fatalHandler{};
 std::atomic<internal::Optional<OOMErrorCallback>> g_outOfMemoryHandler{};
@@ -744,6 +750,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     };
     // GC finalizers remove entries. The index does not root the strings.
     std::unordered_map<Escargot::StringRef*, ExternalString*> externalStrings;
+    uint64_t hashSeed = 0;
     bool borrowedVM = false;
     uint64_t nextRegistration = 0;
     struct Listener {
@@ -3382,6 +3389,32 @@ bool FunctionTemplate::HasInstance(Local<Value> value)
 Isolate::Isolate() = default;
 Isolate::~Isolate() = default;
 
+void V8::SetIsCrossOriginIsolated()
+{
+    g_sharedArrayBufferEnabled = true;
+}
+
+void V8::SetEntropySource(EntropySource source)
+{
+    g_entropySource.store(internal::Optional<EntropySource>(source));
+}
+
+static uint64_t isolateSeed()
+{
+    if (auto source = g_entropySource.load().unwrap()) {
+        uint64_t seed = 0;
+        if (source(reinterpret_cast<unsigned char*>(&seed), sizeof(seed)))
+            return seed;
+    }
+    std::random_device source;
+    return (static_cast<uint64_t>(source()) << 32) | source();
+}
+
+uint64_t Isolate::GetHashSeed()
+{
+    return m_impl->hashSeed;
+}
+
 void Isolate::initializeVM(Optional<Escargot::VMInstanceRef*> vm)
 {
     m_impl.reset(new Impl());
@@ -3393,8 +3426,14 @@ void Isolate::initializeVM(Optional<Escargot::VMInstanceRef*> vm)
     }
     m_impl->defaultQueue.reset(new MicrotaskQueue(this, MicrotasksPolicy::kAuto, true));
     Escargot::V8Operations::installInterruptHandler(escargotVM(), Impl::deliverInterrupts, this);
-    if (!m_impl->borrowedVM)
+    m_impl->hashSeed = g_hashSeed.load();
+    if (!m_impl->hashSeed)
+        m_impl->hashSeed = isolateSeed();
+    if (!m_impl->borrowedVM) {
+        int seed = g_randomSeed.load();
+        Escargot::V8Operations::setRandomSeed(escargotVM(), seed ? static_cast<uint64_t>(seed) : isolateSeed(), seed != 0);
         Escargot::V8Operations::setAsyncWaitCompletion(escargotVM(), Impl::asyncWaitCompletion);
+    }
     Escargot::V8Operations::setSourcePolicy(escargotVM(), &Isolate::checkGeneratedSource);
     Escargot::V8Operations::setHostHooks(escargotVM(), [](Escargot::ExecutionStateRef* state) -> Escargot::OptionalRef<Escargot::ContextRef> {
         auto* isolate = Isolate::GetCurrent();
@@ -5539,6 +5578,8 @@ void Isolate::InstallConditionalFeatures(Local<Context> context)
     if (context.IsEmpty() || context->GetIsolate() != this)
         return;
     HandleScope handles(this);
+    if (!g_sharedArrayBufferEnabled)
+        return;
     if (m_impl->perContextSharedArrayBuffer) {
         auto callback = m_impl->sharedArrayBufferEnabled;
         if (!callback || !callback.value()(context))
@@ -6194,7 +6235,7 @@ Local<Context> Context::New(Isolate* isolate, ExtensionConfiguration* extensions
         isolate->setException(builtins);
         return {};
     }
-    if (isolate->m_impl->perContextSharedArrayBuffer) {
+    if (!g_sharedArrayBufferEnabled || isolate->m_impl->perContextSharedArrayBuffer) {
         auto result = Escargot::Evaluator::executeWithDeferredSource(context.get(), [](Escargot::ExecutionStateRef* state) {
             Escargot::V8Operations::exposeSharedArrayBuffer(state, false);
             return Escargot::ValueRef::createUndefined();
@@ -7245,11 +7286,27 @@ void V8::ShutdownPlatform()
     g_v8Platform.reset();
 }
 
+template <typename T>
+static bool parseSeed(std::string_view option, std::atomic<T>& destination)
+{
+    auto* end = option.data() + option.size();
+    T seed;
+    auto result = std::from_chars(option.data() + option.find('=') + 1, end, seed);
+    if (result.ec != std::errc() || result.ptr != end)
+        return false;
+    destination = seed;
+    return true;
+}
+
 static bool applyFlag(std::string flag)
 {
     std::replace(flag.begin(), flag.end(), '_', '-');
     if (flag == "--optimize-for-size")
         g_optimizeForSize = true;
+    else if (flag.rfind("--random-seed=", 0) == 0)
+        return parseSeed(flag, g_randomSeed);
+    else if (flag.rfind("--hash-seed=", 0) == 0)
+        return parseSeed(flag, g_hashSeed);
     else if (flag == "--abort-on-uncaught-exception")
         g_abortOnUncaughtException = true;
     else if (flag == "--no-abort-on-uncaught-exception" || flag == "--noabort-on-uncaught-exception")
@@ -7262,6 +7319,10 @@ static bool applyFlag(std::string flag)
         g_trackHeapObjects = true;
     else if (flag == "--no-track-gc-object-stats" || flag == "--notrack-gc-object-stats")
         g_trackHeapObjects = false;
+    else if (flag == "--harmony-sharedarraybuffer")
+        g_sharedArrayBufferEnabled = true;
+    else if (flag == "--no-harmony-sharedarraybuffer" || flag == "--noharmony-sharedarraybuffer")
+        g_sharedArrayBufferEnabled = false;
     else if (flag == "--enable-sharedarraybuffer-per-context")
         g_perContextSharedArrayBuffer = true;
     else if (flag == "--no-enable-sharedarraybuffer-per-context" || flag == "--noenable-sharedarraybuffer-per-context")
@@ -7323,12 +7384,16 @@ bool V8::Dispose()
         Escargot::PlatformLifecycle::finalize();
         g_ownsPlatform = false;
     }
+    g_sharedArrayBufferEnabled = true;
     g_trackHeapObjects = false;
     g_perContextSharedArrayBuffer = false;
     g_reclaimUnmodifiedWrappers = true;
     detail::RuntimeStats::resetFlags();
     g_abortOnUncaughtException = false;
     g_dcheckHandler.store({});
+    g_entropySource.store({});
+    g_randomSeed = 0;
+    g_hashSeed = 0;
     g_fatalHandler.store({});
     g_outOfMemoryHandler.store({});
     g_optimizeForSize = false;

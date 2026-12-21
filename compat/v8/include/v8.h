@@ -1966,6 +1966,20 @@ private:
     size_t m_size = 0;
 };
 
+// Escargot has no shared read-only heap. Its per-VM heap and shared
+// backing stores are accounted for separately from this V8 space.
+class SharedMemoryStatistics {
+public:
+    size_t read_only_space_size() const { return m_size; }
+    size_t read_only_space_used_size() const { return m_used; }
+    size_t read_only_space_physical_size() const { return m_physical; }
+
+private:
+    size_t m_size = 0;
+    size_t m_used = 0;
+    size_t m_physical = 0;
+};
+
 class HeapStatistics {
 public:
     size_t total_heap_size() const { return m_totalHeapSize; }
@@ -2076,6 +2090,7 @@ enum class MicrotasksPolicy { kExplicit,
                               kScoped,
                               kAuto };
 
+using EntropySource = bool (*)(unsigned char*, size_t);
 using FatalErrorCallback = void (*)(const char*, const char*);
 using DcheckErrorCallback = void (*)(const char*, int, const char*);
 using V8FatalErrorCallback = void (*)(const char*, int, const char*);
@@ -2448,6 +2463,7 @@ public:
     void* GetData(uint32_t slot) const;
     Local<Value> GetContinuationPreservedEmbedderData();
     void SetContinuationPreservedEmbedderData(Local<Value> data);
+    uint64_t GetHashSeed();
     HeapProfiler* GetHeapProfiler();
     void GetHeapStatistics(HeapStatistics* statistics) const;
     void AddNearHeapLimitCallback(NearHeapLimitCallback callback, void* data);
@@ -4330,6 +4346,9 @@ private:
 
 class V8 {
 public:
+    static void SetIsCrossOriginIsolated();
+    static void GetSharedMemoryStatistics(SharedMemoryStatistics* statistics) { *statistics = {}; }
+    static void SetEntropySource(EntropySource source);
     static void SetDcheckErrorHandler(DcheckErrorCallback callback);
     static void SetFatalErrorHandler(V8FatalErrorCallback callback);
     static void SetFatalMemoryErrorCallback(OOMErrorCallback callback);

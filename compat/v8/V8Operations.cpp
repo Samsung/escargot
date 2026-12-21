@@ -73,6 +73,10 @@ struct V8VMData : public gc {
     Vector<WeakBuffer*, GCUtil::gc_malloc_allocator<WeakBuffer*>> buffers;
     GC_word bufferEpoch = 0;
     bool allowAtomicsWait = true;
+    bool ownsRandomEngine = false;
+    uint64_t randomSeed = 0;
+    uint32_t randomSequence = 0;
+    bool fixedRandomSeed = false;
     Optional<V8Operations::AsyncWaitCompletion> asyncWaitCompletion;
     Optional<V8Activity::Listener> listener;
     Optional<void*> listenerData;
@@ -115,6 +119,15 @@ void V8Operations::setHostHooks(VMInstanceRef* vm, CreateRealm realm, WrapperErr
         data->createRealm = realm;
         data->wrapperError = error;
         data->beginAllocationSection = beginSection;
+    }
+}
+
+void V8Operations::setRandomSeed(VMInstanceRef* vm, uint64_t seed, bool fixed)
+{
+    if (auto data = toImpl(vm)->v8Data()) {
+        data->ownsRandomEngine = true;
+        data->randomSeed = seed;
+        data->fixedRandomSeed = fixed;
     }
 }
 
@@ -1167,11 +1180,11 @@ bool V8Operations::replaceBuffer(StringRef* string, const void* data, size_t siz
     return toImpl(string)->replaceBuffer(data, size, oneByte);
 }
 
-uint32_t V8Operations::hash(ValueRef* value)
+uint32_t V8Operations::hash(ValueRef* value, uint64_t seed)
 {
     if (value->isObject())
         toImpl(value).asObject()->retainApiWrapper();
-    uint32_t hash = static_cast<uint32_t>(keyedCollectionHash(toImpl(value))) & 0x3fffffff;
+    uint32_t hash = static_cast<uint32_t>(keyedCollectionHashMix(keyedCollectionHash(toImpl(value)) ^ seed)) & 0x3fffffff;
     return hash ? hash : 1;
 }
 
@@ -2238,6 +2251,8 @@ struct V8ContextData : public gc {
     Value securityToken = Value(Value::EmptyValue);
     Optional<ObjectTemplateAccess*> access;
 
+    Optional<std::mt19937*> randomEngine;
+
     static V8ContextData* ensure(Optional<V8ContextData*>& data)
     {
         if (!data)
@@ -2245,6 +2260,26 @@ struct V8ContextData : public gc {
         return data.value();
     }
 };
+
+std::mt19937& V8HostHooks::randomEngine(ExecutionState& state)
+{
+    auto* context = state.context();
+    auto data = context->vmInstance()->v8Data();
+    if (!data || !data->ownsRandomEngine)
+        return ThreadLocal::randEngine();
+    auto& engine = V8ContextData::ensure(context->m_embedderData)->randomEngine;
+    if (!engine) {
+        // Each realm has an independent sequence. A fixed seed intentionally
+        // starts every realm at the same point for repeatable executions.
+        uint64_t seed = data->randomSeed;
+        uint32_t stream = data->fixedRandomSeed ? 0 : data->randomSequence++;
+        std::seed_seq sequence{ static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32), stream };
+        // Allocate the large non-pointer state lazily and keep it out of GC scans.
+        static_assert(std::is_trivially_destructible<std::mt19937>::value, "GC-managed random engine");
+        engine = new (GC_MALLOC_ATOMIC(sizeof(std::mt19937))) std::mt19937(sequence);
+    }
+    return *engine.value();
+}
 
 void V8Operations::setSecurityToken(ContextRef* context, OptionalRef<ValueRef> token)
 {

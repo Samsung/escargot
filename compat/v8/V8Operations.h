@@ -207,7 +207,8 @@ public:
     static ArrayObjectRef* collectionEntries(ExecutionStateRef* state, ObjectRef* collection);
     static void setBacktrackLimit(RegExpObjectRef* regexp, uint32_t limit);
     static ValueRef* regExpExec(ExecutionStateRef* state, RegExpObjectRef* regexp, StringRef* subject);
-    static uint32_t hash(ValueRef* value);
+    static void setRandomSeed(VMInstanceRef* vm, uint64_t seed, bool fixed);
+    static uint32_t hash(ValueRef* value, uint64_t seed);
     static bool canDropWrapper(ObjectRef* object);
     static bool canCheckEmbedderRoots();
     static ValueRef* toPrimitive(ExecutionStateRef* state, ValueRef* value);

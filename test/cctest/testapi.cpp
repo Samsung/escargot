@@ -11075,6 +11075,42 @@ TEST(V8CompatLifecycle, SplitInitializationPreservesDataAndReleasesResourcesBefo
     EXPECT_EQ(v8::Isolate::GetCurrent(), previous.value_or(nullptr));
 }
 
+TEST(V8CompatLifecycle, EntropyAndFixedSeedsBelongToTheirIsolate)
+{
+    v8::V8::SetEntropySource([](unsigned char* buffer, size_t length) {
+        std::memset(buffer, 0x31, length);
+        return true;
+    });
+    auto* first = v8::Isolate::New();
+    v8::V8::SetEntropySource(nullptr);
+    v8::V8::SetFlagsFromString("--random-seed=123 --hash-seed=456");
+    auto* second = v8::Isolate::New();
+    v8::V8::SetFlagsFromString("--random-seed=0 --hash-seed=0");
+    EXPECT_EQ(first->GetHashSeed(), UINT64_C(0x3131313131313131));
+    EXPECT_EQ(second->GetHashSeed(), 456u);
+    {
+        v8::Isolate::Scope entered(second);
+        v8::HandleScope handles(second);
+        auto a = v8::Context::New(second);
+        auto b = v8::Context::New(second);
+        auto random = [second](v8::Local<v8::Context> context) {
+            v8::Context::Scope scope(context);
+            auto code = v8::String::NewFromUtf8Literal(second, "Math.random()");
+            auto script = v8::Script::Compile(context, code).ToLocalChecked();
+            return script->Run(context).ToLocalChecked()->NumberValue(context).FromJust();
+        };
+        double firstSample = random(a);
+        EXPECT_GE(firstSample, 0);
+        EXPECT_LT(firstSample, 1);
+        EXPECT_EQ(firstSample, random(b));
+        double next = random(a);
+        EXPECT_NE(firstSample, next);
+        EXPECT_EQ(next, random(b));
+    }
+    second->Dispose();
+    first->Dispose();
+}
+
 TEST(V8CompatLifecycle, CommandLineFlagsPreserveApplicationOptions)
 {
     char executable[] = "host";
@@ -11096,6 +11132,27 @@ TEST(V8CompatLifecycle, CommandLineFlagsPreserveApplicationOptions)
 }
 
 #if defined(ENABLE_THREADING)
+TEST(V8CompatLifecycle, CrossOriginIsolationEnablesSharedArrayBuffer)
+{
+    v8::V8::SetFlagsFromString("--no-harmony-sharedarraybuffer");
+    auto* isolate = v8::Isolate::New();
+    {
+        v8::Isolate::Scope entered(isolate);
+        v8::HandleScope handles(isolate);
+        auto first = v8::Context::New(isolate);
+        v8::Context::Scope scope(first);
+        auto key = v8::String::NewFromUtf8Literal(isolate, "SharedArrayBuffer");
+        EXPECT_FALSE(first->Global()->Has(first, key).FromJust());
+        EXPECT_EQ(v8::SharedArrayBuffer::New(isolate, 4)->ByteLength(), 4u);
+        v8::V8::SetIsCrossOriginIsolated();
+        auto second = v8::Context::New(isolate);
+        EXPECT_TRUE(second->Global()->Has(second, key).FromJust());
+        isolate->InstallConditionalFeatures(first);
+        EXPECT_TRUE(first->Global()->Has(first, key).FromJust());
+    }
+    isolate->Dispose();
+}
+
 TEST(V8CompatLifecycle, SharedArrayBufferCanBeEnabledPerContext)
 {
     v8::V8::SetFlagsFromString("--enable-sharedarraybuffer-per-context");

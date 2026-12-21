@@ -19,6 +19,9 @@
 
 #include "Escargot.h"
 #include "runtime/V8UseCounter.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8HostHooks.h"
+#endif
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -548,7 +551,11 @@ static Value builtinMathRandom(ExecutionState& state, Value thisValue, size_t ar
     // in libstdc++'s long-double math machinery (math_stubs_long_double.o) and,
     // transitively, a large block of otherwise-unused libm code (~12-13KB on
     // the arm-none-eabi/newlib static link).
-    std::mt19937& engine = ThreadLocal::randEngine();
+#if defined(ESCARGOT_V8_COMPAT)
+    auto& engine = V8HostHooks::randomEngine(state);
+#else
+    auto& engine = ThreadLocal::randEngine();
+#endif
     uint64_t a = static_cast<uint64_t>(engine()) >> 5; // 27 bits
     uint64_t b = static_cast<uint64_t>(engine()) >> 6; // 26 bits
     double r = (a * 67108864.0 + b) * (1.0 / 9007199254740992.0); // (a * 2^26 + b) / 2^53

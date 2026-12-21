@@ -10,10 +10,12 @@
 #define ESCARGOT_V8_HOST_HOOKS_H
 
 #include <functional>
+#include <random>
 
 namespace Escargot {
 
 class ArrayBuffer;
+class Object;
 struct V8VMData;
 
 class V8HostHooks {
@@ -28,6 +30,7 @@ public:
     private:
         std::function<void()> m_finish;
     };
+    static std::mt19937& randomEngine(ExecutionState& state);
     static Context* createShadowRealm(ExecutionState& state);
     static bool isWrapperError(ExecutionState& state, Object* object);
     static std::function<void()> asyncWaitCompletion(ExecutionState& state);
