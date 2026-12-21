@@ -19,6 +19,49 @@ using Flag = V8Operations::TemplateFlag;
 using Search = V8Operations::PropertySearch;
 using Info = V8Operations::PropertyInfo;
 
+void TypecheckWitness::Update(Local<Value> baseline)
+{
+    m_shape.reset(baseline.IsEmpty() ? nullptr : V8Operations::captureShape(baseline->escargotValue()));
+}
+
+bool TypecheckWitness::Matches(Local<Value> candidate) const
+{
+    return m_shape.get() && !candidate.IsEmpty() && V8Operations::matchesShape(m_shape.get(), candidate->escargotValue());
+}
+
+Local<DictionaryTemplate> DictionaryTemplate::New(Isolate* isolate, MemorySpan<const std::string_view> names)
+{
+    auto* keys = Escargot::ValueVectorRef::create(names.size());
+    for (size_t i = 0; i < names.size(); ++i) {
+        const auto key = names[i];
+        keys->set(i, key.empty() ? Escargot::StringRef::emptyString() : Escargot::StringRef::createFromLatin1(reinterpret_cast<const unsigned char*>(key.data()), key.size()));
+    }
+    return isolate->adoptLocal(new DictionaryTemplate(keys));
+}
+
+Local<Object> DictionaryTemplate::NewInstance(Local<Context> context, MemorySpan<MaybeLocal<Value>> values)
+{
+    if (values.size() != m_names.get()->size() || context.IsEmpty())
+        return {};
+    auto result = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ValueVectorRef* keys, MemorySpan<MaybeLocal<Value>> entries) -> Escargot::ValueRef* {
+            auto* object = Escargot::ObjectRef::create(state);
+            for (size_t i = 0; i < entries.size(); ++i) {
+                Local<Value> value;
+                if (entries[i].ToLocal(&value))
+                    object->defineDataProperty(state, keys->at(i), value->escargotValue(), true, true, true);
+            }
+            return object;
+        },
+        m_names.get(), values);
+    if (!result.isSuccessful()) {
+        context->GetIsolate()->setException(result);
+        return {};
+    }
+    return context->GetIsolate()->makeLocal<Object>(result.result->asObject());
+}
+
 void ObjectTemplate::MarkAsUndetectable() { V8Operations::setTemplateFlag(escargotObjectTemplate(), Flag::Undetectable); }
 void ObjectTemplate::SetImmutableProto() { V8Operations::setTemplateFlag(escargotObjectTemplate(), Flag::ImmutablePrototype); }
 bool ObjectTemplate::IsImmutableProto() const { return V8Operations::hasTemplateFlag(escargotObjectTemplate(), Flag::ImmutablePrototype); }

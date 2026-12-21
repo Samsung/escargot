@@ -15,6 +15,7 @@
 namespace Escargot {
 
 class ObjectTemplateAccess;
+class V8ShapeRef;
 
 // Adapter-only operations that need runtime types. No runtime or V8 objects
 // cross this boundary. Both sides use the same public Ref representation.
@@ -30,6 +31,8 @@ public:
     static void visitContextRoots(ContextRef* context, HeapVisitor& visitor);
     static void visitObjectEdges(ObjectRef* object, HeapVisitor& visitor);
     static size_t shallowSize(ValueRef* value);
+    static V8ShapeRef* captureShape(ValueRef* value);
+    static bool matchesShape(V8ShapeRef* shape, ValueRef* value);
 
     using DynamicImport = PromiseObjectRef*(ExecutionStateRef*, ScriptRef*, StringRef*, PlatformRef::ModuleType);
     struct ScriptInfo {
@@ -210,6 +213,9 @@ public:
     static int bigIntWordCount(BigIntRef* value);
     static void bigIntToWords(BigIntRef* value, int* signBit, int* wordCount, uint64_t* words);
     static BigIntRef* toBigInt(ExecutionStateRef* state, ValueRef* value);
+
+private:
+    static void readShape(V8ShapeRef& shape, ValueRef* value);
 };
 
 } // namespace Escargot

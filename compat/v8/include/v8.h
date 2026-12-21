@@ -20,10 +20,15 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <thread>
 #include <utility>
 #include <vector>
+
+namespace Escargot {
+class V8ShapeRef;
+}
 
 namespace v8 {
 
@@ -344,6 +349,16 @@ public:
 
 private:
     Optional<Isolate*> m_owner;
+};
+
+class TypecheckWitness {
+public:
+    explicit TypecheckWitness(Isolate*) {}
+    void Update(Local<Value> baseline);
+    bool Matches(Local<Value> candidate) const;
+
+private:
+    mutable Escargot::PersistentRefHolder<Escargot::V8ShapeRef> m_shape;
 };
 
 class Value : public Data {
@@ -1598,6 +1613,22 @@ public:
 protected:
     explicit Template(Escargot::TemplateRef* value);
     mutable Escargot::PersistentRefHolder<Escargot::TemplateRef> m_template;
+};
+
+class DictionaryTemplate final : public Data {
+public:
+    static DictionaryTemplate* Cast(Data* data) { return static_cast<DictionaryTemplate*>(data); }
+    static Local<DictionaryTemplate> New(Isolate* isolate, MemorySpan<const std::string_view> names);
+    Local<Object> NewInstance(Local<Context> context, MemorySpan<MaybeLocal<Value>> values);
+    Data* clone() const override { return new DictionaryTemplate(m_names.get()); }
+    const void* identity() const override { return m_names.get(); }
+
+private:
+    explicit DictionaryTemplate(Escargot::ValueVectorRef* names)
+        : m_names(names)
+    {
+    }
+    mutable Escargot::PersistentRefHolder<Escargot::ValueVectorRef> m_names;
 };
 
 class ObjectTemplate : public Template {

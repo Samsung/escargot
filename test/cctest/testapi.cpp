@@ -11544,6 +11544,34 @@ TEST_F(V8CompatSafety, PlatformRunsIdleWorkerAndJobTasks)
     platform.reset();
 }
 
+TEST_F(V8CompatSafety, DictionaryInstancesPreserveAbsentKeysAndShapes)
+{
+    v8::Global<v8::DictionaryTemplate> saved;
+    {
+        v8::HandleScope scope(isolate());
+        const std::string_view keys[] = { "a", "missing", "__proto__", "u", std::string_view("x\0y", 3) };
+        saved.Reset(isolate(), v8::DictionaryTemplate::New(isolate(), keys));
+    }
+    auto dictionary = saved.Get(isolate());
+    v8::MaybeLocal<v8::Value> fields[] = { str("ok"), {}, v8::True(isolate()), v8::Undefined(isolate()), str("bar") };
+    auto first = dictionary->NewInstance(context, fields);
+    auto second = dictionary->NewInstance(context, fields);
+    expose("dict", first);
+    EXPECT_TRUE(eval("Object.getPrototypeOf(dict) === Object.prototype && dict.__proto__ === true && dict.a === 'ok'")->IsTrue());
+    EXPECT_TRUE(eval("!('missing' in dict) && Object.hasOwn(dict, 'u') && dict['x\\0y'] === 'bar'")->IsTrue());
+    v8::TypecheckWitness witness(isolate());
+    EXPECT_FALSE(witness.Matches(first));
+    witness.Update(first);
+    EXPECT_TRUE(witness.Matches(first));
+    EXPECT_TRUE(witness.Matches(second));
+    eval("dict.newKey = 1");
+    EXPECT_FALSE(witness.Matches(first));
+    EXPECT_TRUE(witness.Matches(second));
+    witness.Update(eval("({ a: 1 })"));
+    EXPECT_FALSE(witness.Matches(eval("Object.create(null, { a: { value: 1 } })")));
+    EXPECT_FALSE(witness.Matches(eval("new Proxy({}, { getPrototypeOf() { throw 42 } })")));
+}
+
 TEST_F(V8CompatSafety, CopiedPersistentAndTracedHandlesOwnSeparateSlots)
 {
     auto value = v8::Object::New(isolate());

@@ -1604,6 +1604,74 @@ void V8Operations::visitContextRoots(ContextRef* context, HeapVisitor& visitor)
     }
 }
 
+class V8ShapeRef : public gc {
+public:
+    enum Kind { Unknown,
+                Undefined,
+                Null,
+                Boolean,
+                Number,
+                String,
+                BigInt,
+                Symbol,
+                Plain,
+                Array };
+    Kind kind = Unknown;
+    Optional<ObjectStructure*> structure;
+    Optional<Object*> prototype;
+};
+
+void V8Operations::readShape(V8ShapeRef& shape, ValueRef* value)
+{
+    auto v = toImpl(value);
+    if (v.isUndefined())
+        shape.kind = V8ShapeRef::Undefined;
+    else if (v.isNull())
+        shape.kind = V8ShapeRef::Null;
+    else if (v.isBoolean())
+        shape.kind = V8ShapeRef::Boolean;
+    else if (v.isDouble())
+        shape.kind = V8ShapeRef::Number;
+    else if (v.isString())
+        shape.kind = V8ShapeRef::String;
+    else if (v.isSymbol())
+        shape.kind = V8ShapeRef::Symbol;
+    else if (v.isBigInt())
+        shape.kind = V8ShapeRef::BigInt;
+    else if (v.isObject()) {
+        auto* object = v.asObject();
+        // Structures alone do not encode the prototype or native class.
+        // Decline exotic receivers and objects carrying embedder state.
+        if (object->hasVTag(Object::g_objectTag) && !object->hasRareData())
+            shape.kind = V8ShapeRef::Plain;
+        else if (object->hasVTag(Object::g_arrayObjectTag) && !object->hasRareData() && object->asArrayObject()->isFastModeArray())
+            shape.kind = V8ShapeRef::Array;
+        else
+            return;
+        shape.structure = object->structure();
+        shape.prototype = object->rawInternalPrototypeObject();
+    }
+}
+
+V8ShapeRef* V8Operations::captureShape(ValueRef* value)
+{
+    auto* shape = new V8ShapeRef;
+    readShape(*shape, value);
+    // Protect a witnessed structure from in-place descriptor changes.
+    if (shape->structure)
+        shape->structure.value()->markReferencedByInlineCache();
+    return shape;
+}
+
+bool V8Operations::matchesShape(V8ShapeRef* shape, ValueRef* value)
+{
+    V8ShapeRef candidate;
+    readShape(candidate, value);
+    return candidate.kind != V8ShapeRef::Unknown && candidate.kind == shape->kind
+        && candidate.structure.unwrap() == shape->structure.unwrap()
+        && candidate.prototype.unwrap() == shape->prototype.unwrap();
+}
+
 size_t V8Operations::shallowSize(ValueRef* value)
 {
     auto v = toImpl(value);
