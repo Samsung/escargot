@@ -24,6 +24,7 @@ class V8ShapeRef;
 // cross this boundary. Both sides use the same public Ref representation.
 class ESCARGOT_EXPORT V8Operations {
 public:
+    static uintptr_t stackAddress();
     static uintptr_t stackLimit();
     static void applyStackLimit(uintptr_t nativeLimit, uintptr_t requestedLimit);
 
@@ -286,6 +287,11 @@ public:
     static int stackTraceId(ErrorObjectRef* error);
     static GCManagedVector<Evaluator::StackTraceData> errorFrames(ContextRef* context, ErrorObjectRef* error, size_t limit);
     static void useV8SourcePositions(ContextRef* context);
+    enum class NumericBuffer { Int32,
+                               Uint32,
+                               Float,
+                               Double };
+    static bool copyNumericArray(ContextRef* context, ObjectRef* source, void* destination, uint32_t maxLength, NumericBuffer type);
     static bool hasTemplateLiteralObject(ContextRef* context, ValueRef* value);
     static bool isIteratorObject(ObjectRef* object);
     static bool isGeneratorObject(ValueRef* value);

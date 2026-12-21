@@ -10,6 +10,7 @@
 #include "V8Statistics.h"
 #include "v8-profiler.h"
 #include "v8-metrics.h"
+#include "v8-fast-api-calls.h"
 #include "internal/PlatformLifecycle.h"
 #include "internal/JobQueueRef.h"
 #include <libplatform/libplatform.h>
@@ -2287,6 +2288,34 @@ Local<Array> Array::New(Isolate* isolate, Local<Value>* elements, size_t length)
     return isolate->makeLocal<Array>(result.result->asArrayObject());
 }
 
+bool detail::copyNumericArray(Local<Array> source, void* destination, uint32_t maxLength, CTypeInfo::Type type)
+{
+    if (source.IsEmpty())
+        return false;
+    auto context = source->owner()->GetCurrentContext();
+    if (context.IsEmpty())
+        return false;
+    using Buffer = Escargot::V8Operations::NumericBuffer;
+    Buffer buffer;
+    switch (type) {
+    case CTypeInfo::Type::kInt32:
+        buffer = Buffer::Int32;
+        break;
+    case CTypeInfo::Type::kUint32:
+        buffer = Buffer::Uint32;
+        break;
+    case CTypeInfo::Type::kFloat32:
+        buffer = Buffer::Float;
+        break;
+    case CTypeInfo::Type::kFloat64:
+        buffer = Buffer::Double;
+        break;
+    default:
+        return false;
+    }
+    return Escargot::V8Operations::copyNumericArray(context->escargotContext(), source->escargotValue()->asObject(), destination, maxLength, buffer);
+}
+
 uint32_t Array::Length() const
 {
     Isolate* isolate = Isolate::GetCurrent();
@@ -3007,11 +3036,13 @@ void ObjectTemplate::SetAccessor(Local<String> name, AccessorGetterCallback gett
 
 void Template::SetNativeDataProperty(Local<Name> name, AccessorNameGetterCallback getter,
                                      AccessorNameSetterCallback setter, Local<Value> data,
-                                     PropertyAttribute attributes, SideEffectType, SideEffectType)
+                                     PropertyAttribute attributes, Local<AccessorSignature> signature, AccessControl, SideEffectType, SideEffectType)
 {
     if (!getter || name.IsEmpty())
         return;
     auto* record = new AccessorData<Name>(owner(), name, getter, setter, data, attributes);
+    if (!signature.IsEmpty() && signature->receiver())
+        record->receiverTemplate = signature->receiver();
     // A configurable read-only property can still be defined explicitly.
     record->m_replaceOnWrite = !setter;
     escargotTemplate()->setNativeDataAccessorProperty(record->name, record);
@@ -3019,11 +3050,13 @@ void Template::SetNativeDataProperty(Local<Name> name, AccessorNameGetterCallbac
 
 void Template::SetNativeDataProperty(Local<String> name, AccessorGetterCallback getter,
                                      AccessorSetterCallback setter, Local<Value> data,
-                                     PropertyAttribute attributes, SideEffectType, SideEffectType)
+                                     PropertyAttribute attributes, Local<AccessorSignature> signature, AccessControl, SideEffectType, SideEffectType)
 {
     if (!getter || name.IsEmpty())
         return;
     auto* record = new AccessorData<String>(owner(), name, getter, setter, data, attributes);
+    if (!signature.IsEmpty() && signature->receiver())
+        record->receiverTemplate = signature->receiver();
     // A configurable read-only property can still be defined explicitly.
     record->m_replaceOnWrite = !setter;
     escargotTemplate()->setNativeDataAccessorProperty(record->name, record);
@@ -3247,8 +3280,24 @@ Local<FunctionTemplate> FunctionTemplate::New(Isolate* isolate,
                                               FunctionCallback callback,
                                               Local<Value> data,
                                               Local<Signature> signature,
-                                              int length, ConstructorBehavior behavior, SideEffectType)
+                                              int length, ConstructorBehavior behavior, SideEffectType,
+                                              const CFunction* fast, uint16_t instanceType, uint16_t firstReceiverType, uint16_t lastReceiverType)
 {
+    // The interpreter uses the ordinary callback and its Signature. V8
+    // reserves these numeric hints for optimizing that receiver check.
+    constexpr uint16_t lastApiObjectType = 1000;
+    if (fast && behavior != ConstructorBehavior::kThrow) {
+        detail::Failure::api("FunctionTemplate::New", "Fast API calls are not supported for constructor functions");
+        return {};
+    }
+    if (instanceType > lastApiObjectType) {
+        detail::Failure::api("FunctionTemplate::New", "instance_type is outside the range of valid JSApiObject types");
+        return {};
+    }
+    if (firstReceiverType > lastReceiverType || lastReceiverType > lastApiObjectType) {
+        detail::Failure::api("FunctionTemplate::New", "allowed receiver instance type range is outside the range of valid JSApiObject types");
+        return {};
+    }
     if (length < 0) {
         detail::Failure::fatal(__FILE__, __LINE__, "Invalid function template length");
     }
@@ -3262,6 +3311,24 @@ Local<FunctionTemplate> FunctionTemplate::New(Isolate* isolate,
     callbackData->functionTemplate = reference;
     reference->setInstanceExtraData(callbackData);
     return isolate->makeLocal<FunctionTemplate>(reference);
+}
+
+Local<FunctionTemplate> FunctionTemplate::NewWithCFunctionOverloads(Isolate* isolate, FunctionCallback callback,
+                                                                    Local<Value> data, Local<Signature> signature, int length,
+                                                                    ConstructorBehavior behavior, SideEffectType effects,
+                                                                    const MemorySpan<const CFunction>& overloads)
+{
+    for (size_t i = 0; i < overloads.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            if (overloads[i].ArgumentCount() == overloads[j].ArgumentCount())
+                detail::Failure::fatal(__FILE__, __LINE__, "Fast API overloads must have different argument counts");
+        }
+    }
+    if (!overloads.empty() && behavior != ConstructorBehavior::kThrow) {
+        detail::Failure::api("FunctionTemplate::NewWithCFunctionOverloads", "Fast API calls are not supported for constructor functions");
+        return {};
+    }
+    return New(isolate, callback, data, signature, length, behavior, effects);
 }
 
 Local<FunctionTemplate> FunctionTemplate::NewWithCache(Isolate* isolate, FunctionCallback callback,
@@ -3287,7 +3354,7 @@ void FunctionTemplate::SetAcceptAnyReceiver(bool value)
     record->acceptAnyReceiver = value;
 }
 
-void FunctionTemplate::SetCallHandler(FunctionCallback callback, Local<Value> data, SideEffectType)
+void FunctionTemplate::SetCallHandler(FunctionCallback callback, Local<Value> data, SideEffectType, const MemorySpan<const CFunction>&)
 {
     auto* record = static_cast<CallbackData*>(escargotFunctionTemplate()->instanceExtraData());
     record->callback = callback ? Optional<FunctionCallback>(callback) : std::nullopt;
@@ -3840,6 +3907,7 @@ Context::BackupIncumbentScope::BackupIncumbentScope(Local<Context> context)
     : m_context(context)
     , m_previous(context->GetIsolate()->m_impl->incumbent)
     , m_callbackDepth(g_callbackDepth)
+    , m_stackAddress(Escargot::V8Operations::stackAddress())
 {
     context->GetIsolate()->m_impl->incumbent = this;
 }
@@ -7265,6 +7333,7 @@ Local<StackTrace> Message::GetStackTrace() const
 TryCatch::TryCatch(Isolate* isolate)
     : m_isolate(isolate)
     , m_previous(isolate->m_impl->currentTryCatch)
+    , m_stackAddress(Escargot::V8Operations::stackAddress())
     , m_impl(new Impl())
 {
     m_impl->previousInfo = isolate->m_impl->exceptionInfo;

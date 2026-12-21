@@ -45,6 +45,7 @@ struct Failure {
 };
 } // namespace detail
 
+class CFunction;
 class SnapshotCreator;
 class ExternalResourceVisitor;
 class PersistentHandleVisitor;
@@ -1744,12 +1745,42 @@ public:
                                AccessorNameSetterCallback setter = nullptr, Local<Value> data = {},
                                PropertyAttribute attributes = None,
                                SideEffectType getterEffect = SideEffectType::kHasSideEffect,
+                               SideEffectType setterEffect = SideEffectType::kHasSideEffect)
+    {
+        SetNativeDataProperty(name, getter, setter, data, attributes, Local<AccessorSignature>(), DEFAULT, getterEffect, setterEffect);
+    }
+    void SetNativeDataProperty(Local<Name> name, AccessorNameGetterCallback getter, AccessorNameSetterCallback setter,
+                               Local<Value> data, PropertyAttribute attributes, Local<AccessorSignature> signature,
+                               AccessControl settings = DEFAULT,
+                               SideEffectType getterEffect = SideEffectType::kHasSideEffect,
                                SideEffectType setterEffect = SideEffectType::kHasSideEffect);
     void SetNativeDataProperty(Local<String> name, AccessorGetterCallback getter,
                                AccessorSetterCallback setter = nullptr, Local<Value> data = {},
                                PropertyAttribute attributes = None,
                                SideEffectType getterEffect = SideEffectType::kHasSideEffect,
+                               SideEffectType setterEffect = SideEffectType::kHasSideEffect)
+    {
+        SetNativeDataProperty(name, getter, setter, data, attributes, Local<AccessorSignature>(), DEFAULT, getterEffect, setterEffect);
+    }
+    void SetNativeDataProperty(Local<String> name, AccessorGetterCallback getter, AccessorSetterCallback setter,
+                               Local<Value> data, PropertyAttribute attributes, Local<AccessorSignature> signature,
+                               AccessControl settings = DEFAULT,
+                               SideEffectType getterEffect = SideEffectType::kHasSideEffect,
                                SideEffectType setterEffect = SideEffectType::kHasSideEffect);
+    void SetNativeDataProperty(Local<Name> name, AccessorNameGetterCallback getter, AccessorNameSetterCallback setter,
+                               Local<Value> data, PropertyAttribute attributes, AccessControl,
+                               SideEffectType getterEffect = SideEffectType::kHasSideEffect,
+                               SideEffectType setterEffect = SideEffectType::kHasSideEffect)
+    {
+        SetNativeDataProperty(name, getter, setter, data, attributes, getterEffect, setterEffect);
+    }
+    void SetNativeDataProperty(Local<String> name, AccessorGetterCallback getter, AccessorSetterCallback setter,
+                               Local<Value> data, PropertyAttribute attributes, AccessControl,
+                               SideEffectType getterEffect = SideEffectType::kHasSideEffect,
+                               SideEffectType setterEffect = SideEffectType::kHasSideEffect)
+    {
+        SetNativeDataProperty(name, getter, setter, data, attributes, getterEffect, setterEffect);
+    }
     void SetLazyDataProperty(Local<Name> name, AccessorNameGetterCallback getter,
                              Local<Value> data = {}, PropertyAttribute attributes = None,
                              SideEffectType getterEffect = SideEffectType::kHasSideEffect,
@@ -1899,7 +1930,14 @@ public:
                                        Local<Signature> signature = Local<Signature>(),
                                        int length = 0,
                                        ConstructorBehavior behavior = ConstructorBehavior::kAllow,
-                                       SideEffectType effects = SideEffectType::kHasSideEffect);
+                                       SideEffectType effects = SideEffectType::kHasSideEffect,
+                                       const CFunction* fast = nullptr, uint16_t instanceType = 0,
+                                       uint16_t firstReceiverType = 0, uint16_t lastReceiverType = 0);
+    static Local<FunctionTemplate> NewWithCFunctionOverloads(Isolate* isolate, FunctionCallback callback = nullptr,
+                                                             Local<Value> data = {}, Local<Signature> signature = {}, int length = 0,
+                                                             ConstructorBehavior behavior = ConstructorBehavior::kAllow,
+                                                             SideEffectType effects = SideEffectType::kHasSideEffect,
+                                                             const MemorySpan<const CFunction>& overloads = {});
     static Local<FunctionTemplate> NewWithCache(Isolate* isolate, FunctionCallback callback,
                                                 Local<Private> cacheProperty, Local<Value> data = {},
                                                 Local<Signature> signature = {}, int length = 0,
@@ -1907,7 +1945,12 @@ public:
     MaybeLocal<Object> NewRemoteInstance();
     void SetAcceptAnyReceiver(bool value);
     void SetCallHandler(FunctionCallback callback, Local<Value> data = {},
-                        SideEffectType effects = SideEffectType::kHasSideEffect);
+                        SideEffectType effects = SideEffectType::kHasSideEffect,
+                        const MemorySpan<const CFunction>& overloads = {});
+    void SetCallHandler(FunctionCallback callback, Local<Value> data, SideEffectType effects, const CFunction* fast)
+    {
+        SetCallHandler(callback, data, effects, MemorySpan<const CFunction>(fast, fast ? 1 : 0));
+    }
     MaybeLocal<Function> GetFunction(Local<Context> context);
     Local<ObjectTemplate> InstanceTemplate();
     Local<ObjectTemplate> PrototypeTemplate();
@@ -2905,13 +2948,14 @@ public:
         ~BackupIncumbentScope();
         BackupIncumbentScope(const BackupIncumbentScope&) = delete;
         BackupIncumbentScope& operator=(const BackupIncumbentScope&) = delete;
-        uintptr_t JSStackComparableAddress() const { return reinterpret_cast<uintptr_t>(this); }
+        uintptr_t JSStackComparableAddress() const { return m_stackAddress; }
 
     private:
         friend class Isolate;
         Local<Context> m_context;
         Optional<BackupIncumbentScope*> m_previous;
         size_t m_callbackDepth;
+        uintptr_t m_stackAddress;
     };
     bool HasTemplateLiteralObject(Local<Value> object);
     void SetPromiseHooks(Local<Function> init, Local<Function> before, Local<Function> after, Local<Function> resolve);
@@ -4274,8 +4318,9 @@ Local<T> Local<T>::New(Isolate* isolate, const TracedGlobal<U, reference>& globa
 
 class TryCatch {
 public:
+    static void* JSStackComparableAddress(TryCatch* handler) { return handler ? reinterpret_cast<void*>(handler->m_stackAddress) : nullptr; }
     explicit TryCatch(Isolate* isolate);
-    uintptr_t JSStackComparableAddress() const { return reinterpret_cast<uintptr_t>(this); }
+    uintptr_t JSStackComparableAddress() const { return m_stackAddress; }
     ~TryCatch();
     bool CanContinue() const;
     bool HasTerminated() const;
@@ -4293,6 +4338,7 @@ public:
 private:
     Isolate* m_isolate;
     Optional<TryCatch*> m_previous;
+    uintptr_t m_stackAddress;
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     bool m_rethrow = false;

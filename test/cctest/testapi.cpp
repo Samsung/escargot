@@ -29,6 +29,7 @@ using namespace Escargot;
 #endif
 
 #if defined(ESCARGOT_TEST_V8_COMPAT)
+#include "v8-fast-api-calls.h"
 #include "v8-metrics.h"
 #include "v8-profiler.h"
 #include "v8.h"
@@ -10963,6 +10964,52 @@ TEST_F(V8CompatSafety, CompiledFunctionsResolveExtensionsInScopeOrder)
     v8::ScriptCompiler::Source invalid(str("return ("));
     EXPECT_TRUE(v8::ScriptCompiler::CompileFunction(context, &invalid).IsEmpty());
     EXPECT_TRUE(caught.HasCaught());
+}
+
+TEST_F(V8CompatSafety, FastApiRegistrationUsesTheInterpretedCallbackAndSignature)
+{
+    auto descriptor = v8::CFunctionBuilder().Fn(+[](v8::Local<v8::Object>, int32_t, v8::FastApiCallbackOptions&) -> int32_t {
+                                                ADD_FAILURE();
+                                                return -1;
+                                            })
+                          .Arg<1, v8::CTypeInfo::Flags::kClampBit>()
+                          .Build();
+    EXPECT_EQ(descriptor.ArgumentCount(), 2u);
+    EXPECT_TRUE(descriptor.GetTypeInfo()->HasOptions());
+    EXPECT_EQ(descriptor.ArgumentInfo(1).GetFlags(), v8::CTypeInfo::Flags::kClampBit);
+
+    auto receiver = v8::FunctionTemplate::New(isolate());
+    auto signature = v8::Signature::New(isolate(), receiver);
+    auto method = v8::FunctionTemplate::NewWithCFunctionOverloads(isolate(), [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                      info.GetReturnValue().Set(info.Data());
+                  },
+                                                                  str("fallback"), signature, 1, v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect, { &descriptor, 1 })
+                      ->GetFunction(context)
+                      .ToLocalChecked();
+    auto object = receiver->GetFunction(context).ToLocalChecked()->NewInstance(context).ToLocalChecked();
+    EXPECT_EQ(text(method->Call(context, object, 0, nullptr).ToLocalChecked()), "fallback");
+    EXPECT_FALSE(method->IsConstructor());
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(method->Call(context, context->Global(), 0, nullptr).IsEmpty());
+    EXPECT_TRUE(caught.HasCaught());
+}
+
+TEST_F(V8CompatSafety, NumericArrayCopiesNeverCoerceObjectsOrWritePartialResults)
+{
+    int32_t result[] = { 7, 8, 9 };
+    auto copy = [&](const char* script) {
+        return v8::TryToCopyAndConvertArrayToCppBuffer<v8::kTypeInfoInt32.GetId()>(eval(script).As<v8::Array>(), result, 3);
+    };
+    EXPECT_FALSE(copy("[1, 2, 3, 4]"));
+    EXPECT_FALSE(copy("[1, , 3]"));
+    EXPECT_FALSE(copy("[1, 2, { valueOf() { throw Error() } }]"));
+    EXPECT_FALSE(copy("Object.defineProperty([1, 2], 1, { get() { throw Error() } })"));
+    EXPECT_EQ(result[0], 7);
+    EXPECT_EQ(result[1], 8);
+    EXPECT_TRUE(copy("[4294967295, 2.9, NaN]"));
+    EXPECT_EQ(result[0], -1);
+    EXPECT_EQ(result[1], 2);
+    EXPECT_EQ(result[2], 0);
 }
 
 TEST_F(V8CompatSafety, NativeFunctionsRespectConstructorBehaviorAndTemplateHandlers)

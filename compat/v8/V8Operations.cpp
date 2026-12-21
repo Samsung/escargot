@@ -592,6 +592,47 @@ void V8Operations::useV8SourcePositions(ContextRef* context)
     toImpl(context)->m_v8SourcePositions = true;
 }
 
+bool V8Operations::copyNumericArray(ContextRef* context, ObjectRef* source, void* destination, uint32_t maxLength, NumericBuffer type)
+{
+    auto* object = toImpl(source);
+    if (!object->isArrayObject())
+        return false;
+    auto* array = object->asArrayObject();
+    auto* ctx = toImpl(context);
+    ExecutionState state(ctx);
+    uint32_t length = static_cast<uint32_t>(array->length(state));
+    if (!length)
+        return true;
+    if (length > maxLength || !destination || !array->isFastModeArray() || !array->isExtensible(state)
+        || array->rawInternalPrototypeObject().unwrap() != ctx->globalObject()->arrayPrototype())
+        return false;
+
+    // Read own storage only. Neither prototype lookups nor numeric
+    // coercion of objects can run here. Leave the buffer intact on failure.
+    for (uint32_t i = 0; i < length; ++i) {
+        if (!array->getFastModeValue(i).isNumber())
+            return false;
+    }
+    for (uint32_t i = 0; i < length; ++i) {
+        Value number = array->getFastModeValue(i);
+        switch (type) {
+        case NumericBuffer::Int32:
+            static_cast<int32_t*>(destination)[i] = number.toInt32(state);
+            break;
+        case NumericBuffer::Uint32:
+            static_cast<uint32_t*>(destination)[i] = number.toUint32(state);
+            break;
+        case NumericBuffer::Float:
+            static_cast<float*>(destination)[i] = static_cast<float>(number.asNumber());
+            break;
+        case NumericBuffer::Double:
+            static_cast<double*>(destination)[i] = number.asNumber();
+            break;
+        }
+    }
+    return true;
+}
+
 bool V8Operations::hasTemplateLiteralObject(ContextRef* context, ValueRef* value)
 {
     Value candidate = toImpl(value);
@@ -3226,6 +3267,11 @@ void V8Operations::deepFreeze(ExecutionStateRef* state, FreezeEmbedder callback,
     }
 }
 
+
+uintptr_t V8Operations::stackAddress()
+{
+    return reinterpret_cast<uintptr_t>(currentStackPointer());
+}
 
 uintptr_t V8Operations::stackLimit()
 {
