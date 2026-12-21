@@ -174,6 +174,7 @@ public:
     static int nextStackTraceId();
     static int stackTraceId(ErrorObjectRef* error);
     static GCManagedVector<Evaluator::StackTraceData> errorFrames(ContextRef* context, ErrorObjectRef* error, size_t limit);
+    static void useV8SourcePositions(ContextRef* context);
     static bool hasTemplateLiteralObject(ContextRef* context, ValueRef* value);
     static bool isIteratorObject(ObjectRef* object);
     static bool isGeneratorObject(ValueRef* value);

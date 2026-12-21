@@ -2476,12 +2476,16 @@ public:
             if (this->lookahead.type == Token::IdentifierToken && this->context->allowNewTarget && this->lookahead.relatedSource(this->scanner) == "target") {
                 this->nextToken();
                 this->currentScopeContext->m_hasSuperOrNewTarget = true;
+                if (!escargotContext->useV8SourcePositions())
+                    node = this->createNode();
                 return this->finalize(node, builder.createMetaPropertyNode(MetaPropertyNode::NewTarget));
             } else {
                 this->throwUnexpectedToken(this->lookahead);
             }
         }
 
+        if (!escargotContext->useV8SourcePositions())
+            node = this->createNode();
         bool seenLeftParenthesis = this->match(LeftParenthesis);
         ASTNode callee = this->isolateCoverGrammar(builder, &Parser::parseLeftHandSideExpression<ASTBuilder>);
 
@@ -4923,8 +4927,12 @@ public:
         this->expectKeyword(ThrowKeyword);
 
         if (this->hasLineTerminator) {
-            this->throwKeywordError(metaNode, Messages::NewlineAfterThrow);
+            if (escargotContext->useV8SourcePositions())
+                this->throwKeywordError(metaNode, Messages::NewlineAfterThrow);
+            this->throwError(Messages::NewlineAfterThrow);
         }
+        if (!escargotContext->useV8SourcePositions())
+            metaNode = this->createNode();
 
         ASTNode argument = this->parseExpression(builder);
         this->consumeSemicolon();
@@ -5446,7 +5454,7 @@ public:
         ASTNode id = nullptr;
         Scanner::SmallScannerResult firstRestricted;
 
-        if (!treatEmptyNameAsDefault && this->match(PunctuatorKind::LeftParenthesis)) {
+        if (escargotContext->useV8SourcePositions() && !treatEmptyNameAsDefault && this->match(PunctuatorKind::LeftParenthesis)) {
             this->throwKeywordError(node, Messages::MissingFunctionName);
         }
         if (treatEmptyNameAsDefault && this->match(PunctuatorKind::LeftParenthesis)) {

@@ -3157,6 +3157,7 @@ void Isolate::SetAllowWasmCodeGenerationCallback(
 
 void Isolate::registerContext(Escargot::ContextRef* context)
 {
+    Escargot::V8Operations::useV8SourcePositions(context);
     // A collected context's address can be reused before the next API exit.
     if (m_impl->contextSettings.erase(context) && m_impl->promiseHooksRegistered)
         updatePromiseHooks();

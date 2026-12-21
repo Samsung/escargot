@@ -128,6 +128,11 @@ GCManagedVector<Evaluator::StackTraceData> V8Operations::errorFrames(ContextRef*
     return result;
 }
 
+void V8Operations::useV8SourcePositions(ContextRef* context)
+{
+    toImpl(context)->m_v8SourcePositions = true;
+}
+
 bool V8Operations::hasTemplateLiteralObject(ContextRef* context, ValueRef* value)
 {
     Value candidate = toImpl(value);

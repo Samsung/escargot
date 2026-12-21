@@ -316,6 +316,15 @@ public:
         return m_defaultPrivateMemberStructure;
     }
 
+    bool useV8SourcePositions() const
+    {
+#if defined(ESCARGOT_V8_COMPAT)
+        return m_v8SourcePositions;
+#else
+        return false;
+#endif
+    }
+
     GlobalObject* globalObject()
     {
         return m_globalObject;
@@ -463,6 +472,7 @@ private:
     InstantiatedFunctionObjects m_instantiatedFunctionObjects;
 #if defined(ESCARGOT_V8_COMPAT)
     Optional<struct V8ContextData*> m_embedderData;
+    bool m_v8SourcePositions = false;
 #endif
 
 #ifdef ESCARGOT_DEBUGGER
