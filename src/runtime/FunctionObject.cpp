@@ -22,6 +22,9 @@
 #include "heap/Heap.h"
 #include "runtime/VMInstance.h"
 #include "runtime/Context.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8SourcePolicy.h"
+#endif
 #include "runtime/ReloadableString.h"
 #include "interpreter/ByteCode.h"
 #include "parser/Script.h"
@@ -245,7 +248,17 @@ static String* createFunctionSource(ExecutionState& state, AtomicString function
 
 FunctionObject::FunctionSource FunctionObject::createDynamicFunctionScript(ExecutionState& state, AtomicString functionName, size_t argCount, Value* argArray, Value bodyValue, bool useStrict, bool isGenerator, bool isAsync, bool allowSuperCall, bool isInternalSource, String* sourceName)
 {
-    String* scriptSource = createFunctionSource(state, functionName, argCount, argArray, bodyValue, useStrict, isGenerator, isAsync, isInternalSource);
+    String* scriptSource = createFunctionSource(state, functionName, argCount, argArray,
+                                                bodyValue.isEmpty() ? Value(String::emptyString()) : bodyValue, useStrict, isGenerator, isAsync, isInternalSource);
+#if defined(ESCARGOT_V8_COMPAT)
+    auto* original = scriptSource;
+    if (!isInternalSource && state.context()->vmInstance()->v8Data()) {
+        bool codeLike = bodyValue.isEmpty() || V8SourcePolicy::isCodeLike(bodyValue);
+        for (size_t i = 0; codeLike && i < argCount; ++i)
+            codeLike = V8SourcePolicy::isCodeLike(argArray[i]);
+        scriptSource = V8SourcePolicy::check(state, Value(original), true, codeLike).asString();
+    }
+#endif
 
     ScriptParser parser(state.context());
     String* srcName = sourceName;
@@ -260,6 +273,16 @@ FunctionObject::FunctionSource FunctionObject::createDynamicFunctionScript(Execu
 
     Script* script = parser.initializeScript(nullptr, 0, ScriptSource::createFromString(scriptSource), srcName, nullptr, false, false, false, false, false, allowSuperCall, false, true, false).scriptThrowsExceptionIfParseError(state);
 
+#if defined(ESCARGOT_V8_COMPAT)
+    if (original != scriptSource) {
+        auto* top = script->topCodeBlock();
+        if (!top->hasChildren() || top->children().size() != 1)
+            ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, "Expected a single function");
+        auto* function = top->childBlockAt(0);
+        if ((!function->isFunctionExpression() && !function->isFunctionDeclaration()) || function->isAsync() != isAsync || function->isGenerator() != isGenerator)
+            ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, "Unexpected function kind");
+    }
+#endif
     InterpretedCodeBlock* cb = script->topCodeBlock()->childBlockAt(0);
     // mark it as dynamic code
     cb->setDynamicSourceCode();

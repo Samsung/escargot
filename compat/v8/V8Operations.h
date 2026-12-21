@@ -149,6 +149,7 @@ public:
                               CodeLike,
                               NamedInterceptor,
                               IndexedInterceptor };
+    static ObjectTemplateRef* newObjectTemplate(FunctionTemplateRef* constructor);
     using ObjectCall = ValueRef* (*)(ExecutionStateRef*, ObjectRef*, size_t, ValueRef**, bool, void*);
     static void setObjectCallHandler(ObjectTemplateRef* target, ObjectCall callback, void* data);
     using LookupPrivate = OptionalRef<ValueRef> (*)(ExecutionStateRef*, ObjectRef*, SymbolRef*);
@@ -203,6 +204,8 @@ public:
     static size_t bytecodeMemory(VMInstanceRef* vm);
     static void setAllowAtomicsWait(VMInstanceRef* vm, bool allow);
     static void clearKeptObjects(VMInstanceRef* vm);
+    using SourcePolicy = ValueRef* (*)(ExecutionStateRef*, ValueRef*, bool, bool);
+    static void setSourcePolicy(VMInstanceRef* vm, SourcePolicy policy);
     static void installInterruptHandler(VMInstanceRef* vm, InterruptHandler handler, void* data);
     static void removeInterruptHandler(VMInstanceRef* vm);
     static void requestInterrupt(VMInstanceRef* vm);

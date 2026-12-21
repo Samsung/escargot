@@ -17,6 +17,7 @@
 #include "parser/esprima_cpp/esprima.h"
 #include "parser/ast/CommonASTData.h"
 #include "runtime/Context.h"
+#include "runtime/V8SourcePolicy.h"
 #include "runtime/Environment.h"
 #include "runtime/DateObject.h"
 #include "runtime/GlobalObject.h"
@@ -63,6 +64,7 @@ struct V8VMData : public gc {
     Vector<WeakBuffer*, GCUtil::gc_malloc_allocator<WeakBuffer*>> buffers;
     GC_word bufferEpoch = 0;
     bool allowAtomicsWait = true;
+    Optional<V8Operations::SourcePolicy> policy;
     HashSet<PointerValue*, std::hash<PointerValue*>, std::equal_to<PointerValue*>, GCUtil::gc_malloc_allocator<PointerValue*>> keptObjects;
 
     // Compact only after a collection. The collector clears the stable
@@ -84,6 +86,25 @@ struct V8VMData : public gc {
         }
     }
 };
+
+void V8Operations::setSourcePolicy(VMInstanceRef* vm, SourcePolicy policy)
+{
+    if (auto data = toImpl(vm)->v8Data())
+        data->policy = policy;
+}
+
+bool V8SourcePolicy::isCodeLike(const Value& value)
+{
+    return value.isObject() && V8Operations::hasFlag(toRef(value.asObject()), V8Operations::TemplateFlag::CodeLike);
+}
+
+Value V8SourcePolicy::check(ExecutionState& state, const Value& input, bool function, bool codeLike)
+{
+    auto data = state.context()->vmInstance()->v8Data();
+    if (data && data->policy)
+        return toImpl(data->policy.value()(toRef(&state), toRef(input), function, codeLike));
+    return input;
+}
 
 void VMInstance::trackArrayBuffer(ArrayBufferObject* buffer)
 {
@@ -714,6 +735,11 @@ private:
     V8Operations::ObjectCall m_callback;
     void* m_data;
 };
+
+ObjectTemplateRef* V8Operations::newObjectTemplate(FunctionTemplateRef* constructor)
+{
+    return toRef(new ObjectTemplate(toImpl(constructor)));
+}
 
 void V8Operations::setObjectCallHandler(ObjectTemplateRef* target, ObjectCall callback, void* data)
 {

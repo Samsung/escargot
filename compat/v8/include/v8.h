@@ -1638,7 +1638,7 @@ public:
     explicit ObjectTemplate(Escargot::ObjectTemplateRef* value);
     Data* clone() const override;
     const void* identity() const override { return escargotTemplate(); }
-    static Local<ObjectTemplate> New(Isolate* isolate);
+    static Local<ObjectTemplate> New(Isolate* isolate, Local<FunctionTemplate> constructor = {});
     void MarkAsUndetectable();
     void SetImmutableProto();
     bool IsImmutableProto() const;
@@ -1809,7 +1809,7 @@ enum class ContextDependants { kNoDependants,
                                kSomeDependants };
 
 struct ModifyCodeGenerationFromStringsResult {
-    bool codegen_allowed;
+    bool codegen_allowed = false;
     MaybeLocal<String> modified_source;
 };
 
@@ -1868,6 +1868,8 @@ using PromiseRejectCallback = void (*)(PromiseRejectMessage);
 using HostInitializeImportMetaObjectCallback = void (*)(Local<Context>, Local<Module>, Local<Object>);
 using HostImportModuleDynamicallyCallback = MaybeLocal<Promise> (*)(Local<Context>, Local<Data>, Local<Value>, Local<String>, Local<FixedArray>);
 using LegacyHostImportModuleDynamicallyCallback = MaybeLocal<Promise> (*)(Local<Context>, Local<ScriptOrModule>, Local<String>);
+using AllowCodeGenerationFromStringsCallback = bool (*)(Local<Context>, Local<String>);
+using ModifyCodeGenerationFromStringsCallback = ModifyCodeGenerationFromStringsResult (*)(Local<Context>, Local<Value>);
 using ModifyCodeGenerationFromStringsCallback2 = ModifyCodeGenerationFromStringsResult (*)(Local<Context>, Local<Value>, bool);
 using AllowWasmCodeGenerationCallback = bool (*)(Local<Context>, Local<String>);
 
@@ -2111,6 +2113,9 @@ public:
     void DateTimeConfigurationChangeNotification(TimeZoneDetection detection);
     void SetModifyCodeGenerationFromStringsCallback(
         ModifyCodeGenerationFromStringsCallback callback);
+    void SetModifyCodeGenerationFromStringsCallback(v8::ModifyCodeGenerationFromStringsCallback callback);
+    void SetModifyCodeGenerationFromStringsCallback(std::nullptr_t);
+    void SetAllowCodeGenerationFromStringsCallback(AllowCodeGenerationFromStringsCallback callback);
     void SetAllowWasmCodeGenerationCallback(
         AllowWasmCodeGenerationCallback callback);
     enum GarbageCollectionType { kFullGarbageCollection,
@@ -2202,8 +2207,7 @@ public:
     void unregisterTracedGlobal(TracedGlobalBase* handle);
     void registerWrapper(Escargot::ObjectRef* object);
     void registerContext(Escargot::ContextRef* context);
-    static Escargot::OptionalRef<Escargot::ValueRef> securityPolicyCheck(
-        Escargot::ExecutionStateRef* state, bool isEval);
+    static Escargot::ValueRef* checkGeneratedSource(Escargot::ExecutionStateRef* state, Escargot::ValueRef* input, bool function, bool codeLike);
 
 private:
     explicit Isolate(Optional<Escargot::VMInstanceRef*> vm = {});

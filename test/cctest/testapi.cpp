@@ -10249,6 +10249,53 @@ TEST_F(V8CompatSafety, ArraysAndDatesUseNativeOperations)
     EXPECT_EQ(text(invalid->ToISOString()), "Invalid Date");
 }
 
+TEST_F(V8CompatSafety, DynamicSourcePolicySeesInputAndCanReplaceIt)
+{
+    context->AllowCodeGenerationFromStrings(false);
+    context->SetErrorMessageForCodeGenerationFromStrings(str("blocked"));
+    isolate()->SetModifyCodeGenerationFromStringsCallback([](v8::Local<v8::Context> context, v8::Local<v8::Value> source, bool codeLike) {
+        auto* isolate = context->GetIsolate();
+        EXPECT_FALSE(codeLike);
+        EXPECT_TRUE(isolate->GetCurrentContext() == context);
+        v8::String::Utf8Value utf8(isolate, source);
+        std::string input(*utf8, utf8.length());
+        if (input == "replace")
+            return v8::ModifyCodeGenerationFromStringsResult{ true, v8::String::NewFromUtf8Literal(isolate, "40 + 2") };
+        if (input == "(function anonymous(n\n) {\nreturn n\n})")
+            return v8::ModifyCodeGenerationFromStringsResult{ true, v8::String::NewFromUtf8Literal(isolate, "(function anonymous(n\n) {\nreturn n + 1\n})") };
+        return v8::ModifyCodeGenerationFromStringsResult{};
+    });
+    EXPECT_TRUE(eval("eval('replace') === 42 && (0, eval)('replace') === 42")->IsTrue());
+    EXPECT_TRUE(eval("Function('n', 'return n')(41) === 42")->IsTrue());
+    EXPECT_TRUE(eval("try { (async function*(){}).constructor('yield 1'); false } catch(e) { e instanceof EvalError && e.message === 'blocked' }")->IsTrue());
+    isolate()->SetAllowCodeGenerationFromStringsCallback([](v8::Local<v8::Context> ctx, v8::Local<v8::String> source) {
+        return source->StrictEquals(v8::String::NewFromUtf8Literal(ctx->GetIsolate(), "6*7"));
+    });
+    EXPECT_TRUE(eval("eval('6*7') === 42")->IsTrue());
+    EXPECT_TRUE(eval("try { eval('other'); false } catch(e) { e instanceof EvalError }")->IsTrue());
+    isolate()->SetModifyCodeGenerationFromStringsCallback(nullptr);
+    context->AllowCodeGenerationFromStrings(true);
+}
+
+TEST_F(V8CompatSafety, CodeLikeObjectsFollowTheConstructorInstanceTemplate)
+{
+    auto ctor = v8::FunctionTemplate::New(isolate());
+    auto shape = v8::ObjectTemplate::New(isolate(), ctor);
+    shape->SetCodeLike();
+    auto object = shape->NewInstance(context).ToLocalChecked();
+    EXPECT_TRUE(ctor->HasInstance(object));
+    EXPECT_FALSE(object->IsCodeLike(isolate()));
+    auto branded = v8::FunctionTemplate::New(isolate());
+    branded->InstanceTemplate()->SetCodeLike();
+    auto like = branded->GetFunction(context).ToLocalChecked()->NewInstance(context).ToLocalChecked();
+    EXPECT_TRUE(like->IsCodeLike(isolate()));
+    expose("like", like);
+    EXPECT_TRUE(eval("like.toString = () => '6 * 7'; eval(like) === 42")->IsTrue());
+    context->AllowCodeGenerationFromStrings(false);
+    EXPECT_TRUE(eval("eval(like) === like")->IsTrue());
+    context->AllowCodeGenerationFromStrings(true);
+}
+
 TEST_F(V8CompatSafety, ObjectTemplateFlagsAffectJavaScriptInstances)
 {
     auto shape = v8::ObjectTemplate::New(isolate());

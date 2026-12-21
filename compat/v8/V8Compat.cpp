@@ -649,7 +649,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::atomic<MemoryPressureLevel> pressure{ MemoryPressureLevel::kNone };
     uintptr_t requestedStackLimit = 0;
     std::unordered_map<Escargot::ContextRef*, ContextSettings> contextSettings;
-    Optional<ModifyCodeGenerationFromStringsCallback> modifyCodeGeneration;
+    std::function<ModifyCodeGenerationFromStringsResult(Local<Context>, Local<Value>, bool)> modifyCodeGeneration;
     Optional<AllowWasmCodeGenerationCallback> allowWasmCodeGeneration;
     Optional<HostInitializeImportMetaObjectCallback> initializeImportMeta;
     Optional<HostImportModuleDynamicallyCallback> dynamicImport;
@@ -2762,8 +2762,13 @@ Escargot::ObjectTemplateRef* ObjectTemplate::escargotObjectTemplate() const
     return static_cast<Escargot::ObjectTemplateRef*>(escargotTemplate());
 }
 
-Local<ObjectTemplate> ObjectTemplate::New(Isolate* isolate)
+Local<ObjectTemplate> ObjectTemplate::New(Isolate* isolate, Local<FunctionTemplate> constructor)
 {
+    if (!constructor.IsEmpty()) {
+        auto shape = isolate->makeLocal<ObjectTemplate>(Escargot::V8Operations::newObjectTemplate(constructor->escargotFunctionTemplate()));
+        shape->SetInternalFieldCount(0);
+        return shape;
+    }
     return isolate->makeLocal<ObjectTemplate>(Escargot::ObjectTemplateRef::create());
 }
 
@@ -3018,6 +3023,7 @@ Isolate::Isolate(Optional<Escargot::VMInstanceRef*> vm)
     }
     m_impl->defaultQueue.reset(new MicrotaskQueue(this, MicrotasksPolicy::kAuto, true));
     Escargot::V8Operations::installInterruptHandler(escargotVM(), Impl::deliverInterrupts, this);
+    Escargot::V8Operations::setSourcePolicy(escargotVM(), &Isolate::checkGeneratedSource);
     Escargot::Memory::addGCMarkingListener(m_impl.get());
     Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_START, Impl::markStart, m_impl.get());
     Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_END, Impl::markEnd, m_impl.get());
@@ -3412,9 +3418,30 @@ void Isolate::SetStackLimit(uintptr_t stackLimit)
 void Isolate::SetModifyCodeGenerationFromStringsCallback(
     ModifyCodeGenerationFromStringsCallback callback)
 {
-    m_impl->modifyCodeGeneration = callback == nullptr
-        ? Optional<ModifyCodeGenerationFromStringsCallback>()
-        : Optional<ModifyCodeGenerationFromStringsCallback>(callback);
+    m_impl->modifyCodeGeneration = callback;
+}
+
+void Isolate::SetModifyCodeGenerationFromStringsCallback(std::nullptr_t)
+{
+    m_impl->modifyCodeGeneration = {};
+}
+
+void Isolate::SetModifyCodeGenerationFromStringsCallback(v8::ModifyCodeGenerationFromStringsCallback callback)
+{
+    if (!callback)
+        return SetModifyCodeGenerationFromStringsCallback(nullptr);
+    m_impl->modifyCodeGeneration = [callback](Local<Context> context, Local<Value> source, bool) {
+        return callback(context, source);
+    };
+}
+
+void Isolate::SetAllowCodeGenerationFromStringsCallback(AllowCodeGenerationFromStringsCallback callback)
+{
+    if (!callback)
+        return SetModifyCodeGenerationFromStringsCallback(nullptr);
+    m_impl->modifyCodeGeneration = [callback](Local<Context> context, Local<Value> source, bool) {
+        return ModifyCodeGenerationFromStringsResult{ !source->IsString() || callback(context, source.As<String>()), {} };
+    };
 }
 
 void Isolate::SetAllowWasmCodeGenerationCallback(
@@ -3431,35 +3458,51 @@ void Isolate::registerContext(Escargot::ContextRef* context)
     // A collected context's address can be reused before the next API exit.
     if (m_impl->contextSettings.erase(context) && m_impl->promiseHooksRegistered)
         updatePromiseHooks();
-    context->setSecurityPolicyCheckCallback(&Isolate::securityPolicyCheck);
     m_impl->contextSettings.try_emplace(context, context);
 }
 
-Escargot::OptionalRef<Escargot::ValueRef> Isolate::securityPolicyCheck(
-    Escargot::ExecutionStateRef* state, bool isEval)
+Escargot::ValueRef* Isolate::checkGeneratedSource(Escargot::ExecutionStateRef* state, Escargot::ValueRef* input, bool function, bool codeLike)
 {
-    Isolate* isolate = Isolate::GetCurrent();
-    if (isolate == nullptr) {
-        return {};
-    }
-    auto settings = isolate->m_impl->contextSettings.find(state->context());
-    if (settings == isolate->m_impl->contextSettings.end()
-        || settings->second.allowCodeGeneration) {
-        return {};
-    }
-    // A callback can create other contexts and rehash the settings map.
-    const auto& policy = settings->second;
-    if (isolate->m_impl->modifyCodeGeneration.has_value()) {
+    auto* isolate = GetCurrent();
+    if (!isolate)
+        return input;
+    auto& impl = *isolate->m_impl;
+    auto it = impl.contextSettings.find(state->context());
+    if (it == impl.contextSettings.end())
+        return input;
+    const auto& settings = it->second;
+    if (settings.allowCodeGeneration && input->isString())
+        return input;
+    if (auto callback = impl.modifyCodeGeneration) {
         HandleScope scope(isolate);
-        Local<Context> context = isolate->makeLocal<Context>(isolate, state->context());
-        auto decision = isolate->m_impl->modifyCodeGeneration.value()(
-            context, Undefined(isolate), isEval);
-        if (decision.codegen_allowed) {
-            return {};
+        CallbackStateScope callbackState(state);
+        auto context = isolate->makeLocal<Context>(isolate, state->context());
+        ExecutionContextScope entered(isolate, context);
+        auto source = isolate->wrapValue(input);
+        if (function) {
+            // Dynamic function constructors expose a parenthesized expression.
+            source = String::Concat(isolate, String::NewFromUtf8Literal(isolate, "("),
+                                    String::Concat(isolate, source.As<String>(), String::NewFromUtf8Literal(isolate, ")")));
         }
+        auto result = callback(context, source, codeLike);
+        if (auto exception = isolate->takeException())
+            state->throwException(exception.value());
+        if (result.codegen_allowed) {
+            Local<String> replacement;
+            if (result.modified_source.ToLocal(&replacement))
+                return replacement->escargotValue();
+            return input;
+        }
+    } else if (!input->isString()) {
+        if (settings.allowCodeGeneration && input->isObject()
+            && Escargot::V8Operations::hasFlag(input->asObject(), Escargot::V8Operations::TemplateFlag::CodeLike))
+            return input->toString(state);
+        return input;
     }
-    const std::string& message = policy.codeGenerationError;
-    return Escargot::StringRef::createFromUTF8(message.data(), message.size());
+    const auto& message = settings.codeGenerationError;
+    state->throwException(Escargot::EvalErrorObjectRef::create(state,
+                                                               Escargot::StringRef::createFromUTF8(message.data(), message.size())));
+    return input;
 }
 
 void Isolate::DateTimeConfigurationChangeNotification(TimeZoneDetection detection)

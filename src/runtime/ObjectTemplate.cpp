@@ -470,11 +470,15 @@ Object* ObjectTemplate::instantiate(Context* ctx)
     }
 
 #if defined(ESCARGOT_V8_COMPAT)
-    if (m_undetectable || m_immutablePrototype || m_codeLike || m_namedPropertyHandler || m_indexedPropertyHandler) {
+    // A code-like brand belongs to the constructor's instance template.
+    // Other embedder fields and handlers imply a constructor in V8.
+    bool codeLike = m_constructor ? m_constructor->instanceTemplate()->isCodeLike()
+                                  : m_codeLike && (m_undetectable || needsHandler || instanceExtraData());
+    if (m_undetectable || m_immutablePrototype || codeLike || m_namedPropertyHandler || m_indexedPropertyHandler) {
         auto* metadata = result->ensureRareData();
         metadata->m_isHTMLDDA = m_undetectable;
         metadata->m_isImmutablePrototype = m_immutablePrototype;
-        metadata->m_isCodeLike = m_codeLike;
+        metadata->m_isCodeLike = codeLike;
         metadata->m_hasNamedInterceptor = m_namedPropertyHandler != nullptr;
         metadata->m_hasIndexedInterceptor = m_indexedPropertyHandler != nullptr;
     }

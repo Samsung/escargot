@@ -6196,6 +6196,12 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
                     arg = argv[0];
                 }
 
+#if defined(ESCARGOT_V8_COMPAT)
+                if (!argc && state.context()->vmInstance()->v8Data()) {
+                    registerFile[code->m_resultIndex] = state.context()->globalObject()->eval(state, arg);
+                    break;
+                }
+#endif
                 registerFile[code->m_resultIndex] = state.context()->globalObject()->evalLocal(state, arg, registerFile[code->m_receiverOrThisIndex],
                                                                                                byteCodeBlock->m_codeBlock->asInterpretedCodeBlock(),
                                                                                                code->m_inWithScope, code->m_isDirectEvalInParameterScope);
