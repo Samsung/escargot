@@ -46,6 +46,9 @@ void* Script::operator new(size_t size)
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
         GC_word obj_bitmap[GC_BITMAP_SIZE(Script)] = { 0 };
+#if defined(ESCARGOT_V8_COMPAT)
+        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_embedderMetadata));
+#endif
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_srcName));
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_source));
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_topCodeBlock));

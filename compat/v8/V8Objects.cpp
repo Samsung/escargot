@@ -169,6 +169,10 @@ Maybe<PropertyAttribute> Object::GetRealNamedPropertyAttributesInPrototypeChain(
 
 MaybeLocal<Value> Object::CallAsConstructor(Local<Context> context, int argc, Local<Value> argv[])
 {
+    if (!IsConstructor()) {
+        owner()->ThrowException(Exception::TypeError(String::NewFromUtf8Literal(owner(), "Value is not a constructor")));
+        return {};
+    }
     if (argc < 0 || (argc && !argv))
         return {};
     std::vector<Escargot::ValueRef*> arguments;

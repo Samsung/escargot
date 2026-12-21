@@ -436,7 +436,7 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(Optional<Str
     CodeBlockCacheInfoHolder cacheInfoHolder;
     CodeCache* codeCache = m_context->vmInstance()->codeCache();
     size_t sourceLength = source->length();
-    bool cacheable = codeCache->enabled() && needByteCodeGeneration && !isModule && !isEvalMode && srcName->length() && sourceLength > codeCache->minSourceLength();
+    bool cacheable = codeCache->enabled() && needByteCodeGeneration && !inWithOperation && !isModule && !isEvalMode && srcName->length() && sourceLength > codeCache->minSourceLength();
 
     // Load caching
     if (cacheable) {
@@ -508,6 +508,10 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(Optional<Str
                             cacheIndex.m_srcHash
 #endif
         );
+        // A host-supplied outer object environment requires dynamic name
+        // lookup in child functions, just like a lexical with statement.
+        if (inWithOperation && !parentCodeBlock)
+            programNode->scopeContext()->m_hasWith = true;
         if (parentCodeBlock) {
             programNode->scopeContext()->m_hasEval = parentCodeBlock->hasEval();
             programNode->scopeContext()->m_hasWith = parentCodeBlock->hasWith();
@@ -750,6 +754,10 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScriptWithDebugger(
                                             stream ? Optional<SourceRange>(source->range()) : Optional<SourceRange>());
 
         script = new Script(srcName, source, programNode->moduleData(), originLineOffset, !parentCodeBlock);
+        // A host-supplied outer object environment requires dynamic name
+        // lookup in child functions, just like a lexical with statement.
+        if (inWithOperation && !parentCodeBlock)
+            programNode->scopeContext()->m_hasWith = true;
         if (parentCodeBlock) {
             programNode->scopeContext()->m_hasEval = parentCodeBlock->hasEval();
             programNode->scopeContext()->m_hasWith = parentCodeBlock->hasWith();

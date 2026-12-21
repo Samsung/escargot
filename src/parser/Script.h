@@ -32,7 +32,15 @@ class Context;
 class ModuleEnvironmentRecord;
 class ModuleNamespaceObject;
 
+#if defined(ESCARGOT_V8_COMPAT)
+struct V8ScriptMetadata;
+#endif
+
 class Script : public gc {
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+    Optional<V8ScriptMetadata*> m_embedderMetadata;
+#endif
     friend class ScriptParser;
     friend class InterpretedCodeBlock;
     friend class GlobalObject;

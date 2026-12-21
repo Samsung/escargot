@@ -232,6 +232,20 @@ static ALWAYS_INLINE bool isIdentifierStart(char32_t ch)
     return isIdentifierStartSlow(ch);
 }
 
+bool EscargotLexer::isIdentifierName(String* text)
+{
+    if (!text->length()) {
+        return false;
+    }
+    for (size_t index = 0; index < text->length(); ++index) {
+        char16_t ch = text->charAt(index);
+        if (!(index ? isIdentifierPart(ch) : isIdentifierStart(ch))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static ALWAYS_INLINE bool isDecimalDigit(char16_t ch)
 {
     return (ch >= '0' && ch <= '9');

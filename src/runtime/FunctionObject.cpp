@@ -273,16 +273,15 @@ FunctionObject::FunctionSource FunctionObject::createDynamicFunctionScript(Execu
     return fs;
 }
 
-ScriptParser::InitializeScriptResult FunctionObject::createFunctionScript(ExecutionState& state, String* sourceName, AtomicString functionName, size_t argCount, Value* argArray, Value bodyString, bool useStrict)
+ScriptParser::InitializeScriptResult FunctionObject::createFunctionScript(ExecutionState& state, String* sourceName, AtomicString functionName, size_t argCount, Value* argArray, Value bodyString, bool useStrict, bool inWithOperation)
 {
     String* sourceBodyString = bodyString.toString(state);
-    ASSERT(sourceBodyString->length());
 
     String* scriptSource = createFunctionSource(state, functionName, argCount, argArray, bodyString, useStrict, false, false, false);
 
     ScriptParser parser(state.context());
     // originLineOffset is set to 2 because `createFunctionSource` adds 2 lines at start
-    auto result = parser.initializeScript(sourceBodyString, 2, ScriptSource::createFromString(scriptSource), sourceName, nullptr, false, false, false, false, false, false, false, true
+    auto result = parser.initializeScript(sourceBodyString, 2, ScriptSource::createFromString(scriptSource), sourceName, nullptr, false, false, false, inWithOperation, false, false, false, true
 #ifdef ESCARGOT_DEBUGGER
                                           // in debugger mode, all bytecodes should be compiled at once
                                           ,

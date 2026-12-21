@@ -15,6 +15,9 @@
 namespace v8 {
 namespace detail {
 
+void attachScriptOrigin(Escargot::ScriptRef* script, const ScriptOrigin* origin);
+ScriptOrigin scriptOrigin(Isolate* isolate, Escargot::ScriptRef* script);
+
 using Operation = Escargot::ValueRef* (*)(Escargot::ExecutionStateRef*, void*);
 Optional<Escargot::ValueRef*> evaluateRaw(Local<Context> context, Operation action, void* data);
 

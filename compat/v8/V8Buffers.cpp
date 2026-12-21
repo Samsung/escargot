@@ -15,7 +15,7 @@ namespace v8 {
 
 using Escargot::V8Operations;
 
-void* ArrayBuffer::Allocator::Reallocate(void* data, size_t oldLength, size_t newLength)
+void* ArrayBuffer::Allocator::reallocateBuffer(void* data, size_t oldLength, size_t newLength)
 {
     if (newLength == oldLength)
         return data;

@@ -9,7 +9,11 @@
 #include "Escargot.h"
 #include "V8Operations.h"
 #include "parser/CodeBlock.h"
+#include "parser/Lexer.h"
+#include "parser/Script.h"
+#include "parser/ast/CommonASTData.h"
 #include "runtime/Context.h"
+#include "runtime/Environment.h"
 #include "runtime/DateObject.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/GlobalObjectProxyObject.h"
@@ -27,6 +31,7 @@
 #include "runtime/RegExpObject.h"
 #include "runtime/TypedArrayObject.h"
 #include "runtime/NativeFunctionObject.h"
+#include "runtime/BoundFunctionObject.h"
 #include "runtime/ScriptFunctionObject.h"
 #include "runtime/BigInt.h"
 #include "runtime/ErrorObject.h"
@@ -629,6 +634,218 @@ ObjectRef* V8Operations::cloneObject(ExecutionStateRef* state, ObjectRef* source
         copy->preventExtensions(exec);
     }
     return toRef(copy);
+}
+
+struct V8ScriptMetadata : public gc {
+    V8Operations::ScriptInfo info;
+};
+
+void V8Operations::setScriptInfo(ScriptRef* script, const ScriptInfo& info)
+{
+    auto* native = toImpl(script);
+    if (!native->m_embedderMetadata) {
+        native->m_embedderMetadata = new V8ScriptMetadata();
+    }
+    auto& stored = native->m_embedderMetadata->info;
+    stored = info;
+    if (stored.id < 0) {
+        static std::atomic<int> nextId{ 1 };
+        stored.id = nextId.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+V8Operations::ScriptInfo V8Operations::scriptInfo(ScriptRef* script)
+{
+    auto* native = toImpl(script);
+    if (!native->m_embedderMetadata) {
+        ScriptInfo defaults;
+        setScriptInfo(script, defaults);
+    }
+    return native->m_embedderMetadata->info;
+}
+
+// V8 records the opening parenthesis of a function's parameter list. A
+// single-argument arrow instead starts at its parameter. Escargot retains
+// the full source range, including the method name and leading keywords.
+static ExtendedNodeLOC parameterStart(InterpretedCodeBlock* code)
+{
+    auto start = code->functionStart();
+    if (code->hasRareData() && code->rareData()->m_paramsStartLOC.index != SIZE_MAX) {
+        return code->rareData()->m_paramsStartLOC;
+    }
+    if (code->isArrowFunctionExpression()) {
+        return start;
+    }
+    auto range = code->src();
+    bool lineComment = false;
+    bool blockComment = false;
+    char16_t quote = 0;
+    bool escaped = false;
+    auto pos = start;
+    for (size_t n = 0; n < range.length(); ++n) {
+        char16_t c = range.charAt(n);
+        if (EscargotLexer::isLineTerminator(c)) {
+            lineComment = false;
+            if (c != '\n' || !n || range.charAt(n - 1) != '\r') {
+                ++pos.line;
+            }
+            pos.column = 0;
+        } else {
+            if (blockComment) {
+                if (c == '/' && n && range.charAt(n - 1) == '*') {
+                    blockComment = false;
+                }
+            } else if (quote) {
+                if (!escaped && c == quote) {
+                    quote = 0;
+                }
+                escaped = !escaped && c == '\\';
+            } else if (!lineComment) {
+                if (c == '(') {
+                    return pos;
+                }
+                if (c == '/' && n + 1 < range.length()) {
+                    lineComment = range.charAt(n + 1) == '/';
+                    blockComment = range.charAt(n + 1) == '*';
+                } else if (c == '"' || c == '\'') {
+                    quote = c;
+                } else if (c == '{') {
+                    break;
+                }
+            }
+            ++pos.column;
+        }
+        ++pos.index;
+    }
+    return start;
+}
+
+V8Operations::FunctionInfo V8Operations::functionInfo(ValueRef* function)
+{
+    FunctionInfo info;
+    auto value = toImpl(function);
+    if (value.isObject() && value.asObject()->isScriptFunctionObject()) {
+        auto* block = value.asObject()->asScriptFunctionObject()->interpretedCodeBlock();
+        auto start = parameterStart(block);
+        info.script = toRef(block->script());
+        info.position = static_cast<int>(start.index);
+        info.line = static_cast<int>(start.line) - 1;
+        info.column = static_cast<int>(start.column);
+        auto* script = block->script();
+        if (script->m_embedderMetadata && script->m_embedderMetadata->info.functionBodyOffset) {
+            // Compiled bodies are parsed as functions with a two-line prefix.
+            info.position = std::max(0, info.position - script->m_embedderMetadata->info.functionBodyOffset);
+            if (info.line < 2) {
+                info.column = 0;
+            }
+            info.line = std::max(0, info.line - 2);
+        }
+    }
+    return info;
+}
+
+ValueRef* V8Operations::boundFunction(ValueRef* function)
+{
+    auto value = toImpl(function);
+    if (value.isObject() && value.asObject()->isBoundFunctionObject()) {
+        return toRef(value.asObject()->asBoundFunctionObject()->targetFunction());
+    }
+    return ValueRef::createUndefined();
+}
+
+ValueRef* V8Operations::functionName(ExecutionStateRef* state, ValueRef* function, FunctionName kind)
+{
+    auto& exec = *toImpl(state);
+    auto value = toImpl(function);
+    if (!value.isObject()) {
+        return ValueRef::createUndefined();
+    }
+    auto* object = value.asObject();
+    if (object->isBoundFunctionObject()) {
+        if (kind != FunctionName::Name) {
+            return ValueRef::createUndefined();
+        }
+        StringBuilder builder;
+        while (object->isBoundFunctionObject()) {
+            builder.appendString("bound ");
+            object = object->asBoundFunctionObject()->targetFunction().asObject();
+        }
+        Value name = dataProperty(exec, object, exec.context()->staticStrings().name);
+        if (name.isString()) {
+            builder.appendString(name.asString());
+        }
+        return toRef(builder.finalize(&exec));
+    } else if (!object->isFunctionObject()) {
+        return ValueRef::createUndefined();
+    }
+    if (kind == FunctionName::Display || kind == FunctionName::Debug) {
+        auto display = dataProperty(exec, object, AtomicString::fromLiteral(exec, "displayName"));
+        if (display.isString() && display.asString()->length()) {
+            return toRef(display);
+        }
+        if (kind == FunctionName::Display) {
+            return ValueRef::createUndefined();
+        }
+    }
+    Value name = dataProperty(exec, object, exec.context()->staticStrings().name);
+    if (kind == FunctionName::Inferred) {
+        if (object->isScriptFunctionObject()) {
+            auto* code = object->asScriptFunctionObject()->interpretedCodeBlock();
+            if (!code->isObjectMethod() && !code->isClassMethod() && !code->isClassStaticMethod() && !code->isClassConstructor()
+                && (code->isArrowFunctionExpression() || code->isFunctionExpression())) {
+                // A named function expression binds its own name in the
+                // function environment. Inferred names have no such binding.
+                if (!code->isArrowFunctionExpression()) {
+                    for (const auto& binding : code->identifierInfos()) {
+                        if (binding.m_name == code->functionName() && !binding.m_isExplicitlyDeclaredOrParameterName)
+                            return toRef(String::emptyString());
+                    }
+                }
+                return toRef(code->functionName().string());
+            }
+        }
+        return toRef(String::emptyString());
+    }
+    if (name.isString()) {
+        return toRef(name);
+    }
+    if (object->isFunctionObject()) {
+        return toRef(object->asFunctionObject()->codeBlock()->functionName().string());
+    }
+    return toRef(String::emptyString());
+}
+
+bool V8Operations::isFunctionParameter(StringRef* name)
+{
+    return EscargotLexer::isIdentifierName(toImpl(name));
+}
+
+FunctionObjectRef* V8Operations::compileFunction(ExecutionStateRef* state, StringRef* name, StringRef* body,
+                                                 size_t count, StringRef** arguments, size_t scopeCount, ObjectRef** scopes)
+{
+    auto& exec = *toImpl(state);
+    auto* context = exec.context();
+    ValueVector parameters;
+    parameters.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        parameters.pushBack(Value(toImpl(arguments[i])));
+    }
+    auto* script = FunctionObject::createFunctionScript(exec, toImpl(name), AtomicString::fromLiteral(exec, "anonymous"),
+                                                        count, parameters.data(), toImpl(body), false, scopeCount != 0)
+                       .scriptThrowsExceptionIfParseError(exec);
+    auto* top = script->topCodeBlock();
+    if (!top->hasChildren() || top->children().size() != 1 || top->childBlockAt(0)->src().end != script->source()->length()) {
+        ErrorObject::throwBuiltinError(exec, ErrorCode::SyntaxError, "Invalid function body");
+    }
+
+    auto* global = new GlobalEnvironmentRecord(exec, top, context->globalObject(), context->globalDeclarativeRecord(), context->globalDeclarativeStorage());
+    auto* outer = new LexicalEnvironment(global, nullptr);
+    for (size_t i = 0; i < scopeCount; ++i) {
+        outer = new LexicalEnvironment(new ObjectEnvironmentRecord(toImpl(scopes[i])), outer);
+    }
+    auto* function = new ScriptFunctionObject(exec, context->globalObject()->functionPrototype(), top->childBlockAt(0), outer, true, false);
+    function->defineOwnProperty(exec, context->staticStrings().name, ObjectPropertyDescriptor(String::emptyString()));
+    return toRef(static_cast<FunctionObject*>(function));
 }
 
 } // namespace Escargot

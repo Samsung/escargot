@@ -2003,29 +2003,17 @@ void Function::SetName(Local<String> name)
     }
 }
 
-MaybeLocal<Function> Function::New(Local<Context> context, FunctionCallback callback,
-                                   Local<Value> data, int length)
+MaybeLocal<Function> Function::New(Local<Context> context, FunctionCallback callback, Local<Value> data,
+                                   int length, ConstructorBehavior behavior, SideEffectType effects)
 {
-    if (callback == nullptr || length < 0) {
+    if (!callback || length < 0 || context.IsEmpty())
         return {};
-    }
-    Isolate* isolate = context->GetIsolate();
-    auto result = Escargot::Evaluator::executeWithDeferredSource(
-        context->escargotContext(),
-        [](Escargot::ExecutionStateRef* state, int argc) -> Escargot::ValueRef* {
-            auto* name = Escargot::AtomicStringRef::create(state->context(), "");
-            Escargot::FunctionObjectRef::NativeFunctionInfo info(
-                name, runFunctionCallback, static_cast<size_t>(argc), true, false);
-            return Escargot::FunctionObjectRef::create(state, info);
-        },
-        length);
-    if (!result.isSuccessful()) {
-        isolate->setException(result);
-        return {};
-    }
-    auto* function = result.result->asFunctionObject();
-    function->setExtraData(makeCallbackData(isolate, callback, data));
-    return isolate->makeLocal<Function>(function);
+    auto* isolate = context->GetIsolate();
+    auto shape = FunctionTemplate::New(isolate, callback, data, {}, length, behavior, effects);
+    // One-shot functions must not retain their callback data in the realm's
+    // persistent template cache.
+    auto* function = shape->escargotFunctionTemplate()->instantiate(context->escargotContext(), false);
+    return isolate->makeLocal<Function>(function->asFunctionObject());
 }
 
 MaybeLocal<Value> Function::Call(Local<Context> context, Local<Value> receiver,
@@ -2059,8 +2047,12 @@ MaybeLocal<Value> Function::Call(Local<Context> context, Local<Value> receiver,
     return context->GetIsolate()->wrapValue(result.result);
 }
 
-MaybeLocal<Object> Function::NewInstance(Local<Context> context, int argc, Local<Value> argv[])
+MaybeLocal<Object> Function::NewInstance(Local<Context> context, int argc, Local<Value> argv[]) const
 {
+    if (!IsConstructor()) {
+        owner()->ThrowException(Exception::TypeError(String::NewFromUtf8Literal(owner(), "Value is not a constructor")));
+        return {};
+    }
     ApiCallScope callScope(context->GetIsolate());
     if (argc < 0 || (argc != 0 && argv == nullptr))
         return {};
@@ -2540,13 +2532,13 @@ Local<FunctionTemplate> FunctionTemplate::New(Isolate* isolate,
                                               FunctionCallback callback,
                                               Local<Value> data,
                                               Local<Signature> signature,
-                                              int length)
+                                              int length, ConstructorBehavior behavior, SideEffectType)
 {
     if (length < 0) {
         std::abort();
     }
     auto* reference = Escargot::FunctionTemplateRef::create(
-        Escargot::AtomicStringRef::emptyAtomicString(), static_cast<size_t>(length), true, true,
+        Escargot::AtomicStringRef::emptyAtomicString(), static_cast<size_t>(length), true, behavior == ConstructorBehavior::kAllow,
         runFunctionTemplateCallback);
     auto* callbackData = makeCallbackData(isolate, callback, data);
     if (!signature.IsEmpty()) {
@@ -2555,6 +2547,13 @@ Local<FunctionTemplate> FunctionTemplate::New(Isolate* isolate,
     callbackData->functionTemplate = reference;
     reference->setInstanceExtraData(callbackData);
     return isolate->makeLocal<FunctionTemplate>(reference);
+}
+
+void FunctionTemplate::SetCallHandler(FunctionCallback callback, Local<Value> data, SideEffectType)
+{
+    auto* record = static_cast<CallbackData*>(escargotFunctionTemplate()->instanceExtraData());
+    record->callback = callback ? Optional<FunctionCallback>(callback) : std::nullopt;
+    record->data = data.IsEmpty() ? Escargot::ValueRef::createUndefined() : data->escargotValue();
 }
 
 MaybeLocal<Function> FunctionTemplate::GetFunction(Local<Context> context)
@@ -3636,21 +3635,6 @@ Context::Scope::~Scope()
         std::abort();
 }
 
-ScriptOrigin::ScriptOrigin(Local<Value> resourceName, Local<Integer>,
-                           Local<Integer>, Local<Boolean>)
-    : m_resourceName(resourceName.IsEmpty() || !resourceName->IsString()
-                         ? "v8-compat"
-                         : resourceName->escargotValue()->asString()->toStdUTF8String())
-{
-    // Escargot's parser accepts a source name but no line/column offset.
-}
-
-Local<Value> ScriptOrigin::ResourceName() const
-{
-    return String::NewFromUtf8(Isolate::GetCurrent(), m_resourceName.c_str())
-        .ToLocalChecked();
-}
-
 Script::Script(Escargot::ScriptRef* script)
     : m_script(script)
 {
@@ -3697,6 +3681,7 @@ MaybeLocal<Script> Script::Compile(Local<Context> context, Local<String> source,
         isolate->dispatchExceptionMessage();
         return {};
     }
+    detail::attachScriptOrigin(parsed.script.value(), origin);
     return context->GetIsolate()->makeLocal<Script>(parsed.script.value());
 }
 
@@ -3741,11 +3726,21 @@ MaybeLocal<Script> Script::CompileSource(Local<Context> context, Escargot::Scrip
         isolate->dispatchExceptionMessage();
         return {};
     }
+    detail::attachScriptOrigin(parsed.script.value(), origin);
     return isolate->makeLocal<Script>(parsed.script.value());
 }
 
 MaybeLocal<Value> Script::Run(Local<Context> context)
 {
+    if (context.IsEmpty() || context->GetIsolate() != owner())
+        return {};
+    if (m_script.get()->isExecuted()) {
+        auto origin = detail::scriptOrigin(owner(), m_script.get());
+        Local<Script> fresh;
+        if (!CompileSource(context, m_script.get()->source(), &origin).ToLocal(&fresh))
+            return {};
+        return fresh->Run(context);
+    }
     ApiCallScope callScope(context->GetIsolate());
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
@@ -3808,12 +3803,12 @@ uint32_t ScriptCompiler::CachedDataVersionTag()
     return UINT32_C(0x45534335);
 }
 
-ScriptCompiler::CachedData* ScriptCompiler::CreateCodeCache(
-    Local<UnboundScript> script)
+static ScriptCompiler::CachedData* cacheSource(Escargot::StringRef* text)
 {
+    using CachedData = ScriptCompiler::CachedData;
     // Escargot does not expose V8 bytecode cache blobs. Preserve source bytes
     // so Cobalt's cache path remains correct while recompiling on a cache hit.
-    std::string source = script->sourceCode()->toStdUTF8String();
+    std::string source = text->toStdUTF8String();
     if (source.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
         return nullptr;
     }
@@ -3823,22 +3818,46 @@ ScriptCompiler::CachedData* ScriptCompiler::CreateCodeCache(
                           CachedData::BufferOwned);
 }
 
-MaybeLocal<Script> ScriptCompiler::Compile(Local<Context> context, Source* source,
-                                           CompileOptions options)
+ScriptCompiler::CachedData* ScriptCompiler::CreateCodeCache(Local<UnboundScript> script)
 {
-    if (source == nullptr) {
+    return script.IsEmpty() ? nullptr : cacheSource(script->sourceCode());
+}
+
+ScriptCompiler::CachedData* ScriptCompiler::CreateCodeCacheForFunction(Local<Function> function)
+{
+    if (function.IsEmpty())
+        return nullptr;
+    auto location = Escargot::V8Operations::functionInfo(function->escargotValue());
+    if (!location.script.hasValue() || location.position != 0)
+        return nullptr;
+    auto* script = location.script.value();
+    auto offset = Escargot::V8Operations::scriptInfo(script).functionBodyOffset;
+    auto* source = script->sourceCode();
+    if (offset <= 0 || static_cast<size_t>(offset) + 2 > source->length())
+        return nullptr;
+    return cacheSource(source->substring(offset, source->length() - 2));
+}
+
+MaybeLocal<Script> ScriptCompiler::Compile(Local<Context> context, Source* source,
+                                           CompileOptions options, NoCacheReason)
+{
+    if (context.IsEmpty() || !source || source->source_string().IsEmpty() || !CompileOptionsIsValid(options))
         return {};
-    }
-    if (options == kConsumeCodeCache && source->cached_data() != nullptr) {
-        std::string text = source->source_string()->escargotValue()->asString()->toStdUTF8String();
-        CachedData* data = source->cached_data();
+    source->checkCache(options);
+    return Script::Compile(context, source->source_string(), &source->origin());
+}
+
+void ScriptCompiler::Source::checkCache(CompileOptions options)
+{
+    if (options == kConsumeCodeCache && m_cachedData) {
+        std::string text = m_source->escargotValue()->asString()->toStdUTF8String();
+        CachedData* data = m_cachedData.get();
         data->rejected = data->length < 0
             || text.size() != static_cast<size_t>(data->length)
             || (!data->data && !text.empty())
             || (!text.empty()
                 && std::memcmp(text.data(), data->data.unwrap(), text.size()) != 0);
     }
-    return Script::Compile(context, source->source_string(), &source->origin());
 }
 
 StackFrame::StackFrame(Frame frame)

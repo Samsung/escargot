@@ -69,6 +69,10 @@ class Promise;
 class External;
 class Script;
 class UnboundScript;
+class ScriptOrigin;
+class PrimitiveArray;
+class Module;
+class ModuleRequest;
 class Function;
 class FunctionTemplate;
 class Signature;
@@ -294,6 +298,9 @@ public:
     virtual ~Data() = default;
     virtual bool IsValue() const { return false; }
     virtual bool IsContext() const { return false; }
+    virtual bool IsFixedArray() const { return false; }
+    virtual bool IsModule() const { return false; }
+    virtual bool IsModuleRequest() const { return false; }
     virtual bool IsFunctionTemplate() const { return false; }
     virtual bool IsObjectTemplate() const { return false; }
     virtual bool IsPrivate() const { return false; }
@@ -1003,10 +1010,18 @@ public:
         virtual void* Allocate(size_t length) = 0;
         virtual void* AllocateUninitialized(size_t length) = 0;
         virtual void Free(void* data, size_t length) = 0;
-        virtual void* Reallocate(void* data, size_t oldLength, size_t newLength);
+        // Keep the virtual entry inline so RTTI-enabled embedders can
+        // derive allocators even when Escargot is built without RTTI.
+        virtual void* Reallocate(void* data, size_t oldLength, size_t newLength)
+        {
+            return reallocateBuffer(data, oldLength, newLength);
+        }
         virtual size_t MaxAllocationSize() const { return kMaxByteLength; }
         virtual PageAllocator* GetPageAllocator() { return nullptr; }
         static Allocator* NewDefaultAllocator();
+
+    private:
+        void* reallocateBuffer(void* data, size_t oldLength, size_t newLength);
     };
     class Contents {
     public:
@@ -1284,19 +1299,53 @@ private:
 
 using FunctionCallback = void (*)(const FunctionCallbackInfo<Value>& info);
 
+enum class ConstructorBehavior { kThrow,
+                                 kAllow };
+
+class Location {
+public:
+    Location(int line = -1, int column = -1)
+        : m_line(line)
+        , m_column(column)
+    {
+    }
+    int GetLineNumber() const { return m_line; }
+    int GetColumnNumber() const { return m_column; }
+
+private:
+    int m_line, m_column;
+};
+
 class Function : public Object {
 public:
     static Function* Cast(v8::Value* value);
     explicit Function(Escargot::ValueRef* value);
     Data* clone() const override;
     void SetName(Local<String> name);
+    static constexpr int kLineOffsetNotFound = -1;
+    Local<Value> GetName() const;
+    Local<Value> GetInferredName() const;
+    Local<Value> GetDebugName() const;
+    Local<Value> GetDisplayName() const;
+    Local<Value> GetBoundFunction() const;
+    int ScriptId() const;
+    ScriptOrigin GetScriptOrigin() const;
+    int GetScriptLineNumber() const;
+    int GetScriptColumnNumber() const;
+    int GetScriptStartPosition() const;
+    Location GetScriptLocation() const;
+    MaybeLocal<Object> NewInstanceWithSideEffectType(Local<Context> context, int argc, Local<Value> argv[],
+                                                     SideEffectType effects = SideEffectType::kHasSideEffect) const;
+    MaybeLocal<Value> Call(Isolate* isolate, Local<Context> context, Local<Value> receiver, int argc, Local<Value> argv[]);
     MaybeLocal<String> FunctionProtoToString(Local<Context> context);
     static MaybeLocal<Function> New(Local<Context> context, FunctionCallback callback,
-                                    Local<Value> data = Local<Value>(), int length = 0);
+                                    Local<Value> data = Local<Value>(), int length = 0,
+                                    ConstructorBehavior behavior = ConstructorBehavior::kAllow,
+                                    SideEffectType effects = SideEffectType::kHasSideEffect);
     MaybeLocal<Value> Call(Local<Context> context, Local<Value> receiver,
                            int argc, Local<Value> argv[]);
     MaybeLocal<Object> NewInstance(Local<Context> context, int argc = 0,
-                                   Local<Value> argv[] = nullptr);
+                                   Local<Value> argv[] = nullptr) const;
 };
 
 
@@ -1496,7 +1545,11 @@ public:
                                        FunctionCallback callback = nullptr,
                                        Local<Value> data = Local<Value>(),
                                        Local<Signature> signature = Local<Signature>(),
-                                       int length = 0);
+                                       int length = 0,
+                                       ConstructorBehavior behavior = ConstructorBehavior::kAllow,
+                                       SideEffectType effects = SideEffectType::kHasSideEffect);
+    void SetCallHandler(FunctionCallback callback, Local<Value> data = {},
+                        SideEffectType effects = SideEffectType::kHasSideEffect);
     MaybeLocal<Function> GetFunction(Local<Context> context);
     Local<ObjectTemplate> InstanceTemplate();
     Local<ObjectTemplate> PrototypeTemplate();
@@ -1855,17 +1908,89 @@ private:
     mutable Escargot::PersistentRefHolder<Escargot::ContextRef> m_context;
 };
 
+class FixedArray : public Data {
+public:
+    static FixedArray* Cast(v8::Data* value) { return static_cast<FixedArray*>(value); }
+    explicit FixedArray(Escargot::ValueVectorRef* values)
+        : m_values(values)
+    {
+    }
+    bool IsFixedArray() const override { return true; }
+    Data* clone() const override { return new FixedArray(m_values.get()); }
+    const void* identity() const override { return m_values.get(); }
+    int Length() const { return static_cast<int>(m_values.get()->size()); }
+    Local<Data> Get(Local<Context> context, int index) const;
+    Escargot::ValueVectorRef* values() const { return m_values.get(); }
+
+private:
+    mutable Escargot::PersistentRefHolder<Escargot::ValueVectorRef> m_values;
+};
+
+class PrimitiveArray : public FixedArray {
+public:
+    using FixedArray::FixedArray;
+    static PrimitiveArray* Cast(v8::Data* value) { return static_cast<PrimitiveArray*>(value); }
+    Data* clone() const override { return new PrimitiveArray(values()); }
+    static Local<PrimitiveArray> New(Isolate* isolate, int length);
+    void Set(Isolate* isolate, int index, Local<Primitive> item);
+    Local<Primitive> Get(Isolate* isolate, int index);
+};
+
+class ScriptOriginOptions {
+public:
+    ScriptOriginOptions(bool shared = false, bool opaque = false, bool wasm = false, bool module = false)
+        : m_flags((shared ? 1 : 0) | (opaque ? 2 : 0) | (wasm ? 4 : 0) | (module ? 8 : 0))
+    {
+    }
+    explicit ScriptOriginOptions(int flags)
+        : m_flags(flags & 15)
+    {
+    }
+    bool IsSharedCrossOrigin() const { return m_flags & 1; }
+    bool IsOpaque() const { return m_flags & 2; }
+    bool IsWasm() const { return m_flags & 4; }
+    bool IsModule() const { return m_flags & 8; }
+    int Flags() const { return m_flags; }
+
+private:
+    int m_flags;
+};
+
 class ScriptOrigin {
 public:
-    ScriptOrigin(Local<Value> resourceName = Local<Value>(),
-                 Local<Integer> lineOffset = Local<Integer>(),
-                 Local<Integer> columnOffset = Local<Integer>(),
-                 Local<Boolean> isSharedCrossOrigin = Local<Boolean>());
+    ScriptOrigin(Local<Value> resourceName = {}, Local<Integer> lineOffset = {},
+                 Local<Integer> columnOffset = {}, Local<Boolean> shared = {},
+                 Local<Integer> scriptId = {}, Local<Value> sourceMap = {},
+                 Local<Boolean> opaque = {}, Local<Boolean> wasm = {},
+                 Local<Boolean> module = {}, Local<PrimitiveArray> hostOptions = {});
+    ScriptOrigin(Local<Value> resourceName, int lineOffset, int columnOffset = 0,
+                 bool shared = false, int scriptId = -1, Local<Value> sourceMap = {},
+                 bool opaque = false, bool wasm = false, bool module = false, Local<Data> hostOptions = {});
+    ScriptOrigin(Isolate*, Local<Value> resourceName, int lineOffset = 0, int columnOffset = 0,
+                 bool shared = false, int scriptId = -1, Local<Value> sourceMap = {},
+                 bool opaque = false, bool wasm = false, bool module = false, Local<Data> hostOptions = {})
+        : ScriptOrigin(resourceName, lineOffset, columnOffset, shared, scriptId, sourceMap, opaque, wasm, module, hostOptions)
+    {
+    }
     const std::string& resourceName() const { return m_resourceName; }
-    Local<Value> ResourceName() const;
+    Local<Value> ResourceName() const { return m_resource; }
+    int LineOffset() const { return m_line; }
+    int ColumnOffset() const { return m_column; }
+    int ScriptId() const { return m_id; }
+    Local<Value> SourceMapUrl() const { return m_sourceMap; }
+    ScriptOriginOptions Options() const { return m_options; }
+    Local<Data> GetHostDefinedOptions() const { return m_hostOptions; }
+    Local<PrimitiveArray> HostDefinedOptions() const { return m_hostOptions.As<PrimitiveArray>(); }
+    Local<Integer> ResourceLineOffset() const;
+    Local<Integer> ScriptID() const;
+    Local<Integer> ResourceColumnOffset() const;
 
 private:
     std::string m_resourceName;
+    Local<Value> m_resource, m_sourceMap;
+    int m_line, m_column, m_id;
+    ScriptOriginOptions m_options;
+    Local<Data> m_hostOptions;
 };
 
 class Script : public Data {
@@ -1887,6 +2012,7 @@ public:
                                             const ScriptOrigin* origin = nullptr);
     MaybeLocal<Value> Run(Local<Context> context);
     Local<UnboundScript> GetUnboundScript();
+    Local<Value> GetResourceName() const;
 
 private:
     mutable Escargot::PersistentRefHolder<Escargot::ScriptRef> m_script;
@@ -1895,6 +2021,14 @@ private:
 class UnboundScript : public Data {
 public:
     explicit UnboundScript(Escargot::ScriptRef* script);
+    Local<Script> BindToCurrentContext();
+    int GetId() const;
+    int GetLineNumber(int position) const;
+    int GetColumnNumber(int position) const;
+    Local<Value> GetScriptName() const;
+    Local<Value> GetSourceURL() const;
+    Local<Value> GetSourceMappingURL() const;
+    static constexpr int kNoScriptId = 0;
     Data* clone() const override;
     const void* identity() const override { return m_script.get(); }
     Escargot::StringRef* sourceCode() const;
@@ -1903,16 +2037,64 @@ private:
     mutable Escargot::PersistentRefHolder<Escargot::ScriptRef> m_script;
 };
 
+class ScriptOrModule : public Data {
+public:
+    explicit ScriptOrModule(Escargot::ScriptRef* script)
+        : m_script(script)
+    {
+    }
+    Local<Value> GetResourceName() const;
+    Local<Data> GetHostDefinedOptions() const;
+    Local<PrimitiveArray> HostDefinedOptions() const { return GetHostDefinedOptions().As<PrimitiveArray>(); }
+    Data* clone() const override { return new ScriptOrModule(m_script.get()); }
+    const void* identity() const override { return m_script.get(); }
+
+private:
+    mutable Escargot::PersistentRefHolder<Escargot::ScriptRef> m_script;
+};
+
 class ScriptCompiler {
 public:
-    enum CompileOptions { kNoCompileOptions,
-                          kConsumeCodeCache };
+    enum CompileOptions {
+        kNoCompileOptions = 0,
+        kConsumeCodeCache = 1,
+        kEagerCompile = 2,
+        kProduceCompileHints = 4,
+        kConsumeCompileHints = 8,
+        kFollowCompileHintsMagicComment = 16,
+        kFollowCompileHintsPerFunctionMagicComment = 32
+    };
+    static bool CompileOptionsIsValid(CompileOptions options)
+    {
+        if (options & (kConsumeCodeCache | kEagerCompile))
+            return options == kConsumeCodeCache || options == kEagerCompile;
+        return !(options & kProduceCompileHints) || !(options & kConsumeCompileHints);
+    }
+
+    enum NoCacheReason {
+        kNoCacheNoReason,
+        kNoCacheBecauseCachingDisabled,
+        kNoCacheBecauseNoResource,
+        kNoCacheBecauseInlineScript,
+        kNoCacheBecauseModule,
+        kNoCacheBecauseStreamingSource,
+        kNoCacheBecauseInspector,
+        kNoCacheBecauseScriptTooSmall,
+        kNoCacheBecauseCacheTooCold,
+        kNoCacheBecauseV8Extension,
+        kNoCacheBecauseExtensionModule,
+        kNoCacheBecausePacScript,
+        kNoCacheBecauseInDocumentWrite,
+        kNoCacheBecauseResourceWithNoCacheHandler,
+        kNoCacheBecauseDeferredProduceCodeCache,
+        kNoCacheBecauseStaticCodeCache
+    };
 
     class CachedData {
     public:
         enum BufferPolicy { BufferNotOwned,
                             BufferOwned };
-        CachedData(const uint8_t* data, int length, BufferPolicy policy);
+        CachedData(const uint8_t* data, int length, BufferPolicy policy = BufferNotOwned);
         ~CachedData();
         CachedData(const CachedData&) = delete;
         CachedData& operator=(const CachedData&) = delete;
@@ -1927,8 +2109,14 @@ public:
 
     class Source {
     public:
+        explicit Source(Local<String> source, CachedData* cachedData = nullptr)
+            : Source(source, ScriptOrigin(), cachedData)
+        {
+        }
         Source(Local<String> source, const ScriptOrigin& origin,
                CachedData* cachedData = nullptr);
+        const CachedData* GetCachedData() const { return m_cachedData.get(); }
+        ScriptOriginOptions GetResourceOptions() const { return m_origin.Options(); }
         Local<String> source_string() const { return m_source; }
         const ScriptOrigin& origin() const { return m_origin; }
         CachedData* cached_data() const { return m_cachedData.get(); }
@@ -1936,13 +2124,24 @@ public:
     private:
         Local<String> m_source;
         ScriptOrigin m_origin;
+        friend class ScriptCompiler;
+        void checkCache(CompileOptions options);
         std::unique_ptr<CachedData> m_cachedData;
     };
 
+    static MaybeLocal<UnboundScript> CompileUnboundScript(Isolate* isolate, Source* source,
+                                                          CompileOptions options = kNoCompileOptions, NoCacheReason reason = kNoCacheNoReason);
     static uint32_t CachedDataVersionTag();
+    static MaybeLocal<Function> CompileFunction(Local<Context> context, Source* source,
+                                                size_t count = 0, Local<String> arguments[] = nullptr, size_t scopeCount = 0, Local<Object> scopes[] = nullptr,
+                                                CompileOptions options = kNoCompileOptions, NoCacheReason reason = kNoCacheNoReason);
+    static MaybeLocal<Function> CompileFunctionInContext(Local<Context> context, Source* source,
+                                                         size_t count = 0, Local<String> arguments[] = nullptr, size_t scopeCount = 0, Local<Object> scopes[] = nullptr,
+                                                         CompileOptions options = kNoCompileOptions, NoCacheReason reason = kNoCacheNoReason, Local<ScriptOrModule>* output = nullptr);
     static CachedData* CreateCodeCache(Local<UnboundScript> script);
+    static CachedData* CreateCodeCacheForFunction(Local<Function> function);
     static MaybeLocal<Script> Compile(Local<Context> context, Source* source,
-                                      CompileOptions options = kNoCompileOptions);
+                                      CompileOptions options = kNoCompileOptions, NoCacheReason reason = kNoCacheNoReason);
 };
 
 class StackFrame : public Data {

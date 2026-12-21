@@ -9693,6 +9693,110 @@ TEST_F(V8CompatSafety, NativeAccessorPreservesReceiverAndCallbackData)
     EXPECT_TRUE(eval("try { child.value = null; false } catch (e) { e instanceof TypeError }")->BooleanValue(isolate()));
 }
 
+TEST_F(V8CompatSafety, UnboundScriptsKeepOriginWhenRebound)
+{
+    v8::Local<v8::UnboundScript> unbound;
+    {
+        v8::EscapableHandleScope handles(isolate());
+        auto options = v8::PrimitiveArray::New(isolate(), 1);
+        options->Set(isolate(), 0, str("host"));
+        v8::ScriptOrigin origin(str("file.js"), 3, 4, true, -1, str("file.js.map"), true, false, false, options);
+        v8::ScriptCompiler::Source source(str("function f(){ return n }\r\nf\n//# sourceURL=inline.js"), origin);
+        unbound = handles.Escape(v8::ScriptCompiler::CompileUnboundScript(isolate(), &source).ToLocalChecked());
+    }
+    isolate()->LowMemoryNotification();
+    EXPECT_GT(unbound->GetId(), 0);
+    EXPECT_EQ(text(unbound->GetScriptName()), "file.js");
+    EXPECT_EQ(text(unbound->GetSourceURL()), "inline.js");
+    EXPECT_EQ(text(unbound->GetSourceMappingURL()), "file.js.map");
+    EXPECT_EQ(unbound->GetLineNumber(0), 3);
+    EXPECT_EQ(unbound->GetColumnNumber(0), 4);
+    for (int n : { 7, 13 }) {
+        v8::HandleScope handles(isolate());
+        auto other = v8::Context::New(isolate());
+        v8::Context::Scope scope(other);
+        other->Global()->Set(other, str("n"), v8::Integer::New(isolate(), n)).Check();
+        auto script = unbound->BindToCurrentContext();
+        EXPECT_EQ(text(script->GetResourceName()), "file.js");
+        for (int i = 0; i < 2; ++i) {
+            auto fn = script->Run(other).ToLocalChecked().As<v8::Function>();
+            EXPECT_EQ(fn->ScriptId(), unbound->GetId());
+            EXPECT_EQ(fn->GetScriptLineNumber(), 3);
+            EXPECT_EQ(fn->GetScriptColumnNumber(), 14);
+            auto origin = fn->GetScriptOrigin();
+            EXPECT_EQ(text(origin.ResourceName()), "inline.js");
+            EXPECT_TRUE(origin.Options().IsSharedCrossOrigin());
+            EXPECT_TRUE(origin.Options().IsOpaque());
+            EXPECT_EQ(text(origin.HostDefinedOptions()->Get(isolate(), 0)), "host");
+            EXPECT_EQ(fn->Call(other, v8::Undefined(isolate()), 0, nullptr).ToLocalChecked()->Int32Value(other).FromJust(), n);
+        }
+    }
+}
+
+TEST_F(V8CompatSafety, CompiledFunctionsResolveExtensionsInScopeOrder)
+{
+    v8::Local<v8::Function> closure;
+    {
+        v8::EscapableHandleScope handles(isolate());
+        auto outer = eval("({ x: 5, n: 1 })").As<v8::Object>();
+        auto inner = eval("({ n: 2 })").As<v8::Object>();
+        v8::Local<v8::Object> extensions[] = { outer, inner };
+        v8::Local<v8::String> parameters[] = { str("x") };
+        v8::ScriptCompiler::Source source(str("return () => n + x"), v8::ScriptOrigin(str("embed.js"), 2, 3));
+        v8::Local<v8::ScriptOrModule> script;
+        auto fn = v8::ScriptCompiler::CompileFunctionInContext(context, &source, 1, parameters, 2, extensions,
+                                                               v8::ScriptCompiler::kNoCompileOptions,
+                                                               v8::ScriptCompiler::kNoCacheNoReason, &script)
+                      .ToLocalChecked();
+        EXPECT_EQ(text(script->GetResourceName()), "embed.js");
+        EXPECT_EQ(text(fn->GetName()), "");
+        EXPECT_EQ(fn->GetScriptLineNumber(), 2);
+        EXPECT_EQ(fn->GetScriptColumnNumber(), 3);
+        v8::Local<v8::Value> args[] = { v8::Integer::New(isolate(), 40) };
+        closure = handles.Escape(fn->Call(context, v8::Undefined(isolate()), 1, args).ToLocalChecked().As<v8::Function>());
+        inner->Set(context, str("n"), v8::Integer::New(isolate(), 3)).Check();
+    }
+    isolate()->LowMemoryNotification();
+    EXPECT_EQ(text(closure->Call(context, v8::Undefined(isolate()), 0, nullptr).ToLocalChecked()), "43");
+    EXPECT_EQ(closure->GetScriptColumnNumber(), 10);
+
+    v8::TryCatch caught(isolate());
+    v8::ScriptCompiler::Source empty(str(""));
+    auto bad = str("a,b");
+    EXPECT_TRUE(v8::ScriptCompiler::CompileFunction(context, &empty, 1, &bad).IsEmpty());
+    EXPECT_FALSE(caught.HasCaught());
+    auto fn = v8::ScriptCompiler::CompileFunction(context, &empty).ToLocalChecked();
+    EXPECT_TRUE(fn->Call(context, v8::Undefined(isolate()), 0, nullptr).ToLocalChecked()->IsUndefined());
+    v8::ScriptCompiler::Source invalid(str("return ("));
+    EXPECT_TRUE(v8::ScriptCompiler::CompileFunction(context, &invalid).IsEmpty());
+    EXPECT_TRUE(caught.HasCaught());
+}
+
+TEST_F(V8CompatSafety, NativeFunctionsRespectConstructorBehaviorAndTemplateHandlers)
+{
+    auto callback = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        if (!info.IsConstructCall())
+            info.GetReturnValue().Set(info.Data());
+    };
+    auto fn = v8::Function::New(context, callback, str("native"), 0, v8::ConstructorBehavior::kThrow).ToLocalChecked();
+    EXPECT_FALSE(fn->IsConstructor());
+    EXPECT_EQ(text(fn->Call(context, v8::Undefined(isolate()), 0, nullptr).ToLocalChecked()), "native");
+    {
+        v8::TryCatch caught(isolate());
+        EXPECT_TRUE(fn->NewInstance(context).IsEmpty());
+        EXPECT_TRUE(caught.HasCaught());
+    }
+    auto tmpl = v8::FunctionTemplate::New(isolate());
+    tmpl->SetCallHandler(callback, str("handler"));
+    tmpl->SetClassName(str("Widget"));
+    auto constructor = tmpl->GetFunction(context).ToLocalChecked();
+    EXPECT_EQ(text(constructor->Call(context, v8::Undefined(isolate()), 0, nullptr).ToLocalChecked()), "handler");
+    EXPECT_EQ(text(constructor->NewInstance(context).ToLocalChecked()->GetConstructorName()), "Widget");
+    auto bound = eval("function target() {} target.bind(null)").As<v8::Function>();
+    EXPECT_EQ(text(bound->GetName()), "bound target");
+    EXPECT_TRUE(bound->GetBoundFunction()->StrictEquals(eval("target")));
+}
+
 TEST_F(V8CompatSafety, FunctionNamesAndReportedStack)
 {
     v8::Local<v8::Function> function;

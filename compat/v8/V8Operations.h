@@ -17,6 +17,34 @@ namespace Escargot {
 // cross this boundary. Both sides use the same public Ref representation.
 class ESCARGOT_EXPORT V8Operations {
 public:
+    struct ScriptInfo {
+        int id = -1;
+        int lineOffset = 0;
+        int columnOffset = 0;
+        int options = 0;
+        int functionBodyOffset = 0;
+        OptionalRef<ValueRef> resource;
+        OptionalRef<ValueRef> sourceMap;
+        OptionalRef<ValueVectorRef> hostOptions;
+    };
+    static ScriptInfo scriptInfo(ScriptRef* script);
+    static void setScriptInfo(ScriptRef* script, const ScriptInfo& info);
+    struct FunctionInfo {
+        OptionalRef<ScriptRef> script;
+        int line = -1;
+        int column = -1;
+        int position = -1;
+    };
+    static bool isFunctionParameter(StringRef* name);
+    static FunctionObjectRef* compileFunction(ExecutionStateRef* state, StringRef* name, StringRef* body,
+                                              size_t count, StringRef** arguments, size_t scopeCount, ObjectRef** scopes);
+    static FunctionInfo functionInfo(ValueRef* function);
+    enum class FunctionName { Name,
+                              Inferred,
+                              Debug,
+                              Display };
+    static ValueRef* functionName(ExecutionStateRef* state, ValueRef* function, FunctionName kind);
+    static ValueRef* boundFunction(ValueRef* function);
     static StringRef* isoString(ExecutionStateRef* state, DateObjectRef* date);
     static void cacheLazyProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* name,
                                   ObjectRef::NativeDataAccessorPropertyData* expected, ValueRef* value);

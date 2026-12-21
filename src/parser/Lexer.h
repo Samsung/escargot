@@ -34,6 +34,8 @@ struct ParserContext;
 
 namespace EscargotLexer {
 
+bool isIdentifierName(String* text);
+
 enum Token : uint8_t {
     EOFToken,
     IdentifierToken,
