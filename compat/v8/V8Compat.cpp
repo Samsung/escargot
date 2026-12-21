@@ -1461,8 +1461,8 @@ Maybe<PropertyAttribute> Object::GetPropertyAttributes(Local<Context> context, L
             auto attrs = object->getOwnPropertyAttributes(state, name);
             if (attrs != Object::NotPresent) {
                 return Escargot::ValueRef::create(((attrs & Object::NonWritablePresent) ? ReadOnly : 0)
-                                                   | ((attrs & Object::NonEnumerablePresent) ? DontEnum : 0)
-                                                   | ((attrs & Object::NonConfigurablePresent) ? DontDelete : 0));
+                                                  | ((attrs & Object::NonEnumerablePresent) ? DontEnum : 0)
+                                                  | ((attrs & Object::NonConfigurablePresent) ? DontDelete : 0));
             }
             visited->add(state, object);
             current = object->getPrototypeObject(state);
@@ -2366,8 +2366,8 @@ void ObjectTemplate::SetAccessor(Local<String> name, AccessorGetterCallback gett
 }
 
 void Template::SetNativeDataProperty(Local<Name> name, AccessorNameGetterCallback getter,
-                                           AccessorNameSetterCallback setter, Local<Value> data,
-                                           PropertyAttribute attributes, SideEffectType, SideEffectType)
+                                     AccessorNameSetterCallback setter, Local<Value> data,
+                                     PropertyAttribute attributes, SideEffectType, SideEffectType)
 {
     if (!getter || name.IsEmpty())
         return;
@@ -2378,8 +2378,8 @@ void Template::SetNativeDataProperty(Local<Name> name, AccessorNameGetterCallbac
 }
 
 void Template::SetNativeDataProperty(Local<String> name, AccessorGetterCallback getter,
-                                           AccessorSetterCallback setter, Local<Value> data,
-                                           PropertyAttribute attributes, SideEffectType, SideEffectType)
+                                     AccessorSetterCallback setter, Local<Value> data,
+                                     PropertyAttribute attributes, SideEffectType, SideEffectType)
 {
     if (!getter || name.IsEmpty())
         return;
@@ -2413,7 +2413,9 @@ void ObjectTemplate::SetAccessor(Local<Name> name, AccessorNameGetterCallback ge
 }
 
 namespace {
-enum class AccessorKind { Accessor, Native, Lazy };
+enum class AccessorKind { Accessor,
+                          Native,
+                          Lazy };
 
 Maybe<bool> installAccessor(Object* target, Local<Context> context, Local<Name> name, AccessorNameGetterCallback getter,
                             AccessorNameSetterCallback setter, Local<Value> data, PropertyAttribute attributes, AccessorKind kind)

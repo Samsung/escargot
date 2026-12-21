@@ -9282,8 +9282,7 @@ TEST_F(V8CompatSafety, NestedConstructorPreservesAnOuterThrow)
         auto* isolate = info.GetIsolate();
         isolate->ThrowException(info[0]);
         auto inner = info.Data().As<v8::Function>()->NewInstance(isolate->GetCurrentContext());
-        EXPECT_FALSE(inner.IsEmpty());
-    }, nested);
+        EXPECT_FALSE(inner.IsEmpty()); }, nested);
     expose("Outer", outer->GetFunction(context).ToLocalChecked());
     EXPECT_EQ(text(eval("try { new Outer('outer'); } catch (e) { e }")), "outer");
     EXPECT_EQ(text(eval("6 * 7")), "42");
@@ -9496,8 +9495,7 @@ TEST_F(V8CompatSafety, KeyFiltersRespectSymbolsShadowingAndNativeAccessors)
     EXPECT_TRUE(eval("own.length === 3 && own[0] === '1' && own[1] === 'hidden' && own[2] === sym")->IsTrue());
     expose("all", object->GetPropertyNames(context).ToLocalChecked());
     EXPECT_EQ(text(eval("JSON.stringify(all)")), R"([1,"visible"])");
-    expose("symbols", object->GetPropertyNames(context, v8::KeyCollectionMode::kOwnOnly, v8::SKIP_STRINGS,
-                                               v8::IndexFilter::kSkipIndices).ToLocalChecked());
+    expose("symbols", object->GetPropertyNames(context, v8::KeyCollectionMode::kOwnOnly, v8::SKIP_STRINGS, v8::IndexFilter::kSkipIndices).ToLocalChecked());
     EXPECT_TRUE(eval("symbols.length === 1 && symbols[0] === sym")->IsTrue());
     EXPECT_EQ(object->GetPropertyAttributes(context, str("hidden")).FromJust(), v8::ReadOnly | v8::DontEnum | v8::DontDelete);
     auto descriptor = object->GetOwnPropertyDescriptor(context, eval("sym").As<v8::Name>()).ToLocalChecked();
@@ -9516,8 +9514,7 @@ TEST_F(V8CompatSafety, KeyFiltersRespectSymbolsShadowingAndNativeAccessors)
         tmpl->SetAccessor(str("other"), [](v8::Local<v8::String>, const v8::PropertyCallbackInfo<v8::Value>&) {});
         tmpl->SetAccessor(str("count"), [](v8::Local<v8::String>, const v8::PropertyCallbackInfo<v8::Value>& info) {
             auto* counter = static_cast<int*>(info.Data().As<v8::External>()->Value());
-            info.GetReturnValue().Set(++*counter);
-        }, nullptr, data);
+            info.GetReturnValue().Set(++*counter); }, nullptr, data);
     }
     collectV8WeakObjects(isolate());
     ASSERT_FALSE(weak.IsEmpty());
@@ -9554,8 +9551,8 @@ TEST_F(V8CompatSafety, ArraysAndDatesUseNativeOperations)
 {
     int index = 0;
     auto values = v8::Array::New(context, 3, [&]() -> v8::MaybeLocal<v8::Value> {
-        return v8::Integer::New(isolate(), index++);
-    }).ToLocalChecked();
+                      return v8::Integer::New(isolate(), index++);
+                  }).ToLocalChecked();
     EXPECT_EQ(text(values), "0,1,2");
     auto sparse = eval("Object.setPrototypeOf([3,,5], {1:7})").As<v8::Array>();
     int sum = 0;
@@ -10098,7 +10095,8 @@ TEST_F(V8CompatSafety, BackingStoreAllocationFailureAndLegacyOwnership)
 #if defined(__GNUC__)
 __attribute__((noinline))
 #endif
-static void retainSharedBytes(v8::Isolate* isolate, const std::shared_ptr<int>& releases)
+static void
+retainSharedBytes(v8::Isolate* isolate, const std::shared_ptr<int>& releases)
 {
     v8::HandleScope handles(isolate);
     auto store = v8::SharedArrayBuffer::NewBackingStore(

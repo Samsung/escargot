@@ -21,9 +21,7 @@ Optional<Escargot::ValueRef*> evaluateRaw(Local<Context> context, Operation acti
 template <typename F>
 Optional<Escargot::ValueRef*> evaluate(Local<Context> context, F action)
 {
-    return evaluateRaw(context, [](Escargot::ExecutionStateRef* state, void* data) -> Escargot::ValueRef* {
-        return (*static_cast<F*>(data))(state);
-    }, &action);
+    return evaluateRaw(context, [](Escargot::ExecutionStateRef* state, void* data) -> Escargot::ValueRef* { return (*static_cast<F*>(data))(state); }, &action);
 }
 
 template <typename T, typename F>

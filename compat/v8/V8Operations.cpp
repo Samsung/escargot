@@ -456,7 +456,7 @@ StringRef* V8Operations::objectToString(ExecutionStateRef* state, ObjectRef* obj
 }
 
 bool V8Operations::defineProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* key, int attributes,
-                                   OptionalRef<ValueRef> value, OptionalRef<ValueRef> get, OptionalRef<ValueRef> set)
+                                  OptionalRef<ValueRef> value, OptionalRef<ValueRef> get, OptionalRef<ValueRef> set)
 {
     auto& exec = *toImpl(state);
     ObjectPropertyName name(exec, toImpl(key));
@@ -481,7 +481,8 @@ ValueRef* V8Operations::realProperty(ExecutionStateRef* state, ObjectRef* object
     auto* receiver = toImpl(object);
     ObjectPropertyName name(exec, toImpl(key));
     Optional<Object*> current = receiver->isGlobalObjectProxyObject()
-        ? static_cast<Object*>(receiver->asGlobalObjectProxyObject()->target()) : receiver;
+        ? static_cast<Object*>(receiver->asGlobalObjectProxyObject()->target())
+        : receiver;
     if (search == PropertySearch::Prototype) {
         current = current->rawInternalPrototypeObject();
     }
@@ -492,8 +493,7 @@ ValueRef* V8Operations::realProperty(ExecutionStateRef* state, ObjectRef* object
         }
         // Skip API interceptors, but retain exotic own-property rules for
         // arrays, typed arrays and other built-ins.
-        bool intercepts = holder->hasRareData() && (holder->rareData()->m_hasNamedInterceptor
-                                                   || holder->rareData()->m_hasIndexedInterceptor);
+        bool intercepts = holder->hasRareData() && (holder->rareData()->m_hasNamedInterceptor || holder->rareData()->m_hasIndexedInterceptor);
         auto property = intercepts ? holder->Object::getOwnProperty(exec, name) : holder->getOwnProperty(exec, name);
         if (property.hasValue()) {
             info.present = true;
@@ -518,7 +518,7 @@ ValueRef* V8Operations::realProperty(ExecutionStateRef* state, ObjectRef* object
 }
 
 void V8Operations::cacheLazyProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* name,
-                                      ObjectRef::NativeDataAccessorPropertyData* expected, ValueRef* value)
+                                     ObjectRef::NativeDataAccessorPropertyData* expected, ValueRef* value)
 {
     auto& exec = *toImpl(state);
     auto* holder = toImpl(object);

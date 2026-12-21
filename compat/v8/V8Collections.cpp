@@ -65,8 +65,9 @@ Maybe<bool> Map::Delete(Local<Context> context, Local<Value> key)
 Local<Array> Map::AsArray() const
 {
     return evaluateLocal<Array>(owner()->GetCurrentContext(), [&](Escargot::ExecutionStateRef* state) {
-        return V8Operations::collectionEntries(state, escargotValue()->asObject());
-    }).FromMaybe({});
+               return V8Operations::collectionEntries(state, escargotValue()->asObject());
+           })
+        .FromMaybe({});
 }
 
 Local<Set> Set::New(Isolate* isolate)
@@ -112,8 +113,9 @@ Maybe<bool> Set::Delete(Local<Context> context, Local<Value> key)
 Local<Array> Set::AsArray() const
 {
     return evaluateLocal<Array>(owner()->GetCurrentContext(), [&](Escargot::ExecutionStateRef* state) {
-        return V8Operations::collectionEntries(state, escargotValue()->asObject());
-    }).FromMaybe({});
+               return V8Operations::collectionEntries(state, escargotValue()->asObject());
+           })
+        .FromMaybe({});
 }
 
 Function* Function::Cast(v8::Value* value)
@@ -192,7 +194,7 @@ MaybeLocal<RegExp> RegExp::New(Local<Context> context, Local<String> pattern, Fl
         }
         if (unknown || ((flags & kUnicode) && (flags & kUnicodeSets))) {
             state->throwException(Escargot::SyntaxErrorObjectRef::create(state,
-                Escargot::StringRef::createFromASCII("Invalid regular expression flags")));
+                                                                         Escargot::StringRef::createFromASCII("Invalid regular expression flags")));
         }
         return RegExpRef::create(state, pattern->escargotValue(), static_cast<RegExpRef::RegExpObjectOption>(options));
     });

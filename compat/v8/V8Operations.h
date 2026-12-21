@@ -20,7 +20,11 @@ public:
     static StringRef* isoString(ExecutionStateRef* state, DateObjectRef* date);
     static void cacheLazyProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* name,
                                   ObjectRef::NativeDataAccessorPropertyData* expected, ValueRef* value);
-    enum class TemplateFlag { ImmutablePrototype, Undetectable, CodeLike, NamedInterceptor, IndexedInterceptor };
+    enum class TemplateFlag { ImmutablePrototype,
+                              Undetectable,
+                              CodeLike,
+                              NamedInterceptor,
+                              IndexedInterceptor };
     static void setTemplateFlag(ObjectTemplateRef* object, TemplateFlag flag);
     static bool hasTemplateFlag(ObjectTemplateRef* object, TemplateFlag flag);
     static bool hasFlag(ObjectRef* object, TemplateFlag flag);
@@ -28,7 +32,9 @@ public:
     static StringRef* objectToString(ExecutionStateRef* state, ObjectRef* object);
     static bool defineProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* key, int attributes,
                                OptionalRef<ValueRef> value, OptionalRef<ValueRef> get, OptionalRef<ValueRef> set);
-    enum class PropertySearch { Own, Prototype, Chain };
+    enum class PropertySearch { Own,
+                                Prototype,
+                                Chain };
     struct PropertyInfo {
         bool present = false;
         bool callback = false;

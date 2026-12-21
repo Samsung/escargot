@@ -938,10 +938,22 @@ bool Object::defineOwnPropertyMethod(ExecutionState& state, const ObjectProperty
         }
 
         bool shouldDelete = false;
-        // A native property's slot holds callback data. A write must not
-        // invoke its getter, which may itself redefine the property. The
-        // non-configurable, read-only check below reads the value if needed.
-        Value v = current.isNativeAccessorProperty() ? Value() : Value(m_values[idx]);
+        // Native accessors store callback data in the value slot. Lazily
+        // installed built-ins are writable but have no setter: materialize
+        // their ordinary property before writing. Embedder accessors either
+        // have a setter or replace their own slot on the first write.
+        Value v;
+        if (!current.isNativeAccessorProperty()) {
+            v = m_values[idx];
+        } else if (current.isWritable() && !current.nativeGetterSetterData()->m_setter
+                   && !current.nativeGetterSetterData()->m_replaceOnWrite) {
+            getOwnDataPropertyUtilForObject(state, idx, this);
+            auto installed = findPropertyInStructure(P);
+            if (installed.first == SIZE_MAX || installed.second->isNativeAccessorProperty()) {
+                return false;
+            }
+            return defineOwnPropertyMethod(state, P, desc);
+        }
         ObjectPropertyDescriptor newDesc = ObjectPropertyDescriptor::fromObjectStructurePropertyDescriptor(current, v);
 
         // If IsGenericDescriptor(Desc) is true, then

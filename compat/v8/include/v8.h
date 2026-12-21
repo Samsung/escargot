@@ -432,7 +432,9 @@ public:
     static String* Cast(v8::Value* value) { return static_cast<String*>(value); }
     static constexpr int kMaxLength = sizeof(void*) == 4 ? (1 << 28) - 16 : (1 << 29) - 24;
 
-    enum Encoding { TWO_BYTE_ENCODING = 0, UNKNOWN_ENCODING = 1, ONE_BYTE_ENCODING = 8 };
+    enum Encoding { TWO_BYTE_ENCODING = 0,
+                    UNKNOWN_ENCODING = 1,
+                    ONE_BYTE_ENCODING = 8 };
 
     class ExternalStringResourceBase {
     public:
@@ -490,7 +492,9 @@ public:
     };
 
     struct WriteFlags {
-        enum { kNone = 0, kNullTerminate = 1, kReplaceInvalidUtf8 = 2 };
+        enum { kNone = 0,
+               kNullTerminate = 1,
+               kReplaceInvalidUtf8 = 2 };
     };
 
 private:
@@ -713,11 +717,17 @@ enum PropertyFilter {
     SKIP_SYMBOLS = 16,
 };
 
-enum class KeyCollectionMode { kOwnOnly, kIncludePrototypes };
-enum class IndexFilter { kIncludeIndices, kSkipIndices };
-enum class KeyConversionMode { kConvertToString, kKeepNumbers, kNoNumbers };
+enum class KeyCollectionMode { kOwnOnly,
+                               kIncludePrototypes };
+enum class IndexFilter { kIncludeIndices,
+                         kSkipIndices };
+enum class KeyConversionMode { kConvertToString,
+                               kKeepNumbers,
+                               kNoNumbers };
 
-enum class SideEffectType { kHasSideEffect, kHasNoSideEffect, kHasSideEffectToReceiver };
+enum class SideEffectType { kHasSideEffect,
+                            kHasNoSideEffect,
+                            kHasSideEffectToReceiver };
 template <typename T>
 class PropertyCallbackInfo;
 using AccessorGetterCallback = void (*)(Local<String>, const PropertyCallbackInfo<Value>&);
@@ -726,7 +736,8 @@ using AccessorNameGetterCallback = void (*)(Local<Name>, const PropertyCallbackI
 using AccessorNameSetterCallback = void (*)(Local<Name>, Local<Value>, const PropertyCallbackInfo<void>&);
 
 class PropertyDescriptor;
-enum class IntegrityLevel { kFrozen, kSealed };
+enum class IntegrityLevel { kFrozen,
+                            kSealed };
 
 class Object : public Value {
 public:
@@ -762,17 +773,17 @@ public:
                             AccessorNameSetterCallback setter = nullptr, MaybeLocal<Value> data = {},
                             AccessControl settings = DEFAULT, PropertyAttribute attributes = None,
                             SideEffectType getterEffect = SideEffectType::kHasSideEffect,
-                               SideEffectType setterEffect = SideEffectType::kHasSideEffect);
+                            SideEffectType setterEffect = SideEffectType::kHasSideEffect);
     void SetAccessorProperty(Local<Name> name, Local<Function> getter, Local<Function> setter = {},
                              PropertyAttribute attributes = None, AccessControl settings = DEFAULT);
     Maybe<bool> SetNativeDataProperty(Local<Context> context, Local<Name> name, AccessorNameGetterCallback getter,
                                       AccessorNameSetterCallback setter = nullptr, Local<Value> data = {},
                                       PropertyAttribute attributes = None, SideEffectType getterEffect = SideEffectType::kHasSideEffect,
-                               SideEffectType setterEffect = SideEffectType::kHasSideEffect);
+                                      SideEffectType setterEffect = SideEffectType::kHasSideEffect);
     Maybe<bool> SetLazyDataProperty(Local<Context> context, Local<Name> name, AccessorNameGetterCallback getter,
                                     Local<Value> data = {}, PropertyAttribute attributes = None,
                                     SideEffectType getterEffect = SideEffectType::kHasSideEffect,
-                               SideEffectType setterEffect = SideEffectType::kHasSideEffect);
+                                    SideEffectType setterEffect = SideEffectType::kHasSideEffect);
     Maybe<bool> SetIntegrityLevel(Local<Context> context, IntegrityLevel level);
     Maybe<bool> HasRealNamedProperty(Local<Context> context, Local<Name> key);
     Maybe<bool> HasRealNamedCallbackProperty(Local<Context> context, Local<Name> key);
@@ -877,7 +888,9 @@ public:
     static Local<Array> New(Isolate* isolate, Local<Value>* elements, size_t length);
     static MaybeLocal<Array> New(Local<Context> context, size_t length,
                                  std::function<MaybeLocal<Value>()> nextValue);
-    enum class CallbackResult { kException, kBreak, kContinue };
+    enum class CallbackResult { kException,
+                                kBreak,
+                                kContinue };
     using IterationCallback = CallbackResult (*)(uint32_t index, Local<Value> element, void* data);
     Maybe<void> Iterate(Local<Context> context, IterationCallback callback, void* data);
     uint32_t Length() const;
@@ -950,8 +963,10 @@ public:
     MaybeLocal<Object> Exec(Local<Context> context, Local<String> subject);
 };
 
-enum class BackingStoreInitializationMode { kZeroInitialized, kUninitialized };
-enum class BackingStoreOnFailureMode { kReturnNull, kOutOfMemory };
+enum class BackingStoreInitializationMode { kZeroInitialized,
+                                            kUninitialized };
+enum class BackingStoreOnFailureMode { kReturnNull,
+                                       kOutOfMemory };
 
 class BackingStore {
 public:
@@ -982,7 +997,8 @@ public:
     static constexpr size_t kMaxByteLength = Escargot::ArrayBufferRef::MaxByteLength;
     class Allocator {
     public:
-        enum class AllocationMode { kNormal, kReservation };
+        enum class AllocationMode { kNormal,
+                                    kReservation };
         virtual ~Allocator() = default;
         virtual void* Allocate(size_t length) = 0;
         virtual void* AllocateUninitialized(size_t length) = 0;
@@ -1121,15 +1137,15 @@ public:
     size_t Length() const;
 };
 
-#define ESCARGOT_V8_DECLARE_TYPED_ARRAY(Name, EscargotName, Element)           \
-    class Name : public TypedArray {                                           \
-    public:                                                                    \
+#define ESCARGOT_V8_DECLARE_TYPED_ARRAY(Name, EscargotName, Element)              \
+    class Name : public TypedArray {                                              \
+    public:                                                                       \
         static Name* Cast(v8::Value* value) { return static_cast<Name*>(value); } \
-        static constexpr size_t kMaxLength = kMaxByteLength / sizeof(Element); \
-        explicit Name(Escargot::EscargotName##Ref* value);                     \
-        Data* clone() const override;                                          \
-        static Local<Name> New(Local<ArrayBuffer> buffer,                      \
-                               size_t byteOffset, size_t length);              \
+        static constexpr size_t kMaxLength = kMaxByteLength / sizeof(Element);    \
+        explicit Name(Escargot::EscargotName##Ref* value);                        \
+        Data* clone() const override;                                             \
+        static Local<Name> New(Local<ArrayBuffer> buffer,                         \
+                               size_t byteOffset, size_t length);                 \
     };
 ESCARGOT_V8_TYPED_ARRAY_LIST(ESCARGOT_V8_DECLARE_TYPED_ARRAY)
 #undef ESCARGOT_V8_DECLARE_TYPED_ARRAY
@@ -1432,7 +1448,7 @@ public:
     void SetLazyDataProperty(Local<Name> name, AccessorNameGetterCallback getter,
                              Local<Value> data = {}, PropertyAttribute attributes = None,
                              SideEffectType getterEffect = SideEffectType::kHasSideEffect,
-                               SideEffectType setterEffect = SideEffectType::kHasSideEffect);
+                             SideEffectType setterEffect = SideEffectType::kHasSideEffect);
     void SetAccessorProperty(Local<Name> name, Local<FunctionTemplate> getter,
                              Local<FunctionTemplate> setter = Local<FunctionTemplate>(),
                              PropertyAttribute attributes = None);
@@ -2176,7 +2192,7 @@ public:
     bool operator==(Local<U> other) const
     {
         return !m_value.IsEmpty() ? !other.IsEmpty() && m_value->identity() == other->identity()
-                       : other.IsEmpty();
+                                  : other.IsEmpty();
     }
 
 private:

@@ -42,8 +42,9 @@ Local<Context> Object::CreationContext() { return GetCreationContext().FromMaybe
 Local<String> Object::GetConstructorName()
 {
     return detail::evaluateLocal<String>(owner()->GetCurrentContext(), [&](Escargot::ExecutionStateRef* state) {
-        return V8Operations::constructorName(state, escargotValue()->asObject());
-    }).FromMaybe({});
+               return V8Operations::constructorName(state, escargotValue()->asObject());
+           })
+        .FromMaybe({});
 }
 
 MaybeLocal<String> Object::ObjectProtoToString(Local<Context> context)
@@ -196,8 +197,9 @@ Local<Object> Object::FindInstanceInPrototypeChain(Local<FunctionTemplate> type)
 Local<Value> Object::GetPrototypeV2()
 {
     return detail::evaluateLocal<Value>(owner()->GetCurrentContext(), [&](Escargot::ExecutionStateRef* state) {
-        return escargotValue()->asObject()->getPrototype(state);
-    }).FromMaybe({});
+               return escargotValue()->asObject()->getPrototype(state);
+           })
+        .FromMaybe({});
 }
 
 Maybe<bool> Object::SetPrototypeV2(Local<Context> context, Local<Value> prototype)
@@ -234,15 +236,17 @@ Local<String> Date::ToISOString() const
     if (std::isnan(ValueOf()))
         return String::NewFromUtf8Literal(owner(), "Invalid Date");
     return detail::evaluateLocal<String>(owner()->GetCurrentContext(), [&](Escargot::ExecutionStateRef* state) {
-        return V8Operations::isoString(state, escargotValue()->asDateObject());
-    }).FromMaybe({});
+               return V8Operations::isoString(state, escargotValue()->asDateObject());
+           })
+        .FromMaybe({});
 }
 
 Local<String> Date::ToUTCString() const
 {
     return detail::evaluateLocal<String>(owner()->GetCurrentContext(), [&](Escargot::ExecutionStateRef* state) {
-        return escargotValue()->asDateObject()->toUTCString(state);
-    }).FromMaybe({});
+               return escargotValue()->asDateObject()->toUTCString(state);
+           })
+        .FromMaybe({});
 }
 
 MaybeLocal<Array> Array::New(Local<Context> context, size_t length, std::function<MaybeLocal<Value>()> nextValue)
@@ -301,8 +305,9 @@ Local<Object> Object::Clone()
     if (IsProxy() || IsCallable() || HasNamedLookupInterceptor() || HasIndexedLookupInterceptor())
         return {};
     return detail::evaluateLocal<Object>(owner()->GetCurrentContext(), [&](Escargot::ExecutionStateRef* state) {
-        return V8Operations::cloneObject(state, escargotValue()->asObject());
-    }).FromMaybe({});
+               return V8Operations::cloneObject(state, escargotValue()->asObject());
+           })
+        .FromMaybe({});
 }
 
 } // namespace v8

@@ -44,8 +44,7 @@ MaybeLocal<String> String::NewFromUtf8(Isolate* isolate, const char* data,
     // when a script is compiled. The VM can compress this backing store once
     // it is cold, while StringRef preserves the usual string API semantics.
     if (actualLength >= 128 * 1024 && Escargot::StringRef::isCompressibleStringEnabled()) {
-        return makeString(isolate, type, Escargot::StringRef::createFromUTF8ToCompressibleString(
-            isolate->escargotVM(), data, actualLength));
+        return makeString(isolate, type, Escargot::StringRef::createFromUTF8ToCompressibleString(isolate->escargotVM(), data, actualLength));
     }
     return makeString(isolate, type, Escargot::StringRef::createFromUTF8(data, actualLength));
 }
@@ -65,8 +64,7 @@ MaybeLocal<String> String::NewFromOneByte(Isolate* isolate, const uint8_t* data,
     if (actualLength > kMaxLength)
         return {};
     if (actualLength >= 128 * 1024 && Escargot::StringRef::isCompressibleStringEnabled()) {
-        return makeString(isolate, type, Escargot::StringRef::createFromLatin1ToCompressibleString(
-            isolate->escargotVM(), data, actualLength));
+        return makeString(isolate, type, Escargot::StringRef::createFromLatin1ToCompressibleString(isolate->escargotVM(), data, actualLength));
     }
     return makeString(isolate, type, Escargot::StringRef::createFromLatin1(data, actualLength));
 }
@@ -90,8 +88,7 @@ MaybeLocal<String> String::NewFromTwoByte(Isolate* isolate, const uint16_t* data
     // Copy code units directly. A UTF-8 round trip would lose lone surrogates.
     std::u16string text(data, data + size);
     if (size >= 128 * 1024 && Escargot::StringRef::isCompressibleStringEnabled()) {
-        return makeString(isolate, type, Escargot::StringRef::createFromUTF16ToCompressibleString(
-            isolate->escargotVM(), text.data(), size));
+        return makeString(isolate, type, Escargot::StringRef::createFromUTF16ToCompressibleString(isolate->escargotVM(), text.data(), size));
     }
     return makeString(isolate, type, Escargot::StringRef::createFromUTF16(text.data(), size));
 }
@@ -198,7 +195,9 @@ Utf8Result encodeUtf8(const StringData& data, char* out, size_t capacity, bool r
             if (units == 1 && replace)
                 point = 0xfffd;
         }
-        size_t width = point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+        size_t width = point < 0x80 ? 1 : point < 0x800 ? 2
+            : point < 0x10000                           ? 3
+                                                        : 4;
         if (width > capacity - written)
             break;
         if constexpr (!measure) {
@@ -209,7 +208,8 @@ Utf8Result encodeUtf8(const StringData& data, char* out, size_t capacity, bool r
                     out[written + j] = static_cast<char>(0x80 | (point & 0x3f));
                     point >>= 6;
                 }
-                unsigned prefix = width == 2 ? 0xc0 : width == 3 ? 0xe0 : 0xf0;
+                unsigned prefix = width == 2 ? 0xc0 : width == 3 ? 0xe0
+                                                                 : 0xf0;
                 out[written] = static_cast<char>(prefix | point);
             }
         }

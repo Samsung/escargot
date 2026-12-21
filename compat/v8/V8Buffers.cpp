@@ -91,8 +91,7 @@ std::unique_ptr<BackingStore> takeOwnership(Isolate* isolate, AllocatorOwner all
     auto store = Buffer::NewBackingStore(data.value_or(nullptr), size, [](void* bytes, size_t length, void* opaque) {
         std::unique_ptr<AllocatorOwner> owner(static_cast<AllocatorOwner*>(opaque));
         if (bytes)
-            (*owner)->Free(bytes, length);
-    }, owner.get());
+            (*owner)->Free(bytes, length); }, owner.get());
     if (store) {
         owner.release();
         isolate->escargotVM()->accountArrayBufferAllocation(size);
@@ -110,7 +109,8 @@ std::unique_ptr<BackingStore> allocateStore(Isolate* isolate, AllocatorOwner all
         Optional<void*> data;
         if (size) {
             data = mode == BackingStoreInitializationMode::kZeroInitialized
-                ? allocator->Allocate(size) : allocator->AllocateUninitialized(size);
+                ? allocator->Allocate(size)
+                : allocator->AllocateUninitialized(size);
         }
         if (!size || data.value_or(nullptr))
             return takeOwnership<Buffer>(isolate, std::move(allocator), data, size);
@@ -122,14 +122,13 @@ std::unique_ptr<BackingStore> allocateStore(Isolate* isolate, AllocatorOwner all
 
 template <class Buffer>
 Local<Buffer> wrapAllocation(Isolate* isolate, AllocatorOwner allocator, void* data, size_t size,
-                              ArrayBufferCreationMode mode)
+                             ArrayBufferCreationMode mode)
 {
     if ((!data && size) || isolate->GetCurrentContext().IsEmpty())
         return {};
     if (mode == ArrayBufferCreationMode::kInternalized) {
         isolate->escargotVM()->collectGarbageForArrayBufferAllocation(size);
-        return Buffer::New(isolate, takeOwnership<Buffer>(isolate, std::move(allocator),
-                                                         data ? Optional<void*>(data) : std::nullopt, size));
+        return Buffer::New(isolate, takeOwnership<Buffer>(isolate, std::move(allocator), data ? Optional<void*>(data) : std::nullopt, size));
     }
     auto buffer = Buffer::New(isolate, Buffer::NewBackingStore(data, size, BackingStore::EmptyDeleter, nullptr));
     if (!buffer.IsEmpty())
@@ -227,10 +226,11 @@ Local<ArrayBuffer> ArrayBuffer::New(Isolate* isolate, std::shared_ptr<BackingSto
     if (!store || store->IsShared())
         return {};
     return detail::evaluateLocal<ArrayBuffer>(isolate->GetCurrentContext(), [&](Escargot::ExecutionStateRef* state) {
-        auto* buffer = Escargot::ArrayBufferObjectRef::create(state);
-        buffer->attachBuffer(store->escargotBackingStore());
-        return buffer;
-    }).FromMaybe({});
+               auto* buffer = Escargot::ArrayBufferObjectRef::create(state);
+               buffer->attachBuffer(store->escargotBackingStore());
+               return buffer;
+           })
+        .FromMaybe({});
 }
 
 Local<SharedArrayBuffer> SharedArrayBuffer::New(Isolate* isolate, std::shared_ptr<BackingStore> store)
@@ -239,9 +239,10 @@ Local<SharedArrayBuffer> SharedArrayBuffer::New(Isolate* isolate, std::shared_pt
     if (!store || !store->IsShared())
         return {};
     return detail::evaluateLocal<SharedArrayBuffer>(isolate->GetCurrentContext(), [&](Escargot::ExecutionStateRef* state) {
-        auto* backing = Escargot::BackingStoreRef::createSharedBackingStore(store->escargotBackingStore());
-        return Escargot::SharedArrayBufferObjectRef::create(state, backing);
-    }).FromMaybe({});
+               auto* backing = Escargot::BackingStoreRef::createSharedBackingStore(store->escargotBackingStore());
+               return Escargot::SharedArrayBufferObjectRef::create(state, backing);
+           })
+        .FromMaybe({});
 #else
     return {};
 #endif
@@ -389,43 +390,43 @@ size_t TypedArray::Length() const
     return escargotValue()->asArrayBufferView()->arrayLength();
 }
 
-#define ESCARGOT_V8_DEFINE_TYPED_ARRAY(Name, EscargotName, Element)               \
-    Name::Name(Escargot::EscargotName##Ref* value)                                \
-        : TypedArray(value)                                                       \
-    {                                                                             \
-    }                                                                             \
-    Data* Name::clone() const                                                     \
-    {                                                                             \
-        return new Name(escargotValue()->as##EscargotName());                     \
-    }                                                                             \
-    Local<Name> Name::New(Local<ArrayBuffer> buffer, size_t byteOffset,           \
-                          size_t length)                                          \
-    {                                                                             \
-        if (buffer.IsEmpty() || buffer->WasDetached() || byteOffset > buffer->ByteLength()                 \
-            || byteOffset % sizeof(Element) != 0                                  \
-            || length > (buffer->ByteLength() - byteOffset) / sizeof(Element)) {  \
-            return {};                                                            \
-        }                                                                         \
-        Isolate* isolate = buffer->GetIsolate();                                 \
-        Local<Context> context = isolate->GetCurrentContext();                    \
-        if (context.IsEmpty()) {                                                  \
-            return {};                                                            \
-        }                                                                         \
-        auto result = Escargot::Evaluator::executeWithDeferredSource(             \
-            context->escargotContext(),                                           \
-            [](Escargot::ExecutionStateRef* state,                                \
-               Escargot::ArrayBufferRef* backing, size_t offset,            \
-               size_t count) -> Escargot::ValueRef* {                             \
-                auto* view = Escargot::EscargotName##Ref::create(state);          \
-                view->setBuffer(backing, offset, count * sizeof(Element), count); \
-                return view;                                                      \
-            },                                                                    \
-            buffer->escargotBuffer(), byteOffset, length);  \
-        if (!result.isSuccessful()) {                                             \
-            isolate->setException(result);                                        \
-            return {};                                                            \
-        }                                                                         \
-        return isolate->makeLocal<Name>(result.result->as##EscargotName());       \
+#define ESCARGOT_V8_DEFINE_TYPED_ARRAY(Name, EscargotName, Element)                        \
+    Name::Name(Escargot::EscargotName##Ref* value)                                         \
+        : TypedArray(value)                                                                \
+    {                                                                                      \
+    }                                                                                      \
+    Data* Name::clone() const                                                              \
+    {                                                                                      \
+        return new Name(escargotValue()->as##EscargotName());                              \
+    }                                                                                      \
+    Local<Name> Name::New(Local<ArrayBuffer> buffer, size_t byteOffset,                    \
+                          size_t length)                                                   \
+    {                                                                                      \
+        if (buffer.IsEmpty() || buffer->WasDetached() || byteOffset > buffer->ByteLength() \
+            || byteOffset % sizeof(Element) != 0                                           \
+            || length > (buffer->ByteLength() - byteOffset) / sizeof(Element)) {           \
+            return {};                                                                     \
+        }                                                                                  \
+        Isolate* isolate = buffer->GetIsolate();                                           \
+        Local<Context> context = isolate->GetCurrentContext();                             \
+        if (context.IsEmpty()) {                                                           \
+            return {};                                                                     \
+        }                                                                                  \
+        auto result = Escargot::Evaluator::executeWithDeferredSource(                      \
+            context->escargotContext(),                                                    \
+            [](Escargot::ExecutionStateRef* state,                                         \
+               Escargot::ArrayBufferRef* backing, size_t offset,                           \
+               size_t count) -> Escargot::ValueRef* {                                      \
+                auto* view = Escargot::EscargotName##Ref::create(state);                   \
+                view->setBuffer(backing, offset, count * sizeof(Element), count);          \
+                return view;                                                               \
+            },                                                                             \
+            buffer->escargotBuffer(), byteOffset, length);                                 \
+        if (!result.isSuccessful()) {                                                      \
+            isolate->setException(result);                                                 \
+            return {};                                                                     \
+        }                                                                                  \
+        return isolate->makeLocal<Name>(result.result->as##EscargotName());                \
     }
 ESCARGOT_V8_TYPED_ARRAY_LIST(ESCARGOT_V8_DEFINE_TYPED_ARRAY)
 #undef ESCARGOT_V8_DEFINE_TYPED_ARRAY
