@@ -55,7 +55,7 @@ struct HeapMeasurement {
     size_t shared = 0;
     std::vector<HeapClass> classes;
 };
-HeapMeasurement measureReachable(const std::vector<Local<Context>>& contexts);
+HeapMeasurement measureReachable(const std::vector<Local<Context>>& contexts, const std::vector<Escargot::ValueRef*>& roots = {});
 size_t trackedClassCount();
 
 void attachScriptOrigin(Escargot::ScriptRef* script, const ScriptOrigin* origin);

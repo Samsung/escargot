@@ -135,6 +135,7 @@ std::atomic<bool> g_trackHeapObjects{ false };
 Optional<Platform*> g_v8Platform;
 std::mutex g_platformMutex;
 thread_local Optional<Isolate*> g_currentIsolate;
+thread_local uintptr_t g_nativeStackLimit = 0;
 thread_local unsigned g_threadIsolateCount = 0;
 thread_local bool g_ownsThreadInitialization = false;
 thread_local Optional<Escargot::ExecutionStateRef*> g_callbackState;
@@ -661,6 +662,20 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::shared_ptr<MeasurementTarget> measurementTarget;
     size_t gcEpoch = 0;
     size_t statsEpoch = 0;
+    struct LimitCallback {
+        NearHeapLimitCallback callback;
+        detail::PointerField<void> data;
+    };
+    std::vector<LimitCallback> limitCallbacks;
+    size_t initialBudget = SIZE_MAX;
+    size_t heapBudget = SIZE_MAX;
+    size_t youngBudget = 0;
+    size_t lastLiveBytes = 0;
+    double restoreThreshold = 0;
+    size_t totalBudget() const
+    {
+        return heapBudget + std::min(youngBudget, SIZE_MAX - heapBudget);
+    }
     bool measurementPosted = false;
     bool trackHeapObjects = g_trackHeapObjects.load(std::memory_order_relaxed);
     std::vector<detail::HeapClass> objectStats;
@@ -3151,6 +3166,9 @@ void Isolate::Deinitialize()
     if (IsInUse() || ownerThread() != std::this_thread::get_id())
         std::abort();
     m_impl->measurementTarget.reset();
+    m_impl->limitCallbacks.clear();
+    m_impl->trackHeapObjects = false;
+    m_impl->restoreThreshold = 0;
     m_impl->measurements.clear();
     Escargot::V8Operations::removeInterruptHandler(escargotVM());
     if (m_impl->promiseHooksRegistered)
@@ -3205,6 +3223,7 @@ void Isolate::Deinitialize()
         Escargot::V8Operations::preserveErrorStack(m_impl->vm.get(), false);
     m_impl->vm.reset(nullptr);
     if (g_currentIsolate == this) {
+        Escargot::V8Operations::applyStackLimit(g_nativeStackLimit, 0);
         g_currentIsolate.reset();
     }
     if (--g_threadIsolateCount == 0 && g_ownsThreadInitialization) {
@@ -3251,6 +3270,8 @@ void Isolate::Initialize(Isolate* isolate, const CreateParams& params)
     ++g_threadIsolateCount;
     isolate->initializeVM({});
     isolate->SetAllowAtomicsWait(params.allow_atomics_wait);
+    isolate->SetStackLimit(reinterpret_cast<uintptr_t>(params.constraints.stack_limit()));
+    isolate->configureHeapBudget(params.constraints);
     if (optimizeForSize) {
         auto* vm = isolate->escargotVM();
         vm->setConfig(vm->config() | static_cast<size_t>(Escargot::VMInstanceRef::ConfigFlag::OptimizeForSize));
@@ -3554,8 +3575,30 @@ void Isolate::collectObjectStatistics()
     }
     // GC listeners only update the epoch. Allocate and traverse once the
     // collector is quiescent, before running any embedder callbacks.
-    m_impl->objectStats = detail::measureReachable(contexts).classes;
+    std::vector<Escargot::ValueRef*> roots;
+    visitHeapRoots([&](Data* handle) {
+        if (handle->IsValue() && !static_cast<Value*>(handle)->isWeakReference()) {
+            if (auto value = handle->nativeValue())
+                roots.push_back(value.value());
+        }
+    });
+    auto sizes = detail::measureReachable(contexts, roots);
+    size_t live = Escargot::V8Operations::bytecodeMemory(escargotVM());
+    for (auto& entry : sizes.classes)
+        live += entry.size;
+    if (m_impl->trackHeapObjects)
+        m_impl->objectStats = std::move(sizes.classes);
     m_impl->statsEpoch = m_impl->gcEpoch;
+    m_impl->lastLiveBytes = live;
+    // BDWGC is shared. Apply a soft budget to reachable cells and bytecode
+    // owned by this isolate, excluding external ArrayBuffer backing stores.
+    if (m_impl->heapBudget > m_impl->initialBudget && live < m_impl->restoreThreshold * m_impl->initialBudget)
+        m_impl->heapBudget = m_impl->initialBudget;
+    if (!m_impl->limitCallbacks.empty() && live >= m_impl->heapBudget) {
+        auto entry = m_impl->limitCallbacks.back();
+        size_t raised = entry.callback(entry.data.unwrap(), m_impl->heapBudget, m_impl->initialBudget);
+        m_impl->heapBudget = std::max(m_impl->heapBudget, raised);
+    }
 }
 
 bool Isolate::GetHeapObjectStatisticsAtLastGC(HeapObjectStatistics* statistics, size_t index)
@@ -3576,7 +3619,9 @@ void Isolate::GetHeapStatistics(HeapStatistics* statistics) const
     size_t available = 0;
     Escargot::V8Operations::heapUsage(statistics->m_totalHeapSize, available);
     statistics->m_usedHeapSize = statistics->m_totalHeapSize - available;
-    statistics->m_heapSizeLimit = std::numeric_limits<size_t>::max();
+    statistics->m_heapSizeLimit = m_impl->totalBudget();
+    statistics->m_available = statistics->m_heapSizeLimit == SIZE_MAX ? available
+                                                                      : statistics->m_heapSizeLimit - std::min(statistics->m_heapSizeLimit, statistics->m_usedHeapSize);
     statistics->m_externalMemory = Escargot::V8Operations::externalMemory(escargotVM());
     statistics->m_globalHandleBytes = m_impl->globalSlots * sizeof(void*);
     statistics->m_nativeBytes = m_impl->measureHandleStorage();
@@ -3734,11 +3779,126 @@ int64_t Isolate::AdjustAmountOfExternalAllocatedMemory(int64_t change)
     return m_impl->externalAllocatedMemory;
 }
 
+namespace {
+// Match the generation split exposed by the V8 APIs. Escargot uses a
+// non-generational collector, so these values describe the host's budget.
+constexpr size_t heapMB = 1024 * 1024;
+constexpr size_t heapPage = heapMB / 4;
+constexpr size_t heapScale = sizeof(void*) / 4;
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+constexpr size_t maxSemiSpace = 8 * heapMB * heapScale;
+#else
+constexpr size_t maxSemiSpace = 32 * heapMB * heapScale;
+#endif
+
+size_t roundToHeapPage(size_t size)
+{
+    return (size + heapPage - 1) / heapPage * heapPage;
+}
+
+size_t youngGenerationSize(size_t old)
+{
+    size_t ratio = old <= 128 * heapMB * heapScale ? 256 : 1024 * heapMB * heapScale / maxSemiSpace;
+    size_t semi = std::min(maxSemiSpace, std::max(heapMB / 2 * heapScale, old / ratio));
+    return 3 * roundToHeapPage(semi);
+}
+
+void splitHeapSize(size_t size, size_t& old, size_t& young)
+{
+    old = young = 0;
+    size_t upper = size;
+    while (upper - old > 1) {
+        size_t candidate = old + (upper - old) / 2;
+        size_t nursery = youngGenerationSize(candidate);
+        if (nursery <= size - candidate) {
+            old = candidate;
+            young = nursery;
+        } else {
+            upper = candidate;
+        }
+    }
+}
+} // namespace
+
+void ResourceConstraints::ConfigureDefaultsFromHeapSize(size_t initial, size_t maximum)
+{
+    if (initial > maximum)
+        std::abort();
+    if (!maximum)
+        return;
+    splitHeapSize(maximum, m_maxOld, m_maxYoung);
+    m_maxOld = std::max(m_maxOld, 4 * heapPage);
+    m_maxYoung = std::max(m_maxYoung, youngGenerationSize(0));
+    if (initial)
+        splitHeapSize(initial, m_initialOld, m_initialYoung);
+    if (sizeof(void*) == 8)
+        m_codeRange = std::min(512 * heapMB, maximum);
+}
+
+void ResourceConstraints::ConfigureDefaults(uint64_t physicalMemory, uint64_t virtualMemoryLimit)
+{
+    uint64_t maximum = 1024 * heapMB * heapScale;
+    if (sizeof(void*) == 8 && physicalMemory >= 15ULL * 1024 * heapMB)
+        maximum *= 2;
+    uint64_t size = std::min(maximum, physicalMemory / 4 * heapScale);
+    m_maxOld = roundToHeapPage(std::max<size_t>(128 * heapMB * heapScale, size));
+    m_maxYoung = youngGenerationSize(m_maxOld);
+    if (sizeof(void*) == 8 && virtualMemoryLimit)
+        m_codeRange = std::min<uint64_t>(512 * heapMB, virtualMemoryLimit / 8);
+}
+
+void Isolate::configureHeapBudget(const ResourceConstraints& constraints)
+{
+    size_t old = constraints.max_old_generation_size_in_bytes();
+    old = old ? std::max(4 * heapPage, old / heapPage * heapPage) : 700 * heapMB * heapScale;
+    size_t young = constraints.max_young_generation_size_in_bytes();
+    size_t semi = maxSemiSpace;
+    if (young) {
+        semi = heapMB / 2 * heapScale;
+        while (semi < young / 3 && semi <= SIZE_MAX / 6)
+            semi *= 2;
+    }
+    m_impl->initialBudget = m_impl->heapBudget = old;
+    m_impl->youngBudget = 3 * semi;
+}
+
+void Isolate::AddNearHeapLimitCallback(NearHeapLimitCallback callback, void* data)
+{
+    if (!callback || m_impl->limitCallbacks.size() >= 100)
+        std::abort();
+    for (auto& entry : m_impl->limitCallbacks) {
+        if (entry.callback == callback)
+            std::abort();
+    }
+    m_impl->limitCallbacks.push_back({ callback, data });
+}
+
+void Isolate::RemoveNearHeapLimitCallback(NearHeapLimitCallback callback, size_t heapLimit)
+{
+    auto& entries = m_impl->limitCallbacks;
+    auto found = std::find_if(entries.begin(), entries.end(), [callback](const Impl::LimitCallback& entry) {
+        return entry.callback == callback;
+    });
+    if (found == entries.end())
+        std::abort();
+    entries.erase(found);
+    if (heapLimit) {
+        size_t live = m_impl->lastLiveBytes;
+        size_t minimum = live + std::min(live / 4, SIZE_MAX - live);
+        m_impl->heapBudget = std::min(m_impl->heapBudget, std::max(heapLimit, minimum));
+    }
+}
+
+void Isolate::AutomaticallyRestoreInitialHeapLimit(double threshold)
+{
+    m_impl->restoreThreshold = threshold;
+}
+
 void Isolate::SetStackLimit(uintptr_t stackLimit)
 {
-    // Escargot enforces its own stack guard; retain the requested value for
-    // callers that inspect their configuration through this adapter.
     m_impl->requestedStackLimit = stackLimit;
+    if (g_currentIsolate == this)
+        Escargot::V8Operations::applyStackLimit(g_nativeStackLimit, stackLimit);
 }
 
 void Isolate::SetModifyCodeGenerationFromStringsCallback(
@@ -4022,8 +4182,19 @@ void Isolate::drainWeakSecondPasses()
         if (removedHooks)
             updatePromiseHooks();
     }
-    if (m_impl->trackHeapObjects && m_impl->statsEpoch != m_impl->gcEpoch)
-        collectObjectStatistics();
+    if (m_impl->statsEpoch != m_impl->gcEpoch && g_currentIsolate == this) {
+        bool checkBudget = m_impl->restoreThreshold > 0 && m_impl->heapBudget > m_impl->initialBudget;
+        if (!m_impl->limitCallbacks.empty() && !checkBudget) {
+            // Avoid a graph walk while the entire heap fits the budget.
+            size_t capacity, freeBytes;
+            Escargot::V8Operations::heapUsage(capacity, freeBytes);
+            checkBudget = capacity - freeBytes >= m_impl->heapBudget;
+        }
+        if (m_impl->trackHeapObjects || checkBudget)
+            collectObjectStatistics();
+        else
+            m_impl->statsEpoch = m_impl->gcEpoch;
+    }
     if (!m_impl->measurements.empty())
         scheduleMeasurements();
     while (!m_impl->weakSecondPasses.empty()) {
@@ -4929,6 +5100,9 @@ void Isolate::Enter()
     if (ownerThread() != std::this_thread::get_id())
         std::abort();
     m_impl->previousIsolates.push_back(g_currentIsolate);
+    if (!g_currentIsolate)
+        g_nativeStackLimit = Escargot::V8Operations::stackLimit();
+    Escargot::V8Operations::applyStackLimit(g_nativeStackLimit, m_impl->requestedStackLimit);
     g_currentIsolate = this;
 }
 
@@ -4938,6 +5112,7 @@ void Isolate::Exit()
         std::abort();
     g_currentIsolate = m_impl->previousIsolates.back();
     m_impl->previousIsolates.pop_back();
+    Escargot::V8Operations::applyStackLimit(g_nativeStackLimit, g_currentIsolate ? (*g_currentIsolate)->m_impl->requestedStackLimit : 0);
 }
 
 bool Isolate::IsInUse() const

@@ -129,6 +129,9 @@ private:
 class ThreadLocal {
     friend class String;
     friend class StackOverflowDisabler;
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+#endif
     static MAY_THREAD_LOCAL bool inited;
 #if defined(ENABLE_TLS_ACCESS_BY_ADDRESS)
     static size_t g_stackLimitTlsOffset;

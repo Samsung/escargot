@@ -1810,7 +1810,7 @@ public:
     size_t heap_size_limit() const { return m_heapSizeLimit; }
     size_t total_heap_size_executable() const { return 0; } // No executable code in this heap.
     size_t total_physical_size() const { return m_totalHeapSize; }
-    size_t total_available_size() const { return m_totalHeapSize - m_usedHeapSize; }
+    size_t total_available_size() const { return m_available; }
     size_t total_global_handles_size() const { return m_globalHandleBytes; }
     size_t used_global_handles_size() const { return m_globalHandleBytes; }
     size_t external_memory() const { return m_externalMemory; }
@@ -1825,6 +1825,7 @@ private:
     size_t m_totalHeapSize = 0;
     size_t m_usedHeapSize = 0;
     size_t m_heapSizeLimit = 0;
+    size_t m_available = 0;
     size_t m_globalHandleBytes = 0;
     size_t m_externalMemory = 0;
     size_t m_nativeBytes = 0;
@@ -1880,6 +1881,7 @@ enum GCType {
 };
 enum GCCallbackFlags { kNoGCCallbackFlags = 0 };
 using GCCallback = void (*)(Isolate*, GCType, GCCallbackFlags);
+using NearHeapLimitCallback = size_t (*)(void*, size_t, size_t);
 enum class MicrotasksPolicy { kExplicit,
                               kScoped,
                               kAuto };
@@ -1954,6 +1956,41 @@ private:
     Optional<T*> m_value;
 };
 } // namespace detail
+
+class ResourceConstraints {
+public:
+    void ConfigureDefaultsFromHeapSize(size_t initial, size_t maximum);
+    void ConfigureDefaults(uint64_t physicalMemory, uint64_t virtualMemoryLimit);
+    uint32_t* stack_limit() const { return m_stackLimit.unwrap(); }
+    void set_stack_limit(uint32_t* value) { m_stackLimit = value; }
+    size_t code_range_size_in_bytes() const { return m_codeRange; }
+    void set_code_range_size_in_bytes(size_t value) { m_codeRange = value; }
+    size_t max_old_generation_size_in_bytes() const { return m_maxOld; }
+    void set_max_old_generation_size_in_bytes(size_t value) { m_maxOld = value; }
+    size_t max_young_generation_size_in_bytes() const { return m_maxYoung; }
+    void set_max_young_generation_size_in_bytes(size_t value) { m_maxYoung = value; }
+    size_t initial_old_generation_size_in_bytes() const { return m_initialOld; }
+    void set_initial_old_generation_size_in_bytes(size_t value) { m_initialOld = value; }
+    size_t initial_young_generation_size_in_bytes() const { return m_initialYoung; }
+    void set_initial_young_generation_size_in_bytes(size_t value) { m_initialYoung = value; }
+    size_t code_range_size() const { return m_codeRange >> 20; }
+    void set_code_range_size(size_t mb) { m_codeRange = mb << 20; }
+    size_t max_semi_space_size_in_kb() const { return m_maxYoung / 3 / 1024; }
+    void set_max_semi_space_size_in_kb(size_t kb) { m_maxYoung = kb * 3 * 1024; }
+    size_t max_old_space_size() const { return m_maxOld >> 20; }
+    void set_max_old_space_size(size_t mb) { m_maxOld = mb << 20; }
+    size_t max_zone_pool_size() const { return m_zonePool; }
+    void set_max_zone_pool_size(size_t bytes) { m_zonePool = bytes; }
+
+private:
+    detail::PointerField<uint32_t> m_stackLimit;
+    size_t m_codeRange = 0;
+    size_t m_maxOld = 0;
+    size_t m_maxYoung = 0;
+    size_t m_initialOld = 0;
+    size_t m_initialYoung = 0;
+    size_t m_zonePool = 0;
+};
 
 struct StartupData {
     detail::PointerField<const char> data;
@@ -2108,6 +2145,7 @@ public:
         {
         }
         bool allow_atomics_wait;
+        ResourceConstraints constraints;
         detail::PointerField<ArrayBuffer::Allocator> array_buffer_allocator;
         std::shared_ptr<ArrayBuffer::Allocator> array_buffer_allocator_shared;
     };
@@ -2165,6 +2203,13 @@ public:
     void SetContinuationPreservedEmbedderData(Local<Value> data);
     HeapProfiler* GetHeapProfiler();
     void GetHeapStatistics(HeapStatistics* statistics) const;
+    void AddNearHeapLimitCallback(NearHeapLimitCallback callback, void* data);
+    void RemoveNearHeapLimitCallback(NearHeapLimitCallback callback, size_t heapLimit);
+    void AutomaticallyRestoreInitialHeapLimit(double threshold = 0.5);
+    // Deprecated upstream. Debugging no longer changes the heap limit.
+    void IncreaseHeapLimitForDebugging() {}
+    void RestoreOriginalHeapLimit() {}
+    bool IsHeapLimitIncreasedForDebugging() { return false; }
     size_t NumberOfTrackedHeapObjectTypes();
     bool GetHeapObjectStatisticsAtLastGC(HeapObjectStatistics* statistics, size_t index);
     bool MeasureMemory(std::unique_ptr<MeasureMemoryDelegate> delegate,
@@ -2345,6 +2390,7 @@ private:
     void scheduleMeasurements();
     void completeMeasurements();
     void collectObjectStatistics();
+    void configureHeapBudget(const ResourceConstraints& constraints);
     friend class Locker;
     friend class Unlocker;
     friend class ApiCallScope;

@@ -2567,4 +2567,22 @@ void V8Operations::deepFreeze(ExecutionStateRef* state, FreezeEmbedder callback,
     }
 }
 
+
+uintptr_t V8Operations::stackLimit()
+{
+    return ThreadLocal::stackLimit();
+}
+
+void V8Operations::applyStackLimit(uintptr_t nativeLimit, uintptr_t requestedLimit)
+{
+    // Embedders may tighten the guard, but must leave the engine's native
+    // emergency stack space available to report an overflow.
+#ifdef STACK_GROWS_DOWN
+    ThreadLocal::g_stackLimit = std::max(nativeLimit, requestedLimit);
+#else
+    ThreadLocal::g_stackLimit = requestedLimit ? std::min(nativeLimit, requestedLimit) : nativeLimit;
+#endif
+}
+
+
 } // namespace Escargot

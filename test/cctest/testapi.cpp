@@ -11616,6 +11616,85 @@ TEST_F(V8CompatSafety, LazyMemoryMeasurementWaitsForCollection)
     EXPECT_TRUE(done);
 }
 
+static v8::Local<v8::Value> evalNested(v8::Local<v8::Context> target, const char* source)
+{
+    auto text = v8::String::NewFromUtf8(target->GetIsolate(), source).ToLocalChecked();
+    return v8::Script::Compile(target, text).ToLocalChecked()->Run(target).ToLocalChecked();
+}
+
+TEST_F(V8CompatSafety, StackGuardFollowsNestedIsolateScopes)
+{
+    uintptr_t here = reinterpret_cast<uintptr_t>(&here);
+    auto guard = [here](size_t kb) {
+#if defined(STACK_GROWS_UP)
+        return here + kb * 1024;
+#else
+        return here - kb * 1024;
+#endif
+    };
+    const char* recursive = "(()=>{let n=0; function f(){n++;return 1+f()} try{f()}catch(e){if(e instanceof RangeError)return n}return 0})()";
+    isolate()->SetStackLimit(guard(768));
+    int first = eval(recursive)->Int32Value(context).FromJust();
+    EXPECT_GT(first, 0);
+    v8::Isolate::CreateParams params;
+    params.constraints.set_stack_limit(reinterpret_cast<uint32_t*>(guard(448)));
+    std::unique_ptr<v8::Isolate, DisposeIsolate> nested(v8::Isolate::New(params));
+    {
+        v8::Isolate::Scope scope(nested.get());
+        v8::HandleScope handles(nested.get());
+        auto other = v8::Context::New(nested.get());
+        v8::Context::Scope entered(other);
+        auto second = evalNested(other, recursive)->Int32Value(other).FromJust();
+        EXPECT_GT(second, 0);
+        EXPECT_LT(second, first);
+        nested->SetStackLimit(guard(768));
+        EXPECT_GT(evalNested(other, recursive)->Int32Value(other).FromJust(), second);
+        nested->SetStackLimit(guard(448));
+    }
+    EXPECT_NEAR(eval(recursive)->Int32Value(context).FromJust(), first, first / 10 + 1);
+    isolate()->SetStackLimit(0);
+}
+
+TEST_F(V8CompatSafety, NearLimitCallbackUsesLiveIsolateStorage)
+{
+    constexpr size_t mb = 1024 * 1024;
+    v8::Isolate::CreateParams params;
+    params.constraints.ConfigureDefaultsFromHeapSize(0, 7 * mb);
+    params.constraints.set_max_old_generation_size_in_bytes(4 * mb);
+    params.constraints.set_max_young_generation_size_in_bytes(3 * mb);
+    std::unique_ptr<v8::Isolate, DisposeIsolate> nested(v8::Isolate::New(params));
+    v8::Isolate::Scope scope(nested.get());
+    v8::HandleScope handles(nested.get());
+    auto other = v8::Context::New(nested.get());
+    v8::Context::Scope entered(other);
+    auto limit = [&]() {
+        v8::HeapStatistics stats;
+        nested->GetHeapStatistics(&stats);
+        return stats.heap_size_limit();
+    };
+    auto initial = limit();
+    int calls = 0;
+    auto callback = [](void* data, size_t current, size_t original) {
+        ++*static_cast<int*>(data);
+        EXPECT_EQ(current, original);
+        return current + 64 * mb;
+    };
+    nested->AddNearHeapLimitCallback(callback, &calls);
+    nested->AutomaticallyRestoreInitialHeapLimit(0.95);
+    {
+        v8::HandleScope inner(nested.get());
+        evalNested(other, "globalThis.large = Array.from({length:160},()=>new Array(8192).fill(42));0");
+    }
+    nested->LowMemoryNotification();
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(limit(), initial + 64 * mb);
+    evalNested(other, "large = null");
+    nested->LowMemoryNotification();
+    EXPECT_EQ(limit(), initial);
+    nested->RemoveNearHeapLimitCallback(callback, 8 * mb);
+    EXPECT_EQ(limit(), initial);
+}
+
 TEST_F(V8CompatSafety, HeapStatisticsReportCurrentCapacity)
 {
     // Allocation churn must not be reported as current heap capacity.
@@ -11736,8 +11815,9 @@ TEST_F(V8CompatSafety, BrowserAsyncResolverCopiesTracedHandles)
 static size_t v8AllocationGCIterationLimit()
 {
     // Earlier native tests can leave a large reusable heap, especially with
-    // 32-bit objects. Budget enough allocations to exhaust that free space.
-    return 64 + Escargot::Memory::heapSize() / (20000 * sizeof(void*));
+    // 32-bit objects. BDWGC can remap discarded pages without collecting.
+    size_t reusable = Escargot::Memory::heapSize() + GC_get_unmapped_bytes();
+    return 64 + reusable / (20000 * sizeof(void*));
 }
 
 TEST_F(V8CompatSafety, WeakCallbacksRunDuringAllocationDrivenGC)

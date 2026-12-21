@@ -21,6 +21,10 @@ class V8ShapeRef;
 // cross this boundary. Both sides use the same public Ref representation.
 class ESCARGOT_EXPORT V8Operations {
 public:
+    static uintptr_t stackLimit();
+    static void applyStackLimit(uintptr_t nativeLimit, uintptr_t requestedLimit);
+
+
     class HeapVisitor {
     public:
         virtual void property(StringRef* name, ValueRef* target) = 0;

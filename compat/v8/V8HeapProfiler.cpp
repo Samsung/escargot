@@ -546,22 +546,33 @@ class ContextMeasurement final : public Ops::HeapVisitor {
     }
 
 public:
-    HeapMeasurement run(const std::vector<Local<Context>>& contexts)
+    HeapMeasurement run(const std::vector<Local<Context>>& contexts, const std::vector<NativeValue*>& roots)
     {
         for (auto* type : classNames)
             m_result.classes.push_back({ type, 0, 0 });
         m_result.sizes.resize(contexts.size());
         size_t next = 0;
-        for (auto context : contexts) {
-            m_root = context->escargotContext()->globalObject();
-            m_environments.clear();
-            Ops::visitContextRoots(context->escargotContext(), *this);
+        auto drain = [&]() {
             while (next < m_pending.get()->size()) {
                 auto* value = m_pending.get()->at(next++);
                 if (value->isObject())
                     Ops::visitObjectEdges(value->asObject(), *this);
             }
+        };
+        for (auto context : contexts) {
+            m_root = context->escargotContext()->globalObject();
+            m_environments.clear();
+            Ops::visitContextRoots(context->escargotContext(), *this);
+            drain();
             ++m_owner;
+        }
+        if (!roots.empty()) {
+            m_root.reset();
+            m_owner = SIZE_MAX;
+            m_environments.clear();
+            for (auto* root : roots)
+                add(root);
+            drain();
         }
         for (const auto& entry : m_objects)
             account(entry.second);
@@ -575,9 +586,9 @@ public:
 
 size_t trackedClassCount() { return sizeof(classNames) / sizeof(classNames[0]); }
 
-HeapMeasurement measureReachable(const std::vector<Local<Context>>& contexts)
+HeapMeasurement measureReachable(const std::vector<Local<Context>>& contexts, const std::vector<Escargot::ValueRef*>& roots)
 {
-    return ContextMeasurement().run(contexts);
+    return ContextMeasurement().run(contexts, roots);
 }
 
 } // namespace detail
