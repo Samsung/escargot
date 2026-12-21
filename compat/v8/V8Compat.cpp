@@ -5130,23 +5130,92 @@ ScriptCompiler::CachedData::CachedData(const uint8_t* input, int size,
                                        BufferPolicy policy)
     : data(input)
     , length(size)
-    , m_policy(policy)
+    , buffer_policy(policy)
 {
 }
 
 ScriptCompiler::CachedData::~CachedData()
 {
-    if (m_policy == BufferOwned) {
+    if (buffer_policy == BufferOwned) {
         delete[] data.unwrap();
     }
 }
 
+ScriptCompiler::CachedData::CompatibilityCheckResult ScriptCompiler::CachedData::CompatibilityCheck(Isolate*)
+{
+    // Cache entries produced by this adapter contain UTF-8 source. Their
+    // compatibility is independent of the host's machine code and CPU flags.
+    if (length < 0 || (length && !data))
+        return kLengthMismatch;
+    if (!data)
+        return kInvalidHeader;
+    return Escargot::V8Operations::validCacheSource(data.unwrap(), length) ? kSuccess : kInvalidHeader;
+}
+
+ScriptCompiler::ConsumeCodeCacheTask::ConsumeCodeCacheTask(Isolate* isolate, std::unique_ptr<CachedData> data)
+    : m_isolate(isolate)
+    , m_data(std::move(data))
+{
+}
+
+ScriptCompiler::ConsumeCodeCacheTask* ScriptCompiler::StartConsumingCodeCache(Isolate* isolate, std::unique_ptr<CachedData> data)
+{
+    if (!isolate || !data)
+        return nullptr;
+    return new ConsumeCodeCacheTask(isolate, std::move(data));
+}
+
+void ScriptCompiler::ConsumeCodeCacheTask::Run()
+{
+    detail::CompilationTimer timer(m_elapsed);
+    m_valid = m_data->data && m_data->length >= 0
+        && Escargot::V8Operations::decodeCacheSource(m_data->data.unwrap(), m_data->length, m_decoded);
+}
+
+void ScriptCompiler::ConsumeCodeCacheTask::SourceTextAvailable(Isolate* isolate, Local<String> text, const ScriptOrigin& origin)
+{
+    // May run concurrently with Run(). Do not retain a local handle, access
+    // the decoded data or write to the worker's completion fields here.
+    m_sourceLength = isolate == m_isolate && !text.IsEmpty() ? text->Length() : -1;
+    m_resourceName = origin.resourceName();
+}
+
+bool ScriptCompiler::ConsumeCodeCacheTask::matches(Local<String> text, const ScriptOrigin& origin, const CachedData& data) const
+{
+    if (!m_valid || text->owner() != m_isolate || data.length != m_data->length || !data.data)
+        return false;
+    if (m_sourceLength && (*m_sourceLength != text->Length() || m_resourceName != origin.resourceName()))
+        return false;
+    if (data.data.unwrap() != m_data->data.unwrap()
+        && std::memcmp(data.data.unwrap(), m_data->data.unwrap(), data.length))
+        return false;
+    auto input = text->escargotValue()->asString()->stringBufferAccessData();
+    // ASCII entries use the already-owned bytes, avoiding a second copy.
+    if (m_decoded.empty()) {
+        if (input.length != static_cast<size_t>(data.length))
+            return false;
+        if (!input.length)
+            return true;
+        if (input.has8BitContent)
+            return std::memcmp(input.buffer, data.data.unwrap(), input.length) == 0;
+        return std::equal(data.data.unwrap(), data.data.unwrap() + data.length, static_cast<const char16_t*>(input.buffer));
+    }
+    if (input.length != m_decoded.size())
+        return false;
+    if (input.has8BitContent)
+        return std::equal(m_decoded.begin(), m_decoded.end(), static_cast<const uint8_t*>(input.buffer));
+    return std::memcmp(input.buffer, m_decoded.data(), input.length * sizeof(char16_t)) == 0;
+}
+
 ScriptCompiler::Source::Source(Local<String> source, const ScriptOrigin& origin,
-                               CachedData* cachedData)
+                               CachedData* cachedData, ConsumeCodeCacheTask* task)
     : m_source(source)
     , m_origin(origin)
     , m_cachedData(cachedData)
+    , m_task(task)
 {
+    if (!cachedData && task)
+        m_cachedData.reset(new CachedData(task->m_data->data.unwrap(), task->m_data->length));
 }
 
 uint32_t ScriptCompiler::CachedDataVersionTag()
@@ -5207,6 +5276,13 @@ MaybeLocal<Script> ScriptCompiler::Compile(Local<Context> context, Source* sourc
 void ScriptCompiler::Source::checkCache(CompileOptions options)
 {
     if (options == kConsumeCodeCache && m_cachedData) {
+        if (m_task) {
+            if (m_task->m_elapsed == CompilationDetails::kTimeNotMeasured)
+                m_task->Run();
+            m_details.background_time_in_microseconds = m_task->m_elapsed;
+            m_cachedData->rejected = !m_task->matches(m_source, m_origin, *m_cachedData);
+            return;
+        }
         std::string text = m_source->escargotValue()->asString()->toStdUTF8String();
         CachedData* data = m_cachedData.get();
         data->rejected = data->length < 0

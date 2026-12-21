@@ -212,6 +212,8 @@ public:
     static void preserveErrorStack(VMInstanceRef* vm, bool preserve);
     static int nextStackTraceId();
     static int stackTraceLimit(ExecutionStateRef* state);
+    static bool validCacheSource(const uint8_t* bytes, size_t length);
+    static bool decodeCacheSource(const uint8_t* bytes, size_t length, std::u16string& output);
     static std::string defaultLocale(VMInstanceRef* vm);
     static void refreshLocale(VMInstanceRef* vm);
     static void clearCaches(VMInstanceRef* vm);

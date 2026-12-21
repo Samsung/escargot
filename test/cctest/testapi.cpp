@@ -10468,6 +10468,41 @@ TEST_F(V8CompatSafety, StreamingRetainsSplitSourceAndReportsParseErrors)
     EXPECT_TRUE(caught.HasCaught());
 }
 
+TEST_F(V8CompatSafety, BackgroundCacheConsumptionChecksTheProvidedSource)
+{
+    using Compiler = v8::ScriptCompiler;
+    using Cache = Compiler::CachedData;
+    v8::ScriptOrigin origin(str("cached.js"));
+    auto textSource = str("'a\\u1234' + '\xf0\x9f\x9a\x80'");
+    Compiler::Source original(textSource, origin);
+    auto unbound = Compiler::CompileUnboundScript(isolate(), &original).ToLocalChecked();
+    std::unique_ptr<Cache> bytes(Compiler::CreateCodeCache(unbound));
+    ASSERT_TRUE(bytes);
+    ASSERT_EQ(bytes->CompatibilityCheck(isolate()), Cache::kSuccess);
+    for (auto input : { textSource, str("2 + 3") }) {
+        auto copy = [&] { return new Cache(bytes->data, bytes->length); };
+        std::unique_ptr<Compiler::ConsumeCodeCacheTask> task(Compiler::StartConsumingCodeCache(isolate(), std::unique_ptr<Cache>(copy())));
+        ASSERT_TRUE(task);
+#if defined(ENABLE_THREADING)
+        std::thread worker([&] { task->Run(); });
+        task->SourceTextAvailable(isolate(), input, origin);
+        worker.join();
+#else
+        task->Run();
+        task->SourceTextAvailable(isolate(), input, origin);
+#endif
+        Compiler::Source replay(input, origin, copy(), task.release());
+        auto script = Compiler::Compile(context, &replay, Compiler::kConsumeCodeCache).ToLocalChecked();
+        EXPECT_EQ(replay.GetCachedData()->rejected, input != textSource);
+        EXPECT_GE(replay.GetCompilationDetails().background_time_in_microseconds, 0);
+        EXPECT_GE(replay.GetCompilationDetails().foreground_time_in_microseconds, 0);
+        EXPECT_EQ(text(script->Run(context).ToLocalChecked()), input == textSource ? "a\xe1\x88\xb4\xf0\x9f\x9a\x80" : "5");
+    }
+    const uint8_t malformed[] = { 0xf0, 0x90 };
+    Cache invalid(malformed, sizeof(malformed));
+    EXPECT_NE(invalid.CompatibilityCheck(isolate()), Cache::kSuccess);
+}
+
 TEST_F(V8CompatSafety, UnboundScriptsKeepOriginWhenRebound)
 {
     v8::Local<v8::UnboundScript> unbound;

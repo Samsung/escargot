@@ -2792,6 +2792,23 @@ public:
     public:
         enum BufferPolicy { BufferNotOwned,
                             BufferOwned };
+        enum CompatibilityCheckResult {
+            kSuccess = 0,
+            kMagicNumberMismatch = 1,
+            kVersionMismatch = 2,
+            kSourceMismatch = 3,
+            kFlagsMismatch = 5,
+            kChecksumMismatch = 6,
+            kInvalidHeader = 7,
+            kLengthMismatch = 8,
+            kReadOnlySnapshotChecksumMismatch = 9,
+            kLast = kReadOnlySnapshotChecksumMismatch
+        };
+        CompatibilityCheckResult CompatibilityCheck(Isolate* isolate);
+        CachedData()
+            : CachedData(nullptr, 0)
+        {
+        }
         CachedData(const uint8_t* data, int length, BufferPolicy policy = BufferNotOwned);
         ~CachedData();
         CachedData(const CachedData&) = delete;
@@ -2800,9 +2817,7 @@ public:
         detail::PointerField<const uint8_t> data;
         int length;
         bool rejected = false;
-
-    private:
-        BufferPolicy m_policy;
+        BufferPolicy buffer_policy;
     };
 
     enum class InMemoryCacheResult { kNotAttempted,
@@ -2871,14 +2886,44 @@ public:
     static MaybeLocal<Module> CompileModule(Local<Context> context, StreamedSource* source,
                                             Local<String> fullSource, const ScriptOrigin& origin);
 
+    class Source;
+    class ConsumeCodeCacheTask final {
+    public:
+        void Run();
+        void SourceTextAvailable(Isolate* isolate, Local<String> text, const ScriptOrigin& origin);
+        // Escargot has no mergeable off-thread bytecode in its source cache.
+        bool ShouldMergeWithExistingScript() const { return false; }
+        void MergeWithExistingScript() {}
+
+    private:
+        friend class ScriptCompiler;
+        friend class Source;
+        ConsumeCodeCacheTask(Isolate* isolate, std::unique_ptr<CachedData> data);
+        bool matches(Local<String> text, const ScriptOrigin& origin, const CachedData& data) const;
+
+        Isolate* m_isolate;
+        std::unique_ptr<CachedData> m_data;
+        std::u16string m_decoded;
+        int64_t m_elapsed = CompilationDetails::kTimeNotMeasured;
+        Optional<int> m_sourceLength;
+        std::string m_resourceName;
+        bool m_valid = false;
+    };
+
+    static ConsumeCodeCacheTask* StartConsumingCodeCache(Isolate* isolate, std::unique_ptr<CachedData> data);
+    static ConsumeCodeCacheTask* StartConsumingCodeCacheOnBackground(Isolate* isolate, std::unique_ptr<CachedData> data)
+    {
+        return StartConsumingCodeCache(isolate, std::move(data));
+    }
+
     class Source {
     public:
-        explicit Source(Local<String> source, CachedData* cachedData = nullptr)
-            : Source(source, ScriptOrigin(), cachedData)
+        explicit Source(Local<String> source, CachedData* cachedData = nullptr, ConsumeCodeCacheTask* task = nullptr)
+            : Source(source, ScriptOrigin(), cachedData, task)
         {
         }
         Source(Local<String> source, const ScriptOrigin& origin,
-               CachedData* cachedData = nullptr);
+               CachedData* cachedData = nullptr, ConsumeCodeCacheTask* task = nullptr);
         const CachedData* GetCachedData() const { return m_cachedData.get(); }
         const CompilationDetails& GetCompilationDetails() const { return m_details; }
         ScriptOriginOptions GetResourceOptions() const { return m_origin.Options(); }
@@ -2892,6 +2937,7 @@ public:
         friend class ScriptCompiler;
         void checkCache(CompileOptions options);
         std::unique_ptr<CachedData> m_cachedData;
+        std::unique_ptr<ConsumeCodeCacheTask> m_task;
         CompilationDetails m_details;
     };
 

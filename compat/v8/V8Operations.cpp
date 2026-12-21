@@ -45,6 +45,7 @@
 #include "runtime/ErrorObject.h"
 #include "api/internal/ValueAdapter.h"
 
+#include <simdutf.h>
 #include <atomic>
 
 namespace Escargot {
@@ -299,6 +300,23 @@ static Value dataProperty(ExecutionState& state, Object* object, const ObjectPro
         current = holder->rawInternalPrototypeObject();
     }
     return Value();
+}
+
+bool V8Operations::validCacheSource(const uint8_t* bytes, size_t length)
+{
+    return simdutf::validate_utf8(reinterpret_cast<const char*>(bytes), length);
+}
+
+bool V8Operations::decodeCacheSource(const uint8_t* bytes, size_t length, std::u16string& output)
+{
+    output.clear();
+    auto* input = reinterpret_cast<const char*>(bytes);
+    if (simdutf::validate_ascii(input, length))
+        return true;
+    output.resize(length);
+    size_t written = simdutf::convert_utf8_to_utf16(input, length, &output[0]);
+    output.resize(written);
+    return written != 0;
 }
 
 void V8Operations::clearCaches(VMInstanceRef* vm)
