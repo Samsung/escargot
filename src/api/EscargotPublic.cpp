@@ -187,6 +187,11 @@ public:
         m_platform->hostImportModuleDynamically(toRef(relatedContext), toRef(referrer), toRef(src), static_cast<Escargot::PlatformRef::ModuleType>(type), toRef(promise));
     }
 
+    virtual void finalizeImportMeta(ExecutionState& state, Script* script, Object* importMeta) override
+    {
+        m_platform->finalizeImportMeta(toRef(&state), toRef(script), toRef(importMeta));
+    }
+
     virtual bool canBlockExecution(Context* relatedContext) override
     {
         return m_platform->canBlockExecution(toRef(relatedContext));

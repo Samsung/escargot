@@ -1362,6 +1362,7 @@ Object* Script::importMetaProperty(ExecutionState& state)
         // Perform ! HostFinalizeImportMeta(importMeta, module).
         importMeta->defineOwnProperty(state, state.context()->staticStrings().lazyURL(),
                                       ObjectPropertyDescriptor(Value(srcName()), ObjectPropertyDescriptor::AllPresent));
+        Global::platform()->finalizeImportMeta(state, this, importMeta);
 
         // Set module.[[ImportMeta]] to importMeta.
         moduleData()->m_importMeta = importMeta;
