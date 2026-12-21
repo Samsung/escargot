@@ -10329,6 +10329,110 @@ TEST_F(V8CompatSafety, BrowserConstructorsAndByteCopies)
     EXPECT_EQ(view->CopyContents(copied, sizeof(copied)), 0u);
 }
 
+TEST_F(V8CompatSafety, SerializedValuesUseV8WireTagsAndRetainContainerIdentity)
+{
+    // The V8 stream for [1, "x", <hole>, true], including both array counts.
+    const uint8_t encoded[] = { 0xff, 13, 'A', 4, 'I', 2, '"', 1, 'x', '-', 'T', '$', 0, 4 };
+    v8::ValueDeserializer external(isolate(), encoded, sizeof(encoded));
+    ASSERT_TRUE(external.ReadHeader(context).FromMaybe(false));
+    EXPECT_EQ(13u, external.GetWireFormatVersion());
+    expose("fromV8", external.ReadValue(context).ToLocalChecked());
+    EXPECT_TRUE(eval("fromV8.join() === '1,x,,true' && !(2 in fromV8)")->BooleanValue(isolate()));
+
+    auto input = eval(R"(
+        const obj = { big: -(2n ** 135n) + 9n, rx: /a[b]/ig, text: 'a\uD800b',
+                      box: Object(-0), bytes: new BigInt64Array([-7n]) };
+        obj.map = new Map([[obj, new Set([obj])]]);
+        obj
+    )");
+    v8::ValueSerializer writer(isolate());
+    writer.WriteHeader();
+    ASSERT_TRUE(writer.WriteValue(context, input).FromMaybe(false));
+    writer.WriteUint32(UINT32_MAX);
+    writer.WriteUint64(UINT64_MAX);
+    auto bytes = writer.Release();
+    std::unique_ptr<uint8_t, decltype(&std::free)> data(bytes.first, &std::free);
+    ASSERT_GT(bytes.second, 3u);
+    EXPECT_EQ(0xff, data.get()[0]);
+    EXPECT_EQ(v8::CurrentValueSerializerFormatVersion(), data.get()[1]);
+    EXPECT_EQ('o', data.get()[2]);
+    v8::ValueDeserializer reader(isolate(), data.get(), bytes.second);
+    ASSERT_TRUE(reader.ReadHeader(context).FromMaybe(false));
+    expose("copy", reader.ReadValue(context).ToLocalChecked());
+    EXPECT_TRUE(eval(R"(
+        copy !== obj && copy.map.get(copy).has(copy) && copy.big === obj.big &&
+        copy.text === obj.text && Object.is(copy.box.valueOf(), -0) &&
+        copy.rx.source === obj.rx.source && copy.rx.flags === "gi" &&
+        copy.bytes[0] === -7n
+    )")
+                    ->BooleanValue(isolate()));
+    uint32_t x;
+    uint64_t y;
+    ASSERT_TRUE(reader.ReadUint32(&x));
+    ASSERT_TRUE(reader.ReadUint64(&y));
+    EXPECT_EQ(UINT32_MAX, x);
+    EXPECT_EQ(UINT64_MAX, y);
+
+    const uint8_t original[] = { 'E', 'V', '8', 'C', 1, 5, 2, 0, 0, 0, 'o', 'k' };
+    v8::ValueDeserializer legacy(isolate(), original, sizeof(original));
+    ASSERT_TRUE(legacy.ReadHeader(context).FromMaybe(false));
+    EXPECT_EQ("ok", text(legacy.ReadValue(context).ToLocalChecked()));
+}
+
+TEST_F(V8CompatSafety, TransfersAndHostObjectsPreserveReferences)
+{
+    struct Bindings : v8::ValueSerializer::Delegate, v8::ValueDeserializer::Delegate {
+        v8::Optional<v8::ValueSerializer*> writer;
+        v8::Optional<v8::ValueDeserializer*> reader;
+        int reads = 0;
+        int writes = 0;
+        void ThrowDataCloneError(v8::Local<v8::String>) override { ADD_FAILURE(); }
+        v8::Maybe<bool> WriteHostObject(v8::Isolate*, v8::Local<v8::Object> value) override
+        {
+            if (!writer || !value->IsDataView())
+                return {};
+            ++writes;
+            writer.value()->WriteUint32(450);
+            return v8::Just(true);
+        }
+        v8::MaybeLocal<v8::Object> ReadHostObject(v8::Isolate* isolate) override
+        {
+            uint32_t tag;
+            if (!reader || !reader.value()->ReadUint32(&tag) || tag != 450)
+                return {};
+            ++reads;
+            return v8::Object::New(isolate);
+        }
+    } bindings;
+
+    auto source = v8::ArrayBuffer::New(isolate(), 16);
+    auto target = v8::ArrayBuffer::New(isolate(), 16);
+    expose("source", source);
+    expose("target", target);
+    auto input = eval("const view = new DataView(source); [source, view, view]");
+    v8::ValueSerializer writer(isolate(), &bindings);
+    bindings.writer = &writer;
+    writer.TransferArrayBuffer(29, source);
+    writer.SetTreatArrayBufferViewsAsHostObjects(true);
+    writer.WriteHeader();
+    ASSERT_TRUE(writer.WriteValue(context, input).FromMaybe(false));
+    auto bytes = writer.Release();
+    std::unique_ptr<uint8_t, decltype(&std::free)> data(bytes.first, &std::free);
+    v8::ValueDeserializer reader(isolate(), data.get(), bytes.second, &bindings);
+    bindings.reader = &reader;
+    reader.TransferArrayBuffer(29, target);
+    ASSERT_TRUE(reader.ReadHeader(context).FromMaybe(false));
+    expose("copy", reader.ReadValue(context).ToLocalChecked());
+    EXPECT_TRUE(eval("copy[0] === target && copy[1] !== view && copy[1] === copy[2]")->BooleanValue(isolate()));
+    EXPECT_EQ(1, bindings.reads);
+    EXPECT_EQ(1, bindings.writes);
+    v8::TryCatch catcher(isolate());
+    v8::ValueDeserializer missing(isolate(), data.get(), bytes.second);
+    ASSERT_TRUE(missing.ReadHeader(context).FromMaybe(false));
+    EXPECT_TRUE(missing.ReadValue(context).IsEmpty());
+    EXPECT_TRUE(catcher.HasCaught());
+}
+
 TEST_F(V8CompatSafety, SerializedValuesKeepIdentityAndOwnProperties)
 {
     auto input = eval(R"JS((() => {

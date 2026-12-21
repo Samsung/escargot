@@ -3063,12 +3063,23 @@ private:
     Type m_type;
 };
 
+constexpr uint32_t CurrentValueSerializerFormatVersion()
+{
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+    return 13;
+#else
+    return 15;
+#endif
+}
+
 class ValueSerializer {
 public:
     class Delegate {
     public:
         virtual ~Delegate() = default;
         virtual void ThrowDataCloneError(Local<String> message) = 0;
+        virtual bool HasCustomHostObject(Isolate* isolate);
+        virtual Maybe<bool> IsHostObject(Isolate* isolate, Local<Object> object);
         virtual Maybe<bool> WriteHostObject(Isolate* isolate, Local<Object> object);
         virtual Maybe<uint32_t> GetSharedArrayBufferId(
             Isolate* isolate, Local<SharedArrayBuffer> buffer);
@@ -3086,6 +3097,8 @@ public:
     void WriteUint32(uint32_t value);
     void WriteUint64(uint64_t value);
     void WriteDouble(double value);
+    void TransferArrayBuffer(uint32_t id, Local<ArrayBuffer> buffer);
+    void SetTreatArrayBufferViewsAsHostObjects(bool mode);
     void WriteRawBytes(const void* source, size_t length);
 
 private:
@@ -3109,6 +3122,9 @@ public:
     ~ValueDeserializer();
     Maybe<bool> ReadHeader(Local<Context> context);
     MaybeLocal<Value> ReadValue(Local<Context> context);
+    void TransferArrayBuffer(uint32_t id, Local<ArrayBuffer> buffer);
+    void TransferSharedArrayBuffer(uint32_t id, Local<SharedArrayBuffer> buffer);
+    void SetSupportsLegacyWireFormat(bool mode);
     uint32_t GetWireFormatVersion() const;
     bool ReadUint32(uint32_t* value);
     bool ReadUint64(uint64_t* value);

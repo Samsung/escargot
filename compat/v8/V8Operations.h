@@ -141,6 +141,7 @@ public:
     static StringRef* detailString(ExecutionStateRef* state, ValueRef* value);
     static StringRef* functionToString(ExecutionStateRef* state, ValueRef* function);
     static bool isAsyncFunction(ValueRef* value);
+    static bool isIteratorObject(ObjectRef* object);
     static bool isGeneratorObject(ValueRef* value);
     static BigIntRef* bigIntFromWords(ExecutionStateRef* state, int signBit, int wordCount, const uint64_t* words);
     static int bigIntWordCount(BigIntRef* value);

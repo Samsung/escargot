@@ -47,6 +47,11 @@ bool V8Operations::isAsyncFunction(ValueRef* value)
         && v.asPointerValue()->asScriptFunctionObject()->interpretedCodeBlock()->isAsync();
 }
 
+bool V8Operations::isIteratorObject(ObjectRef* object)
+{
+    return toImpl(object)->isIteratorObject();
+}
+
 bool V8Operations::isGeneratorObject(ValueRef* value)
 {
     auto v = toImpl(value);
