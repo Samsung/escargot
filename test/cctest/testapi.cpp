@@ -11934,6 +11934,54 @@ TEST_F(V8CompatSafety, DeclinedInterceptorsPreserveOrdinaryAndVirtualAttributes)
                     ->IsTrue());
 }
 
+TEST_F(V8CompatSafety, AbortPolicySeesOnlyExceptionsEscapingJavaScript)
+{
+    int count = 0;
+    isolate()->SetData(0, &count);
+    isolate()->SetAbortOnUncaughtExceptionCallback([](v8::Isolate* isolate) {
+        ++*static_cast<int*>(isolate->GetData(0));
+        return false;
+    });
+    v8::V8::SetFlagsFromString("--abort-on-uncaught-exception");
+    {
+        v8::TryCatch caught(isolate());
+        EXPECT_FALSE(run("try { throw 1 } catch (e) {}", context).IsEmpty());
+        EXPECT_EQ(count, 0);
+        EXPECT_TRUE(run("throw 2", context).IsEmpty());
+        EXPECT_TRUE(caught.HasCaught());
+        EXPECT_EQ(count, 1);
+        caught.Reset();
+        EXPECT_TRUE(run("function (", context).IsEmpty());
+        EXPECT_TRUE(caught.HasCaught());
+        EXPECT_EQ(count, 2);
+    }
+    v8::V8::SetFlagsFromString("--no-abort-on-uncaught-exception");
+    isolate()->SetAbortOnUncaughtExceptionCallback(nullptr);
+    isolate()->SetData(0, nullptr);
+}
+
+TEST_F(V8CompatSafety, FatalApiCallbackMarksOnlyTheEnteredIsolateDead)
+{
+    v8::Isolate::CreateParams params;
+    params.fatal_error_callback = [](const char* location, const char* message) {
+        EXPECT_STREQ(location, "v8::ToLocalChecked");
+        EXPECT_STREQ(message, "Empty MaybeLocal");
+        auto* isolate = v8::Isolate::GetCurrent();
+        EXPECT_FALSE(isolate->IsDead());
+        ++*static_cast<int*>(isolate->GetData(0));
+    };
+    std::unique_ptr<v8::Isolate, DisposeIsolate> other(v8::Isolate::New(params));
+    int count = 0;
+    {
+        v8::Isolate::Scope entered(other.get());
+        other->SetData(0, &count);
+        EXPECT_TRUE(v8::MaybeLocal<v8::Value>().ToLocalChecked().IsEmpty());
+        EXPECT_EQ(count, 1);
+        EXPECT_TRUE(other->IsDead());
+    }
+    EXPECT_FALSE(isolate()->IsDead());
+}
+
 TEST_F(V8CompatSafety, ExceptionPropagationPreservesOriginalAndIdentifiesCallback)
 {
     auto base = v8::FunctionTemplate::New(isolate());

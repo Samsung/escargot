@@ -35,6 +35,16 @@ namespace v8 {
 
 class Isolate;
 class CppHeap;
+
+namespace detail {
+struct Failure {
+    static void api(const char* location, const char* message);
+    [[noreturn]] static void fatal(const char* file, int line, const char* message);
+    [[noreturn]] static void outOfMemory(Isolate* isolate, const char* location);
+    static void check(const char* file, int line, const char* message);
+};
+} // namespace detail
+
 class SnapshotCreator;
 class ExternalResourceVisitor;
 class PersistentHandleVisitor;
@@ -268,9 +278,8 @@ public:
     Local<T> FromMaybe(Local<T> fallback) const { return IsEmpty() ? fallback : m_value; }
     Local<T> ToLocalChecked() const
     {
-        if (IsEmpty()) {
-            std::abort();
-        }
+        if (IsEmpty())
+            detail::Failure::api("v8::ToLocalChecked", "Empty MaybeLocal");
         return m_value;
     }
 
@@ -299,9 +308,22 @@ public:
         return true;
     }
     T FromMaybe(T fallback) const { return m_value.value_or(fallback); }
-    T FromJust() const { return m_value.value(); }
+    T FromJust() const
+    {
+        if (m_value)
+            return m_value.value();
+        detail::Failure::api("v8::FromJust", "Maybe value is Nothing");
+        if constexpr (std::is_default_constructible_v<T>)
+            return T{};
+        else
+            detail::Failure::fatal(__FILE__, __LINE__, "Missing non-default-constructible Maybe value");
+    }
     T ToChecked() const { return FromJust(); }
-    void Check() const { (void)m_value.value(); }
+    void Check() const
+    {
+        if (!m_value)
+            detail::Failure::api("v8::FromJust", "Maybe value is Nothing");
+    }
 
 private:
     Optional<T> m_value;
@@ -318,7 +340,7 @@ public:
     void Check() const
     {
         if (!m_valid)
-            std::abort();
+            detail::Failure::api("v8::FromJust", "Maybe value is Nothing");
     }
 
 private:
@@ -365,7 +387,7 @@ public:
     Isolate* owner() const
     {
         if (!m_owner.has_value())
-            std::abort();
+            detail::Failure::fatal(__FILE__, __LINE__, "Local handle has no owning isolate");
         return m_owner.value();
     }
 
@@ -2054,7 +2076,27 @@ enum class MicrotasksPolicy { kExplicit,
                               kAuto };
 
 using FatalErrorCallback = void (*)(const char*, const char*);
+using DcheckErrorCallback = void (*)(const char*, int, const char*);
+using V8FatalErrorCallback = void (*)(const char*, int, const char*);
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+using OOMErrorCallback = void (*)(const char*, bool);
+#else
 using OOMErrorCallback = void (*)(const char*, const OOMDetails&);
+#endif
+enum class CrashKeyId {
+    kIsolateAddress,
+    kReadonlySpaceFirstPageAddress,
+    kMapSpaceFirstPageAddress,
+#if !defined(ESCARGOT_V8_COMPAT_COBALT)
+    kOldSpaceFirstPageAddress,
+    kCodeRangeBaseAddress,
+#endif
+    kCodeSpaceFirstPageAddress,
+    kDumpType,
+    kSnapshotChecksumCalculated,
+    kSnapshotChecksumExpected
+};
+using AddCrashKeyCallback = void (*)(CrashKeyId, const std::string&);
 using PrepareStackTraceCallback = MaybeLocal<Value> (*)(Local<Context>, Local<Value>, Local<Array>);
 enum class PromiseHookType { kInit,
                              kResolve,
@@ -2124,6 +2166,11 @@ public:
         if (value)
             m_value = value;
     }
+    PointerField& operator=(T* value)
+    {
+        m_value = value ? Optional<T*>(value) : std::nullopt;
+        return *this;
+    }
     T* unwrap() const { return m_value.value_or(nullptr); }
     operator T*() const { return unwrap(); }
     T* operator->() const { return unwrap(); }
@@ -2132,6 +2179,11 @@ private:
     Optional<T*> m_value;
 };
 } // namespace detail
+
+struct OOMDetails {
+    bool is_heap_oom = false;
+    detail::PointerField<const char> detail;
+};
 
 class ResourceConstraints {
 public:
@@ -2335,6 +2387,8 @@ public:
         }
         bool allow_atomics_wait;
         ResourceConstraints constraints;
+        detail::PointerField<std::remove_pointer_t<FatalErrorCallback>> fatal_error_callback;
+        detail::PointerField<std::remove_pointer_t<OOMErrorCallback>> oom_error_callback;
         detail::PointerField<std::remove_pointer_t<CounterLookupCallback>> counter_lookup_callback;
         detail::PointerField<std::remove_pointer_t<CreateHistogramCallback>> create_histogram_callback;
         detail::PointerField<std::remove_pointer_t<AddHistogramSampleCallback>> add_histogram_sample_callback;
@@ -2427,6 +2481,10 @@ public:
     void SetRAILMode(RAILMode mode);
     bool IdleNotificationDeadline(double deadlineInSeconds);
     bool IsDead();
+    void SetFatalErrorHandler(FatalErrorCallback callback);
+    void SetOOMErrorHandler(OOMErrorCallback callback);
+    void SetAddCrashKeyCallback(AddCrashKeyCallback callback);
+    void SetAbortOnUncaughtExceptionCallback(AbortOnUncaughtExceptionCallback callback);
     bool HasPendingBackgroundTasks();
     void MemoryPressureNotification(MemoryPressureLevel level);
     int ContextDisposedNotification(bool dependentContext = true);
@@ -2628,6 +2686,7 @@ private:
     void visitHeapRoots(const std::function<void(Data*)>& visitor);
     void scheduleMeasurements();
     void completeMeasurements();
+    friend struct detail::Failure;
     void collectGarbage(bool lowMemory, StackState stackState, bool minor = false);
     void checkEmbedderRoots();
     void resetEmbedderRoots();
@@ -2687,7 +2746,7 @@ public:
     {
         // A nested scope may allocate, but it must release all of its handles.
         if (HandleScope::NumberOfHandles(m_isolate) != m_start)
-            std::abort();
+            detail::Failure::check(__FILE__, __LINE__, "Handle created inside a sealed handle scope");
     }
     SealHandleScope(const SealHandleScope&) = delete;
     SealHandleScope& operator=(const SealHandleScope&) = delete;
@@ -3403,14 +3462,14 @@ public:
     void* GetInternalField(int index) const
     {
         if (index < 0 || index >= kEmbedderFieldsInWeakCallback) {
-            std::abort();
+            detail::Failure::fatal(__FILE__, __LINE__, "Invalid weak callback field index");
         }
         return m_fields[index].value_or(nullptr);
     }
     void SetSecondPassCallback(Callback callback) const
     {
         if (!m_secondPass.has_value()) {
-            std::abort();
+            detail::Failure::fatal(__FILE__, __LINE__, "Second pass callback already running");
         }
         *m_secondPass.value() = callback;
     }
@@ -3503,7 +3562,7 @@ public:
                  WeakCallbackType type)
     {
         if (callback == nullptr) {
-            std::abort();
+            detail::Failure::fatal(__FILE__, __LINE__, "Missing first pass callback");
         }
         auto* record = prepareWeak(type);
         if (record == nullptr) {
@@ -3577,12 +3636,12 @@ private:
         }
         // Native object/resource finalizers are not resurrection-safe yet.
         if (type == WeakCallbackType::kFinalizer) {
-            std::abort();
+            detail::Failure::fatal(__FILE__, __LINE__, "Resurrecting native finalizers is unsupported");
         }
         ClearWeak();
         auto* target = m_value->escargotValue();
         if (target == nullptr || !(target->isObject() || target->isSymbol() || target->isString())) {
-            std::abort();
+            detail::Failure::fatal(__FILE__, __LINE__, "Invalid weak handle target");
         }
         auto* record = new Finalizer{ this, m_value->owner(), target, {}, {}, type };
         m_finalizer = record;
@@ -3614,7 +3673,7 @@ private:
             record->invoke(record->isolate, fields);
             // V8 requires Reset() in the first-pass callback.
             if (!record->detached) {
-                std::abort();
+                detail::Failure::fatal(__FILE__, __LINE__, "First pass callback must reset the handle");
             }
         } else {
             record->isolate->recordPhantomReset();
@@ -3908,7 +3967,7 @@ protected:
         m_minorSurvivals = other.m_minorSurvivals;
         // V8 forbids copying handles with finalization callbacks.
         if (other.m_finalizer.has_value())
-            std::abort();
+            detail::Failure::fatal(__FILE__, __LINE__, "Cannot copy a traced handle with a finalizer");
         if (!other.IsEmpty()) {
             m_isolate = other.m_isolate;
             m_value.reset(other.m_value->clone());
@@ -4260,6 +4319,9 @@ private:
 
 class V8 {
 public:
+    static void SetDcheckErrorHandler(DcheckErrorCallback callback);
+    static void SetFatalErrorHandler(V8FatalErrorCallback callback);
+    static void SetFatalMemoryErrorCallback(OOMErrorCallback callback);
     static bool InitializeICU(const char* dataFile = nullptr) { return InitializeICUDefaultLocation(nullptr, dataFile); }
     static bool InitializeICUDefaultLocation(const char* executable, const char* dataFile = nullptr);
     static void InitializeExternalStartupData(const char* directory);

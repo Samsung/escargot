@@ -135,6 +135,11 @@ bool g_optimizeForSize = false;
 std::atomic<bool> g_perContextSharedArrayBuffer{ false };
 std::atomic<bool> g_trackHeapObjects{ false };
 std::atomic<bool> g_reclaimUnmodifiedWrappers{ true };
+std::atomic<bool> g_abortOnUncaughtException{ false };
+std::atomic<internal::Optional<DcheckErrorCallback>> g_dcheckHandler{};
+std::atomic<internal::Optional<V8FatalErrorCallback>> g_fatalHandler{};
+std::atomic<internal::Optional<OOMErrorCallback>> g_outOfMemoryHandler{};
+thread_local bool g_reportingFailure = false;
 Optional<Platform*> g_v8Platform;
 std::mutex g_platformMutex;
 thread_local Optional<Isolate*> g_currentIsolate;
@@ -750,6 +755,11 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     int stackTraceLimit = 0;
     Optional<PrepareStackTraceCallback> prepareStackTrace;
     Optional<ExceptionPropagationCallback> exceptionPropagation;
+    Optional<FatalErrorCallback> fatalErrorHandler;
+    Optional<OOMErrorCallback> outOfMemoryHandler;
+    Optional<AbortOnUncaughtExceptionCallback> abortOnUncaught;
+    bool reportingUncaught = false;
+    bool fatalError = false;
     bool reportingException = false;
     Optional<TryCatch*> currentTryCatch;
     struct GCListeners {
@@ -3164,7 +3174,7 @@ Local<FunctionTemplate> FunctionTemplate::New(Isolate* isolate,
                                               int length, ConstructorBehavior behavior, SideEffectType)
 {
     if (length < 0) {
-        std::abort();
+        detail::Failure::fatal(__FILE__, __LINE__, "Invalid function template length");
     }
     auto* reference = Escargot::FunctionTemplateRef::create(
         Escargot::AtomicStringRef::emptyAtomicString(), static_cast<size_t>(length), true, behavior == ConstructorBehavior::kAllow,
@@ -3445,8 +3455,10 @@ void Isolate::Deinitialize()
 {
     if (!m_impl)
         return;
-    if (IsInUse() || ownerThread() != std::this_thread::get_id())
-        std::abort();
+    if (IsInUse() || ownerThread() != std::this_thread::get_id()) {
+        detail::Failure::api("v8::Isolate::Deinitialize()", "Deinitializing the isolate that is entered by a thread");
+        return;
+    }
     if (m_impl->stats) {
         Escargot::V8Operations::setActivityListener(escargotVM(), nullptr, nullptr);
         DumpAndResetStats();
@@ -3542,7 +3554,7 @@ Isolate* Isolate::New(const CreateParams& params)
 void Isolate::Initialize(Isolate* isolate, const CreateParams& params)
 {
     if (isolate->m_impl)
-        std::abort();
+        detail::Failure::fatal(__FILE__, __LINE__, "Isolate already initialized");
     bool optimizeForSize;
     {
         std::lock_guard<std::mutex> lock(g_platformMutex);
@@ -3562,6 +3574,8 @@ void Isolate::Initialize(Isolate* isolate, const CreateParams& params)
     }
     ++g_threadIsolateCount;
     isolate->initializeVM({});
+    isolate->SetFatalErrorHandler(params.fatal_error_callback.unwrap());
+    isolate->SetOOMErrorHandler(params.oom_error_callback.unwrap());
     isolate->SetAllowAtomicsWait(params.allow_atomics_wait);
     if (auto callback = params.counter_lookup_callback.unwrap())
         isolate->SetCounterFunction(callback);
@@ -3610,12 +3624,16 @@ Isolate* Isolate::GetCurrent()
 void Isolate::Free(Isolate* isolate)
 {
     if (isolate->m_impl)
-        std::abort();
+        detail::Failure::fatal(__FILE__, __LINE__, "Isolate must be deinitialized before free");
     delete isolate;
 }
 
 void Isolate::Dispose()
 {
+    if (m_impl && (IsInUse() || ownerThread() != std::this_thread::get_id())) {
+        detail::Failure::api("v8::Isolate::Dispose()", "Disposing the isolate that is entered by a thread");
+        return;
+    }
     Deinitialize();
     Free(this);
 }
@@ -3713,7 +3731,7 @@ Context::BackupIncumbentScope::~BackupIncumbentScope()
 {
     auto& incumbent = m_context->GetIsolate()->m_impl->incumbent;
     if (incumbent != this)
-        std::abort();
+        detail::Failure::fatal(__FILE__, __LINE__, "Unbalanced backup incumbent scope");
     incumbent = m_previous;
 }
 
@@ -4126,9 +4144,113 @@ bool Isolate::IdleNotificationDeadline(double deadlineInSeconds)
     return true;
 }
 
+void V8::SetDcheckErrorHandler(DcheckErrorCallback callback)
+{
+    g_dcheckHandler.store(internal::Optional<DcheckErrorCallback>(callback));
+}
+
+void V8::SetFatalErrorHandler(V8FatalErrorCallback callback)
+{
+    g_fatalHandler.store(internal::Optional<V8FatalErrorCallback>(callback));
+}
+
+void V8::SetFatalMemoryErrorCallback(OOMErrorCallback callback)
+{
+    g_outOfMemoryHandler.store(internal::Optional<OOMErrorCallback>(callback));
+}
+
+void Isolate::SetFatalErrorHandler(FatalErrorCallback callback)
+{
+    m_impl->fatalErrorHandler = callback ? Optional<FatalErrorCallback>(callback) : std::nullopt;
+}
+
+void Isolate::SetOOMErrorHandler(OOMErrorCallback callback)
+{
+    m_impl->outOfMemoryHandler = callback ? Optional<OOMErrorCallback>(callback) : std::nullopt;
+}
+
+void Isolate::SetAbortOnUncaughtExceptionCallback(AbortOnUncaughtExceptionCallback callback)
+{
+    m_impl->abortOnUncaught = callback ? Optional<AbortOnUncaughtExceptionCallback>(callback) : std::nullopt;
+}
+
+void Isolate::SetAddCrashKeyCallback(AddCrashKeyCallback callback)
+{
+    // BDWGC does not have V8's segregated spaces or executable code range.
+    if (callback) {
+        std::ostringstream address;
+        address << "0x" << std::hex << reinterpret_cast<uintptr_t>(this);
+        callback(CrashKeyId::kIsolateAddress, address.str());
+    }
+}
+
+void detail::Failure::api(const char* location, const char* message)
+{
+    auto* isolate = Isolate::GetCurrent();
+    if (isolate && isolate->m_impl && isolate->m_impl->fatalErrorHandler && !g_reportingFailure) {
+        g_reportingFailure = true;
+        isolate->m_impl->fatalErrorHandler.value()(location, message);
+        isolate->m_impl->fatalError = true;
+        g_reportingFailure = false;
+        return;
+    }
+    std::fprintf(stderr, "Fatal error in %s\n%s\n", location, message);
+    std::abort();
+}
+
+void detail::Failure::check(const char* file, int line, const char* message)
+{
+    if (auto callback = g_dcheckHandler.load().unwrap()) {
+        if (!g_reportingFailure) {
+            g_reportingFailure = true;
+            callback(file, line, message);
+            g_reportingFailure = false;
+            return;
+        }
+    }
+    fatal(file, line, message);
+}
+
+void detail::Failure::fatal(const char* file, int line, const char* message)
+{
+    if (auto callback = g_fatalHandler.load().unwrap()) {
+        if (!g_reportingFailure) {
+            g_reportingFailure = true;
+            callback(file, line, message);
+        }
+    }
+    std::fprintf(stderr, "Fatal error in %s at line %d\n%s\n", file, line, message);
+    std::abort();
+}
+
+void detail::Failure::outOfMemory(Isolate* isolate, const char* location)
+{
+    // Backing stores are external allocations. Keep the failure path free
+    // of further allocations, including construction of JavaScript errors.
+    if (g_reportingFailure)
+        std::abort();
+    g_reportingFailure = true;
+    auto notify = [location](OOMErrorCallback callback) {
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+        callback(location, false);
+#else
+        callback(location, OOMDetails{});
+#endif
+    };
+    if (isolate->m_impl->outOfMemoryHandler)
+        notify(isolate->m_impl->outOfMemoryHandler.value());
+    else if (isolate->m_impl->fatalErrorHandler)
+        isolate->m_impl->fatalErrorHandler.value()(location, "Allocation failed - process out of memory");
+    isolate->m_impl->fatalError = true;
+    if (auto callback = g_outOfMemoryHandler.load().unwrap())
+        notify(callback);
+    g_reportingFailure = false;
+    fatal(__FILE__, __LINE__, "Process out of memory");
+}
+
 bool Isolate::IsDead()
 {
-    return !m_impl;
+    return !m_impl || m_impl->fatalError;
 }
 
 bool Isolate::HasPendingBackgroundTasks()
@@ -4432,7 +4554,7 @@ void splitHeapSize(size_t size, size_t& old, size_t& young)
 void ResourceConstraints::ConfigureDefaultsFromHeapSize(size_t initial, size_t maximum)
 {
     if (initial > maximum)
-        std::abort();
+        detail::Failure::fatal(__FILE__, __LINE__, "Initial heap size exceeds the maximum");
     if (!maximum)
         return;
     splitHeapSize(maximum, m_maxOld, m_maxYoung);
@@ -4474,10 +4596,10 @@ void Isolate::configureHeapBudget(const ResourceConstraints& constraints)
 void Isolate::AddNearHeapLimitCallback(NearHeapLimitCallback callback, void* data)
 {
     if (!callback || m_impl->limitCallbacks.size() >= 100)
-        std::abort();
+        detail::Failure::fatal(__FILE__, __LINE__, "Invalid near heap limit callback registration");
     for (auto& entry : m_impl->limitCallbacks) {
         if (entry.callback == callback)
-            std::abort();
+            detail::Failure::fatal(__FILE__, __LINE__, "Duplicate near heap limit callback");
     }
     m_impl->limitCallbacks.push_back({ callback, data });
 }
@@ -4489,7 +4611,7 @@ void Isolate::RemoveNearHeapLimitCallback(NearHeapLimitCallback callback, size_t
         return entry.callback == callback;
     });
     if (found == entries.end())
-        std::abort();
+        detail::Failure::fatal(__FILE__, __LINE__, "Missing near heap limit callback");
     entries.erase(found);
     if (heapLimit) {
         size_t live = m_impl->lastLiveBytes;
@@ -5629,14 +5751,33 @@ void Isolate::reportParseError(Local<Context> context, Escargot::ScriptSourceRef
                                Optional<const ScriptOrigin*> origin,
                                const Escargot::ScriptParserRef::InitializeScriptResult& parsed)
 {
+    // The lexer prefixes its description with the line number. V8
+    // carries the location separately on Message, including origin offsets.
+    auto* description = parsed.parseErrorMessage;
+    std::string prefix = "Line " + std::to_string(parsed.errorLine) + ": ";
+    if (description->length() >= prefix.size()) {
+        size_t i = 0;
+        while (i < prefix.size() && description->charAt(i) == prefix[i])
+            ++i;
+        if (i == prefix.size())
+            description = description->substring(i, description->length());
+    }
     auto error = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
         [](Escargot::ExecutionStateRef* state, Escargot::ErrorObjectRef::Code code,
            Escargot::StringRef* message) -> Escargot::ValueRef* {
             return Escargot::ErrorObjectRef::create(state, code, message);
         },
-        parsed.parseErrorCode, parsed.parseErrorMessage);
+        parsed.parseErrorCode, description);
     setException(error.isSuccessful() ? error.result : error.error.value());
+    if (error.isSuccessful()) {
+        std::string text;
+        {
+            TryCatch formatting(this);
+            text = error.result->toStringWithoutException(context->escargotContext())->toStdUTF8String();
+        }
+        m_impl->exceptionInfo.text = std::move(text);
+    }
     auto& info = m_impl->exceptionInfo;
     info.source.parse = std::make_shared<Message::ParseSource>();
     auto& saved = *info.source.parse;
@@ -5717,11 +5858,39 @@ void Isolate::dispatchExceptionMessage()
     captureException();
     auto handler = m_impl->currentTryCatch;
     auto pending = peekException();
-    if ((!handler || handler.value()->IsVerbose()) && !m_impl->messageListeners.empty() && pending) {
+    if (pending && g_abortOnUncaughtException && !m_impl->reportingUncaught) {
+        // A C++ TryCatch is an external catcher. JavaScript handlers have
+        // already run before the evaluator propagates an error here.
+        m_impl->reportingUncaught = true;
+        bool abort = true;
+        if (m_impl->abortOnUncaught) {
+            TryCatch reporting(this);
+            abort = m_impl->abortOnUncaught.value()(this);
+        }
+        m_impl->reportingUncaught = false;
+        if (abort) {
+            std::fprintf(stderr, "Uncaught %s\n", m_impl->exceptionInfo.text.c_str());
+            std::abort();
+        }
+    }
+    if ((!handler || handler.value()->IsVerbose()) && pending) {
         Scope isolateScope(this);
         HandleScope handles(this);
         Local<Message> message = exceptionMessage();
         Local<Value> exception = wrapValue(pending.value());
+        if (m_impl->messageListeners.empty()) {
+            auto text = message->Get()->escargotValue()->asString()->toStdUTF8String();
+            int position = message->GetStartPosition();
+            if (position >= 0) {
+                auto resource = message->GetScriptOrigin().ResourceName();
+                auto name = !resource.IsEmpty() && resource->IsString()
+                    ? resource->escargotValue()->asString()->toStdUTF8String()
+                    : "<unknown>";
+                std::printf("%s:%d: %s\n", name.c_str(), position, text.c_str());
+            } else {
+                std::printf("%s\n", text.c_str());
+            }
+        }
         auto listeners = m_impl->messageListeners;
         for (const auto& listener : listeners) {
             if (listener.levels & kMessageError) {
@@ -5830,7 +5999,7 @@ Unlocker::~Unlocker()
 void Isolate::Enter()
 {
     if (ownerThread() != std::this_thread::get_id())
-        std::abort();
+        detail::Failure::fatal(__FILE__, __LINE__, "Isolate entered on a non-owner thread");
     m_impl->previousIsolates.push_back(g_currentIsolate);
     if (!g_currentIsolate)
         g_nativeStackLimit = Escargot::V8Operations::stackLimit();
@@ -5841,7 +6010,7 @@ void Isolate::Enter()
 void Isolate::Exit()
 {
     if (g_currentIsolate != this || m_impl->previousIsolates.empty())
-        std::abort();
+        detail::Failure::fatal(__FILE__, __LINE__, "Cannot exit an isolate that was never entered");
     g_currentIsolate = m_impl->previousIsolates.back();
     m_impl->previousIsolates.pop_back();
     Escargot::V8Operations::applyStackLimit(g_nativeStackLimit, g_currentIsolate ? (*g_currentIsolate)->m_impl->requestedStackLimit : 0);
@@ -6043,8 +6212,10 @@ void Context::Exit()
 {
     auto& impl = *m_isolate->m_impl;
     if (impl.enteredContexts.empty() || !impl.enteredContext
-        || impl.enteredContext.value()->escargotContext() != escargotContext())
-        std::abort();
+        || impl.enteredContext.value()->escargotContext() != escargotContext()) {
+        detail::Failure::api("v8::Context::Exit()", "Cannot exit non-entered context");
+        return;
+    }
     auto& entry = impl.enteredContexts.back();
     impl.currentContext = entry.previous;
     impl.enteredContext = entry.previousEntered;
@@ -6215,7 +6386,7 @@ Context::Scope::~Scope()
     m_context->Exit();
     auto& impl = *m_context->GetIsolate()->m_impl;
     if (impl.currentContext != m_previous || impl.enteredContext != m_previousEntered)
-        std::abort();
+        detail::Failure::fatal(__FILE__, __LINE__, "Unbalanced context scope");
 }
 
 Script::Script(Escargot::ScriptRef* script)
@@ -7016,6 +7187,10 @@ static bool applyFlag(std::string flag)
     std::replace(flag.begin(), flag.end(), '_', '-');
     if (flag == "--optimize-for-size")
         g_optimizeForSize = true;
+    else if (flag == "--abort-on-uncaught-exception")
+        g_abortOnUncaughtException = true;
+    else if (flag == "--no-abort-on-uncaught-exception" || flag == "--noabort-on-uncaught-exception")
+        g_abortOnUncaughtException = false;
     else if (flag == "--reclaim-unmodified-wrappers")
         g_reclaimUnmodifiedWrappers = true;
     else if (flag == "--no-reclaim-unmodified-wrappers" || flag == "--noreclaim-unmodified-wrappers")
@@ -7089,6 +7264,10 @@ bool V8::Dispose()
     g_perContextSharedArrayBuffer = false;
     g_reclaimUnmodifiedWrappers = true;
     detail::RuntimeStats::resetFlags();
+    g_abortOnUncaughtException = false;
+    g_dcheckHandler.store({});
+    g_fatalHandler.store({});
+    g_outOfMemoryHandler.store({});
     g_optimizeForSize = false;
     lock.unlock();
     detail::clearExtensions();

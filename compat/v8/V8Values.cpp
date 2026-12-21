@@ -119,15 +119,19 @@ int64_t Integer::Value() const
 
 Int32* Int32::Cast(v8::Value* value)
 {
-    if (!value->IsInt32())
-        std::abort();
+    if (!value->IsInt32()) {
+        detail::Failure::api("v8::Int32::Cast", "Value is not a 32-bit signed integer");
+        return nullptr;
+    }
     return value->owner()->makeLocal<Int32>(value->escargotValue()).get();
 }
 
 Uint32* Uint32::Cast(v8::Value* value)
 {
-    if (!value->IsUint32())
-        std::abort();
+    if (!value->IsUint32()) {
+        detail::Failure::api("v8::Uint32::Cast", "Value is not a 32-bit unsigned integer");
+        return nullptr;
+    }
     return value->owner()->makeLocal<Uint32>(value->escargotValue()).get();
 }
 

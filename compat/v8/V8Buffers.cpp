@@ -116,8 +116,12 @@ std::unique_ptr<BackingStore> allocateStore(Isolate* isolate, AllocatorOwner all
         if (!size || data)
             return takeOwnership<Buffer>(isolate, std::move(allocator), data, size);
     }
-    if (onFailure == BackingStoreOnFailureMode::kOutOfMemory)
-        std::abort();
+    if (onFailure == BackingStoreOnFailureMode::kOutOfMemory) {
+        if constexpr (std::is_same_v<Buffer, ArrayBuffer>)
+            detail::Failure::outOfMemory(isolate, "v8::ArrayBuffer::NewBackingStore");
+        else
+            detail::Failure::outOfMemory(isolate, "v8::SharedArrayBuffer::NewBackingStore");
+    }
     return {};
 }
 
@@ -180,7 +184,12 @@ v8::Data* ArrayBuffer::clone() const
 
 Local<ArrayBuffer> ArrayBuffer::New(Isolate* isolate, size_t size, BackingStoreInitializationMode mode)
 {
-    return MaybeNew(isolate, size, mode).FromMaybe(Local<ArrayBuffer>());
+    if (isolate->GetCurrentContext().IsEmpty())
+        return {};
+    Local<ArrayBuffer> buffer;
+    if (!MaybeNew(isolate, size, mode).ToLocal(&buffer))
+        detail::Failure::outOfMemory(isolate, "v8::ArrayBuffer::New");
+    return buffer;
 }
 
 MaybeLocal<ArrayBuffer> ArrayBuffer::MaybeNew(Isolate* isolate, size_t size, BackingStoreInitializationMode mode)
@@ -207,7 +216,16 @@ v8::Data* SharedArrayBuffer::clone() const
 
 Local<SharedArrayBuffer> SharedArrayBuffer::New(Isolate* isolate, size_t size, BackingStoreInitializationMode mode)
 {
-    return MaybeNew(isolate, size, mode).FromMaybe(Local<SharedArrayBuffer>());
+    if (isolate->GetCurrentContext().IsEmpty())
+        return {};
+#if !defined(ENABLE_THREADING)
+    return {};
+#else
+    Local<SharedArrayBuffer> buffer;
+    if (!MaybeNew(isolate, size, mode).ToLocal(&buffer))
+        detail::Failure::outOfMemory(isolate, "v8::SharedArrayBuffer::New");
+    return buffer;
+#endif
 }
 
 MaybeLocal<SharedArrayBuffer> SharedArrayBuffer::MaybeNew(Isolate* isolate, size_t size, BackingStoreInitializationMode mode)
