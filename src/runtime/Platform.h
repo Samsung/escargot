@@ -113,6 +113,10 @@ public:
     // simply not colliding with the macro token.
     virtual const char* tzName(int index) = 0;
 #endif
+
+    virtual void finalizeImportMeta(ExecutionState&, Script*, Object*)
+    {
+    }
 };
 } // namespace Escargot
 

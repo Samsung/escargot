@@ -40,6 +40,7 @@ class Script : public gc {
 #if defined(ESCARGOT_V8_COMPAT)
     friend class V8Operations;
     Optional<V8ScriptMetadata*> m_embedderMetadata;
+    void inheritImportOptions(Script* source);
     Value executeWithBindings(ExecutionState& state, bool eval, bool strict, Optional<Object*> bindings);
 #endif
     friend class ScriptParser;
@@ -206,6 +207,7 @@ public:
         , m_scopeSharingCache(nullptr)
         , m_topCodeBlock(nullptr)
         , m_moduleData(moduleData)
+        , m_hostDefinedData(nullptr)
         , m_originSourceLineOffset(originLineOffset)
     {
         // srcName should have valid string (empty string for no name)
@@ -229,6 +231,25 @@ public:
     String* sourceCode()
     {
         return m_source->string();
+    }
+
+    void inheritHostDefinedData(Script* source)
+    {
+        m_hostDefinedData = source->m_hostDefinedData;
+#if defined(ESCARGOT_V8_COMPAT)
+        if (source->m_embedderMetadata)
+            inheritImportOptions(source);
+#endif
+    }
+
+    void setHostDefinedData(Optional<void*> data)
+    {
+        m_hostDefinedData = data;
+    }
+
+    Optional<void*> hostDefinedData()
+    {
+        return m_hostDefinedData;
     }
 
     InterpretedCodeBlock* topCodeBlock()
@@ -367,6 +388,7 @@ private:
     Optional<CodeBlockScopeCache*> m_scopeSharingCache;
     InterpretedCodeBlock* m_topCodeBlock;
     ModuleData* m_moduleData;
+    Optional<void*> m_hostDefinedData;
 
     // original source code's start line offset
     // default value is zero, but it has other value for source codes manipulated by `createFunctionScript`

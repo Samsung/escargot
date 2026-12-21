@@ -339,6 +339,13 @@ public:
         loadedModules.push_back(std::make_tuple(path, relatedContext, PersistentRefHolder<ScriptRef>(loadedModule)));
     }
 
+    void finalizeImportMeta(ExecutionStateRef* state, ScriptRef* script, ObjectRef* importMeta) override
+    {
+        if (script->src()->equals(StringRef::createFromASCII(__FILE__))) {
+            importMeta->defineDataProperty(state, StringRef::createFromASCII("hostValue"), ValueRef::create(42), true, true, true);
+        }
+    }
+
     virtual void hostImportModuleDynamically(ContextRef* relatedContext, ScriptRef* referrer, StringRef* src, ModuleType type, PromiseObjectRef* promise) override
     {
         LoadModuleResult loadedModuleResult = onLoadModule(relatedContext, referrer, src, type);
@@ -431,7 +438,8 @@ int main(int argc, char* argv[])
 
     testing::InitGoogleTest(&argc, argv);
 
-    Globals::initialize(new ShellPlatform());
+    auto* platform = new ShellPlatform();
+    Globals::initialize(platform);
 
     Memory::setGCFrequency(24);
 
@@ -440,6 +448,9 @@ int main(int argc, char* argv[])
 
     const int testResult = RUN_ALL_TESTS();
 
+    // Cached scripts keep their contexts alive until the platform is deleted.
+    // Release those roots before Globals::finalize() runs the final collection.
+    platform->loadedModules.clear();
     g_context.release();
     g_instance.release();
     Globals::finalize();
@@ -6918,6 +6929,48 @@ TEST(Evaluator, DynamicImportFromIndirectEval)
     auto* filename = StringRef::createFromASCII("indirect-eval-import.js");
     evalScript(context.get(), StringRef::createFromASCII(source), filename, false);
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("importRejected"), filename, false), "true");
+}
+
+TEST(Evaluator, HostFinalizesImportMeta)
+{
+    auto context = ContextRef::create(g_instance.get());
+    const char source[] = R"JS(
+        globalThis.hostImportMetaResult = import.meta.hostValue === 42
+            && import.meta.url.endsWith("testapi.cpp");
+    )JS";
+    auto* filename = StringRef::createFromASCII(__FILE__);
+    evalScript(context.get(), StringRef::createFromASCII(source), filename, true);
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("hostImportMetaResult"), StringRef::createFromASCII("verify.js"), false), "true");
+}
+
+TEST(Evaluator, ScriptHostDefinedData)
+{
+    auto context = ContextRef::create(g_instance.get());
+    auto result = Evaluator::execute(context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        EXPECT_FALSE(state->resolveOuterScript());
+        auto* context = state->context();
+        auto name = StringRef::createFromASCII("activeScriptData");
+        FunctionObjectRef::NativeFunctionInfo info(AtomicStringRef::create(context, name), [](ExecutionStateRef* state, ValueRef*, size_t, ValueRef**, bool) -> ValueRef* {
+                auto script = state->resolveOuterScript();
+                return script && script->hostDefinedData()
+                    ? static_cast<ValueRef*>(script->hostDefinedData())
+                    : ValueRef::createUndefined(); }, 0, true, false);
+        context->globalObject()->defineDataProperty(state, name, FunctionObjectRef::create(state, info), true, true, true);
+        auto* source = StringRef::createFromASCII(R"JS(
+            (function() { return activeScriptData().sentinel; })()
+                + Function("return activeScriptData().sentinel")()
+                + (0, eval)("activeScriptData().sentinel")
+        )JS");
+        auto script = context->scriptParser()->initializeScript(source, StringRef::emptyString()).script.value();
+        EXPECT_EQ(script->hostDefinedData(), nullptr);
+        auto data = ObjectRef::create(state);
+        data->defineDataProperty(state, StringRef::createFromASCII("sentinel"), ValueRef::create(42), true, true, true);
+        script->setHostDefinedData(data);
+        Memory::gc();
+        return script->execute(state);
+    });
+    ASSERT_TRUE(result.isSuccessful());
+    EXPECT_EQ(result.result->asInt32(), 126);
 }
 
 TEST(Evaluator, MathPowNegativeSubnormalBase)

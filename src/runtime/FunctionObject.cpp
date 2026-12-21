@@ -263,19 +263,23 @@ FunctionObject::FunctionSource FunctionObject::createDynamicFunctionScript(Execu
     ScriptParser parser(state.context());
     String* srcName = sourceName;
 
-    // find srcName through outer script except internal source
+    Optional<Script*> referringScript;
+    // The invoking script supplies the source name and same-realm host data.
     if (!isInternalSource && !srcName->length()) {
-        auto script = state.resolveOuterScript();
-        if (script) {
-            srcName = script->srcName();
+        auto outer = state.resolveOuterScript();
+        if (outer) {
+            srcName = outer->srcName();
+            if (outer->context() == state.context()) {
+                referringScript = outer;
+            }
         }
     }
 
     Script* script = parser.initializeScript(nullptr, 0, ScriptSource::createFromString(scriptSource), srcName, nullptr, false, false, false, false, false, allowSuperCall, false, true, false).scriptThrowsExceptionIfParseError(state);
+    if (referringScript)
+        script->inheritHostDefinedData(referringScript.value());
 
 #if defined(ESCARGOT_V8_COMPAT)
-    if (!isInternalSource)
-        V8SourcePolicy::inheritImportOptions(state, script);
     if (original != scriptSource) {
         auto* top = script->topCodeBlock();
         if (!top->hasChildren() || top->children().size() != 1)

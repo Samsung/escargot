@@ -123,7 +123,7 @@ public:
 
     Optional<Value> resolve(ExecutionState& state, Value value, Optional<JobCheckpoint*> checkpoint = {});
     void fulfill(ExecutionState& state, Value value, Optional<JobCheckpoint*> checkpoint = {});
-    void reject(ExecutionState& state, Value reason, Optional<JobCheckpoint*> checkpoint = {});
+    void reject(ExecutionState& state, Value reason, Optional<JobCheckpoint*> checkpoint = {}, bool reportUnhandled = true);
 
     typedef Vector<PromiseReaction, GCUtil::gc_malloc_allocator<PromiseReaction> > Reactions;
     void triggerPromiseReactions(ExecutionState& state, Reactions& reactions, Optional<JobCheckpoint*> checkpoint = {});

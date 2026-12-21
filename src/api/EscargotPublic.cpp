@@ -191,6 +191,11 @@ public:
         m_platform->hostImportModuleDynamically(toRef(relatedContext), toRef(referrer), toRef(src), static_cast<Escargot::PlatformRef::ModuleType>(type), toRef(promise));
     }
 
+    virtual void finalizeImportMeta(ExecutionState& state, Script* script, Object* importMeta) override
+    {
+        m_platform->finalizeImportMeta(toRef(&state), toRef(script), toRef(importMeta));
+    }
+
     virtual bool canBlockExecution(Context* relatedContext) override
     {
         return m_platform->canBlockExecution(toRef(relatedContext));
@@ -3968,6 +3973,12 @@ GCManagedVector<FunctionObjectRef*> ExecutionStateRef::resolveCallstack()
     return result;
 }
 
+OptionalRef<ScriptRef> ExecutionStateRef::resolveOuterScript()
+{
+    auto script = toImpl(this)->resolveOuterScript();
+    return script ? toRef(script.value()) : nullptr;
+}
+
 GlobalObjectRef* ExecutionStateRef::resolveCallerLexicalGlobalObject()
 {
     ASSERT(toImpl(this)->parent());
@@ -5803,6 +5814,16 @@ StringRef* ScriptRef::sourceCode()
 ScriptSourceRef* ScriptRef::source()
 {
     return toRef(toImpl(this)->source());
+}
+
+void ScriptRef::setHostDefinedData(void* data)
+{
+    toImpl(this)->setHostDefinedData(data);
+}
+
+void* ScriptRef::hostDefinedData()
+{
+    return toImpl(this)->hostDefinedData().unwrap();
 }
 
 ContextRef* ScriptRef::context()

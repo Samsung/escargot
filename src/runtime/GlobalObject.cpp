@@ -439,10 +439,12 @@ Value GlobalObject::eval(ExecutionState& state, const Value& arg)
         }
         ScriptParser parser(state.context());
         bool strictFromOutside = false;
-        Script* script = parser.initializeScript(nullptr, 0, ScriptSource::createFromString(source.asString()), state.context()->staticStrings().lazyEvalCode().string(), nullptr, false, true, false, false, strictFromOutside, false, false, false, true).scriptThrowsExceptionIfParseError(state);
-#if defined(ESCARGOT_V8_COMPAT)
-        V8SourcePolicy::inheritImportOptions(state, script);
-#endif
+        auto outer = state.resolveOuterScript();
+        bool inherit = outer && outer->context() == m_context;
+        auto* sourceName = inherit && outer->hostDefinedData() ? outer->srcName() : state.context()->staticStrings().lazyEvalCode().string();
+        Script* script = parser.initializeScript(nullptr, 0, ScriptSource::createFromString(source.asString()), sourceName, nullptr, false, true, false, false, strictFromOutside, false, false, false, true).scriptThrowsExceptionIfParseError(state);
+        if (inherit)
+            script->inheritHostDefinedData(outer.value());
         // In case of indirect call, use global execution context
         ExtendedExecutionState stateForNewGlobal(m_context);
         return script->execute(stateForNewGlobal, true, script->topCodeBlock()->isStrict());

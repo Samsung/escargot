@@ -6079,6 +6079,9 @@ static Value callDynamicImportResolved(ExecutionState& state, Value thisValue, s
         if (!s->isExecuted()) {
             s->execute(state);
         }
+        if (s->wasThereErrorOnModuleEvaluation()) {
+            state.throwException(s->moduleEvaluationError());
+        }
         return Value(s->getModuleNamespace(state));
     },
                          outerPromise->m_loadedScript.value());
@@ -6349,6 +6352,8 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
         Optional<Script*> referencingScriptOrModule = sourceScript;
         while (sourceScript->topCodeBlock()->isEvalCode() || sourceScript->topCodeBlock()->isEvalCodeInFunction()) {
             Optional<InterpretedCodeBlock*> parent = sourceScript->topCodeBlock()->parent();
+            if (!parent && sourceScript->hostDefinedData())
+                break;
             if (!parent) {
                 // Indirect eval has no platform referrer, but the generated
                 // script may still carry the caller's host import options.

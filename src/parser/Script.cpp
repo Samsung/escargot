@@ -55,6 +55,7 @@ void* Script::operator new(size_t size)
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_packedFunctionBodies));
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_scopeSharingCache));
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_moduleData));
+        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_hostDefinedData));
         descr = GC_make_descriptor(obj_bitmap, GC_WORD_LEN(Script));
         typeInited = true;
     }
@@ -727,7 +728,13 @@ Script::ModuleExecutionResult Script::moduleLinking(ExecutionState& state)
     // Let stack be a new empty List.
     std::vector<Script*> stack;
     // Let result be InnerModuleInstantiation(module, stack, 0).
-    ModuleExecutionResult result = innerModuleLinking(state, stack, 0);
+    ModuleExecutionResult result = [&]() {
+        try {
+            return innerModuleLinking(state, stack, 0);
+        } catch (const Value& error) {
+            return ModuleExecutionResult(true, error);
+        }
+    }();
     // If result is an abrupt completion, then
     if (result.gotException) {
         // For each module m in stack, do
@@ -888,8 +895,9 @@ Script::ModuleExecutionResult Script::moduleEvaluation(ExecutionState& state)
             stack[i]->moduleData()->m_evaluationError = EncodedValue(result.value);
         }
         // Perform ! Call(capability.[[Reject]], undefined, « result.[[Value]] »).
-        Value arg = result.value;
-        Object::call(state, capability.m_rejectFunction, Value(), 1, &arg);
+        // The host reports this error or rejects the public import() promise.
+        // The internal module evaluation promise does not enter host tracking.
+        capability.m_promise->asPromiseObject()->reject(state, result.value, {}, false);
     } else {
         // Otherwise,
         // Assert: module.[[Status]] is "evaluated" and module.[[EvaluationError]] is undefined.
@@ -1079,7 +1087,13 @@ Value Script::moduleInitializeEnvironment(ExecutionState& state)
             StringBuilder builder;
             builder.appendString("The export binding '");
             builder.appendString(e.m_exportName.value().string());
-            builder.appendString("' is ambiguous");
+            builder.appendString("' in module '");
+            builder.appendString(srcName());
+            if (resolution.m_type == ResolveExportResult::Null) {
+                builder.appendString("' cannot be resolved");
+            } else {
+                builder.appendString("' is ambiguous");
+            }
             return ErrorObject::createBuiltinError(state, ErrorCode::SyntaxError, builder.finalize(&state)->toNonGCUTF8StringData().data());
         }
         // Assert: resolution is a ResolvedBinding Record.
@@ -1425,6 +1439,7 @@ Object* Script::importMetaProperty(ExecutionState& state)
         {
             importMeta->defineOwnProperty(state, state.context()->staticStrings().lazyURL(),
                                           ObjectPropertyDescriptor(Value(srcName()), ObjectPropertyDescriptor::AllPresent));
+            Global::platform()->finalizeImportMeta(state, this, importMeta);
         }
 
         // Set module.[[ImportMeta]] to importMeta.
