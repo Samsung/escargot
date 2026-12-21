@@ -121,7 +121,10 @@ struct StringBufferAccessData {
     // should be allocated on the stack
     MAKE_STACK_ALLOCATED();
 
-    bool has8BitContent;
+    // A one-byte flag leaves the rest of this stack word indeterminate.
+    // A stale address in that padding can retain an unrelated weak target
+    // when the conservative collector scans the interpreter's frame.
+    uintptr_t has8BitContent;
     size_t length;
     union {
         const void* buffer;
