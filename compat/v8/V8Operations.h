@@ -55,6 +55,13 @@ public:
     static void resolveModule(ScriptRef* script, size_t index, OptionalRef<ScriptRef> target);
     static bool hasTopLevelAwait(ScriptRef* script);
     static ValueRef* evaluateModule(ExecutionStateRef* state, ScriptRef* script);
+    static ValueRef* continuationData(VMInstanceRef* vm);
+    static void setContinuationData(VMInstanceRef* vm, ValueRef* value);
+    static uint32_t contextSlotCount(ContextRef* context);
+    static ValueRef* contextSlot(ContextRef* context, uint32_t index);
+    static OptionalRef<void> contextPointer(ContextRef* context, uint32_t index);
+    static void setContextSlot(ContextRef* context, uint32_t index, ValueRef* value, OptionalRef<void> pointer);
+    static ObjectRef* extrasBindingObject(ExecutionStateRef* state);
     static bool promiseHasHandler(PromiseObjectRef* promise);
     static void markPromiseAsHandled(PromiseObjectRef* promise);
     struct FunctionInfo {

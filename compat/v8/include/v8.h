@@ -763,6 +763,8 @@ public:
     MaybeLocal<Context> GetCreationContext(Isolate* isolate);
     Local<Context> GetCreationContextChecked();
     Local<Context> GetCreationContextChecked(Isolate* isolate);
+    void* GetAlignedPointerFromEmbedderDataInCreationContext(int index);
+    void* GetAlignedPointerFromEmbedderDataInCreationContext(Isolate* isolate, int index);
     Local<Context> CreationContext();
     bool IsCallable() const { return escargotValue()->isCallable(); }
     bool IsConstructor() const { return escargotValue()->isConstructible(); }
@@ -1734,6 +1736,8 @@ public:
     static int GetNumberOfDataSlots();
     void SetData(uint32_t slot, void* data);
     void* GetData(uint32_t slot) const;
+    Local<Value> GetContinuationPreservedEmbedderData();
+    void SetContinuationPreservedEmbedderData(Local<Value> data);
     void GetHeapStatistics(HeapStatistics* statistics) const;
     void AddGCPrologueCallback(GCCallback callback);
     void AddGCEpilogueCallback(GCCallback callback);
@@ -1954,6 +1958,16 @@ public:
     void Enter();
     void Exit();
     Local<Object> Global();
+    enum EmbedderDataFields { kDebugIdIndex = 0 };
+    uint32_t GetNumberOfEmbedderDataFields() const;
+    Local<Value> GetEmbedderData(int index);
+    void SetEmbedderData(int index, Local<Value> value);
+    void* GetAlignedPointerFromEmbedderData(int index);
+    void* GetAlignedPointerFromEmbedderData(Isolate* isolate, int index);
+    void SetAlignedPointerInEmbedderData(int index, void* value);
+    Local<Object> GetExtrasBindingObject();
+    Local<Value> GetContinuationPreservedEmbedderData() const { return m_isolate->GetContinuationPreservedEmbedderData(); }
+    void SetContinuationPreservedEmbedderData(Local<Value> data) { m_isolate->SetContinuationPreservedEmbedderData(data); }
     void AllowCodeGenerationFromStrings(bool allow);
     bool IsCodeGenerationFromStringsAllowed() const;
     void SetErrorMessageForCodeGenerationFromStrings(Local<String> message);

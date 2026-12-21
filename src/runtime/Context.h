@@ -89,6 +89,9 @@ class Context : public gc {
     friend class SandBox;
     friend struct OpcodeTable;
     friend class ContextRef;
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+#endif
     friend class VirtualIdDisabler;
 #if defined(ENABLE_CODE_CACHE)
     friend class CodeCacheWriter;
@@ -458,6 +461,9 @@ private:
     RegExpLegacyFeatures m_regexpLegacyFeatures;
 
     InstantiatedFunctionObjects m_instantiatedFunctionObjects;
+#if defined(ESCARGOT_V8_COMPAT)
+    Optional<struct V8ContextData*> m_embedderData;
+#endif
 
 #ifdef ESCARGOT_DEBUGGER
     // debugger support

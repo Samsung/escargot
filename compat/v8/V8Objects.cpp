@@ -314,4 +314,74 @@ Local<Object> Object::Clone()
         .FromMaybe({});
 }
 
+void* Object::GetAlignedPointerFromEmbedderDataInCreationContext(int index)
+{
+    return GetAlignedPointerFromEmbedderDataInCreationContext(owner(), index);
+}
+
+void* Object::GetAlignedPointerFromEmbedderDataInCreationContext(Isolate* isolate, int index)
+{
+    if (owner() != isolate)
+        return nullptr;
+    HandleScope handles(isolate);
+    Local<Context> context;
+    if (!GetCreationContext(isolate).ToLocal(&context))
+        return nullptr;
+    return context->GetAlignedPointerFromEmbedderData(index);
+}
+
+uint32_t Context::GetNumberOfEmbedderDataFields() const
+{
+    return V8Operations::contextSlotCount(escargotContext());
+}
+
+Local<Value> Context::GetEmbedderData(int index)
+{
+    if (index < 0)
+        return {};
+    return m_isolate->wrapValue(V8Operations::contextSlot(escargotContext(), index));
+}
+
+void Context::SetEmbedderData(int index, Local<Value> value)
+{
+    if (index < 0 || value.IsEmpty() || value->owner() != m_isolate)
+        return;
+    V8Operations::setContextSlot(escargotContext(), index, value->escargotValue(), nullptr);
+}
+
+void* Context::GetAlignedPointerFromEmbedderData(int index)
+{
+    return GetAlignedPointerFromEmbedderData(m_isolate, index);
+}
+
+void* Context::GetAlignedPointerFromEmbedderData(Isolate* isolate, int index)
+{
+    if (isolate != m_isolate || index < 0)
+        return nullptr;
+    return V8Operations::contextPointer(escargotContext(), index).get();
+}
+
+void Context::SetAlignedPointerInEmbedderData(int index, void* value)
+{
+    if (index < 0 || (reinterpret_cast<uintptr_t>(value) & 1))
+        return;
+    V8Operations::setContextSlot(escargotContext(), index, Escargot::ValueRef::createUndefined(), value);
+}
+
+Local<Object> Context::GetExtrasBindingObject()
+{
+    return detail::evaluateLocal<Object>(Local<Context>(this), V8Operations::extrasBindingObject).FromMaybe({});
+}
+
+Local<Value> Isolate::GetContinuationPreservedEmbedderData()
+{
+    return wrapValue(V8Operations::continuationData(escargotVM()));
+}
+
+void Isolate::SetContinuationPreservedEmbedderData(Local<Value> data)
+{
+    if (!data.IsEmpty() && data->owner() == this)
+        V8Operations::setContinuationData(escargotVM(), data->escargotValue());
+}
+
 } // namespace v8

@@ -27,6 +27,10 @@ namespace Escargot {
 
 class PromiseObject;
 
+#if defined(ESCARGOT_V8_COMPAT)
+struct V8ContinuationData;
+#endif
+
 struct PromiseReaction {
 public:
     struct Capability {
@@ -74,6 +78,9 @@ public:
 
     Capability m_capability;
     Object* m_handler;
+#if defined(ESCARGOT_V8_COMPAT)
+    Optional<V8ContinuationData*> m_continuationData;
+#endif
 };
 
 class PromiseObject : public DerivedObject {

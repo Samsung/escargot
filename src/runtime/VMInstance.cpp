@@ -203,6 +203,9 @@ void* VMInstance::operator new(size_t size)
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_regexpCache));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_regexpOptionStringCache));
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_jobQueue));
+#if defined(ESCARGOT_V8_COMPAT)
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_continuationData));
+#endif
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_controlFlowRecordPool.m_head));
 #if defined(ENABLE_INTL)
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_intlAvailableLocales));
@@ -1116,7 +1119,16 @@ bool VMInstance::hasPendingJob()
 
 SandBox::SandBoxResult VMInstance::executePendingJob()
 {
-    return m_jobQueue->nextJob()->run();
+    auto* job = m_jobQueue->nextJob();
+#if defined(ESCARGOT_V8_COMPAT)
+    struct RestoreContinuation {
+        VMInstance* vm;
+        Optional<V8ContinuationData*> previous;
+        ~RestoreContinuation() { vm->setContinuationData(previous); }
+    } restore{ this, m_continuationData };
+    m_continuationData = job->continuationData();
+#endif
+    return job->run();
 }
 
 bool VMInstance::hasPendingJobFromAnotherThread()

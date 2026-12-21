@@ -9605,6 +9605,66 @@ TEST_F(V8CompatSafety, IsolateEntryAndTaggedHandleLifetime)
     EXPECT_TRUE(visitor.handle.IsEmpty());
 }
 
+TEST_F(V8CompatSafety, EmbedderDataBelongsToTheCreationContext)
+{
+    int tag = 0;
+    int otherTag = 0;
+    EXPECT_EQ(context->GetNumberOfEmbedderDataFields(), 0u);
+    {
+        v8::HandleScope handles(isolate());
+        context->SetEmbedderData(3, eval("({ x: 42 })"));
+        context->SetAlignedPointerInEmbedderData(5, &tag);
+        context->SetAlignedPointerInEmbedderData(4, nullptr);
+        context->GetExtrasBindingObject()->Set(context, str("value"), str("kept")).Check();
+    }
+    isolate()->LowMemoryNotification();
+    EXPECT_EQ(context->GetNumberOfEmbedderDataFields(), 6u);
+    EXPECT_TRUE(context->GetEmbedderData(0)->IsUndefined());
+    EXPECT_EQ(context->GetAlignedPointerFromEmbedderData(4), nullptr);
+    auto object = context->GetEmbedderData(3).As<v8::Object>();
+    EXPECT_EQ(text(object->Get(context, str("x")).ToLocalChecked()), "42");
+    auto extras = context->GetExtrasBindingObject();
+    EXPECT_TRUE(extras->GetPrototype()->IsNull());
+    EXPECT_EQ(text(extras->Get(context, str("value")).ToLocalChecked()), "kept");
+    {
+        auto other = v8::Context::New(isolate());
+        v8::Context::Scope scope(other);
+        other->SetAlignedPointerInEmbedderData(5, &otherTag);
+        EXPECT_EQ(object->GetAlignedPointerFromEmbedderDataInCreationContext(isolate(), 5), &tag);
+        EXPECT_EQ(other->GetAlignedPointerFromEmbedderData(5), &otherTag);
+        EXPECT_TRUE(other->GetEmbedderData(3)->IsUndefined());
+        EXPECT_NE(other->GetExtrasBindingObject(), extras);
+    }
+    context->SetEmbedderData(5, str("new"));
+    EXPECT_EQ(context->GetAlignedPointerFromEmbedderData(5), nullptr);
+    EXPECT_EQ(text(context->GetEmbedderData(5)), "new");
+}
+
+TEST_F(V8CompatSafety, ContinuationsRestoreRegistrationData)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    expose("readData", v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                           info.GetReturnValue().Set(info.GetIsolate()->GetContinuationPreservedEmbedderData());
+                       }).ToLocalChecked());
+    EXPECT_TRUE(isolate()->GetContinuationPreservedEmbedderData()->IsUndefined());
+    {
+        v8::HandleScope handles(isolate());
+        isolate()->SetContinuationPreservedEmbedderData(str("register"));
+        eval("var events = [], settle; let p = new Promise(f => settle = f);"
+             "p.then(() => events.push(readData()));"
+             "(async () => { await p; events.push(readData()) })()");
+        isolate()->SetContinuationPreservedEmbedderData(str("resolve"));
+        eval("settle(); Promise.resolve().then(() => events.push(readData()))");
+        isolate()->SetContinuationPreservedEmbedderData(str("queue"));
+        isolate()->EnqueueMicrotask(eval("() => events.push(readData())").As<v8::Function>());
+    }
+    isolate()->SetContinuationPreservedEmbedderData(str("drain"));
+    isolate()->LowMemoryNotification();
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(text(eval("events.join()")), "register,register,resolve,queue");
+    EXPECT_EQ(text(isolate()->GetContinuationPreservedEmbedderData()), "drain");
+}
+
 TEST_F(V8CompatSafety, ContextEntryRestoresTheCaller)
 {
     v8::Persistent<v8::Context> second;

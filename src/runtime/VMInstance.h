@@ -33,6 +33,9 @@ namespace Escargot {
 class Context;
 class CodeBlock;
 class JobQueue;
+#if defined(ESCARGOT_V8_COMPAT)
+struct V8ContinuationData;
+#endif
 class Job;
 class FinalizationRegistryCleanupJob;
 class Symbol;
@@ -312,6 +315,10 @@ public:
         return m_jobQueue;
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    Optional<V8ContinuationData*> continuationData() const { return m_continuationData; }
+    void setContinuationData(Optional<V8ContinuationData*> data) { m_continuationData = data; }
+#endif
     void enqueueJob(Job* job);
     // called from a GC finalizer: allocation-free; see JobQueue::enqueueJobFromFinalizer
     void enqueueFinalizationRegistryCleanupJob(FinalizationRegistryCleanupJob* job);
@@ -678,6 +685,9 @@ private:
 
     // job queue
     JobQueue* m_jobQueue;
+#if defined(ESCARGOT_V8_COMPAT)
+    Optional<V8ContinuationData*> m_continuationData;
+#endif
 
     ControlFlowRecordPool m_controlFlowRecordPool;
 

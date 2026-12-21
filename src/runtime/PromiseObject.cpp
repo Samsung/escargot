@@ -213,6 +213,12 @@ Optional<Object*> PromiseObject::then(ExecutionState& state, Value onFulfilledVa
     switch (this->state()) {
     case PromiseObject::PromiseState::Pending: {
         appendReaction(onFulfilled, onRejected, capability);
+#if defined(ESCARGOT_V8_COMPAT)
+        // A pending promise may settle in a different asynchronous context.
+        auto data = state.context()->vmInstance()->continuationData();
+        m_fulfillReactions.vector().back().m_continuationData = data;
+        m_rejectReactions.vector().back().m_continuationData = data;
+#endif
         break;
     }
     case PromiseObject::PromiseState::FulFilled: {
@@ -244,7 +250,11 @@ Optional<Object*> PromiseObject::then(ExecutionState& state, Value onFulfilledVa
 void PromiseObject::triggerPromiseReactions(ExecutionState& state, PromiseObject::Reactions& reactions, Optional<JobCheckpoint*> checkpoint)
 {
     for (size_t i = 0; i < reactions.size(); i++) {
-        state.context()->vmInstance()->enqueueJob(new PromiseReactionJob(state.context(), reactions[i], m_promiseResult));
+        auto* job = new PromiseReactionJob(state.context(), reactions[i], m_promiseResult);
+#if defined(ESCARGOT_V8_COMPAT)
+        job->setContinuationData(reactions[i].m_continuationData);
+#endif
+        state.context()->vmInstance()->enqueueJob(job);
         if (checkpoint.hasValue()) {
             checkpoint.value()->run(state);
         }

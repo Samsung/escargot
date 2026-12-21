@@ -974,4 +974,86 @@ void V8Operations::markPromiseAsHandled(PromiseObjectRef* promise)
     toImpl(promise)->markAsHandled();
 }
 
+// JavaScript values belong to the context, so values referencing that
+// same context can be collected with it. Native addresses are opaque.
+struct V8ContextData : public gc {
+    ValueVector slots;
+    Vector<Optional<void*>, GCUtil::gc_malloc_atomic_allocator<Optional<void*>>> pointers;
+    Optional<Object*> extras;
+
+    static V8ContextData* ensure(Optional<V8ContextData*>& data)
+    {
+        if (!data)
+            data = new V8ContextData();
+        return data.value();
+    }
+};
+
+uint32_t V8Operations::contextSlotCount(ContextRef* context)
+{
+    auto data = toImpl(context)->m_embedderData;
+    return data ? static_cast<uint32_t>(data->slots.size()) : 0;
+}
+
+ValueRef* V8Operations::contextSlot(ContextRef* context, uint32_t index)
+{
+    auto data = toImpl(context)->m_embedderData;
+    if (!data || index >= data->slots.size())
+        return ValueRef::createUndefined();
+    return toRef(data->slots[index]);
+}
+
+OptionalRef<void> V8Operations::contextPointer(ContextRef* context, uint32_t index)
+{
+    auto data = toImpl(context)->m_embedderData;
+    if (!data || index >= data->pointers.size())
+        return nullptr;
+    return data->pointers[index].unwrap();
+}
+
+void V8Operations::setContextSlot(ContextRef* context, uint32_t index, ValueRef* value, OptionalRef<void> pointer)
+{
+    auto* data = V8ContextData::ensure(toImpl(context)->m_embedderData);
+    if (index >= data->slots.size())
+        data->slots.resize(index + 1);
+    data->slots[index] = toImpl(value);
+    if (pointer && index >= data->pointers.size())
+        data->pointers.resize(index + 1);
+    if (index < data->pointers.size())
+        data->pointers[index] = pointer.get();
+}
+
+ObjectRef* V8Operations::extrasBindingObject(ExecutionStateRef* state)
+{
+    auto& exec = *toImpl(state);
+    auto* data = V8ContextData::ensure(exec.context()->m_embedderData);
+    if (!data->extras)
+        data->extras = new Object(exec, Object::PrototypeIsNull);
+    return toRef(data->extras.value());
+}
+
+struct V8ContinuationData : public gc {
+    explicit V8ContinuationData(Value value)
+        : value(value)
+    {
+    }
+    Value value;
+};
+
+ValueRef* V8Operations::continuationData(VMInstanceRef* vm)
+{
+    auto data = toImpl(vm)->continuationData();
+    return data ? toRef(data->value) : ValueRef::createUndefined();
+}
+
+void V8Operations::setContinuationData(VMInstanceRef* vm, ValueRef* value)
+{
+    auto* instance = toImpl(vm);
+    if (value->isUndefined()) {
+        instance->setContinuationData(nullptr);
+    } else {
+        instance->setContinuationData(new V8ContinuationData(toImpl(value)));
+    }
+}
+
 } // namespace Escargot

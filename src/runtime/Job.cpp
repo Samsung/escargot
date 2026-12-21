@@ -26,6 +26,13 @@
 
 namespace Escargot {
 
+#if defined(ESCARGOT_V8_COMPAT)
+Optional<V8ContinuationData*> Job::captureContinuation(Context* context)
+{
+    return context->vmInstance()->continuationData();
+}
+#endif
+
 SandBox::SandBoxResult PromiseReactionJob::run()
 {
     Context* context = relatedContext();
