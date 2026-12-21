@@ -1265,7 +1265,7 @@ public:
         bool m_isVarDeclaration;
         AtomicString m_localName;
         EncodedValue m_value;
-        ModuleEnvironmentRecord* m_targetRecord;
+        Script* m_targetModule;
         AtomicString m_targetBindingName;
     };
 
@@ -1325,7 +1325,10 @@ public:
         return GC_MALLOC_EXPLICITLY_TYPED(size, descr);
     }
 
-    void createImportBinding(ExecutionState& state, AtomicString localName, ModuleEnvironmentRecord* targetRecord, AtomicString targetBindingName);
+    void createImportBinding(ExecutionState& state, AtomicString localName, Script* targetModule, AtomicString targetBindingName);
+
+private:
+    GetBindingValueResult getImportBindingValue(ExecutionState& state, const ModuleBindingRecord& binding);
 
 protected:
     const ModuleBindingRecordVector& moduleBindings()
