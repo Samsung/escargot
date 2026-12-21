@@ -751,6 +751,10 @@ Script::ModuleExecutionResult Script::innerModuleLinking(ExecutionState& state, 
     ASSERT(md->m_status == ModuleData::Unlinked);
     // Set module.[[Status]] to "linking".
     md->m_status = ModuleData::Linking;
+    // Cyclic imports can refer back to this record before its bindings
+    // are initialized. Allocate it before visiting dependencies.
+    ASSERT(!md->m_moduleRecord);
+    md->m_moduleRecord = new ModuleEnvironmentRecord(this);
     // Set module.[[DFSIndex]] to index.
     md->m_dfsIndex = index;
     // Set module.[[DFSAncestorIndex]] to index.
@@ -890,8 +894,8 @@ Script::ModuleExecutionResult Script::innerModuleEvaluation(ExecutionState& stat
 
     // If module.[[Status]] is "evaluated", then
     if (md->m_status == ModuleData::Evaluated) {
-        // If module.[[EvaluationError]] is undefined, return index.
-        if (!md->m_evaluationError.hasValue() || Value(md->m_evaluationError.value()).isUndefined()) {
+        // A throw of undefined still counts as an evaluation error.
+        if (!md->m_evaluationError.hasValue()) {
             return Script::ModuleExecutionResult(false, Value(index));
         }
         // Otherwise return module.[[EvaluationError]].
@@ -1030,7 +1034,7 @@ Script::ModuleExecutionResult Script::innerModuleEvaluation(ExecutionState& stat
 
 Value Script::moduleInitializeEnvironment(ExecutionState& state)
 {
-    ASSERT(m_moduleData->m_moduleRecord == nullptr);
+    ASSERT(m_moduleData->m_moduleRecord);
 
     // For each ExportEntry Record e in module.[[IndirectExportEntries]], do
     auto& indirectExportEntries = m_moduleData->m_indirectExportEntries;
@@ -1049,8 +1053,7 @@ Value Script::moduleInitializeEnvironment(ExecutionState& state)
         // Assert: resolution is a ResolvedBinding Record.
     }
 
-    ModuleEnvironmentRecord* moduleRecord = new ModuleEnvironmentRecord(this);
-    m_moduleData->m_moduleRecord = moduleRecord;
+    ModuleEnvironmentRecord* moduleRecord = m_moduleData->m_moduleRecord;
 
     const InterpretedCodeBlock::IdentifierInfoVector& vec = m_topCodeBlock->identifierInfos();
     size_t len = vec.size();
@@ -1212,9 +1215,11 @@ void Script::asyncModuleFulfilled(ExecutionState& state, Script* module)
     for (size_t i = 0; i < module->moduleData()->m_asyncParentModules.size(); i++) {
         auto m = module->moduleData()->m_asyncParentModules[i];
         // Decrement m.[[PendingAsyncDependencies]] by 1.
-        m->moduleData()->m_pendingAsyncDependencies = m->moduleData()->m_pendingAsyncDependencies.value() - 1;
+        auto& pending = m->moduleData()->m_pendingAsyncDependencies;
+        ASSERT(pending.hasValue() && pending.value() > 0);
+        pending = pending.value() - 1;
         // If m.[[PendingAsyncDependencies]] is 0 and m.[[EvaluationError]] is empty, then
-        if (m->moduleData()->m_pendingAsyncDependencies && !m->moduleData()->m_evaluationError.hasValue()) {
+        if (!pending.value() && !m->moduleData()->m_evaluationError.hasValue()) {
             // Assert: m.[[AsyncEvaluating]] is true.
             ASSERT(m->moduleData()->m_asyncEvaluating);
             // If m.[[CycleRoot]].[[EvaluationError]] is not empty, return undefined.
@@ -1240,6 +1245,12 @@ void Script::asyncModuleFulfilled(ExecutionState& state, Script* module)
                 }
             }
         }
+    }
+
+    auto& capability = module->moduleData()->m_topLevelCapability;
+    if (capability.hasValue()) {
+        Value result;
+        Object::call(state, capability.value().m_resolveFunction, Value(), 1, &result);
     }
 
     for (size_t i = 0; i < module->moduleData()->m_asyncPendingPromises.size(); i++) {
