@@ -8,6 +8,8 @@
 
 #include "Escargot.h"
 #include "V8Operations.h"
+#include "interpreter/ByteCode.h"
+#include "runtime/SandBox.h"
 #include "parser/CodeBlock.h"
 #include "parser/Lexer.h"
 #include "parser/Script.h"
@@ -45,6 +47,44 @@ bool V8Operations::isAsyncFunction(ValueRef* value)
     auto v = toImpl(value);
     return v.isPointerValue() && v.asPointerValue()->isScriptFunctionObject()
         && v.asPointerValue()->asScriptFunctionObject()->interpretedCodeBlock()->isAsync();
+}
+
+void V8Operations::preserveErrorStack(VMInstanceRef* vm, bool preserve)
+{
+    toImpl(vm)->setPreserveErrorStack(preserve);
+}
+
+GCManagedVector<Evaluator::StackTraceData> V8Operations::errorFrames(ContextRef* context, ErrorObjectRef* error, size_t limit)
+{
+    auto trace = toImpl(error)->stackTraceData();
+    if (!trace || !limit)
+        return {};
+    size_t count = 0;
+    for (size_t i = 0; i < trace->gcValues.size() && count < limit; ++i) {
+        if (trace->nonGCValues[i].byteCodePosition != SIZE_MAX)
+            ++count;
+    }
+    GCManagedVector<Evaluator::StackTraceData> result(count);
+    size_t index = 0;
+    for (size_t i = 0; i < trace->gcValues.size() && index < count; ++i) {
+        size_t pc = trace->nonGCValues[i].byteCodePosition;
+        if (pc == SIZE_MAX)
+            continue;
+        auto* block = trace->gcValues[i].byteCodeBlock;
+        auto* code = block->codeBlock();
+        ByteCodeLOCData data;
+        auto loc = block->computeNodeLOCFromByteCode(toImpl(context), pc, code, &data);
+        auto& frame = result[index++];
+        frame.script = toRef(code->script());
+        frame.srcName = toRef(code->script()->srcName());
+        frame.functionName = toRef(code->functionName().string());
+        frame.loc.index = loc.index;
+        frame.loc.line = loc.line;
+        frame.loc.column = loc.column;
+        frame.isAssociatedWithJavaScriptCode = true;
+        frame.isEval = code->isEvalCode();
+    }
+    return result;
 }
 
 bool V8Operations::isIteratorObject(ObjectRef* object)

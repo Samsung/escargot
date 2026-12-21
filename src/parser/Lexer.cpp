@@ -435,7 +435,7 @@ AtomicString keywordToString(::Escargot::Context* ctx, KeywordKind keyword)
     }
 }
 
-void ErrorHandler::throwError(size_t index, size_t line, size_t col, String* description, ErrorCode code)
+void ErrorHandler::throwError(size_t index, size_t line, size_t col, String* description, ErrorCode code, size_t length)
 {
     UTF16StringDataNonGCStd msg = u"Line ";
     const size_t bufferLength = 64;
@@ -462,6 +462,7 @@ void ErrorHandler::throwError(size_t index, size_t line, size_t col, String* des
 
     esprima::Error* error = new (NoGC) esprima::Error(new UTF16String(msg.data(), msg.length()));
     error->index = index;
+    error->length = length;
     error->lineNumber = line;
     error->column = col;
     error->description = description;

@@ -141,6 +141,8 @@ public:
     static StringRef* detailString(ExecutionStateRef* state, ValueRef* value);
     static StringRef* functionToString(ExecutionStateRef* state, ValueRef* function);
     static bool isAsyncFunction(ValueRef* value);
+    static void preserveErrorStack(VMInstanceRef* vm, bool preserve);
+    static GCManagedVector<Evaluator::StackTraceData> errorFrames(ContextRef* context, ErrorObjectRef* error, size_t limit);
     static bool isIteratorObject(ObjectRef* object);
     static bool isGeneratorObject(ValueRef* value);
     static BigIntRef* bigIntFromWords(ExecutionStateRef* state, int signBit, int wordCount, const uint64_t* words);

@@ -14,12 +14,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <new>
+#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -159,19 +161,31 @@ private:
     Optional<Escargot::ExecutionStateRef*> m_previous;
 };
 
+using ScriptHolder = Escargot::PersistentRefHolder<Escargot::ScriptRef>;
+
 std::vector<StackFrame::Frame> copyFrames(
-    const Escargot::GCManagedVector<Escargot::Evaluator::StackTraceData>& trace)
+    const Escargot::GCManagedVector<Escargot::Evaluator::StackTraceData>& trace, size_t limit)
 {
     std::vector<StackFrame::Frame> result;
-    result.reserve(trace.size());
-    for (size_t i = 0; i < trace.size(); ++i) {
+    result.reserve(std::min(limit, trace.size()));
+    for (size_t i = 0; i < trace.size() && result.size() < limit; ++i) {
         const auto& frame = trace[i];
-        result.push_back({
-            frame.functionName == nullptr ? "" : frame.functionName->toStdUTF8String(),
-            frame.srcName == nullptr ? "" : frame.srcName->toStdUTF8String(),
-            static_cast<int>(frame.loc.line),
-            static_cast<int>(frame.loc.column),
-        });
+        if (!frame.isAssociatedWithJavaScriptCode || frame.loc.line == SIZE_MAX)
+            continue;
+        StackFrame::Frame item;
+        if (frame.functionName)
+            item.functionName = frame.functionName->toStdUTF8String();
+        if (frame.srcName)
+            item.scriptName = frame.srcName->toStdUTF8String();
+        item.line = static_cast<int>(frame.loc.line);
+        item.column = static_cast<int>(frame.loc.column);
+        item.position = frame.loc.index <= INT_MAX ? static_cast<int>(frame.loc.index) : -1;
+        item.constructor = frame.isConstructor;
+        item.eval = frame.isEval;
+        item.user = frame.isAssociatedWithJavaScriptCode;
+        if (auto script = frame.script)
+            item.script = std::make_shared<ScriptHolder>(script.value());
+        result.push_back(std::move(item));
     }
     return result;
 }
@@ -384,6 +398,27 @@ Escargot::ValueRef* runFunctionTemplateCallback(
 
 } // namespace
 
+// A failed parse has no ScriptRef. Retain the source and origin independently
+// of the handles used to compile it, just as for a successfully parsed script.
+struct Message::ParseSource {
+    Escargot::PersistentRefHolder<Escargot::ScriptSourceRef> text;
+    Escargot::PersistentRefHolder<Escargot::ValueRef> resource;
+    Escargot::PersistentRefHolder<Escargot::ValueRef> sourceMap;
+    int lineOffset = 0;
+    int columnOffset = 0;
+    int scriptId = -1;
+    ScriptOriginOptions options;
+};
+
+Optional<Escargot::ScriptSourceRef*> Message::Source::text() const
+{
+    if (script)
+        return script->get()->source();
+    if (parse)
+        return parse->text.get();
+    return {};
+}
+
 struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::thread::id ownerThread = std::this_thread::get_id();
     std::recursive_mutex lockerMutex;
@@ -531,7 +566,13 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::unordered_map<Escargot::StringRef*, ExternalString*> externalStrings;
     bool borrowedVM = false;
     uint64_t nextRegistration = 0;
-    std::vector<std::pair<Isolate::MessageCallback, int>> messageListeners;
+    struct Listener {
+        Isolate::MessageCallback callback;
+        int levels;
+        std::shared_ptr<Escargot::PersistentRefHolder<Escargot::ValueRef>> data;
+    };
+    std::vector<Listener> messageListeners;
+    int stackTraceLimit = 0;
     Optional<TryCatch*> currentTryCatch;
     std::vector<GCCallback> gcPrologueCallbacks;
     std::vector<GCCallback> gcEpilogueCallbacks;
@@ -570,6 +611,8 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
 };
 
 struct TryCatch::Impl {
+    bool captureMessage = true;
+    bool verbose = false;
     Escargot::PersistentRefHolder<Escargot::ValueRef> exception;
     Isolate::Impl::ExceptionInfo info;
     Escargot::PersistentRefHolder<Escargot::ValueRef> previousException;
@@ -2717,6 +2760,9 @@ Isolate::~Isolate()
     Escargot::Memory::enableGC();
     m_impl->wrappers.clear();
     drainWeakSecondPasses();
+    m_impl->heapProfiler.reset();
+    m_impl->messageListeners.clear();
+    m_impl->exceptionInfo = {};
     m_impl->handles.clear();
     m_impl->enteredContexts.clear();
     m_impl->contextSettings.clear();
@@ -2739,6 +2785,8 @@ Isolate::~Isolate()
             finalizeExternalString(string, entry);
         }
     }
+    if (m_impl->stackTraceLimit)
+        Escargot::V8Operations::preserveErrorStack(m_impl->vm.get(), false);
     m_impl->vm.reset(nullptr);
     if (g_currentIsolate == this) {
         g_currentIsolate.reset();
@@ -3041,18 +3089,19 @@ bool Isolate::InContext() const
     return m_impl->currentContext.has_value();
 }
 
-bool Isolate::AddMessageListener(MessageCallback callback)
+bool Isolate::AddMessageListener(MessageCallback callback, Local<Value> data)
 {
-    return AddMessageListenerWithErrorLevel(callback, kMessageError);
+    return AddMessageListenerWithErrorLevel(callback, kMessageError, data);
 }
 
-bool Isolate::AddMessageListenerWithErrorLevel(MessageCallback callback,
-                                               int levels)
+bool Isolate::AddMessageListenerWithErrorLevel(MessageCallback callback, int levels, Local<Value> data)
 {
-    if (callback == nullptr) {
+    if (!callback || (!data.IsEmpty() && data->owner() != this))
         return false;
-    }
-    m_impl->messageListeners.emplace_back(callback, levels);
+    Impl::Listener listener{ callback, levels, {} };
+    if (!data.IsEmpty())
+        listener.data = std::make_shared<Escargot::PersistentRefHolder<Escargot::ValueRef>>(data->escargotValue());
+    m_impl->messageListeners.push_back(std::move(listener));
     return true;
 }
 
@@ -3060,9 +3109,7 @@ void Isolate::RemoveMessageListeners(MessageCallback callback)
 {
     auto& listeners = m_impl->messageListeners;
     listeners.erase(std::remove_if(listeners.begin(), listeners.end(),
-                                   [callback](const auto& entry) {
-                                       return entry.first == callback;
-                                   }),
+                                   [callback](const auto& entry) { return entry.callback == callback; }),
                     listeners.end());
 }
 
@@ -3523,9 +3570,10 @@ Local<Value> Isolate::ThrowException(Local<Value> exception)
     return Undefined(this);
 }
 
-void Isolate::SetCaptureStackTraceForUncaughtExceptions(bool, int)
+void Isolate::SetCaptureStackTraceForUncaughtExceptions(bool capture, int frameLimit, StackTrace::StackTraceOptions)
 {
-    // Escargot records the stack trace in EvaluatorResult on script failure.
+    m_impl->stackTraceLimit = capture ? std::max(0, frameLimit) : 0;
+    Escargot::V8Operations::preserveErrorStack(m_impl->vm.get(), m_impl->stackTraceLimit > 0);
 }
 
 void Isolate::track(Data* value)
@@ -3672,6 +3720,45 @@ void Isolate::recordHandledException(Escargot::ValueRef* value)
     takeException();
 }
 
+void Isolate::reportParseError(Local<Context> context, Escargot::ScriptSourceRef* source,
+                               Optional<const ScriptOrigin*> origin,
+                               const Escargot::ScriptParserRef::InitializeScriptResult& parsed)
+{
+    auto error = Escargot::Evaluator::executeWithDeferredSource(
+        context->escargotContext(),
+        [](Escargot::ExecutionStateRef* state, Escargot::ErrorObjectRef::Code code,
+           Escargot::StringRef* message) -> Escargot::ValueRef* {
+            return Escargot::ErrorObjectRef::create(state, code, message);
+        },
+        parsed.parseErrorCode, parsed.parseErrorMessage);
+    setException(error.isSuccessful() ? error.result : error.error.value());
+    auto& info = m_impl->exceptionInfo;
+    info.source.parse = std::make_shared<Message::ParseSource>();
+    auto& saved = *info.source.parse;
+    saved.text.reset(source);
+    if (origin) {
+        auto& value = *origin.value();
+        if (!value.ResourceName().IsEmpty())
+            saved.resource.reset(value.ResourceName()->escargotValue());
+        if (!value.SourceMapUrl().IsEmpty())
+            saved.sourceMap.reset(value.SourceMapUrl()->escargotValue());
+        saved.lineOffset = value.LineOffset();
+        saved.columnOffset = value.ColumnOffset();
+        saved.options = value.Options();
+        saved.scriptId = value.ScriptId();
+        info.sourceName = value.resourceName();
+    }
+    if (parsed.errorIndex <= source->length()) {
+        info.source.index = parsed.errorIndex;
+        info.source.length = std::min(parsed.errorLength, source->length() - parsed.errorIndex);
+        info.line = static_cast<int>(parsed.errorLine) + saved.lineOffset;
+        info.column = static_cast<int>(parsed.errorIndex - source->lineStart(parsed.errorIndex));
+        if (parsed.errorLine == 1)
+            info.column += saved.columnOffset;
+    }
+    dispatchExceptionMessage();
+}
+
 void Isolate::setException(Escargot::Evaluator::EvaluatorResult& result)
 {
     setException(result.error.value());
@@ -3684,21 +3771,26 @@ void Isolate::setException(Escargot::Evaluator::EvaluatorResult& result)
         }
         m_impl->exceptionInfo.text = std::move(text);
     }
-    m_impl->exceptionInfo.frames = copyFrames(result.stackTrace);
-    if (result.stackTrace.size() != 0) {
-        auto& first = result.stackTrace[0];
-        m_impl->exceptionInfo.sourceName = first.srcName == nullptr
-            ? ""
-            : first.srcName->toStdUTF8String();
-        // Stack frames need locations, but only Message::GetSourceLine
-        // reads text. Keep one source across TryCatch and Message copies.
-        if (first.scriptSource && first.loc.index != SIZE_MAX) {
-            auto& source = m_impl->exceptionInfo.source;
-            source.script = std::make_shared<Escargot::PersistentRefHolder<Escargot::ScriptSourceRef>>(first.scriptSource.value());
-            source.index = first.loc.index;
+    auto& info = m_impl->exceptionInfo;
+    if (m_impl->stackTraceLimit && !context.IsEmpty() && result.error.value()->isErrorObject()) {
+        auto frames = Escargot::V8Operations::errorFrames(context->escargotContext(), result.error.value()->asErrorObject(), m_impl->stackTraceLimit);
+        info.frames = copyFrames(frames, m_impl->stackTraceLimit);
+    }
+    if (m_impl->stackTraceLimit && info.frames.empty())
+        info.frames = copyFrames(result.stackTrace, m_impl->stackTraceLimit);
+    for (size_t i = 0; i < result.stackTrace.size(); ++i) {
+        auto& first = result.stackTrace[i];
+        if (!first.isAssociatedWithJavaScriptCode || first.loc.index == SIZE_MAX)
+            continue;
+        if (first.srcName)
+            info.sourceName = first.srcName->toStdUTF8String();
+        if (first.script) {
+            info.source.script = std::make_shared<ScriptHolder>(first.script.value());
+            info.source.index = first.loc.index;
         }
-        m_impl->exceptionInfo.line = static_cast<int>(first.loc.line);
-        m_impl->exceptionInfo.column = static_cast<int>(first.loc.column);
+        info.line = static_cast<int>(first.loc.line);
+        info.column = static_cast<int>(first.loc.column) - 1;
+        break;
     }
     dispatchExceptionMessage();
 }
@@ -3706,23 +3798,25 @@ void Isolate::setException(Escargot::Evaluator::EvaluatorResult& result)
 void Isolate::dispatchExceptionMessage()
 {
     captureException();
-    if (m_impl->currentTryCatch.has_value() || m_impl->messageListeners.empty()
-        || !peekException().has_value()) {
-        if (m_impl->currentTryCatch.has_value() && m_impl->apiCallDepth == 0) {
-            takeException();
+    auto handler = m_impl->currentTryCatch;
+    auto pending = peekException();
+    if ((!handler || handler.value()->IsVerbose()) && !m_impl->messageListeners.empty() && pending) {
+        Scope isolateScope(this);
+        HandleScope handles(this);
+        Local<Message> message = exceptionMessage();
+        Local<Value> exception = wrapValue(pending.value());
+        auto listeners = m_impl->messageListeners;
+        for (const auto& listener : listeners) {
+            if (listener.levels & kMessageError) {
+                // Listener exceptions must not replace the reported exception.
+                TryCatch reporting(this);
+                auto data = listener.data ? wrapValue(listener.data->get()) : exception;
+                listener.callback(message, data);
+            }
         }
-        return;
     }
-    Scope isolateScope(this);
-    HandleScope handles(this);
-    Local<Message> message = exceptionMessage();
-    Local<Value> exception = wrapValue(peekException().value());
-    auto listeners = m_impl->messageListeners;
-    for (const auto& listener : listeners) {
-        if (listener.second & kMessageError) {
-            listener.first(message, exception);
-        }
-    }
+    if (handler && m_impl->apiCallDepth == 0)
+        takeException();
 }
 
 void Isolate::captureException()
@@ -3730,7 +3824,7 @@ void Isolate::captureException()
     if (m_impl->currentTryCatch.has_value() && m_impl->exception.get()) {
         auto& handler = *m_impl->currentTryCatch.value()->m_impl;
         handler.exception.reset(m_impl->exception.get());
-        handler.info = m_impl->exceptionInfo;
+        handler.info = handler.captureMessage ? m_impl->exceptionInfo : Impl::ExceptionInfo{};
     }
 }
 
@@ -4028,7 +4122,6 @@ Data* Script::clone() const { return new Script(m_script.get()); }
 MaybeLocal<Script> Script::Compile(Local<Context> context, Local<String> source,
                                    const ScriptOrigin* origin)
 {
-    const std::string sourceName = origin == nullptr ? "v8-compat" : origin->resourceName();
     auto* sourceString = source->escargotValue()->asString();
     // Parsed functions retain their source. Use the VM's compressible storage
     // for large scripts so cold source text can be released between calls.
@@ -4045,27 +4138,7 @@ MaybeLocal<Script> Script::Compile(Local<Context> context, Local<String> source,
                   context->GetIsolate()->escargotVM(),
                   static_cast<const char16_t*>(buffer.buffer), buffer.length);
     }
-    auto parsed = context->escargotContext()->scriptParser()->initializeScript(
-        sourceString,
-        Escargot::StringRef::createFromUTF8(sourceName.data(), sourceName.size()));
-    if (!parsed.isSuccessful()) {
-        auto error = Escargot::Evaluator::executeWithDeferredSource(
-            context->escargotContext(),
-            [](Escargot::ExecutionStateRef* state, Escargot::ErrorObjectRef::Code code,
-               Escargot::StringRef* message) -> Escargot::ValueRef* {
-                return Escargot::ErrorObjectRef::create(state, code, message);
-            },
-            parsed.parseErrorCode, parsed.parseErrorMessage);
-        Isolate* isolate = context->GetIsolate();
-        isolate->setException(
-            error.isSuccessful() ? error.result : error.error.value());
-        isolate->m_impl->exceptionInfo.sourceName = sourceName;
-        // The public parser result does not expose error line/column positions.
-        isolate->dispatchExceptionMessage();
-        return {};
-    }
-    detail::attachScriptOrigin(parsed.script.value(), origin);
-    return context->GetIsolate()->makeLocal<Script>(parsed.script.value());
+    return CompileSource(context, Escargot::ScriptSourceRef::createFromString(sourceString), origin);
 }
 
 MaybeLocal<Script> Script::CompileUtf8(Local<Context> context, const char* source,
@@ -4097,16 +4170,7 @@ MaybeLocal<Script> Script::CompileSource(Local<Context> context, Escargot::Scrip
     auto parsed = context->escargotContext()->scriptParser()->initializeScript(
         scriptSource, Escargot::StringRef::createFromUTF8(sourceName.data(), sourceName.size()));
     if (!parsed.isSuccessful()) {
-        auto error = Escargot::Evaluator::executeWithDeferredSource(
-            context->escargotContext(),
-            [](Escargot::ExecutionStateRef* state, Escargot::ErrorObjectRef::Code code,
-               Escargot::StringRef* message) -> Escargot::ValueRef* {
-                return Escargot::ErrorObjectRef::create(state, code, message);
-            },
-            parsed.parseErrorCode, parsed.parseErrorMessage);
-        isolate->setException(error.isSuccessful() ? error.result : error.error.value());
-        isolate->m_impl->exceptionInfo.sourceName = sourceName;
-        isolate->dispatchExceptionMessage();
+        isolate->reportParseError(context, scriptSource, origin ? Optional<const ScriptOrigin*>(origin) : std::nullopt, parsed);
         return {};
     }
     detail::attachScriptOrigin(parsed.script.value(), origin);
@@ -4257,14 +4321,89 @@ Data* StackFrame::clone() const { return new StackFrame(m_frame); }
 
 Local<String> StackFrame::GetFunctionName() const
 {
-    return String::NewFromUtf8(Isolate::GetCurrent(), m_frame.functionName.c_str())
-        .ToLocalChecked();
+    if (m_frame.functionName.empty())
+        return {};
+    return String::NewFromUtf8(owner(), m_frame.functionName.c_str()).ToLocalChecked();
 }
 
 Local<String> StackFrame::GetScriptName() const
 {
-    return String::NewFromUtf8(Isolate::GetCurrent(), m_frame.scriptName.c_str())
-        .ToLocalChecked();
+    if (m_frame.script) {
+        auto info = Escargot::V8Operations::scriptInfo(m_frame.script->get());
+        if (info.resource && info.resource.value()->isString())
+            return owner()->makeLocal<String>(info.resource.value()->asString());
+        return {};
+    }
+    if (m_frame.scriptName.empty())
+        return {};
+    return String::NewFromUtf8(owner(), m_frame.scriptName.c_str()).ToLocalChecked();
+}
+
+Local<String> StackFrame::GetScriptNameOrSourceURL() const
+{
+    if (m_frame.script) {
+        auto url = owner()->makeLocal<UnboundScript>(m_frame.script->get())->GetSourceURL();
+        if (url->IsString())
+            return url.As<String>();
+    }
+    return GetScriptName();
+}
+
+Local<String> StackFrame::GetScriptSource() const
+{
+    if (!m_frame.script)
+        return {};
+    return owner()->makeLocal<String>(m_frame.script->get()->sourceCode());
+}
+
+Local<String> StackFrame::GetScriptSourceMappingURL() const
+{
+    if (!m_frame.script)
+        return {};
+    auto map = owner()->makeLocal<UnboundScript>(m_frame.script->get())->GetSourceMappingURL();
+    return map->IsString() ? map.As<String>() : Local<String>();
+}
+
+int StackFrame::GetScriptId() const
+{
+    return m_frame.script ? Escargot::V8Operations::scriptInfo(m_frame.script->get()).id : UnboundScript::kNoScriptId;
+}
+
+static Location adjustedLocation(Isolate* isolate, const std::shared_ptr<ScriptHolder>& script, int line, int column, int position, bool frame = false)
+{
+    if (script) {
+        if (position >= 0) {
+            size_t start = script->get()->source()->lineStart(position);
+            if (start <= static_cast<size_t>(position))
+                column = position - static_cast<int>(start);
+        }
+        auto info = Escargot::V8Operations::scriptInfo(script->get());
+        if (info.lineOffset || info.columnOffset) {
+            if (frame) {
+                HandleScope handles(isolate);
+                auto url = isolate->makeLocal<UnboundScript>(script->get())->GetSourceURL();
+                if (url->IsString())
+                    return { line, column };
+            }
+            if (!line)
+                column += info.columnOffset;
+            line += info.lineOffset;
+        }
+    }
+    return { line, column };
+}
+
+Location StackFrame::GetLocation() const
+{
+    return adjustedLocation(owner(), m_frame.script, m_frame.line - 1, m_frame.column - 1, m_frame.position, true);
+}
+
+Local<String> StackTrace::CurrentScriptNameOrSourceURL(Isolate* isolate)
+{
+    auto trace = CurrentStackTrace(isolate, 1);
+    if (!trace->GetFrameCount())
+        return {};
+    return trace->GetFrame(isolate, 0)->GetScriptNameOrSourceURL();
 }
 
 StackTrace::StackTrace(std::vector<StackFrame::Frame> frames)
@@ -4274,12 +4413,12 @@ StackTrace::StackTrace(std::vector<StackFrame::Frame> frames)
 
 Data* StackTrace::clone() const { return new StackTrace(m_frames); }
 
-Local<StackTrace> StackTrace::CurrentStackTrace(Isolate* isolate, int frameLimit)
+Local<StackTrace> StackTrace::CurrentStackTrace(Isolate* isolate, int frameLimit, StackTraceOptions)
 {
     std::vector<StackFrame::Frame> frames;
     Local<Context> context = isolate->GetCurrentContext();
     if (g_callbackState.has_value() && frameLimit > 0) {
-        frames = copyFrames(g_callbackState.value()->computeStackTrace(Escargot::Evaluator::StackTraceSource::Deferred));
+        frames = copyFrames(g_callbackState.value()->computeStackTrace(Escargot::Evaluator::StackTraceSource::Deferred), frameLimit);
         frames.erase(std::remove_if(frames.begin(), frames.end(),
                                     [](const auto& frame) { return frame.line <= 0; }),
                      frames.end());
@@ -4288,7 +4427,7 @@ Local<StackTrace> StackTrace::CurrentStackTrace(Isolate* isolate, int frameLimit
             context->escargotContext(),
             [](Escargot::ExecutionStateRef* state, void* data)
                 -> Escargot::ValueRef* {
-                *static_cast<std::vector<StackFrame::Frame>*>(data) = copyFrames(state->computeStackTrace(Escargot::Evaluator::StackTraceSource::Deferred));
+                *static_cast<std::vector<StackFrame::Frame>*>(data) = copyFrames(state->computeStackTrace(Escargot::Evaluator::StackTraceSource::Deferred), SIZE_MAX);
                 return Escargot::ValueRef::createUndefined();
             },
             &frames);
@@ -4329,29 +4468,50 @@ Local<String> Message::Get() const
 
 ScriptOrigin Message::GetScriptOrigin() const
 {
+    if (m_source.script)
+        return detail::scriptOrigin(m_isolate, m_source.script->get());
+    if (m_source.parse) {
+        auto& saved = *m_source.parse;
+        auto name = saved.resource.get() ? m_isolate->wrapValue(saved.resource.get()) : Undefined(m_isolate).As<Value>();
+        auto map = saved.sourceMap.get() ? m_isolate->wrapValue(saved.sourceMap.get()) : Undefined(m_isolate).As<Value>();
+        return ScriptOrigin(name, saved.lineOffset, saved.columnOffset, saved.options.IsSharedCrossOrigin(),
+                            saved.scriptId, map, saved.options.IsOpaque(), saved.options.IsWasm(), saved.options.IsModule());
+    }
     return ScriptOrigin(String::NewFromUtf8(m_isolate, m_sourceName.c_str())
                             .ToLocalChecked());
 }
 
 Local<Value> Message::GetScriptResourceName() const
 {
-    return String::NewFromUtf8(m_isolate, m_sourceName.c_str()).ToLocalChecked();
+    if (m_source.script) {
+        auto url = m_isolate->makeLocal<UnboundScript>(m_source.script->get())->GetSourceURL();
+        if (url->IsString())
+            return url;
+    }
+    return GetScriptOrigin().ResourceName();
 }
 
 Maybe<int> Message::GetLineNumber(Local<Context>) const
 {
-    return m_line > 0 ? Maybe<int>(m_line) : Maybe<int>();
+    if (m_line <= 0)
+        return {};
+    return Just(adjustedLocation(m_isolate, m_source.script, m_line - 1, m_column, -1).GetLineNumber() + 1);
+}
+
+int Message::GetStartColumn() const
+{
+    return adjustedLocation(m_isolate, m_source.script, m_line - 1, m_column, GetStartPosition()).GetColumnNumber();
 }
 
 Maybe<int> Message::GetStartColumn(Local<Context>) const
 {
-    return m_column >= 0 ? Maybe<int>(m_column) : Maybe<int>();
+    return m_column >= 0 ? Just(GetStartColumn()) : Nothing<int>();
 }
 
 int Message::GetEndColumn() const
 {
-    // Escargot reports a source position, not a token range.
-    return m_column >= 0 && m_column < std::numeric_limits<int>::max() ? m_column + 1 : m_column;
+    int column = GetStartColumn();
+    return column < 0 || m_source.length > static_cast<size_t>(INT_MAX - column) ? column : column + static_cast<int>(m_source.length);
 }
 
 Maybe<int> Message::GetEndColumn(Local<Context>) const
@@ -4359,12 +4519,80 @@ Maybe<int> Message::GetEndColumn(Local<Context>) const
     return m_column >= 0 ? Maybe<int>(GetEndColumn()) : Maybe<int>();
 }
 
+bool Message::IsSharedCrossOrigin() const
+{
+    if (m_source.parse)
+        return m_source.parse->options.IsSharedCrossOrigin();
+    return m_source.script && ScriptOriginOptions(Escargot::V8Operations::scriptInfo(m_source.script->get()).options).IsSharedCrossOrigin();
+}
+
+bool Message::IsOpaque() const
+{
+    if (m_source.parse)
+        return m_source.parse->options.IsOpaque();
+    return m_source.script && ScriptOriginOptions(Escargot::V8Operations::scriptInfo(m_source.script->get()).options).IsOpaque();
+}
+
+int Message::GetStartPosition() const
+{
+    return m_source.text() && m_source.index <= INT_MAX ? static_cast<int>(m_source.index) : -1;
+}
+
+int Message::GetEndPosition() const
+{
+    int start = GetStartPosition();
+    return start < 0 || m_source.length > static_cast<size_t>(INT_MAX - start) ? start : start + static_cast<int>(m_source.length);
+}
+
+MaybeLocal<String> Message::GetSource(Local<Context>) const
+{
+    auto text = m_source.text();
+    if (!text)
+        return {};
+    return m_isolate->makeLocal<String>(text.value()->string());
+}
+
+void Message::PrintCurrentStackTrace(Isolate* isolate, std::ostream& out, PrintCurrentStackTraceFilterCallback filter)
+{
+    HandleScope scope(isolate);
+    auto stack = StackTrace::CurrentStackTrace(isolate, INT_MAX);
+    for (int i = 0; i < stack->GetFrameCount(); ++i) {
+        HandleScope frameScope(isolate);
+        auto frame = stack->GetFrame(isolate, i);
+        auto script = frame->GetScriptNameOrSourceURL();
+        if (filter && !filter(isolate, script))
+            continue;
+        out << "    at ";
+        auto function = frame->GetFunctionName();
+        if (!function.IsEmpty()) {
+            if (frame->IsConstructor())
+                out << "new ";
+            out << function->escargotValue()->asString()->toStdUTF8String() << " (";
+        }
+        out << (script.IsEmpty() ? "<anonymous>" : script->escargotValue()->asString()->toStdUTF8String())
+            << ':' << frame->GetLineNumber() << ':' << frame->GetColumn();
+        if (!function.IsEmpty())
+            out << ')';
+        out << '\n';
+    }
+}
+
+void Message::PrintCurrentStackTrace(Isolate* isolate, FILE* out)
+{
+    if (!out)
+        return;
+    std::ostringstream stream;
+    PrintCurrentStackTrace(isolate, stream);
+    auto text = stream.str();
+    std::fwrite(text.data(), 1, text.size(), out);
+}
+
 MaybeLocal<String> Message::GetSourceLine(Local<Context>) const
 {
-    if (m_line <= 0 || !m_source.script) {
+    auto text = m_source.text();
+    if (m_line <= 0 || !text)
         return String::Empty(m_isolate);
-    }
-    return m_isolate->makeLocal<String>(m_source.script->get()->sourceLine(m_source.index));
+    return m_isolate->makeLocal<String>(text.value()->sourceLine(m_source.index));
 }
 
 Local<StackTrace> Message::GetStackTrace() const
@@ -4401,6 +4629,13 @@ TryCatch::~TryCatch()
     }
 }
 
+bool TryCatch::CanContinue() const { return !HasTerminated(); }
+bool TryCatch::HasTerminated() const { return false; }
+
+bool TryCatch::IsVerbose() const { return m_impl->verbose; }
+void TryCatch::SetVerbose(bool verbose) { m_impl->verbose = verbose; }
+void TryCatch::SetCaptureMessage(bool capture) { m_impl->captureMessage = capture; }
+
 bool TryCatch::HasCaught() const
 {
     return m_impl->exception.get() != nullptr;
@@ -4413,7 +4648,7 @@ Local<Value> TryCatch::Exception() const
 
 Local<v8::Message> TryCatch::Message() const
 {
-    if (!HasCaught()) {
+    if (!HasCaught() || !m_impl->captureMessage) {
         return {};
     }
     const auto& info = m_impl->info;
@@ -4429,11 +4664,16 @@ Local<v8::Message> TryCatch::Message() const
 
 MaybeLocal<Value> TryCatch::StackTrace(Local<Context> context) const
 {
-    auto caught = Exception();
+    return StackTrace(context, Exception());
+}
+
+MaybeLocal<Value> TryCatch::StackTrace(Local<Context> context, Local<Value> caught)
+{
     if (context.IsEmpty() || caught.IsEmpty() || !caught->IsObject())
         return {};
-    TryCatch formatting(m_isolate);
-    auto key = String::NewFromUtf8Literal(m_isolate, "stack");
+    auto* isolate = context->GetIsolate();
+    TryCatch formatting(isolate);
+    auto key = String::NewFromUtf8Literal(isolate, "stack");
     auto object = caught.As<Object>();
     if (!object->Has(context, key).FromMaybe(false))
         return {};
@@ -4489,6 +4729,13 @@ Local<StackTrace> Exception::GetStackTrace(Local<Value> exception)
     }
     if (isolate->peekException() == value)
         return isolate->exceptionMessage()->GetStackTrace();
+    auto context = isolate->GetCurrentContext();
+    auto limit = isolate->m_impl->stackTraceLimit;
+    if (limit && !context.IsEmpty() && value->isErrorObject()) {
+        auto frames = Escargot::V8Operations::errorFrames(context->escargotContext(), value->asErrorObject(), limit);
+        if (frames.size())
+            return isolate->makeLocal<StackTrace>(copyFrames(frames, limit));
+    }
     return {};
 }
 

@@ -14,6 +14,7 @@
 #include <array>
 #include <functional>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <optional>
@@ -1715,6 +1716,69 @@ private:
     size_t m_depth = 0;
 };
 
+class StackFrame : public Data {
+public:
+    struct Frame {
+        std::string functionName;
+        std::string scriptName;
+        int line = 0;
+        int column = 0;
+        int position = -1;
+        bool constructor = false;
+        bool eval = false;
+        bool user = false;
+        std::shared_ptr<Escargot::PersistentRefHolder<Escargot::ScriptRef>> script;
+    };
+
+    explicit StackFrame(Frame frame);
+    Data* clone() const override;
+    const void* identity() const override { return this; }
+    Local<String> GetFunctionName() const;
+    Local<String> GetScriptName() const;
+    Local<String> GetScriptNameOrSourceURL() const;
+    Local<String> GetScriptSource() const;
+    Local<String> GetScriptSourceMappingURL() const;
+    Location GetLocation() const;
+    int GetScriptId() const;
+    int GetSourcePosition() const { return m_frame.position; }
+    int GetLineNumber() const { return GetLocation().GetLineNumber() + 1; }
+    int GetColumn() const { return GetLocation().GetColumnNumber() + 1; }
+    bool IsEval() const { return m_frame.eval; }
+    bool IsConstructor() const { return m_frame.constructor; }
+    bool IsUserJavaScript() const { return m_frame.user; }
+    bool IsWasm() const { return false; }
+
+private:
+    Frame m_frame;
+};
+
+class StackTrace : public Data {
+public:
+    explicit StackTrace(std::vector<StackFrame::Frame> frames);
+    Data* clone() const override;
+    const void* identity() const override { return this; }
+    enum StackTraceOptions {
+        kLineNumber = 1,
+        kColumnOffset = (1 << 1) | kLineNumber,
+        kScriptName = 1 << 2,
+        kFunctionName = 1 << 3,
+        kIsEval = 1 << 4,
+        kIsConstructor = 1 << 5,
+        kScriptNameOrSourceURL = 1 << 6,
+        kScriptId = 1 << 7,
+        kExposeFramesAcrossSecurityOrigins = 1 << 8,
+        kOverview = kLineNumber | kColumnOffset | kScriptName | kFunctionName,
+        kDetailed = kOverview | kIsEval | kIsConstructor | kScriptNameOrSourceURL
+    };
+    static Local<StackTrace> CurrentStackTrace(Isolate* isolate, int frameLimit, StackTraceOptions options = kDetailed);
+    static Local<String> CurrentScriptNameOrSourceURL(Isolate* isolate);
+    int GetFrameCount() const { return static_cast<int>(m_frames.size()); }
+    Local<StackFrame> GetFrame(Isolate* isolate, int index) const;
+
+private:
+    std::vector<StackFrame::Frame> m_frames;
+};
+
 class Isolate {
 public:
     using AbortOnUncaughtExceptionCallback = bool (*)(Isolate*);
@@ -1807,13 +1871,13 @@ public:
     void SetMicrotasksPolicy(MicrotasksPolicy policy);
     MicrotasksPolicy GetMicrotasksPolicy() const;
     Local<Value> ThrowException(Local<Value> exception);
-    void SetCaptureStackTraceForUncaughtExceptions(bool capture,
-                                                   int frameLimit = 10);
+    void SetCaptureStackTraceForUncaughtExceptions(bool capture, int frameLimit = 10,
+                                                   StackTrace::StackTraceOptions options = StackTrace::kOverview);
     void SetEmbedderHeapTracer(EmbedderHeapTracer* tracer);
     EmbedderHeapTracer* GetEmbedderHeapTracer() const;
     bool InContext() const;
-    bool AddMessageListener(MessageCallback callback);
-    bool AddMessageListenerWithErrorLevel(MessageCallback callback, int levels);
+    bool AddMessageListener(MessageCallback callback, Local<Value> data = {});
+    bool AddMessageListenerWithErrorLevel(MessageCallback callback, int levels, Local<Value> data = {});
     void RemoveMessageListeners(MessageCallback callback);
     void VisitExternalResources(ExternalResourceVisitor* visitor);
     void VisitHandlesWithClassIds(PersistentHandleVisitor* visitor);
@@ -1840,6 +1904,9 @@ public:
     static void initializeImportMeta(Escargot::ExecutionStateRef* state, Escargot::ScriptRef* script, Escargot::ObjectRef* meta);
     void setException(Escargot::ValueRef* value);
     void recordHandledException(Escargot::ValueRef* value);
+    void reportParseError(Local<Context> context, Escargot::ScriptSourceRef* source,
+                          Optional<const ScriptOrigin*> origin,
+                          const Escargot::ScriptParserRef::InitializeScriptResult& parsed);
     void setException(Escargot::Evaluator::EvaluatorResult& result);
     Optional<Escargot::ValueRef*> peekException() const;
     Optional<Escargot::ValueRef*> takeException();
@@ -2360,45 +2427,17 @@ public:
                                       CompileOptions options = kNoCompileOptions, NoCacheReason reason = kNoCacheNoReason);
 };
 
-class StackFrame : public Data {
-public:
-    struct Frame {
-        std::string functionName;
-        std::string scriptName;
-        int line = 0;
-        int column = 0;
-    };
-
-    explicit StackFrame(Frame frame);
-    Data* clone() const override;
-    const void* identity() const override { return this; }
-    Local<String> GetFunctionName() const;
-    Local<String> GetScriptName() const;
-    int GetLineNumber() const { return m_frame.line; }
-    int GetColumn() const { return m_frame.column; }
-
-private:
-    Frame m_frame;
-};
-
-class StackTrace : public Data {
-public:
-    explicit StackTrace(std::vector<StackFrame::Frame> frames);
-    Data* clone() const override;
-    const void* identity() const override { return this; }
-    static Local<StackTrace> CurrentStackTrace(Isolate* isolate, int frameLimit);
-    int GetFrameCount() const { return static_cast<int>(m_frames.size()); }
-    Local<StackFrame> GetFrame(Isolate* isolate, int index) const;
-
-private:
-    std::vector<StackFrame::Frame> m_frames;
-};
+using PrintCurrentStackTraceFilterCallback = bool (*)(Isolate*, Local<String>);
 
 class Message : public Data {
 public:
+    struct ParseSource;
     struct Source {
-        std::shared_ptr<Escargot::PersistentRefHolder<Escargot::ScriptSourceRef>> script;
+        std::shared_ptr<Escargot::PersistentRefHolder<Escargot::ScriptRef>> script;
+        std::shared_ptr<ParseSource> parse;
         size_t index = 0;
+        size_t length = 1;
+        Optional<Escargot::ScriptSourceRef*> text() const;
     };
 
     Message(Isolate* isolate, std::string text, std::string sourceName,
@@ -2411,14 +2450,23 @@ public:
     ScriptOrigin GetScriptOrigin() const;
     Local<Value> GetScriptResourceName() const;
     Maybe<int> GetLineNumber(Local<Context> context) const;
-    int GetStartColumn() const { return m_column; }
+    int GetStartColumn() const;
     Maybe<int> GetStartColumn(Local<Context> context) const;
     int GetEndColumn() const;
     Maybe<int> GetEndColumn(Local<Context> context) const;
     MaybeLocal<String> GetSourceLine(Local<Context> context) const;
     Local<StackTrace> GetStackTrace() const;
     int ErrorLevel() const { return Isolate::kMessageError; }
-    bool IsSharedCrossOrigin() const { return false; }
+    bool IsSharedCrossOrigin() const;
+    bool IsOpaque() const;
+    int GetStartPosition() const;
+    int GetEndPosition() const;
+    MaybeLocal<String> GetSource(Local<Context> context) const;
+    static void PrintCurrentStackTrace(Isolate* isolate, FILE* out);
+    static void PrintCurrentStackTrace(Isolate* isolate, std::ostream& out, PrintCurrentStackTraceFilterCallback filter = nullptr);
+    static constexpr int kNoLineNumberInfo = 0;
+    static constexpr int kNoColumnInfo = 0;
+    static constexpr int kNoScriptIdInfo = 0;
 
 private:
     Isolate* m_isolate;
@@ -3005,9 +3053,15 @@ class TryCatch {
 public:
     explicit TryCatch(Isolate* isolate);
     ~TryCatch();
+    bool CanContinue() const;
+    bool HasTerminated() const;
+    bool IsVerbose() const;
+    void SetVerbose(bool verbose);
+    void SetCaptureMessage(bool capture);
     bool HasCaught() const;
     Local<Value> Exception() const;
     Local<v8::Message> Message() const;
+    static MaybeLocal<Value> StackTrace(Local<Context> context, Local<Value> exception);
     MaybeLocal<Value> StackTrace(Local<Context> context) const;
     void Reset();
     Local<Value> ReThrow();

@@ -316,6 +316,8 @@ public:
     }
 
 #if defined(ESCARGOT_V8_COMPAT)
+    bool preserveErrorStack() const { return m_preserveErrorStack; }
+    void setPreserveErrorStack(bool preserve) { m_preserveErrorStack = preserve; }
     Optional<V8ContinuationData*> continuationData() const { return m_continuationData; }
     void setContinuationData(Optional<V8ContinuationData*> data) { m_continuationData = data; }
 #endif
@@ -686,6 +688,7 @@ private:
     // job queue
     JobQueue* m_jobQueue;
 #if defined(ESCARGOT_V8_COMPAT)
+    bool m_preserveErrorStack = false;
     Optional<V8ContinuationData*> m_continuationData;
 #endif
 

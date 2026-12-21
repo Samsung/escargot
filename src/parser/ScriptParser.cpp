@@ -538,6 +538,9 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(Optional<Str
         ScriptParser::InitializeScriptResult result;
         result.parseErrorCode = orgError->errorCode;
         result.parseErrorMessage = orgError->message;
+        result.errorIndex = orgError->index;
+        result.errorLength = orgError->length;
+        result.errorLine = orgError->lineNumber;
         delete orgError;
         return result;
     }
@@ -789,6 +792,9 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScriptWithDebugger(
         ScriptParser::InitializeScriptResult result;
         result.parseErrorCode = orgError->errorCode;
         result.parseErrorMessage = orgError->message;
+        result.errorIndex = orgError->index;
+        result.errorLength = orgError->length;
+        result.errorLine = orgError->lineNumber;
         return result;
     }
 

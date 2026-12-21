@@ -8325,6 +8325,75 @@ TEST_F(V8Compat, MessageListenersRespectErrorLevel)
     isolate()->SetData(0, nullptr);
 }
 
+TEST_F(V8Compat, ErrorCaptureRespectsMessageFlagsAndOrigins)
+{
+    auto listener = [](v8::Local<v8::Message> message, v8::Local<v8::Value> data) {
+        EXPECT_TRUE(message->IsOpaque());
+        auto* calls = static_cast<int*>(data.As<v8::External>()->Value());
+        ++*calls;
+    };
+    int calls = 0;
+    ASSERT_TRUE(isolate()->AddMessageListener(listener, v8::External::New(isolate(), &calls)));
+    v8::ScriptOrigin origin(str("app.js"), 3, 5, true, -1, str("app.map"), true);
+    const char* source = "function outer(){return inner()}\nfunction inner(){throw new Error('oops')}\nouter();";
+    {
+        v8::TryCatch caught(isolate());
+        caught.SetCaptureMessage(false);
+        auto script = v8::Script::Compile(context, str(source), &origin).ToLocalChecked();
+        EXPECT_TRUE(script->Run(context).IsEmpty());
+        EXPECT_TRUE(caught.HasCaught());
+        EXPECT_TRUE(caught.Message().IsEmpty());
+        EXPECT_EQ(0, calls);
+        caught.Reset();
+        caught.SetVerbose(true);
+        caught.SetCaptureMessage(true);
+        isolate()->SetCaptureStackTraceForUncaughtExceptions(true, 2, v8::StackTrace::kDetailed);
+        EXPECT_TRUE(script->Run(context).IsEmpty());
+        ASSERT_EQ(1, calls);
+        ASSERT_TRUE(caught.HasCaught());
+        EXPECT_TRUE(caught.CanContinue());
+        EXPECT_FALSE(caught.HasTerminated());
+        auto message = caught.Message();
+        EXPECT_EQ(50, message->GetStartPosition());
+        EXPECT_EQ(51, message->GetEndPosition());
+        EXPECT_EQ(5, message->GetLineNumber(context).FromJust());
+        EXPECT_EQ(17, message->GetStartColumn());
+        EXPECT_EQ(source, text(message->GetSource(context).ToLocalChecked()));
+        auto trace = message->GetStackTrace();
+        ASSERT_FALSE(trace.IsEmpty());
+        ASSERT_EQ(2, trace->GetFrameCount());
+        auto frame = trace->GetFrame(isolate(), 0);
+        EXPECT_EQ("inner", text(frame->GetFunctionName()));
+        EXPECT_EQ("app.js", text(frame->GetScriptName()));
+        EXPECT_EQ("app.map", text(frame->GetScriptSourceMappingURL()));
+        EXPECT_EQ(source, text(frame->GetScriptSource()));
+        EXPECT_EQ(56, frame->GetSourcePosition());
+        EXPECT_EQ(24, frame->GetColumn());
+        EXPECT_FALSE(frame->IsConstructor());
+        EXPECT_TRUE(frame->IsUserJavaScript());
+        caught.Reset();
+        EXPECT_TRUE(caught.IsVerbose());
+    }
+    isolate()->RemoveMessageListeners(listener);
+    isolate()->SetCaptureStackTraceForUncaughtExceptions(false);
+}
+
+TEST_F(V8Compat, SyntaxErrorKeepsSourceOffsets)
+{
+    v8::TryCatch caught(isolate());
+    v8::ScriptOrigin origin(str("syntax.js"), 2, 4, true);
+    auto source = "const b = 1;\nconst c = ;";
+    EXPECT_TRUE(v8::Script::Compile(context, str(source), &origin).IsEmpty());
+    auto message = caught.Message();
+    ASSERT_FALSE(message.IsEmpty());
+    EXPECT_EQ(4, message->GetLineNumber(context).FromJust());
+    EXPECT_EQ(10, message->GetStartColumn());
+    EXPECT_EQ(23, message->GetStartPosition());
+    EXPECT_EQ(24, message->GetEndPosition());
+    EXPECT_EQ("const c = ;", text(message->GetSourceLine(context).ToLocalChecked()));
+    EXPECT_TRUE(message->IsSharedCrossOrigin());
+}
+
 TEST_F(V8Compat, CompileExceptionHasResourceAndRecovers)
 {
     {
@@ -8335,6 +8404,7 @@ TEST_F(V8Compat, CompileExceptionHasResourceAndRecovers)
         auto message = caught.Message();
         ASSERT_FALSE(message.IsEmpty());
         EXPECT_EQ(text(message->GetScriptResourceName()), "broken.js");
+        EXPECT_EQ("let =", text(message->GetSource(context).ToLocalChecked()));
         EXPECT_FALSE(message->GetSourceLine(context).IsEmpty());
         EXPECT_NE(text(caught.Exception()).find("SyntaxError"), std::string::npos);
     }

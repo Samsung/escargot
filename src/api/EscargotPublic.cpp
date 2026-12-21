@@ -1501,8 +1501,8 @@ StringRef* Evaluator::EvaluatorResult::resultOrErrorToString(ContextRef* ctx) co
 
 static void setFrameSource(Evaluator::StackTraceData& frame, StackTraceDataOnStack& data, Evaluator::StackTraceSource source)
 {
-    if (source == Evaluator::StackTraceSource::Deferred && data.scriptSource) {
-        frame.scriptSource = toRef(data.scriptSource.value());
+    if (source == Evaluator::StackTraceSource::Deferred && data.script) {
+        frame.script = toRef(data.script.value());
     } else {
         frame.sourceCode = toRef(data.materializedSourceCode());
     }
@@ -3995,7 +3995,7 @@ GCManagedVector<Evaluator::StackTraceData> ExecutionStateRef::computeStackTrace(
             stackTraceDataVector[i].loc = byteCodeBlock->computeNodeLOCFromByteCode(state->context(), byteCodePosition, byteCodeBlock->m_codeBlock, locData);
 
             stackTraceDataVector[i].srcName = codeBlock->script()->srcName();
-            stackTraceDataVector[i].scriptSource = codeBlock->script()->source();
+            stackTraceDataVector[i].script = codeBlock->script();
         }
 
         Evaluator::StackTraceData t;
@@ -5593,11 +5593,11 @@ StringRef* ScriptSourceRef::string()
     return toRef(toImpl(this)->string());
 }
 
-StringRef* ScriptSourceRef::sourceLine(size_t index)
+size_t ScriptSourceRef::lineStart(size_t index)
 {
     ScriptSource* source = toImpl(this);
     if (index > source->length()) {
-        return StringRef::emptyString();
+        return SIZE_MAX;
     }
     // Scan outwards from the throwing instruction. UTF-8 sources have a
     // sparse offset index, so decode a window at a time, not once per unit.
@@ -5618,6 +5618,19 @@ StringRef* ScriptSourceRef::sourceLine(size_t index)
             break;
         }
     }
+    return begin;
+}
+
+StringRef* ScriptSourceRef::sourceLine(size_t index)
+{
+    size_t begin = lineStart(index);
+    if (begin == SIZE_MAX)
+        return StringRef::emptyString();
+    auto* source = toImpl(this);
+    auto isEnd = [](char16_t c) {
+        return c == '\r' || c == '\n' || c == 0x2028 || c == 0x2029;
+    };
+    char16_t window[256];
     size_t end = index;
     while (end < source->length()) {
         size_t count = std::min(source->length() - end, sizeof(window) / sizeof(window[0]));
@@ -5643,6 +5656,9 @@ ScriptParserRef::InitializeScriptResult ScriptParserRef::initializeScript(String
     } else {
         result.parseErrorMessage = toRef(internalResult.parseErrorMessage);
         result.parseErrorCode = (Escargot::ErrorObjectRef::Code)internalResult.parseErrorCode;
+        result.errorIndex = internalResult.errorIndex;
+        result.errorLength = internalResult.errorLength;
+        result.errorLine = internalResult.errorLine;
     }
 
     return result;
@@ -5657,6 +5673,9 @@ ScriptParserRef::InitializeScriptResult ScriptParserRef::initializeScript(Script
     } else {
         result.parseErrorMessage = toRef(internalResult.parseErrorMessage);
         result.parseErrorCode = (Escargot::ErrorObjectRef::Code)internalResult.parseErrorCode;
+        result.errorIndex = internalResult.errorIndex;
+        result.errorLength = internalResult.errorLength;
+        result.errorLine = internalResult.errorLine;
     }
     return result;
 }

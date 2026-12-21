@@ -260,7 +260,7 @@ public:
     {
     }
 
-    static void throwError(size_t index, size_t line, size_t col, String* description, ErrorCode code);
+    static void throwError(size_t index, size_t line, size_t col, String* description, ErrorCode code, size_t length = 1);
 };
 
 class Messages {

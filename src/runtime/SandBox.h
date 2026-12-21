@@ -25,12 +25,12 @@
 namespace Escargot {
 
 struct ExtendedNodeLOC;
-class ScriptSource;
+class Script;
 
 struct StackTraceDataOnStack : public gc {
     String* srcName;
     String* sourceCode;
-    Optional<ScriptSource*> scriptSource;
+    Optional<Script*> script;
     ExtendedNodeLOC loc;
     String* functionName;
 
@@ -48,7 +48,7 @@ struct StackTraceDataOnStack : public gc {
     StackTraceDataOnStack()
         : srcName(String::emptyString())
         , sourceCode(String::emptyString())
-        , scriptSource(nullptr)
+        , script(nullptr)
         , loc(SIZE_MAX, SIZE_MAX, SIZE_MAX)
         , functionName(String::emptyString())
 #ifdef ESCARGOT_DEBUGGER

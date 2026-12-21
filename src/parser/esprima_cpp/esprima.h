@@ -49,6 +49,7 @@ struct Error : public gc {
     String* name;
     String* message;
     size_t index;
+    size_t length = 1;
     size_t lineNumber;
     size_t column;
     String* description;

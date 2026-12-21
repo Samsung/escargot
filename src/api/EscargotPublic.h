@@ -661,7 +661,7 @@ public:
         }
     };
 
-    // Deferred frames retain the original source and leave sourceCode
+    // Deferred frames retain their originating script and leave sourceCode
     // empty. This avoids decoding whole scripts just to walk a stack.
     enum class StackTraceSource { Full,
                                   Deferred };
@@ -669,7 +669,7 @@ public:
     struct ESCARGOT_EXPORT StackTraceData {
         StringRef* srcName;
         StringRef* sourceCode;
-        OptionalRef<ScriptSourceRef> scriptSource;
+        OptionalRef<ScriptRef> script;
         LOC loc;
         StringRef* functionName;
         OptionalRef<FunctionObjectRef> callee;
@@ -2455,6 +2455,7 @@ public:
     // number of units(bytes for ASCII/Latin-1/UTF-8, char16_t for UTF-16) of the input
     size_t storageLength();
     StringRef* string();
+    size_t lineStart(size_t index);
     // The line containing the UTF-16 index, excluding the line terminator.
     StringRef* sourceLine(size_t index);
 };
@@ -2470,6 +2471,10 @@ public:
         OptionalRef<ScriptRef> script;
         StringRef* parseErrorMessage;
         ErrorObjectRef::Code parseErrorCode;
+
+        size_t errorIndex = SIZE_MAX;
+        size_t errorLength = 0;
+        size_t errorLine = 0;
 
         InitializeScriptResult();
         ScriptRef* fetchScriptThrowsExceptionIfParseError(ExecutionStateRef* state);

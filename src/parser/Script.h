@@ -215,7 +215,7 @@ public:
         return m_srcName;
     }
 
-    ScriptSource* source()
+    ScriptSource* source() const
     {
         return m_source;
     }

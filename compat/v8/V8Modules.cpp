@@ -98,19 +98,18 @@ MaybeLocal<Module> ScriptCompiler::CompileModule(Isolate* isolate, Source* sourc
     if (context.IsEmpty() || !source || source->source_string().IsEmpty() || !CompileOptionsIsValid(options))
         return {};
     source->checkCache(options);
-    Local<Module> result;
-    auto success = detail::evaluate(context, [&](Escargot::ExecutionStateRef* state) {
-        const auto& name = source->origin().resourceName();
-        auto parsed = context->escargotContext()->scriptParser()->initializeScript(
-            source->source_string()->escargotValue()->asString(),
-            Escargot::StringRef::createFromUTF8(name.data(), name.size()), true);
-        auto* script = parsed.fetchScriptThrowsExceptionIfParseError(state);
-        detail::attachScriptOrigin(script, &source->origin());
-        V8Operations::setImportMetaInitializer(script, Isolate::initializeImportMeta);
-        result = isolate->makeLocal<Module>(script);
-        return Escargot::ValueRef::createUndefined();
-    });
-    return success ? result : Local<Module>();
+    const auto& name = source->origin().resourceName();
+    auto* text = Escargot::ScriptSourceRef::createFromString(source->source_string()->escargotValue()->asString());
+    auto parsed = context->escargotContext()->scriptParser()->initializeScript(
+        text, Escargot::StringRef::createFromUTF8(name.data(), name.size()), true);
+    if (!parsed.isSuccessful()) {
+        isolate->reportParseError(context, text, &source->origin(), parsed);
+        return {};
+    }
+    auto* script = parsed.script.value();
+    detail::attachScriptOrigin(script, &source->origin());
+    V8Operations::setImportMetaInitializer(script, Isolate::initializeImportMeta);
+    return isolate->makeLocal<Module>(script);
 }
 
 Module::Status Module::GetStatus() const

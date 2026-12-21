@@ -656,7 +656,15 @@ public:
         }
     }
 
-    // Throw an exception because of an unexpected token.
+    // Highlight the keyword when its continuation is missing or illegal.
+    void throwKeywordError(const MetaNode& node, const char* description)
+    {
+        size_t start = node.index - this->baseMarker.index;
+        ErrorHandler::throwError(start, node.line, node.column + 1,
+                                 String::fromASCII(description, strlen(description)), ErrorCode::SyntaxError,
+                                 this->lastMarker.index - start);
+    }
+
     void throwUnexpectedToken(const Scanner::SmallScannerResult& token, const char* message = nullptr)
     {
         ASSERT(token);
@@ -701,7 +709,7 @@ public:
             const size_t index = token.start;
             const size_t line = token.lineNumber;
             const size_t column = token.start - this->lastMarker.lineStart + 1;
-            ErrorHandler::throwError(index, line, column, new UTF16String(msgData.data(), msgData.length()), ErrorCode::SyntaxError);
+            ErrorHandler::throwError(index, line, column, new UTF16String(msgData.data(), msgData.length()), ErrorCode::SyntaxError, token.end - token.start);
         } else {
             const size_t index = this->lastMarker.index;
             const size_t line = this->lastMarker.lineNumber;
@@ -2457,6 +2465,7 @@ public:
     template <class ASTBuilder>
     ASTNode parseNewExpression(ASTBuilder& builder)
     {
+        MetaNode node = this->createNode();
         if (this->lookahead.end - this->lookahead.start != 3) {
             this->throwUnexpectedToken(this->lookahead, Messages::KeywordMustNotContainEscapedCharacters);
         }
@@ -2467,14 +2476,12 @@ public:
             if (this->lookahead.type == Token::IdentifierToken && this->context->allowNewTarget && this->lookahead.relatedSource(this->scanner) == "target") {
                 this->nextToken();
                 this->currentScopeContext->m_hasSuperOrNewTarget = true;
-                MetaNode node = this->createNode();
                 return this->finalize(node, builder.createMetaPropertyNode(MetaPropertyNode::NewTarget));
             } else {
                 this->throwUnexpectedToken(this->lookahead);
             }
         }
 
-        MetaNode node = this->createNode();
         bool seenLeftParenthesis = this->match(LeftParenthesis);
         ASTNode callee = this->isolateCoverGrammar(builder, &Parser::parseLeftHandSideExpression<ASTBuilder>);
 
@@ -4912,11 +4919,11 @@ public:
     template <class ASTBuilder>
     ASTNode parseThrowStatement(ASTBuilder& builder)
     {
-        this->expectKeyword(ThrowKeyword);
         auto metaNode = this->createNode();
+        this->expectKeyword(ThrowKeyword);
 
         if (this->hasLineTerminator) {
-            this->throwError(Messages::NewlineAfterThrow);
+            this->throwKeywordError(metaNode, Messages::NewlineAfterThrow);
         }
 
         ASTNode argument = this->parseExpression(builder);
@@ -5439,6 +5446,9 @@ public:
         ASTNode id = nullptr;
         Scanner::SmallScannerResult firstRestricted;
 
+        if (!treatEmptyNameAsDefault && this->match(PunctuatorKind::LeftParenthesis)) {
+            this->throwKeywordError(node, Messages::MissingFunctionName);
+        }
         if (treatEmptyNameAsDefault && this->match(PunctuatorKind::LeftParenthesis)) {
             id = builder.createIdentifierNode(this->escargotContext->staticStrings().stringDefault);
         } else {
