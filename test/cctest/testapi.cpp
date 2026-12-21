@@ -11559,6 +11559,63 @@ TEST_F(V8CompatSafety, HeapSnapshotsKeepEdgesWithoutInvokingUserCode)
     EXPECT_EQ(v8::HeapProfiler::kUnknownObjectId, profiler->GetObjectId(root));
 }
 
+TEST_F(V8CompatSafety, MeasureMemoryFollowsCapturesAndAppliesSecurityTokens)
+{
+    auto* instance = isolate();
+    auto other = v8::Context::New(instance);
+    auto hidden = v8::Context::New(instance);
+    other->SetSecurityToken(context->GetSecurityToken());
+    auto resolver = v8::Promise::Resolver::New(context).ToLocalChecked();
+    auto promise = resolver->GetPromise();
+    eval("var hits = 0; var keep = (() => {const data = new ArrayBuffer(1024*1024);"
+         "const view = new Uint8Array(data); return { get data() { ++hits; return data }, view() { return view } } })()");
+    {
+        v8::Context::Scope scope(hidden);
+        ASSERT_FALSE(run("var privateData = new ArrayBuffer(4*1024*1024)", hidden).IsEmpty());
+    }
+    instance->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    ASSERT_TRUE(instance->MeasureMemory(v8::MeasureMemoryDelegate::Default(instance, context, resolver, v8::MeasureMemoryMode::kDetailed),
+                                        v8::MeasureMemoryExecution::kEager));
+    EXPECT_EQ(promise->State(), v8::Promise::kPending);
+    instance->PerformMicrotaskCheckpoint();
+    ASSERT_EQ(promise->State(), v8::Promise::kFulfilled);
+    expose("report", promise->Result());
+    EXPECT_TRUE(eval("hits === 0 && report.other.length === 1 && report.current.jsMemoryEstimate >= 1024*1024")->IsTrue());
+    EXPECT_TRUE(eval("report.current.jsMemoryEstimate < 2*1024*1024 && report.total.jsMemoryEstimate === "
+                     "report.current.jsMemoryEstimate + report.other[0].jsMemoryEstimate")
+                    ->IsTrue());
+    EXPECT_TRUE(eval("report.total.jsMemoryRange[0] === report.total.jsMemoryEstimate && "
+                     "report.total.jsMemoryRange[1] >= report.total.jsMemoryEstimate")
+                    ->IsTrue());
+    instance->SetMicrotasksPolicy(v8::MicrotasksPolicy::kAuto);
+}
+
+TEST_F(V8CompatSafety, LazyMemoryMeasurementWaitsForCollection)
+{
+    struct Delegate final : v8::MeasureMemoryDelegate {
+        explicit Delegate(bool& done)
+            : done(done)
+        {
+        }
+        bool ShouldMeasure(v8::Local<v8::Context>) override { return true; }
+        void MeasurementComplete(Result result) override
+        {
+            EXPECT_EQ(result.contexts.size(), 1u);
+            ASSERT_EQ(result.sizes_in_bytes.size(), 1u);
+            EXPECT_GT(result.sizes_in_bytes[0], 0u);
+            done = true;
+        }
+        bool& done;
+    };
+    bool done = false;
+    ASSERT_TRUE(isolate()->MeasureMemory(std::make_unique<Delegate>(done), v8::MeasureMemoryExecution::kLazy));
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_FALSE(done);
+    isolate()->LowMemoryNotification();
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_TRUE(done);
+}
+
 TEST_F(V8CompatSafety, HeapStatisticsReportCurrentCapacity)
 {
     // Allocation churn must not be reported as current heap capacity.

@@ -414,4 +414,262 @@ void HeapSnapshot::Serialize(OutputStream* stream, SerializationFormat format) c
         stream->EndOfStream();
 }
 
+namespace detail {
+namespace {
+
+// Attribute a cell to the first context that reaches it, then move it and
+// its descendants to the shared bucket if a second context also reaches it.
+// A shared subgraph needs no further traversal for additional contexts.
+enum class ObjectKind : size_t {
+    Object,
+    Array,
+    String,
+    Closure,
+    Symbol,
+    BigInt,
+    RegExp,
+    Proxy,
+    Buffer,
+    SharedBuffer,
+    TypedArray,
+    DataView,
+    Map,
+    Set,
+    Promise,
+    Date,
+    Error
+};
+
+constexpr const char* classNames[] = {
+    "JS_OBJECT_TYPE", "JS_ARRAY_TYPE", "STRING_TYPE", "JS_FUNCTION_TYPE",
+    "SYMBOL_TYPE", "BIG_INT_TYPE", "JS_REG_EXP_TYPE", "JS_PROXY_TYPE",
+    "JS_ARRAY_BUFFER_TYPE", "JS_SHARED_ARRAY_BUFFER_TYPE", "JS_TYPED_ARRAY_TYPE",
+    "JS_DATA_VIEW_TYPE", "JS_MAP_TYPE", "JS_SET_TYPE", "JS_PROMISE_TYPE",
+    "JS_DATE_TYPE", "JS_ERROR_TYPE"
+};
+
+ObjectKind classify(NativeValue* value)
+{
+    if (value->isString())
+        return ObjectKind::String;
+    if (value->isSymbol())
+        return ObjectKind::Symbol;
+    if (value->isBigInt())
+        return ObjectKind::BigInt;
+    if (value->isArrayObject())
+        return ObjectKind::Array;
+    if (value->isProxyObject())
+        return ObjectKind::Proxy;
+    if (value->isCallable())
+        return ObjectKind::Closure;
+    if (value->isRegExpObject())
+        return ObjectKind::RegExp;
+    if (value->isArrayBufferObject())
+        return ObjectKind::Buffer;
+    if (value->isSharedArrayBufferObject())
+        return ObjectKind::SharedBuffer;
+    if (value->isTypedArrayObject())
+        return ObjectKind::TypedArray;
+    if (value->isDataViewObject())
+        return ObjectKind::DataView;
+    if (value->isMapObject())
+        return ObjectKind::Map;
+    if (value->isSetObject())
+        return ObjectKind::Set;
+    if (value->isPromiseObject())
+        return ObjectKind::Promise;
+    if (value->isDateObject())
+        return ObjectKind::Date;
+    if (value->isErrorObject())
+        return ObjectKind::Error;
+    return ObjectKind::Object;
+}
+
+class ContextMeasurement final : public Ops::HeapVisitor {
+    struct Allocation {
+        size_t owner;
+        size_t bytes;
+    };
+    std::unordered_map<NativeValue*, Allocation> m_objects;
+    std::unordered_map<Escargot::BackingStoreRef*, Allocation> m_stores;
+    Escargot::PersistentRefHolder<Escargot::ValueVectorRef> m_pending{ Escargot::ValueVectorRef::create() };
+    size_t m_owner = 0;
+    Optional<Escargot::GlobalObjectRef*> m_root;
+    std::unordered_set<void*> m_environments;
+    HeapMeasurement m_result;
+
+    void add(NativeValue* value)
+    {
+        if (!value->isPointerValue())
+            return;
+        // A security token can itself be another realm's global. That
+        // realm must pass ShouldMeasure independently.
+        if (value->isGlobalObject() && value != m_root.value_or(nullptr))
+            return;
+        auto entry = m_objects.try_emplace(value, Allocation{ m_owner, 0 });
+        auto& item = entry.first->second;
+        if (!entry.second) {
+            if (item.owner == m_owner || item.owner == SIZE_MAX)
+                return;
+            item.owner = SIZE_MAX;
+        } else {
+            item.bytes = Ops::shallowSize(value);
+            auto& stats = m_result.classes[static_cast<size_t>(classify(value))];
+            ++stats.count;
+            stats.size += item.bytes;
+        }
+        if (value->isArrayBufferObject() || value->isSharedArrayBufferObject()) {
+            Escargot::ArrayBufferRef* buffer = value->isArrayBufferObject()
+                ? static_cast<Escargot::ArrayBufferRef*>(value->asArrayBufferObject())
+                : static_cast<Escargot::ArrayBufferRef*>(value->asSharedArrayBufferObject());
+            if (auto store = buffer->backingStore()) {
+                auto record = m_stores.try_emplace(store.value(), Allocation{ item.owner, store->byteLength() });
+                if (!record.second && record.first->second.owner != item.owner)
+                    record.first->second.owner = SIZE_MAX;
+            }
+        }
+        m_pending.get()->pushBack(value);
+    }
+
+    bool enterEnvironment(void* environment) override { return m_environments.insert(environment).second; }
+    void property(Escargot::StringRef*, NativeValue* target) override { add(target); }
+    void variable(Escargot::StringRef*, NativeValue* target) override { add(target); }
+    void element(uint32_t, NativeValue* target) override { add(target); }
+    void internal(const char*, NativeValue* target) override { add(target); }
+
+    void account(const Allocation& item)
+    {
+        if (item.owner == SIZE_MAX)
+            m_result.shared += item.bytes;
+        else
+            m_result.sizes[item.owner] += item.bytes;
+    }
+
+public:
+    HeapMeasurement run(const std::vector<Local<Context>>& contexts)
+    {
+        for (auto* type : classNames)
+            m_result.classes.push_back({ type, 0, 0 });
+        m_result.sizes.resize(contexts.size());
+        size_t next = 0;
+        for (auto context : contexts) {
+            m_root = context->escargotContext()->globalObject();
+            m_environments.clear();
+            Ops::visitContextRoots(context->escargotContext(), *this);
+            while (next < m_pending.get()->size()) {
+                auto* value = m_pending.get()->at(next++);
+                if (value->isObject())
+                    Ops::visitObjectEdges(value->asObject(), *this);
+            }
+            ++m_owner;
+        }
+        for (const auto& entry : m_objects)
+            account(entry.second);
+        for (const auto& entry : m_stores)
+            account(entry.second);
+        return std::move(m_result);
+    }
+};
+
+} // namespace
+
+size_t trackedClassCount() { return sizeof(classNames) / sizeof(classNames[0]); }
+
+HeapMeasurement measureReachable(const std::vector<Local<Context>>& contexts)
+{
+    return ContextMeasurement().run(contexts);
+}
+
+} // namespace detail
+
+
+void MeasureMemoryDelegate::MeasurementComplete(Result result)
+{
+    // Older hosts override the vector overload.
+    std::vector<std::pair<Local<Context>, size_t>> entries;
+    entries.reserve(result.contexts.size());
+    for (size_t i = 0; i < result.contexts.size(); ++i)
+        entries.emplace_back(result.contexts[i], result.sizes_in_bytes[i]);
+    MeasurementComplete(entries, result.unattributed_size_in_bytes);
+}
+
+namespace {
+
+class PromiseMeasurement final : public MeasureMemoryDelegate {
+public:
+    PromiseMeasurement(Isolate* isolate, Local<Context> context, Local<Promise::Resolver> resolver, MeasureMemoryMode mode)
+        : m_isolate(isolate)
+        , m_context(isolate, context)
+        , m_resolver(isolate, resolver)
+        , m_mode(mode)
+    {
+    }
+
+    bool ShouldMeasure(Local<Context> context) override
+    {
+        return m_context.Get(m_isolate)->GetSecurityToken()->StrictEquals(context->GetSecurityToken());
+    }
+
+    void MeasurementComplete(Result measured) override
+    {
+        auto context = m_context.Get(m_isolate);
+        Context::Scope entered(context);
+        auto report = Object::New(m_isolate);
+        auto define = [&](Local<Object> target, const char* name, Local<Value> value) {
+            return target->CreateDataProperty(context, String::NewFromUtf8(m_isolate, name).ToLocalChecked(), value).FromMaybe(false);
+        };
+        auto estimate = [&](size_t bytes) -> Local<Object> {
+            auto result = Object::New(m_isolate);
+            Local<Value> lower = Number::New(m_isolate, static_cast<double>(bytes));
+            Local<Value> range[] = { lower, Number::New(m_isolate, static_cast<double>(bytes) + measured.unattributed_size_in_bytes) };
+            if (!define(result, "jsMemoryEstimate", lower) || !define(result, "jsMemoryRange", Array::New(m_isolate, range, 2)))
+                return {};
+            return result;
+        };
+        size_t total = 0, current = 0;
+        LocalVector<Value> others(m_isolate);
+        for (size_t i = 0; i < measured.contexts.size(); ++i) {
+            auto size = measured.sizes_in_bytes[i];
+            total += size;
+            if (measured.contexts[i] == context)
+                current = size;
+            else if (m_mode == MeasureMemoryMode::kDetailed)
+                others.push_back(estimate(size));
+        }
+        if (!define(report, "total", estimate(total)))
+            return;
+        if (m_mode == MeasureMemoryMode::kDetailed) {
+            if (!define(report, "current", estimate(current)) || !define(report, "other", Array::New(m_isolate, others.data(), others.size())))
+                return;
+        }
+        m_resolver.Get(m_isolate)->Resolve(context, report);
+    }
+
+private:
+    Isolate* m_isolate;
+    Global<Context> m_context;
+    Global<Promise::Resolver> m_resolver;
+    MeasureMemoryMode m_mode;
+};
+
+} // namespace
+
+std::unique_ptr<MeasureMemoryDelegate> MeasureMemoryDelegate::Default(Isolate* isolate, Local<Context> context, Local<Promise::Resolver> resolver, MeasureMemoryMode mode)
+{
+    if (!isolate || context.IsEmpty() || resolver.IsEmpty() || context->GetIsolate() != isolate || resolver->GetIsolate() != isolate)
+        return {};
+    return std::make_unique<PromiseMeasurement>(isolate, context, resolver, mode);
+}
+
+MaybeLocal<Promise> Isolate::MeasureMemory(Local<Context> context, MeasureMemoryMode mode)
+{
+    if (context.IsEmpty() || context->GetIsolate() != this)
+        return {};
+    Local<Promise::Resolver> resolver;
+    if (!Promise::Resolver::New(context).ToLocal(&resolver) || !MeasureMemory(MeasureMemoryDelegate::Default(this, context, resolver, mode)))
+        return {};
+    return resolver->GetPromise();
+}
+
+
 } // namespace v8

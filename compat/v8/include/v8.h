@@ -1765,6 +1765,44 @@ private:
 
 class HeapProfiler;
 
+enum class MeasureMemoryMode { kSummary,
+                               kDetailed };
+enum class MeasureMemoryExecution { kDefault,
+                                    kEager,
+                                    kLazy };
+
+class MeasureMemoryDelegate {
+public:
+    virtual ~MeasureMemoryDelegate() = default;
+    virtual bool ShouldMeasure(Local<Context> context) = 0;
+    struct Result {
+        const MemorySpan<const Local<Context>>& contexts;
+        const MemorySpan<const size_t>& sizes_in_bytes;
+        size_t unattributed_size_in_bytes;
+        size_t wasm_code_size_in_bytes;
+        size_t wasm_metadata_size_in_bytes;
+    };
+    virtual void MeasurementComplete(Result result);
+    virtual void MeasurementComplete(const std::vector<std::pair<Local<Context>, size_t>>&, size_t) {}
+    static std::unique_ptr<MeasureMemoryDelegate> Default(Isolate* isolate, Local<Context> context,
+                                                          Local<Promise::Resolver> resolver, MeasureMemoryMode mode);
+};
+
+class HeapObjectStatistics {
+public:
+    const char* object_type() const { return m_type; }
+    const char* object_sub_type() const { return m_subType; }
+    size_t object_count() const { return m_count; }
+    size_t object_size() const { return m_size; }
+
+private:
+    friend class Isolate;
+    const char* m_type = "";
+    const char* m_subType = "";
+    size_t m_count = 0;
+    size_t m_size = 0;
+};
+
 class HeapStatistics {
 public:
     size_t total_heap_size() const { return m_totalHeapSize; }
@@ -2127,6 +2165,11 @@ public:
     void SetContinuationPreservedEmbedderData(Local<Value> data);
     HeapProfiler* GetHeapProfiler();
     void GetHeapStatistics(HeapStatistics* statistics) const;
+    size_t NumberOfTrackedHeapObjectTypes();
+    bool GetHeapObjectStatisticsAtLastGC(HeapObjectStatistics* statistics, size_t index);
+    bool MeasureMemory(std::unique_ptr<MeasureMemoryDelegate> delegate,
+                       MeasureMemoryExecution execution = MeasureMemoryExecution::kDefault);
+    MaybeLocal<Promise> MeasureMemory(Local<Context> context, MeasureMemoryMode mode);
     size_t NumberOfHeapSpaces() const { return 1; }
     bool GetHeapSpaceStatistics(HeapSpaceStatistics* statistics, size_t index) const;
     bool GetHeapCodeAndMetadataStatistics(HeapCodeStatistics* statistics) const;
@@ -2299,6 +2342,9 @@ private:
     friend class EmbedderHeapTracer;
     friend class HeapProfiler;
     void visitHeapRoots(const std::function<void(Data*)>& visitor);
+    void scheduleMeasurements();
+    void completeMeasurements();
+    void collectObjectStatistics();
     friend class Locker;
     friend class Unlocker;
     friend class ApiCallScope;

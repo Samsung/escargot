@@ -2279,7 +2279,25 @@ size_t V8Operations::shallowSize(ValueRef* value)
     if (!v.isPointerValue())
         return 0;
     Optional<void*> base = GC_base(v.asPointerValue());
-    return base ? GC_size(base.value()) : 0;
+    if (!base)
+        return 0;
+    size_t bytes = GC_size(base.value());
+    if (v.isObject()) {
+        auto* object = v.asObject();
+        // Property and indexed buffers are owned by the cell, but are
+        // separate allocations in Escargot. Do not count an inline buffer twice.
+        auto account = [&](Optional<const ObjectPropertyValue*> values) {
+            if (!values)
+                return;
+            Optional<void*> allocation = GC_base(const_cast<ObjectPropertyValue*>(values.value()));
+            if (allocation && allocation.value() != base.value())
+                bytes += GC_size(allocation.value());
+        };
+        account(object->m_values.data());
+        if (object->isArrayObject() && object->asArrayObject()->isFastModeArray())
+            account(object->asArrayObject()->storage());
+    }
+    return bytes;
 }
 
 void V8Operations::visitObjectEdges(ObjectRef* object, HeapVisitor& visitor)
@@ -2290,8 +2308,68 @@ void V8Operations::visitObjectEdges(ObjectRef* object, HeapVisitor& visitor)
     if (auto prototype = obj->rawInternalPrototypeObject()) {
         visitor.internal("[[Prototype]]", toRef(prototype.value()));
     }
+    if (obj->isScriptFunctionObject()) {
+        auto* function = obj->asScriptFunctionObject();
+        ExecutionState exec(function->codeBlock()->context());
+        auto visit = [&](AtomicString name, bool isMutable, Value value) {
+            auto* key = toRef(name.string());
+            if (isMutable)
+                visitor.mutableBinding(key);
+            if (value.isPointerValue())
+                visitor.variable(key, toRef(value));
+        };
+        Optional<LexicalEnvironment*> current = function->outerEnvironment();
+        while (current && visitor.enterEnvironment(current.value())) {
+            auto* env = current->record();
+            current = current->outerEnvironment();
+            if (env->isGlobalEnvironmentRecord())
+                break;
+            if (env->isObjectEnvironmentRecord()) {
+                visitor.internal("with", toRef(env->asObjectEnvironmentRecord()->bindingObject()));
+                continue;
+            }
+            auto* declarative = env->asDeclarativeEnvironmentRecord();
+            if (env->isModuleEnvironmentRecord()) {
+                for (const auto& binding : env->asModuleEnvironmentRecord()->moduleBindings())
+                    visit(binding.m_localName, binding.m_isMutable, binding.m_value);
+            } else if (declarative->isFunctionEnvironmentRecord()) {
+                auto* fn = declarative->asFunctionEnvironmentRecord();
+                if (Optional<IdentifierRecordVector*> records = fn->getRecordVector()) {
+                    for (size_t i = 0; i < records.value()->size(); ++i) {
+                        const auto& item = (*records.value())[i];
+                        visit(item.m_name, item.m_isMutable, fn->getHeapValueByIndex(exec, i));
+                    }
+                } else {
+                    const auto& identifiers = fn->functionObject()->interpretedCodeBlock()->identifierInfos();
+                    for (const auto& item : identifiers) {
+                        if (!item.m_needToAllocateOnStack && item.m_indexForIndexedStorage != SIZE_MAX)
+                            visit(item.m_name, item.m_isMutable, fn->getHeapValueByIndex(exec, item.m_indexForIndexedStorage));
+                    }
+                }
+            } else if (declarative->isDeclarativeEnvironmentRecordIndexed()) {
+                auto* block = declarative->asDeclarativeEnvironmentRecordIndexed();
+                for (const auto& item : block->m_blockInfo->identifiers()) {
+                    if (!item.m_needToAllocateOnStack && item.m_indexForIndexedStorage != SIZE_MAX)
+                        visit(item.m_name, item.m_isMutable, block->m_heapStorage[item.m_indexForIndexedStorage]);
+                }
+            } else if (declarative->isDeclarativeEnvironmentRecordNotIndexed()) {
+                auto* block = declarative->asDeclarativeEnvironmentRecordNotIndexed();
+                for (size_t i = 0; i < block->m_recordVector.size(); ++i) {
+                    auto& binding = block->m_recordVector[i];
+                    visit(binding.m_name, binding.m_isMutable, block->m_heapStorage[i]);
+                }
+            }
+        }
+    }
     auto* structure = obj->structure();
     for (size_t i = 0; i < structure->propertyCount(); ++i) {
+        if (structure->propertyDescriptor(i).isAccessorProperty()) {
+            auto* pair = Value(obj->m_values[i]).asPointerValue()->asJSGetterSetter();
+            if (pair->hasGetter())
+                visitor.internal("get", toRef(pair->getter()));
+            if (pair->hasSetter())
+                visitor.internal("set", toRef(pair->setter()));
+        }
         if (!structure->propertyDescriptor(i).isPlainDataProperty())
             continue;
         Value value = obj->m_values[i];
@@ -2313,7 +2391,9 @@ void V8Operations::visitObjectEdges(ObjectRef* object, HeapVisitor& visitor)
         }
     }
 
-    else if (obj->isMapObject()) {
+    else if (obj->isBoundFunctionObject()) {
+        visitor.internal("target", toRef(obj->asBoundFunctionObject()->targetFunction()));
+    } else if (obj->isMapObject()) {
         for (const auto& entry : obj->asMapObject()->storage()) {
             Value key = entry.first;
             Value value = entry.second;
@@ -2356,6 +2436,18 @@ namespace {
 
 class FreezeGraph final : public V8Operations::HeapVisitor {
 public:
+    explicit FreezeGraph(ExecutionState& state)
+        : state(state)
+    {
+    }
+    bool enterEnvironment(void* environment) override
+    {
+        return environments.insert(static_cast<LexicalEnvironment*>(environment)).second;
+    }
+    void mutableBinding(StringRef* name) override
+    {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Cannot DeepFreeze non-const value %s", toImpl(name));
+    }
     void property(StringRef*, ValueRef* value) override { add(toImpl(value)); }
     void element(uint32_t, ValueRef* value) override { add(toImpl(value)); }
     void variable(StringRef*, ValueRef* value) override { add(toImpl(value)); }
@@ -2370,14 +2462,7 @@ public:
         }
     }
 
-    void binding(ExecutionState& state, AtomicString name, bool isMutable, Value value)
-    {
-        if (isMutable) {
-            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Cannot DeepFreeze non-const value %s", name.string());
-        }
-        add(value);
-    }
-
+    ExecutionState& state;
     template <typename T>
     using Visited = HashSet<T*, std::hash<T*>, std::equal_to<T*>, GCUtil::gc_malloc_allocator<T*>>;
     Visited<Object> seen;
@@ -2441,11 +2526,14 @@ void V8Operations::deepFreeze(ExecutionStateRef* state, FreezeEmbedder callback,
 {
     auto& exec = *toImpl(state);
     auto* context = exec.context();
-    FreezeGraph graph;
+    FreezeGraph graph(exec);
     auto& record = *context->globalDeclarativeRecord();
     auto& storage = *context->globalDeclarativeStorage();
-    for (size_t i = 0; i < storage.size(); ++i)
-        graph.binding(exec, record[i].m_name, record[i].m_isMutable, storage[i]);
+    for (size_t i = 0; i < storage.size(); ++i) {
+        if (record[i].m_isMutable)
+            graph.mutableBinding(toRef(record[i].m_name.string()));
+        graph.add(storage[i]);
+    }
 
     // Materialize intrinsics before changing their property attributes. An
     // installer may reference other built-ins which have not been read yet.
@@ -2455,51 +2543,6 @@ void V8Operations::deepFreeze(ExecutionStateRef* state, FreezeEmbedder callback,
 #undef ADD_INTRINSIC
     visitContextRoots(toRef(context), graph);
 
-    auto visitEnvironment = [&](ScriptFunctionObject* function) {
-        Optional<LexicalEnvironment*> current = function->outerEnvironment();
-        while (current && graph.environments.insert(current.value()).second) {
-            auto* env = current->record();
-            current = current->outerEnvironment();
-            if (env->isGlobalEnvironmentRecord())
-                break;
-            if (env->isObjectEnvironmentRecord()) {
-                graph.add(env->asObjectEnvironmentRecord()->bindingObject());
-                continue;
-            }
-            auto* declarative = env->asDeclarativeEnvironmentRecord();
-            if (env->isModuleEnvironmentRecord()) {
-                for (const auto& binding : env->asModuleEnvironmentRecord()->moduleBindings())
-                    graph.binding(exec, binding.m_localName, binding.m_isMutable, binding.m_value);
-            } else if (declarative->isFunctionEnvironmentRecord()) {
-                auto* fn = declarative->asFunctionEnvironmentRecord();
-                if (Optional<IdentifierRecordVector*> records = fn->getRecordVector()) {
-                    for (size_t i = 0; i < records.value()->size(); ++i) {
-                        const auto& item = (*records.value())[i];
-                        graph.binding(exec, item.m_name, item.m_isMutable, fn->getHeapValueByIndex(exec, i));
-                    }
-                } else {
-                    const auto& identifiers = fn->functionObject()->interpretedCodeBlock()->identifierInfos();
-                    for (const auto& item : identifiers) {
-                        if (!item.m_needToAllocateOnStack)
-                            graph.binding(exec, item.m_name, item.m_isMutable, fn->getHeapValueByIndex(exec, item.m_indexForIndexedStorage));
-                    }
-                }
-            } else if (declarative->isDeclarativeEnvironmentRecordIndexed()) {
-                auto* block = declarative->asDeclarativeEnvironmentRecordIndexed();
-                for (const auto& item : block->m_blockInfo->identifiers()) {
-                    if (!item.m_needToAllocateOnStack)
-                        graph.binding(exec, item.m_name, item.m_isMutable, block->m_heapStorage[item.m_indexForIndexedStorage]);
-                }
-            } else if (declarative->isDeclarativeEnvironmentRecordNotIndexed()) {
-                auto* block = declarative->asDeclarativeEnvironmentRecordNotIndexed();
-                for (size_t i = 0; i < block->m_recordVector.size(); ++i) {
-                    auto& binding = block->m_recordVector[i];
-                    graph.binding(exec, binding.m_name, binding.m_isMutable, block->m_heapStorage[i]);
-                }
-            }
-        }
-    };
-
     // Validate the entire graph before freezing the first object. Walk
     // descriptors and captured bindings without evaluating JS getters.
     for (size_t i = 0; i < graph.objects.size(); ++i) {
@@ -2508,18 +2551,10 @@ void V8Operations::deepFreeze(ExecutionStateRef* state, FreezeEmbedder callback,
             ErrorObject::throwBuiltinError(exec, ErrorCode::TypeError, "Cannot DeepFreeze object of type %s", type.value());
         if (!callback(toRef(obj), graph, opaque))
             ErrorObject::throwBuiltinError(exec, ErrorCode::TypeError, "Cannot DeepFreeze object of type Object");
-        if (obj->isScriptFunctionObject())
-            visitEnvironment(obj->asScriptFunctionObject());
         auto* structure = obj->structure();
         for (size_t j = 0; j < structure->propertyCount(); ++j) {
             auto desc = structure->propertyDescriptor(j);
-            if (desc.isAccessorProperty()) {
-                auto* pair = Value(obj->m_values[j]).asPointerValue()->asJSGetterSetter();
-                if (pair->hasGetter())
-                    graph.add(pair->getter());
-                if (pair->hasSetter())
-                    graph.add(pair->setter());
-            } else if (desc.isNativeAccessorProperty() && desc.nativeGetterSetterData()->m_getter == VMInstance::functionPrototypeNativeGetter) {
+            if (desc.isNativeAccessorProperty() && desc.nativeGetterSetterData()->m_getter == VMInstance::functionPrototypeNativeGetter) {
                 graph.add(obj->getOwnDataPropertyUtilForObject(exec, j, obj));
             }
         }

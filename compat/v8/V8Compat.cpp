@@ -131,6 +131,7 @@ public:
 bool g_ownsPlatform = false;
 bool g_optimizeForSize = false;
 std::atomic<bool> g_perContextSharedArrayBuffer{ false };
+std::atomic<bool> g_trackHeapObjects{ false };
 Optional<Platform*> g_v8Platform;
 std::mutex g_platformMutex;
 thread_local Optional<Isolate*> g_currentIsolate;
@@ -504,6 +505,12 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         }
     }
 
+    static void collectionFinished(void* data)
+    {
+        ++static_cast<Impl*>(data)->gcEpoch;
+        markEnd(data);
+    }
+
     static void markEnd(void* data)
     {
         auto* self = static_cast<Impl*>(data);
@@ -641,6 +648,22 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::vector<GCCallback> gcPrologueCallbacks;
     std::vector<GCCallback> gcEpilogueCallbacks;
     int64_t externalAllocatedMemory = 0;
+    struct Measurement {
+        std::unique_ptr<MeasureMemoryDelegate> delegate;
+        std::vector<Escargot::PersistentRefHolder<Escargot::ContextRef>> selected;
+        MeasureMemoryExecution execution;
+        size_t epoch;
+    };
+    std::vector<Measurement> measurements;
+    struct MeasurementTarget {
+        Isolate* isolate;
+    };
+    std::shared_ptr<MeasurementTarget> measurementTarget;
+    size_t gcEpoch = 0;
+    size_t statsEpoch = 0;
+    bool measurementPosted = false;
+    bool trackHeapObjects = g_trackHeapObjects.load(std::memory_order_relaxed);
+    std::vector<detail::HeapClass> objectStats;
     size_t globalSlots = 0;
     size_t peakHandleStorage = 0;
     size_t measureHandleStorage()
@@ -3118,7 +3141,7 @@ void Isolate::initializeVM(Optional<Escargot::VMInstanceRef*> vm)
     });
     Escargot::Memory::addGCMarkingListener(m_impl.get());
     Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_START, Impl::markStart, m_impl.get());
-    Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_END, Impl::markEnd, m_impl.get());
+    Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_END, Impl::collectionFinished, m_impl.get());
 }
 
 void Isolate::Deinitialize()
@@ -3127,6 +3150,8 @@ void Isolate::Deinitialize()
         return;
     if (IsInUse() || ownerThread() != std::this_thread::get_id())
         std::abort();
+    m_impl->measurementTarget.reset();
+    m_impl->measurements.clear();
     Escargot::V8Operations::removeInterruptHandler(escargotVM());
     if (m_impl->promiseHooksRegistered)
         escargotVM()->unregisterPromiseHook();
@@ -3136,7 +3161,7 @@ void Isolate::Deinitialize()
         platform::NotifyIsolateShutdown(g_v8Platform.value(), this);
     Escargot::Memory::removeGCMarkingListener(m_impl.get());
     Escargot::Memory::removeGCEventListener(Escargot::Memory::MARK_START, Impl::markStart, m_impl.get());
-    Escargot::Memory::removeGCEventListener(Escargot::Memory::MARK_END, Impl::markEnd, m_impl.get());
+    Escargot::Memory::removeGCEventListener(Escargot::Memory::MARK_END, Impl::collectionFinished, m_impl.get());
     // Conservative stack roots can keep wrappers alive past the last explicit
     // collection. Their native finalizers must run while this isolate still
     // exists, rather than during an unrelated isolate's later collection.
@@ -3410,6 +3435,139 @@ void Isolate::visitHeapRoots(const std::function<void(Data*)>& visitor)
         if (!handle->m_weakened && handle->m_value)
             visitor(handle->m_value.get());
     }
+}
+
+bool Isolate::MeasureMemory(std::unique_ptr<MeasureMemoryDelegate> delegate, MeasureMemoryExecution execution)
+{
+    if (!delegate || ownerThread() != std::this_thread::get_id())
+        return false;
+    Impl::Measurement request{ std::move(delegate), {}, execution, m_impl->gcEpoch };
+    {
+        HandleScope scope(this);
+        std::vector<Local<Context>> contexts;
+        // Take a stable list before invoking user code. ShouldMeasure may
+        // create contexts, run a GC, or enqueue another measurement.
+        for (auto& pair : m_impl->contextSettings) {
+            if (auto* context = pair.second.owner.get()) {
+                if (Escargot::V8Operations::isGlobalAttached(context))
+                    contexts.push_back(makeLocal<Context>(this, context));
+            }
+        }
+        request.selected.reserve(contexts.size());
+        for (auto context : contexts) {
+            if (request.delegate->ShouldMeasure(context)) {
+                request.selected.emplace_back(context->escargotContext());
+                request.selected.back().setWeak();
+            }
+        }
+    }
+    request.epoch = m_impl->gcEpoch;
+    m_impl->measurements.push_back(std::move(request));
+    scheduleMeasurements();
+    return true;
+}
+
+void Isolate::scheduleMeasurements()
+{
+    if (m_impl->measurementPosted || m_impl->measurements.empty())
+        return;
+    auto epoch = m_impl->gcEpoch;
+    if (std::none_of(m_impl->measurements.begin(), m_impl->measurements.end(), [epoch](const auto& request) {
+            return request.execution != MeasureMemoryExecution::kLazy || request.epoch != epoch;
+        }))
+        return;
+    m_impl->measurementPosted = true;
+    auto runner = g_v8Platform ? g_v8Platform.value()->GetForegroundTaskRunner(this) : nullptr;
+    if (!runner) {
+        // Hosts without a foreground runner drive completion at a checkpoint.
+        EnqueueMicrotask([](void*) {
+            if (auto* isolate = Isolate::GetCurrent())
+                isolate->completeMeasurements();
+        });
+        return;
+    }
+    struct Completion final : public Task {
+        explicit Completion(const std::shared_ptr<Impl::MeasurementTarget>& owner)
+            : owner(owner)
+        {
+        }
+        void Run() override
+        {
+            if (auto target = owner.lock())
+                target->isolate->completeMeasurements();
+        }
+        std::weak_ptr<Impl::MeasurementTarget> owner;
+    };
+    if (!m_impl->measurementTarget)
+        m_impl->measurementTarget = std::make_shared<Impl::MeasurementTarget>(Impl::MeasurementTarget{ this });
+    runner->PostTask(std::make_unique<Completion>(m_impl->measurementTarget));
+}
+
+void Isolate::completeMeasurements()
+{
+    if (!m_impl->measurementPosted || ownerThread() != std::this_thread::get_id())
+        return;
+    Isolate::Scope entered(this);
+    std::vector<Impl::Measurement> pending;
+    pending.swap(m_impl->measurements);
+    auto epoch = m_impl->gcEpoch;
+    if (std::any_of(pending.begin(), pending.end(), [epoch](const auto& request) {
+            return request.execution != MeasureMemoryExecution::kLazy && request.epoch == epoch;
+        })) {
+        Escargot::Memory::gc();
+        drainWeakSecondPasses();
+    }
+    for (auto& request : pending) {
+        if (request.execution == MeasureMemoryExecution::kLazy && request.epoch == m_impl->gcEpoch) {
+            m_impl->measurements.push_back(std::move(request));
+            continue;
+        }
+        HandleScope handles(this);
+        std::vector<Local<Context>> contexts;
+        for (auto& selected : request.selected) {
+            if (auto* context = selected.get()) {
+                if (Escargot::V8Operations::isGlobalAttached(context))
+                    contexts.push_back(makeLocal<Context>(this, context));
+            }
+        }
+        auto report = detail::measureReachable(contexts);
+        MemorySpan<const Local<Context>> measured(contexts.data(), contexts.size());
+        MemorySpan<const size_t> sizes(report.sizes.data(), report.sizes.size());
+        request.delegate->MeasurementComplete({ measured, sizes, report.shared, 0, 0 });
+    }
+    m_impl->measurementPosted = false;
+    scheduleMeasurements();
+}
+
+size_t Isolate::NumberOfTrackedHeapObjectTypes()
+{
+    return detail::trackedClassCount();
+}
+
+void Isolate::collectObjectStatistics()
+{
+    HandleScope handles(this);
+    std::vector<Local<Context>> contexts;
+    for (auto& pair : m_impl->contextSettings) {
+        if (auto* context = pair.second.owner.get())
+            contexts.push_back(makeLocal<Context>(this, context));
+    }
+    // GC listeners only update the epoch. Allocate and traverse once the
+    // collector is quiescent, before running any embedder callbacks.
+    m_impl->objectStats = detail::measureReachable(contexts).classes;
+    m_impl->statsEpoch = m_impl->gcEpoch;
+}
+
+bool Isolate::GetHeapObjectStatisticsAtLastGC(HeapObjectStatistics* statistics, size_t index)
+{
+    if (!statistics || !m_impl->trackHeapObjects || index >= m_impl->objectStats.size())
+        return false;
+    const auto& entry = m_impl->objectStats[index];
+    statistics->m_type = entry.type;
+    statistics->m_subType = "";
+    statistics->m_count = entry.count;
+    statistics->m_size = entry.size;
+    return true;
 }
 
 void Isolate::GetHeapStatistics(HeapStatistics* statistics) const
@@ -3864,6 +4022,10 @@ void Isolate::drainWeakSecondPasses()
         if (removedHooks)
             updatePromiseHooks();
     }
+    if (m_impl->trackHeapObjects && m_impl->statsEpoch != m_impl->gcEpoch)
+        collectObjectStatistics();
+    if (!m_impl->measurements.empty())
+        scheduleMeasurements();
     while (!m_impl->weakSecondPasses.empty()) {
         auto callbacks = std::move(m_impl->weakSecondPasses);
         m_impl->weakSecondPasses.clear();
@@ -5932,6 +6094,10 @@ static bool applyFlag(std::string flag)
     std::replace(flag.begin(), flag.end(), '_', '-');
     if (flag == "--optimize-for-size")
         g_optimizeForSize = true;
+    else if (flag == "--track-gc-object-stats")
+        g_trackHeapObjects = true;
+    else if (flag == "--no-track-gc-object-stats" || flag == "--notrack-gc-object-stats")
+        g_trackHeapObjects = false;
     else if (flag == "--enable-sharedarraybuffer-per-context")
         g_perContextSharedArrayBuffer = true;
     else if (flag == "--no-enable-sharedarraybuffer-per-context" || flag == "--noenable-sharedarraybuffer-per-context")
@@ -5993,6 +6159,7 @@ bool V8::Dispose()
         Escargot::PlatformLifecycle::finalize();
         g_ownsPlatform = false;
     }
+    g_trackHeapObjects = false;
     g_perContextSharedArrayBuffer = false;
     g_optimizeForSize = false;
     lock.unlock();

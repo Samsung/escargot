@@ -26,6 +26,8 @@ public:
         virtual void property(StringRef* name, ValueRef* target) = 0;
         virtual void element(uint32_t index, ValueRef* target) = 0;
         virtual void internal(const char* name, ValueRef* target) = 0;
+        virtual bool enterEnvironment(void*) { return true; }
+        virtual void mutableBinding(StringRef*) {}
         virtual void variable(StringRef* name, ValueRef* target) = 0;
     };
     static void sealExternal(ObjectRef* object);

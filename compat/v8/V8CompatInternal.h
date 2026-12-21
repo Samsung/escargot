@@ -45,6 +45,19 @@ MaybeLocal<Value> formatStack(Escargot::ExecutionStateRef* state, Local<Context>
                               const Escargot::GCManagedVector<Escargot::V8Operations::CallSite>& sites,
                               Optional<PrepareStackTraceCallback> callback, bool nested);
 
+struct HeapClass {
+    const char* type;
+    size_t count;
+    size_t size;
+};
+struct HeapMeasurement {
+    std::vector<size_t> sizes;
+    size_t shared = 0;
+    std::vector<HeapClass> classes;
+};
+HeapMeasurement measureReachable(const std::vector<Local<Context>>& contexts);
+size_t trackedClassCount();
+
 void attachScriptOrigin(Escargot::ScriptRef* script, const ScriptOrigin* origin);
 ScriptOrigin scriptOrigin(Isolate* isolate, Escargot::ScriptRef* script);
 
