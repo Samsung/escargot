@@ -6345,14 +6345,18 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
     case CallComplexCase::Import: {
         // https://www.ecma-international.org/ecma-262/#sec-import-calls
         // Let referencingScriptOrModule be ! GetActiveScriptOrModule().
-        Script* referencingScriptOrModule = byteCodeBlock->m_codeBlock->script();
-
-        while (referencingScriptOrModule
-               && (referencingScriptOrModule->topCodeBlock()->isEvalCode()
-                   || referencingScriptOrModule->topCodeBlock()->isEvalCodeInFunction())) {
-            // Indirect eval has no surrounding script or module in its realm.
-            auto parent = referencingScriptOrModule->topCodeBlock()->parent();
-            referencingScriptOrModule = parent ? parent->script() : nullptr;
+        Script* sourceScript = byteCodeBlock->m_codeBlock->script();
+        Optional<Script*> referencingScriptOrModule = sourceScript;
+        while (sourceScript->topCodeBlock()->isEvalCode() || sourceScript->topCodeBlock()->isEvalCodeInFunction()) {
+            Optional<InterpretedCodeBlock*> parent = sourceScript->topCodeBlock()->parent();
+            if (!parent) {
+                // Indirect eval has no platform referrer, but the generated
+                // script may still carry the caller's host import options.
+                referencingScriptOrModule = nullptr;
+                break;
+            }
+            sourceScript = parent->script();
+            referencingScriptOrModule = sourceScript;
         }
 
         // Let argRef be the result of evaluating AssignmentExpression.
@@ -6384,7 +6388,7 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
 #if defined(ESCARGOT_V8_COMPAT)
         // A V8 host resolves the import itself and supplies the resulting
         // promise. Other platforms load a script for Escargot to evaluate.
-        auto imported = referencingScriptOrModule->importDynamically(state, specifierString, moduleType);
+        auto imported = sourceScript->importDynamically(state, specifierString, moduleType);
         if (imported) {
             registerFile[code->m_resultIndex] = imported.value();
             break;
@@ -6409,7 +6413,7 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
         innerPromiseCapability.m_promise->asPromiseObject()->then(state, onFulfilled, onRejected);
 
         Global::platform()->hostImportModuleDynamically(byteCodeBlock->m_codeBlock->context(),
-                                                        referencingScriptOrModule, specifierString, moduleType, innerPromiseCapability.m_promise->asPromiseObject());
+                                                        referencingScriptOrModule.unwrap(), specifierString, moduleType, innerPromiseCapability.m_promise->asPromiseObject());
 
         // Return promiseCapability.[[Promise]].
         registerFile[code->m_resultIndex] = promiseCapability.m_promise;

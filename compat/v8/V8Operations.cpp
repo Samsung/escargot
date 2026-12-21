@@ -146,6 +146,25 @@ void V8Operations::setSourcePolicy(VMInstanceRef* vm, SourcePolicy policy)
         data->policy = policy;
 }
 
+void V8SourcePolicy::inheritImportOptions(ExecutionState& state, Script* script)
+{
+    if (!state.context()->vmInstance()->v8Data())
+        return;
+    auto caller = state.resolveOuterScript();
+    if (!caller)
+        return;
+    auto origin = V8Operations::scriptInfo(toRef(caller.value()));
+    if (!origin.dynamicImport.hasValue())
+        return;
+    // Give generated code a fresh script identity without keeping the
+    // caller's entire source and bytecode alive for later imports.
+    V8Operations::ScriptInfo info;
+    info.dynamicImport = origin.dynamicImport;
+    info.hostOptions = origin.hostOptions;
+    info.resource = origin.resource;
+    V8Operations::setScriptInfo(toRef(script), info);
+}
+
 bool V8SourcePolicy::isCodeLike(const Value& value)
 {
     return value.isObject() && V8Operations::hasFlag(toRef(value.asObject()), V8Operations::TemplateFlag::CodeLike);

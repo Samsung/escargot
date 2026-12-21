@@ -9260,10 +9260,16 @@ TEST_F(V8CompatModules, DynamicImportForwardsHostOptionsAndAttributes)
     auto options = v8::PrimitiveArray::New(isolate(), 1);
     options->Set(isolate(), 0, str("loaded"));
     v8::ScriptOrigin origin(str("host.js"), 0, 0, false, -1, {}, false, false, false, options);
-    auto script = v8::Script::Compile(context, str("import('data', {with: {type: 'json'}})"), &origin).ToLocalChecked();
-    auto result = script->Run(context).ToLocalChecked().As<v8::Promise>();
-    EXPECT_EQ(result->State(), v8::Promise::kFulfilled);
-    EXPECT_EQ(text(result->Result()), "loaded");
+    for (auto* source : {
+             "import('data', {with: {type: 'json'}})",
+             R"JS(eval("import('data', {with: {type: 'json'}})"))JS",
+             R"JS((0, eval)("import('data', {with: {type: 'json'}})"))JS",
+             R"JS(Function("return import('data', {with: {type: 'json'}})")())JS" }) {
+        auto script = v8::Script::Compile(context, str(source), &origin).ToLocalChecked();
+        auto result = script->Run(context).ToLocalChecked().As<v8::Promise>();
+        EXPECT_EQ(result->State(), v8::Promise::kFulfilled);
+        EXPECT_EQ(text(result->Result()), "loaded");
+    }
 }
 
 TEST_F(V8CompatModules, ErrorsReachTheHostAtTheRightStage)

@@ -13,6 +13,7 @@ namespace Escargot {
 
 class V8SourcePolicy {
 public:
+    static void inheritImportOptions(ExecutionState& state, Script* script);
     static bool isCodeLike(const Value& value);
     static Value check(ExecutionState& state, const Value& input, bool function, bool codeLike = false);
 };

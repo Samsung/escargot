@@ -274,6 +274,8 @@ FunctionObject::FunctionSource FunctionObject::createDynamicFunctionScript(Execu
     Script* script = parser.initializeScript(nullptr, 0, ScriptSource::createFromString(scriptSource), srcName, nullptr, false, false, false, false, false, allowSuperCall, false, true, false).scriptThrowsExceptionIfParseError(state);
 
 #if defined(ESCARGOT_V8_COMPAT)
+    if (!isInternalSource)
+        V8SourcePolicy::inheritImportOptions(state, script);
     if (original != scriptSource) {
         auto* top = script->topCodeBlock();
         if (!top->hasChildren() || top->children().size() != 1)
