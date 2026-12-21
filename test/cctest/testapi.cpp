@@ -11544,6 +11544,49 @@ TEST_F(V8CompatSafety, PlatformRunsIdleWorkerAndJobTasks)
     platform.reset();
 }
 
+TEST_F(V8CompatSafety, CopiedPersistentAndTracedHandlesOwnSeparateSlots)
+{
+    auto value = v8::Object::New(isolate());
+    v8::Persistent<v8::Value> original(isolate(), value);
+    auto& typed = v8::Persistent<v8::Object>::Cast(original);
+    v8::Persistent<v8::Object, v8::CopyablePersistentTraits<v8::Object>> copy(typed);
+    auto assigned = copy;
+    original.Reset();
+    copy.Reset();
+    EXPECT_TRUE(assigned.Get(isolate()) == value);
+    assigned.Reset();
+
+    v8::TracedReference<v8::Object> traced(isolate(), value);
+    v8::TracedReference<v8::Value> another(traced);
+    auto moved = std::move(traced);
+    EXPECT_TRUE(traced.IsEmptyThreadSafe());
+    EXPECT_FALSE(moved.IsEmptyThreadSafe());
+    moved.Reset();
+    const v8::TracedReferenceBase& base = another;
+    EXPECT_TRUE(base.Get(isolate()) == value);
+    another.Reset();
+    EXPECT_TRUE(base.IsEmptyThreadSafe());
+}
+
+TEST_F(V8CompatSafety, NativeAccessorRejectsIncompatibleReceivers)
+{
+    auto ctor = v8::FunctionTemplate::New(isolate());
+    auto signature = v8::AccessorSignature::New(isolate(), ctor);
+    auto getter = [](v8::Local<v8::String>, const v8::PropertyCallbackInfo<v8::Value>& info) {
+        info.GetReturnValue().Set(info.HolderV2() == info.This());
+    };
+    auto setter = [](v8::Local<v8::String>, v8::Local<v8::Value> value, const v8::PropertyCallbackInfo<void>& info) {
+        auto* isolate = info.GetIsolate();
+        info.This()->Set(isolate->GetCurrentContext(), v8::String::NewFromUtf8Literal(isolate, "seen"), value).Check();
+    };
+    ctor->InstanceTemplate()->SetAccessor(str("x"), getter, setter, {}, v8::DEFAULT, v8::None, signature);
+    expose("host", ctor->GetFunction(context).ToLocalChecked()->NewInstance(context).ToLocalChecked());
+    EXPECT_TRUE(eval("host.x")->IsTrue());
+    EXPECT_TRUE(eval("host.x = 7; host.seen === 7")->IsTrue());
+    EXPECT_TRUE(eval("try { Reflect.get(host, 'x', {}); false } catch (e) { e instanceof TypeError }")->IsTrue());
+    EXPECT_TRUE(eval("var other = {}; try { Reflect.set(host, 'x', 2, other); false } catch (e) { e instanceof TypeError && !('seen' in other) }")->IsTrue());
+}
+
 TEST_F(V8CompatSafety, ReceiverSignatureChecksTemplateInheritance)
 {
     auto base = v8::FunctionTemplate::New(isolate());

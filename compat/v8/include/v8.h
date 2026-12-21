@@ -12,6 +12,7 @@
 #include <EscargotPublic.h>
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <cstddef>
 #include <cstdio>
@@ -80,6 +81,7 @@ class PrimitiveArray;
 class Function;
 class FunctionTemplate;
 class Signature;
+using AccessorSignature = Signature;
 class ObjectTemplate;
 class Message;
 class Exception;
@@ -105,11 +107,20 @@ class TryCatch;
 template <typename T>
 class Global;
 template <typename T>
-using Persistent = Global<T>;
+class NonCopyablePersistentTraits;
+template <typename T>
+struct CopyablePersistentTraits;
+template <typename T, typename M = NonCopyablePersistentTraits<T>>
+class Persistent;
 template <typename T>
 using PersistentBase = Global<T>;
 template <typename T>
 class TracedGlobal;
+using TracedReferenceBase = TracedGlobalBase;
+template <typename T>
+using BasicTracedReference = TracedGlobal<T>;
+template <typename T>
+using TracedReference = TracedGlobal<T>;
 
 template <typename T>
 class Local {
@@ -218,6 +229,15 @@ public:
         *out = Local<U>(m_value);
         return true;
     }
+    template <typename U>
+    static MaybeLocal<T> Cast(MaybeLocal<U> value)
+    {
+        return value.IsEmpty() ? MaybeLocal<T>() : MaybeLocal<T>(Local<T>::Cast(value.ToLocalChecked()));
+    }
+    template <typename U>
+    MaybeLocal<U> As() const { return MaybeLocal<U>::Cast(*this); }
+    template <typename U, typename = std::enable_if_t<std::is_convertible_v<T*, U*>>>
+    Local<U> FromMaybe(Local<U> fallback) const { return IsEmpty() ? fallback : Local<U>(m_value); }
     Local<T> FromMaybe(Local<T> fallback) const { return IsEmpty() ? fallback : m_value; }
     Local<T> ToLocalChecked() const
     {
@@ -1238,6 +1258,7 @@ public:
 
     class Resolver : public Object {
     public:
+        static Resolver* Cast(v8::Data* value) { return static_cast<Resolver*>(value); }
         explicit Resolver(Escargot::PromiseObjectRef* value);
         Data* clone() const override;
         static MaybeLocal<Resolver> New(Local<Context> context);
@@ -1264,6 +1285,12 @@ public:
                                   : Optional<Escargot::ValueRef*>(value->escargotValue());
     }
 
+    template <typename U>
+    void Set(const Global<U>& handle) const { Set(handle.Get(m_isolate)); }
+    template <typename U>
+    void Set(const TracedGlobal<U>& handle) const { Set(handle.Get(m_isolate)); }
+    template <typename Handle>
+    void SetNonEmpty(const Handle& handle) const { Set(handle); }
     void SetUndefined() const { *m_slot = Escargot::ValueRef::createUndefined(); }
     Isolate* GetIsolate() const { return m_isolate; }
     void SetNull() const { *m_slot = Escargot::ValueRef::createNull(); }
@@ -1391,6 +1418,7 @@ public:
     }
     Isolate* GetIsolate() const { return m_isolate; }
     bool ShouldThrowOnError() const { return m_shouldThrow; }
+    Local<Object> HolderV2() const;
     Local<Object> Holder() const { return m_holder; }
     Local<Object> This() const { return m_receiver; }
     Local<Value> Data() const { return m_data; }
@@ -1588,10 +1616,28 @@ public:
     MaybeLocal<Object> NewInstance(Local<Context> context);
     void SetAccessor(Local<String> name, AccessorGetterCallback getter,
                      AccessorSetterCallback setter = nullptr, Local<Value> data = {},
-                     AccessControl settings = DEFAULT, PropertyAttribute attributes = None);
+                     AccessControl settings = DEFAULT, PropertyAttribute attributes = None, Local<AccessorSignature> signature = {},
+                     SideEffectType getterEffect = SideEffectType::kHasSideEffect,
+                     SideEffectType setterEffect = SideEffectType::kHasSideEffect);
+    void SetAccessor(Local<String> name, AccessorGetterCallback getter,
+                     AccessorSetterCallback setter, Local<Value> data, PropertyAttribute attributes,
+                     SideEffectType getterEffect = SideEffectType::kHasSideEffect,
+                     SideEffectType setterEffect = SideEffectType::kHasSideEffect)
+    {
+        SetAccessor(name, getter, setter, data, DEFAULT, attributes, {}, getterEffect, setterEffect);
+    }
     void SetAccessor(Local<Name> name, AccessorNameGetterCallback getter,
                      AccessorNameSetterCallback setter = nullptr, Local<Value> data = {},
-                     AccessControl settings = DEFAULT, PropertyAttribute attributes = None);
+                     AccessControl settings = DEFAULT, PropertyAttribute attributes = None, Local<AccessorSignature> signature = {},
+                     SideEffectType getterEffect = SideEffectType::kHasSideEffect,
+                     SideEffectType setterEffect = SideEffectType::kHasSideEffect);
+    void SetAccessor(Local<Name> name, AccessorNameGetterCallback getter,
+                     AccessorNameSetterCallback setter, Local<Value> data, PropertyAttribute attributes,
+                     SideEffectType getterEffect = SideEffectType::kHasSideEffect,
+                     SideEffectType setterEffect = SideEffectType::kHasSideEffect)
+    {
+        SetAccessor(name, getter, setter, data, DEFAULT, attributes, {}, getterEffect, setterEffect);
+    }
     void SetHandler(const NamedPropertyHandlerConfiguration& configuration);
     void SetHandler(const IndexedPropertyHandlerConfiguration& configuration);
     void SetIndexedPropertyHandler(IndexedPropertyGetterCallback getter,
@@ -2768,6 +2814,7 @@ public:
     }
 
     bool IsEmpty() const { return m_value.IsEmpty(); }
+    bool Empty() const { return IsEmpty(); }
     bool IsWeak() const { return m_finalizer.has_value(); }
     uint16_t WrapperClassId() const { return m_classId; }
     void SetWrapperClassId(uint16_t id)
@@ -2950,6 +2997,8 @@ private:
     }
 
     friend class Isolate;
+    template <typename, typename>
+    friend class Persistent;
     // Some source embedders borrow the leading Local for a strong handle.
     // The Global owns this clone independently of any HandleScope.
     Local<T> m_value;
@@ -2958,9 +3007,77 @@ private:
 };
 
 template <typename T>
+class NonCopyablePersistentTraits {
+public:
+    using NonCopyablePersistent = Persistent<T, NonCopyablePersistentTraits<T>>;
+    static constexpr bool kResetInDestructor = false;
+    template <typename S, typename M>
+    static void Copy(const Persistent<S, M>&, NonCopyablePersistent*) = delete;
+};
+
+template <typename T>
+struct CopyablePersistentTraits {
+    using CopyablePersistent = Persistent<T, CopyablePersistentTraits<T>>;
+    static constexpr bool kResetInDestructor = true;
+    template <typename S, typename M>
+    static void Copy(const Persistent<S, M>&, CopyablePersistent*) {}
+};
+
+template <typename T, typename M>
+class Persistent : public Global<T> {
+public:
+    using Global<T>::Global;
+    Persistent() = default;
+    Persistent(const Persistent& source)
+        : Global<T>()
+    {
+        copyFrom(source);
+    }
+    template <typename S, typename M2>
+    Persistent(const Persistent<S, M2>& source) { copyFrom(source); }
+    Persistent& operator=(const Persistent& source)
+    {
+        if (this != &source)
+            copyFrom(source);
+        return *this;
+    }
+    template <typename S, typename M2>
+    Persistent& operator=(const Persistent<S, M2>& source)
+    {
+        copyFrom(source);
+        return *this;
+    }
+
+    template <typename S, typename M2>
+    static Persistent& Cast(const Persistent<S, M2>& source)
+    {
+        return reinterpret_cast<Persistent&>(const_cast<Persistent<S, M2>&>(source));
+    }
+    template <typename S, typename M2 = NonCopyablePersistentTraits<S>>
+    Persistent<S, M2>& As() const
+    {
+        return Persistent<S, M2>::Cast(*this);
+    }
+
+private:
+    template <typename S, typename M2>
+    void copyFrom(const Persistent<S, M2>& source)
+    {
+        static_assert(std::is_base_of<T, S>::value, "Incompatible persistent handle types");
+        if (source.IsEmpty()) {
+            this->Reset();
+            return;
+        }
+        this->Reset(source.m_value->owner(), source.m_value);
+        M::Copy(source, this);
+    }
+};
+
+template <typename T>
 class Eternal {
 public:
     Eternal() = default;
+    Eternal(Isolate* isolate, Local<T> value) { Set(isolate, value); }
     bool IsEmpty() const { return m_value.IsEmpty(); }
     void Set(Isolate* isolate, Local<T> value) { m_value.Reset(isolate, value); }
     Local<T> Get(Isolate* isolate) const { return m_value.Get(isolate); }
@@ -2994,9 +3111,15 @@ public:
         return *this;
     }
 
+    Local<Data> Get(Isolate* isolate) const
+    {
+        return IsEmpty() ? Local<Data>() : isolate->adoptLocal(m_value->clone());
+    }
+    bool IsEmptyThreadSafe() const { return !m_hasSlot.load(std::memory_order_acquire); }
     bool IsEmpty() const;
     void Reset()
     {
+        m_hasSlot.store(false, std::memory_order_release);
         if (m_isolate.has_value()) {
             m_isolate.value()->unregisterTracedGlobal(this);
         }
@@ -3022,6 +3145,7 @@ public:
             m_isolate = isolate;
             m_value.reset(value->clone());
             isolate->registerTracedGlobal(this);
+            m_hasSlot.store(true, std::memory_order_release);
         }
     }
     template <typename U>
@@ -3141,6 +3265,7 @@ protected:
             m_isolate = other.m_isolate;
             m_value.reset(other.m_value->clone());
             m_isolate.value()->registerTracedGlobal(this);
+            m_hasSlot.store(true, std::memory_order_release);
         }
     }
 
@@ -3153,6 +3278,7 @@ protected:
         m_value = std::move(other.m_value);
         m_finalizer = other.m_finalizer;
         m_weakened = other.m_weakened;
+        m_hasSlot.store(other.m_hasSlot.exchange(false, std::memory_order_acq_rel), std::memory_order_release);
         m_wrapperClassId = other.m_wrapperClassId;
         if (m_finalizer.has_value()) {
             m_finalizer.value()->owner = this;
@@ -3170,6 +3296,7 @@ protected:
     std::unique_ptr<Data> m_value;
     Optional<Finalizer*> m_finalizer;
     bool m_weakened = false;
+    std::atomic<bool> m_hasSlot{ false };
     uint16_t m_wrapperClassId = 0;
 };
 

@@ -356,6 +356,15 @@ Optional<ObjectFieldsData*> ensureObjectFields(Escargot::ObjectRef* object)
     return fields;
 }
 
+void checkReceiver(Escargot::ExecutionStateRef* state, Escargot::FunctionTemplateRef* expected, Local<Value> receiver)
+{
+    FunctionTemplate signature(expected);
+    if (!receiver->IsObject() || !signature.HasInstance(receiver)) {
+        state->throwException(Escargot::ErrorObjectRef::create(state, Escargot::ErrorObjectRef::Code::TypeError,
+                                                               Escargot::StringRef::createFromASCII("Illegal invocation")));
+    }
+}
+
 Escargot::ValueRef* runFunctionCallback(Escargot::ExecutionStateRef* state,
                                         Escargot::ValueRef* thisValue, size_t argc,
                                         Escargot::ValueRef** argv,
@@ -380,14 +389,8 @@ Escargot::ValueRef* runFunctionCallback(Escargot::ExecutionStateRef* state,
         : isolate->wrapValue(thisValue->toObject(state)).As<Object>();
     if (!callbackData->acceptAnyReceiver)
         Escargot::V8Operations::checkAccess(state, receiver->escargotValue()->asObject());
-    if (callbackData->receiver.has_value()) {
-        FunctionTemplate signature(callbackData->receiver.value());
-        if (!thisValue->isObject() || !signature.HasInstance(receiver)) {
-            state->throwException(Escargot::ErrorObjectRef::create(state,
-                                                                   Escargot::ErrorObjectRef::Code::TypeError,
-                                                                   Escargot::StringRef::createFromASCII("Illegal invocation")));
-        }
-    }
+    if (callbackData->receiver.has_value())
+        checkReceiver(state, callbackData->receiver.value(), isolate->wrapValue(thisValue));
     auto undefined = isolate->wrapValue(Escargot::ValueRef::createUndefined());
     auto data = callbackData->data->isUndefined() ? undefined : isolate->wrapValue(callbackData->data);
     auto target = newTarget.hasValue() ? isolate->wrapValue(newTarget.value()) : Local<Value>();
@@ -2302,6 +2305,23 @@ void Template::SetAccessorProperty(Local<Name> name, Local<FunctionTemplate> get
         !(attributes & DontEnum), !(attributes & DontDelete));
 }
 
+template <typename T>
+Local<Object> PropertyCallbackInfo<T>::HolderV2() const
+{
+    if (!m_holder.IsEmpty() && m_holder->escargotValue()->asObject()->isGlobalObject()) {
+        auto context = m_holder->GetCreationContext();
+        if (!context.IsEmpty())
+            return context.ToLocalChecked()->Global();
+    }
+    return m_holder;
+}
+
+template class PropertyCallbackInfo<Value>;
+template class PropertyCallbackInfo<Integer>;
+template class PropertyCallbackInfo<Boolean>;
+template class PropertyCallbackInfo<Array>;
+template class PropertyCallbackInfo<void>;
+
 PropertyDescriptor::PropertyDescriptor(Isolate* isolate,
                                        const Escargot::ObjectPropertyDescriptorRef& descriptor)
 {
@@ -2349,6 +2369,7 @@ struct AccessorData : Escargot::ObjectRef::NativeDataAccessorPropertyData {
     Getter getter;
     Optional<Setter> setter;
     Optional<Escargot::ValueRef*> data;
+    Optional<Escargot::FunctionTemplateRef*> receiverTemplate;
     bool lazy = false;
 
     // The base allocates atomic memory. Trace the callback name and data
@@ -2376,6 +2397,10 @@ struct AccessorData : Escargot::ObjectRef::NativeDataAccessorPropertyData {
                                     NativeDataAccessorPropertyData* raw)
     {
         auto* record = static_cast<AccessorData*>(raw);
+        if (record->receiverTemplate) {
+            HandleScope scope(record->isolate);
+            checkReceiver(state, record->receiverTemplate.value(), record->isolate->wrapValue(receiver));
+        }
         auto result = invokePropertyCallback<Value>(record->isolate, state, self, receiver, record->data, [&](const auto& info) {
             record->getter(record->isolate->wrapValue(record->name).template As<Key>(), info);
         });
@@ -2390,6 +2415,10 @@ struct AccessorData : Escargot::ObjectRef::NativeDataAccessorPropertyData {
                       Escargot::ValueRef* input)
     {
         auto* record = static_cast<AccessorData*>(raw);
+        if (record->receiverTemplate) {
+            HandleScope scope(record->isolate);
+            checkReceiver(state, record->receiverTemplate.value(), record->isolate->wrapValue(receiver));
+        }
         if (!record->setter)
             return false;
         invokePropertyCallback<void>(record->isolate, state, self, receiver, record->data, [&](const auto& info) { record->setter.value()(record->isolate->wrapValue(record->name).template As<Key>(),
@@ -2536,11 +2565,13 @@ struct PropertyHandlerData {
 
 void ObjectTemplate::SetAccessor(Local<String> name, AccessorGetterCallback getter,
                                  AccessorSetterCallback setter, Local<Value> data,
-                                 AccessControl, PropertyAttribute attributes)
+                                 AccessControl, PropertyAttribute attributes, Local<AccessorSignature> signature, SideEffectType, SideEffectType)
 {
     if (!getter || name.IsEmpty())
         return;
     auto* record = new AccessorData<String>(Isolate::GetCurrent(), name, getter, setter, data, setter ? attributes : static_cast<PropertyAttribute>(attributes | ReadOnly));
+    if (!signature.IsEmpty() && signature->receiver())
+        record->receiverTemplate = signature->receiver();
     escargotTemplate()->setNativeDataAccessorProperty(record->name, record, true);
 }
 
@@ -2581,13 +2612,15 @@ void Template::SetLazyDataProperty(Local<Name> name, AccessorNameGetterCallback 
 
 void ObjectTemplate::SetAccessor(Local<Name> name, AccessorNameGetterCallback getter,
                                  AccessorNameSetterCallback setter, Local<Value> data,
-                                 AccessControl, PropertyAttribute attributes)
+                                 AccessControl, PropertyAttribute attributes, Local<AccessorSignature> signature, SideEffectType, SideEffectType)
 {
     if (!getter || name.IsEmpty())
         return;
     if (!setter)
         attributes = static_cast<PropertyAttribute>(attributes | ReadOnly);
     auto* record = new AccessorData<Name>(owner(), name, getter, setter, data, attributes);
+    if (!signature.IsEmpty() && signature->receiver())
+        record->receiverTemplate = signature->receiver();
     escargotTemplate()->setNativeDataAccessorProperty(record->name, record, true);
 }
 
@@ -3444,7 +3477,7 @@ void Isolate::visitHandles(PersistentHandleVisitor* visitor, bool weakOnly)
         if (!native || (weakOnly && !weak))
             continue;
         HandleScope scope(this);
-        Global<Value> view(this, wrapValue(native.value()));
+        Persistent<Value> view(this, wrapValue(native.value()));
         if (weak)
             view.SetWeak();
         view.m_classId = item.second.id;
