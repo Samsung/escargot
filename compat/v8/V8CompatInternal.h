@@ -11,10 +11,31 @@
 
 #include "v8.h"
 #include "V8Operations.h"
+#include <chrono>
 #include <map>
 
 namespace v8 {
 namespace detail {
+
+class CompilationTimer {
+    using Clock = std::chrono::steady_clock;
+
+public:
+    explicit CompilationTimer(int64_t& elapsed)
+        : m_elapsed(elapsed)
+        , m_start(Clock::now())
+    {
+    }
+    ~CompilationTimer()
+    {
+        m_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - m_start).count();
+    }
+
+private:
+    int64_t& m_elapsed;
+    Clock::time_point m_start;
+};
+
 
 using ExtensionTemplates = std::map<std::pair<Extension*, std::string>, Escargot::PersistentRefHolder<Escargot::FunctionTemplateRef>>;
 bool installExtensions(Local<Context> context, ExtensionConfiguration* configuration, ExtensionTemplates& templates);

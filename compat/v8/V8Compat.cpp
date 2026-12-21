@@ -5199,6 +5199,7 @@ MaybeLocal<Script> ScriptCompiler::Compile(Local<Context> context, Source* sourc
 {
     if (context.IsEmpty() || !source || source->source_string().IsEmpty() || !CompileOptionsIsValid(options))
         return {};
+    detail::CompilationTimer timer(source->m_details.foreground_time_in_microseconds);
     source->checkCache(options);
     return Script::Compile(context, source->source_string(), &source->origin());
 }

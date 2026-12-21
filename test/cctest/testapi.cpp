@@ -10420,6 +10420,54 @@ TEST_F(V8CompatSafety, NativeAccessorPreservesReceiverAndCallbackData)
     EXPECT_TRUE(eval("try { child.value = null; false } catch (e) { e instanceof TypeError }")->BooleanValue(isolate()));
 }
 
+TEST_F(V8CompatSafety, StreamingRetainsSplitSourceAndReportsParseErrors)
+{
+    using Compiler = v8::ScriptCompiler;
+    using Source = Compiler::StreamedSource;
+    struct Feed : Compiler::ExternalSourceStream {
+        explicit Feed(std::vector<std::string> input)
+            : input(std::move(input))
+        {
+        }
+        size_t GetMoreData(const uint8_t** chunk) override
+        {
+            if (pos == input.size())
+                return 0;
+            auto& part = input[pos++];
+            auto* bytes = new uint8_t[part.size()];
+            std::copy(part.begin(), part.end(), bytes);
+            *chunk = bytes;
+            return part.size();
+        }
+        std::vector<std::string> input;
+        size_t pos = 0;
+    };
+    v8::ScriptOrigin origin(str("stream.js"));
+    Source source(new Feed({ "'a\xf0\x9f", "\x9a\x80'" }), Source::UTF8);
+    std::unique_ptr<Compiler::ScriptStreamingTask> task(Compiler::StartStreaming(isolate(), &source));
+    ASSERT_TRUE(task);
+#if defined(ENABLE_THREADING)
+    std::thread worker([&] { task->Run(); });
+    worker.join();
+#else
+    task->Run();
+#endif
+    auto script = Compiler::Compile(context, &source, str("'a\xf0\x9f\x9a\x80'"), origin).ToLocalChecked();
+    EXPECT_EQ(text(script->Run(context).ToLocalChecked()), "a\xf0\x9f\x9a\x80");
+    EXPECT_EQ(text(script->GetResourceName()), "stream.js");
+    EXPECT_GE(source.compilation_details().background_time_in_microseconds, 0);
+    EXPECT_GE(source.compilation_details().foreground_time_in_microseconds, 0);
+
+    Source invalid(new Feed({ "export ", "const ;" }), Source::ONE_BYTE);
+    task.reset(Compiler::StartStreaming(isolate(), &invalid, v8::ScriptType::kModule));
+    ASSERT_TRUE(task);
+    task->Run();
+    v8::TryCatch caught(isolate());
+    v8::ScriptOrigin moduleOrigin(str("stream.mjs"), 0, 0, false, -1, {}, false, false, true);
+    EXPECT_TRUE(Compiler::CompileModule(context, &invalid, str("export const ;"), moduleOrigin).IsEmpty());
+    EXPECT_TRUE(caught.HasCaught());
+}
+
 TEST_F(V8CompatSafety, UnboundScriptsKeepOriginWhenRebound)
 {
     v8::Local<v8::UnboundScript> unbound;

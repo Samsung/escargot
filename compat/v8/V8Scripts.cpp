@@ -9,11 +9,165 @@
 #include "V8CompatInternal.h"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 
 namespace v8 {
 
 using Escargot::V8Operations;
+
+namespace internal {
+
+// Stream tasks can run on a worker without an Escargot VM. Keep only native
+// storage here and transfer the source to the VM on its owning thread.
+struct ScriptStreamingData {
+    using Source = ScriptCompiler::StreamedSource;
+    enum class State { Initial,
+                       Scheduled,
+                       Running,
+                       Ready,
+                       Failed,
+                       Consumed };
+
+    ScriptStreamingData(std::unique_ptr<ScriptCompiler::ExternalSourceStream> stream, Source::Encoding encoding)
+        : input(std::move(stream))
+        , encoding(encoding)
+    {
+    }
+
+    bool append(const uint8_t* chunk, size_t size)
+    {
+        constexpr size_t maxUnits = String::kMaxLength;
+        if (encoding == Source::UTF8 || encoding == Source::ONE_BYTE) {
+            // Preserve split UTF-8 sequences until the complete byte source
+            // is handed to the VM's UTF-8 cursor.
+            size_t limit = encoding == Source::UTF8 ? maxUnits * 3 : maxUnits;
+            if (size > limit - bytes.size())
+                return false;
+            bytes.append(reinterpret_cast<const char*>(chunk), size);
+            return true;
+        }
+        size_t count = encoding == Source::TWO_BYTE ? size / 2 : size;
+        if (count > maxUnits - units.size())
+            return false;
+        if (encoding == Source::TWO_BYTE) {
+            if (size % sizeof(char16_t))
+                return false;
+            size_t start = units.size();
+            units.resize(start + count);
+            std::memcpy(units.data() + start, chunk, size);
+            return true;
+        }
+        if (encoding != Source::WINDOWS_1252)
+            return false;
+
+        static constexpr char16_t windows1252[] = {
+            0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021,
+            0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
+            0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+            0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178
+        };
+        for (size_t i = 0; i < size; ++i) {
+            uint8_t c = chunk[i];
+            units.push_back(c >= 0x80 && c < 0xa0 ? windows1252[c - 0x80] : c);
+        }
+        return true;
+    }
+
+    bool canCompile(Isolate* isolate, ScriptType expected) const
+    {
+        return state == State::Ready && owner == isolate && type == expected;
+    }
+
+    Escargot::ScriptSourceRef* takeSource(Isolate* isolate)
+    {
+        state = State::Consumed;
+        if (encoding == Source::UTF8)
+            return Script::PrepareUtf8(isolate, std::move(bytes));
+        if (encoding == Source::ONE_BYTE) {
+            auto source = std::move(bytes);
+            return Escargot::ScriptSourceRef::createFromASCII(source.data(), source.size());
+        }
+        auto source = std::move(units);
+        return Escargot::ScriptSourceRef::createFromUTF16(source.data(), source.size());
+    }
+
+    std::unique_ptr<ScriptCompiler::ExternalSourceStream> input;
+    Source::Encoding encoding;
+    State state = State::Initial;
+    ScriptType type = ScriptType::kClassic;
+    v8::Optional<Isolate*> owner;
+    ScriptCompiler::CompilationDetails details;
+    std::string bytes;
+    std::u16string units;
+};
+
+} // namespace internal
+
+ScriptCompiler::StreamedSource::StreamedSource(std::unique_ptr<ExternalSourceStream> input, Encoding encoding)
+    : m_impl(new internal::ScriptStreamingData(std::move(input), encoding))
+{
+}
+
+ScriptCompiler::StreamedSource::~StreamedSource() = default;
+
+ScriptCompiler::CompilationDetails& ScriptCompiler::StreamedSource::compilation_details()
+{
+    return m_impl->details;
+}
+
+ScriptCompiler::ScriptStreamingTask* ScriptCompiler::StartStreaming(Isolate* isolate, StreamedSource* source,
+                                                                    ScriptType type, CompileOptions options, CompileHintCallback, void*)
+{
+    using State = internal::ScriptStreamingData::State;
+    if (!isolate || !source || !CompileOptionsIsValid(options) || options == kConsumeCodeCache)
+        return nullptr;
+    auto* data = source->impl();
+    if (!data->input || data->state != State::Initial)
+        return nullptr;
+    data->owner = isolate;
+    data->type = type;
+    data->state = State::Scheduled;
+    return new ScriptStreamingTask(data);
+}
+
+void ScriptCompiler::ScriptStreamingTask::Run()
+{
+    using State = internal::ScriptStreamingData::State;
+    if (m_data->state != State::Scheduled)
+        return;
+    m_data->state = State::Running;
+    detail::CompilationTimer timer(m_data->details.background_time_in_microseconds);
+    for (;;) {
+        internal::Optional<const uint8_t*> chunk;
+        size_t size = m_data->input->GetMoreData(chunk.receive());
+        std::unique_ptr<const uint8_t[]> owner(chunk.unwrap());
+        if (!size) {
+            m_data->state = State::Ready;
+            return;
+        }
+        if (!owner || !m_data->append(owner.get(), size)) {
+            m_data->state = State::Failed;
+            return;
+        }
+    }
+}
+
+MaybeLocal<Script> ScriptCompiler::Compile(Local<Context> context, StreamedSource* source, Local<String> fullSource, const ScriptOrigin& origin)
+{
+    if (context.IsEmpty() || !source || fullSource.IsEmpty() || !source->impl()->canCompile(context->GetIsolate(), ScriptType::kClassic))
+        return {};
+    detail::CompilationTimer timer(source->compilation_details().foreground_time_in_microseconds);
+    return Script::CompileSource(context, source->impl()->takeSource(context->GetIsolate()), &origin);
+}
+
+MaybeLocal<Module> ScriptCompiler::CompileModule(Local<Context> context, StreamedSource* source, Local<String> fullSource, const ScriptOrigin& origin)
+{
+    if (context.IsEmpty() || !source || fullSource.IsEmpty() || !source->impl()->canCompile(context->GetIsolate(), ScriptType::kModule))
+        return {};
+    detail::CompilationTimer timer(source->compilation_details().foreground_time_in_microseconds);
+    return compileModuleSource(context, source->impl()->takeSource(context->GetIsolate()), origin);
+}
 
 Local<Data> FixedArray::Get(Local<Context>, int index) const
 {
@@ -291,6 +445,7 @@ MaybeLocal<Function> ScriptCompiler::CompileFunctionInContext(Local<Context> con
         extensions.push_back(scopes[i]->escargotValue()->asObject());
     }
 
+    detail::CompilationTimer timer(source->m_details.foreground_time_in_microseconds);
     source->checkCache(options);
     return detail::evaluateLocal<Function>(context, [&](Escargot::ExecutionStateRef* state) {
         const auto& filename = source->origin().resourceName();

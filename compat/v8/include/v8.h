@@ -142,6 +142,7 @@ public:
     {
     }
     constexpr T* unwrap() const { return m_ptr; }
+    T** receive() { return &m_ptr; }
 
 private:
     T* m_ptr = nullptr;
@@ -2742,6 +2743,14 @@ private:
     mutable Escargot::PersistentRefHolder<Escargot::ScriptRef> m_script;
 };
 
+enum class ScriptType { kClassic,
+                        kModule };
+using CompileHintCallback = bool (*)(int, void*);
+
+namespace internal {
+struct ScriptStreamingData;
+}
+
 class ScriptCompiler {
 public:
     enum CompileOptions {
@@ -2796,6 +2805,72 @@ public:
         BufferPolicy m_policy;
     };
 
+    enum class InMemoryCacheResult { kNotAttempted,
+                                     kHit,
+                                     kMiss,
+                                     kPartial };
+    struct CompilationDetails {
+        InMemoryCacheResult in_memory_cache_result = InMemoryCacheResult::kNotAttempted;
+        static constexpr int64_t kTimeNotMeasured = -1;
+        int64_t foreground_time_in_microseconds = kTimeNotMeasured;
+        int64_t background_time_in_microseconds = kTimeNotMeasured;
+    };
+
+    class ExternalSourceStream {
+    public:
+        virtual ~ExternalSourceStream() = default;
+        virtual size_t GetMoreData(const uint8_t** src) = 0;
+        virtual bool SetBookmark() { return false; }
+        virtual void ResetToBookmark() {}
+    };
+
+    class StreamedSource {
+    public:
+        enum Encoding { ONE_BYTE,
+                        TWO_BYTE,
+                        UTF8,
+                        WINDOWS_1252 };
+        StreamedSource(std::unique_ptr<ExternalSourceStream> input, Encoding encoding);
+        StreamedSource(ExternalSourceStream* input, Encoding encoding)
+            : StreamedSource(std::unique_ptr<ExternalSourceStream>(input), encoding)
+        {
+        }
+        ~StreamedSource();
+        StreamedSource(const StreamedSource&) = delete;
+        StreamedSource& operator=(const StreamedSource&) = delete;
+        internal::ScriptStreamingData* impl() const { return m_impl.get(); }
+        CompilationDetails& compilation_details();
+
+    private:
+        std::unique_ptr<internal::ScriptStreamingData> m_impl;
+    };
+
+    class ScriptStreamingTask final {
+    public:
+        void Run();
+
+    private:
+        friend class ScriptCompiler;
+        explicit ScriptStreamingTask(internal::ScriptStreamingData* data)
+            : m_data(data)
+        {
+        }
+        internal::ScriptStreamingData* m_data;
+    };
+
+    static ScriptStreamingTask* StartStreaming(Isolate* isolate, StreamedSource* source,
+                                               ScriptType type = ScriptType::kClassic, CompileOptions options = kNoCompileOptions,
+                                               CompileHintCallback hint = nullptr, void* hintData = nullptr);
+    static ScriptStreamingTask* StartStreamingScript(Isolate* isolate, StreamedSource* source,
+                                                     CompileOptions options = kNoCompileOptions)
+    {
+        return StartStreaming(isolate, source, ScriptType::kClassic, options);
+    }
+    static MaybeLocal<Script> Compile(Local<Context> context, StreamedSource* source,
+                                      Local<String> fullSource, const ScriptOrigin& origin);
+    static MaybeLocal<Module> CompileModule(Local<Context> context, StreamedSource* source,
+                                            Local<String> fullSource, const ScriptOrigin& origin);
+
     class Source {
     public:
         explicit Source(Local<String> source, CachedData* cachedData = nullptr)
@@ -2805,6 +2880,7 @@ public:
         Source(Local<String> source, const ScriptOrigin& origin,
                CachedData* cachedData = nullptr);
         const CachedData* GetCachedData() const { return m_cachedData.get(); }
+        const CompilationDetails& GetCompilationDetails() const { return m_details; }
         ScriptOriginOptions GetResourceOptions() const { return m_origin.Options(); }
         Local<String> source_string() const { return m_source; }
         const ScriptOrigin& origin() const { return m_origin; }
@@ -2816,6 +2892,7 @@ public:
         friend class ScriptCompiler;
         void checkCache(CompileOptions options);
         std::unique_ptr<CachedData> m_cachedData;
+        CompilationDetails m_details;
     };
 
     static MaybeLocal<UnboundScript> CompileUnboundScript(Isolate* isolate, Source* source,
@@ -2834,6 +2911,9 @@ public:
     static CachedData* CreateCodeCacheForFunction(Local<Function> function);
     static MaybeLocal<Script> Compile(Local<Context> context, Source* source,
                                       CompileOptions options = kNoCompileOptions, NoCacheReason reason = kNoCacheNoReason);
+
+private:
+    static MaybeLocal<Module> compileModuleSource(Local<Context> context, Escargot::ScriptSourceRef* text, const ScriptOrigin& origin);
 };
 
 using PrintCurrentStackTraceFilterCallback = bool (*)(Isolate*, Local<String>);
