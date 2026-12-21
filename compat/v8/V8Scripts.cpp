@@ -329,6 +329,18 @@ Local<Value> Function::GetBoundFunction() const
     return owner()->wrapValue(V8Operations::boundFunction(escargotValue()));
 }
 
+bool Function::Experimental_IsNopFunction() const
+{
+    auto context = escargotValue()->asObject()->creationContext();
+    if (!context)
+        return false;
+    TryCatch caught(owner());
+    return detail::evaluateBoolean(owner()->makeLocal<Context>(owner(), context.value()), [&](Escargot::ExecutionStateRef* state) {
+               return V8Operations::isNopFunction(state, escargotValue());
+           })
+        .FromMaybe(false);
+}
+
 int Function::ScriptId() const
 {
     auto location = V8Operations::functionInfo(escargotValue());

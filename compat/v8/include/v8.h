@@ -571,6 +571,20 @@ public:
                      int start = 0, int length = -1,
                      int options = NO_OPTIONS) const;
 
+    class ValueView {
+    public:
+        ValueView(Isolate* isolate, Local<v8::String> str);
+        ValueView(const ValueView&) = delete;
+        ValueView& operator=(const ValueView&) = delete;
+        bool is_one_byte() const { return m_buffer.has8BitContent; }
+        uint32_t length() const { return static_cast<uint32_t>(m_buffer.length); }
+        const uint8_t* data8() const { return static_cast<const uint8_t*>(m_buffer.buffer); }
+        const uint16_t* data16() const { return static_cast<const uint16_t*>(m_buffer.buffer); }
+
+    private:
+        Escargot::StringRef::StringBufferAccessDataRef m_buffer;
+    };
+
     class Value {
     public:
         Value(Isolate* isolate, Local<v8::Value> value);
@@ -1340,6 +1354,7 @@ public:
     Local<Value> GetDebugName() const;
     Local<Value> GetDisplayName() const;
     Local<Value> GetBoundFunction() const;
+    bool Experimental_IsNopFunction() const;
     int ScriptId() const;
     ScriptOrigin GetScriptOrigin() const;
     int GetScriptLineNumber() const;
@@ -1774,9 +1789,15 @@ private:
 
 class StackTrace : public Data {
 public:
-    explicit StackTrace(std::vector<StackFrame::Frame> frames);
+    struct Snapshot {
+        std::vector<StackFrame::Frame> frames;
+        int id;
+    };
+    using Capture = std::shared_ptr<const Snapshot>;
+    explicit StackTrace(Capture trace);
     Data* clone() const override;
-    const void* identity() const override { return this; }
+    const void* identity() const override { return m_trace.get(); }
+    int GetID() const { return m_trace->id; }
     enum StackTraceOptions {
         kLineNumber = 1,
         kColumnOffset = (1 << 1) | kLineNumber,
@@ -1792,11 +1813,11 @@ public:
     };
     static Local<StackTrace> CurrentStackTrace(Isolate* isolate, int frameLimit, StackTraceOptions options = kDetailed);
     static Local<String> CurrentScriptNameOrSourceURL(Isolate* isolate);
-    int GetFrameCount() const { return static_cast<int>(m_frames.size()); }
+    int GetFrameCount() const { return static_cast<int>(m_trace->frames.size()); }
     Local<StackFrame> GetFrame(Isolate* isolate, int index) const;
 
 private:
-    std::vector<StackFrame::Frame> m_frames;
+    StackTrace::Capture m_trace;
 };
 
 class Isolate {
@@ -1949,6 +1970,7 @@ private:
     friend class Object;
     friend class Symbol;
     friend class String;
+    void updatePromiseHooks();
     void registerExternalString(Escargot::StringRef* string, String::ExternalStringResourceBase* resource);
     Optional<String::ExternalStringResourceBase*> externalResource(Escargot::StringRef* string);
     static void finalizeExternalString(void* target, void* data);
@@ -2081,6 +2103,8 @@ public:
     void Enter();
     void Exit();
     Local<Object> Global();
+    bool HasTemplateLiteralObject(Local<Value> object);
+    void SetPromiseHooks(Local<Function> init, Local<Function> before, Local<Function> after, Local<Function> resolve);
     enum EmbedderDataFields { kDebugIdIndex = 0 };
     uint32_t GetNumberOfEmbedderDataFields() const;
     Local<Value> GetEmbedderData(int index);
@@ -2464,7 +2488,7 @@ public:
 
     Message(Isolate* isolate, std::string text, std::string sourceName,
             Source source, int line, int column,
-            std::vector<StackFrame::Frame> frames);
+            StackTrace::Capture trace);
     Data* clone() const override;
     const void* identity() const override { return this; }
     Isolate* GetIsolate() const { return m_isolate; }
@@ -2497,7 +2521,7 @@ private:
     Source m_source;
     int m_line;
     int m_column;
-    std::vector<StackFrame::Frame> m_frames;
+    StackTrace::Capture m_trace;
 };
 
 constexpr int kInternalFieldsInWeakCallback = 2;

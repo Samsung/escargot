@@ -302,6 +302,11 @@ String::Value::Value(Isolate* isolate, Local<v8::Value> value)
         m_text[i] = buffer.charAt(i);
 }
 
+String::ValueView::ValueView(Isolate*, Local<v8::String> str)
+    : m_buffer(str->escargotValue()->asString()->stringBufferAccessData())
+{
+}
+
 String::Utf8Value::Utf8Value(Isolate* isolate, Local<v8::Value> value)
 {
     if (value.IsEmpty()) {

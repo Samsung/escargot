@@ -7412,7 +7412,11 @@ NEVER_INLINE size_t InterpreterSlowPath::taggedTemplateOperation(ExecutionState&
         if (cache.size() <= code->m_fillCacheOperationData.m_cacheIndex) {
             cache.resize(code->m_fillCacheOperationData.m_cacheIndex + 1);
         }
-        cache[code->m_fillCacheOperationData.m_cacheIndex] = registerFile[code->m_fillCacheOperationData.m_registerIndex].asPointerValue()->asArrayObject();
+        auto* site = registerFile[code->m_fillCacheOperationData.m_registerIndex].asPointerValue()->asArrayObject();
+#if defined(ESCARGOT_V8_COMPAT)
+        site->ensureRareData()->m_isTemplateLiteral = true;
+#endif
+        cache[code->m_fillCacheOperationData.m_cacheIndex] = site;
         return programCounter + sizeof(TaggedTemplateOperation);
     }
 }

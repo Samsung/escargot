@@ -9391,6 +9391,31 @@ TEST_F(V8CompatSafety, ExternalStringsRetainAndDisposeTheirResourceOnce)
     EXPECT_EQ(disposed, 2);
 }
 
+TEST_F(V8CompatSafety, ValueViewsRetainNativeWidthsAndTemplateSitesBelongToOneRealm)
+{
+    auto latin = eval("'a\\x00\\xe9'").As<v8::String>();
+    auto wide = eval("'\\uAC00\\uD83D\\uDE00'").As<v8::String>();
+    {
+        v8::String::ValueView view(isolate(), latin);
+        ASSERT_TRUE(view.is_one_byte());
+        ASSERT_EQ(3u, view.length());
+        EXPECT_EQ(0, view.data8()[1]);
+        EXPECT_EQ(0xe9, view.data8()[2]);
+    }
+    {
+        v8::String::ValueView view(isolate(), wide);
+        ASSERT_FALSE(view.is_one_byte());
+        ASSERT_EQ(3u, view.length());
+        EXPECT_EQ(0xac00, view.data16()[0]);
+        EXPECT_EQ(0xde00, view.data16()[2]);
+    }
+    auto site = eval("((s) => s)`hi`");
+    EXPECT_TRUE(context->HasTemplateLiteralObject(site));
+    EXPECT_FALSE(v8::Context::New(isolate())->HasTemplateLiteralObject(site));
+    EXPECT_FALSE(context->HasTemplateLiteralObject(site.As<v8::Object>()->Get(context, str("raw")).ToLocalChecked()));
+    EXPECT_FALSE(context->HasTemplateLiteralObject(eval("Object.freeze(['hi'])")));
+}
+
 TEST_F(V8CompatSafety, BacktrackLimitsArePerRegExpAndPerExecution)
 {
     auto pattern = str("(a+)+$");
@@ -9401,6 +9426,57 @@ TEST_F(V8CompatSafety, BacktrackLimitsArePerRegExpAndPerExecution)
     EXPECT_TRUE(regular->Exec(context, subject).ToLocalChecked()->IsArray());
     expose("limited", limited);
     EXPECT_TRUE(eval("!limited.test('\\uAC00aaaaaaaaaa!aaa') && limited.lastIndex === 0 && limited.test('aaa')")->IsTrue());
+}
+
+TEST_F(V8CompatSafety, PromiseHooksAreScopedToContextsAndCanBeCleared)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    auto other = v8::Context::New(isolate());
+    auto init = eval("var events = ''; ((p, parent) => { events += parent ? 'P' : 'I' })").As<v8::Function>();
+    auto hook = [&](const char* code) { return eval(code).As<v8::Function>(); };
+    context->SetPromiseHooks(init, hook("(() => { events += 'B' })"), hook("(() => { events += 'A' })"), hook("(() => { events += 'R' })"));
+    const char* chain = "Promise.resolve(1).then(x => x + 1)";
+    eval(chain);
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ("IRPBRA", text(eval("events")));
+    {
+        v8::Context::Scope scope(other);
+        EXPECT_FALSE(run(chain, other).IsEmpty());
+        isolate()->PerformMicrotaskCheckpoint();
+    }
+    context->SetPromiseHooks({}, {}, {}, {});
+    eval(chain);
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ("IRPBRA", text(eval("events")));
+}
+
+TEST_F(V8CompatSafety, NoOpDetectionDoesNotRunTheFunction)
+{
+    auto empty = eval("function empty(a) { return undefined } empty").As<v8::Function>();
+    auto initializer = eval("var touched = 0; ((a = ++touched) => {})").As<v8::Function>();
+    auto sideEffect = eval("(() => { ++touched })").As<v8::Function>();
+    EXPECT_TRUE(empty->Experimental_IsNopFunction());
+    EXPECT_FALSE(initializer->Experimental_IsNopFunction());
+    EXPECT_FALSE(sideEffect->Experimental_IsNopFunction());
+    EXPECT_EQ(0, eval("touched")->Int32Value(context).FromJust());
+}
+
+TEST_F(V8CompatSafety, StackTraceIdFollowsTheCapturedError)
+{
+    isolate()->SetCaptureStackTraceForUncaughtExceptions(true, 4);
+    auto error = eval("new Error('trace')");
+    auto trace = v8::Exception::GetStackTrace(error);
+    ASSERT_FALSE(trace.IsEmpty());
+    v8::Global<v8::StackTrace> saved(isolate(), trace);
+    EXPECT_EQ(trace->GetID(), saved.Get(isolate())->GetID());
+    EXPECT_NE(trace->GetID(), v8::StackTrace::CurrentStackTrace(isolate(), 1)->GetID());
+    v8::TryCatch caught(isolate());
+    isolate()->ThrowException(error);
+    ASSERT_TRUE(caught.HasCaught());
+    auto copy = caught.Message()->GetStackTrace();
+    ASSERT_FALSE(copy.IsEmpty());
+    EXPECT_EQ(trace->GetID(), copy->GetID());
+    isolate()->SetCaptureStackTraceForUncaughtExceptions(false);
 }
 
 TEST_F(V8CompatSafety, StringWritesRespectCodeUnitsAndTermination)

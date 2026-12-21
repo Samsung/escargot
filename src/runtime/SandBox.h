@@ -84,6 +84,9 @@ struct StackTraceData : public gc {
     TightVector<StackTraceGCData, GCUtil::gc_malloc_allocator<StackTraceGCData>> gcValues;
     TightVector<StackTraceNonGCData, GCUtil::gc_malloc_atomic_allocator<StackTraceNonGCData>> nonGCValues;
     Value exception;
+#if defined(ESCARGOT_V8_COMPAT)
+    int embedderTraceId = 0;
+#endif
 
     void buildStackTrace(Context* context, StringBuilder& builder, bool includeException = true);
     static StackTraceData* create(SandBox* sandBox, const Value& exception);

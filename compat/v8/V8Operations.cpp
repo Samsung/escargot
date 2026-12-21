@@ -13,6 +13,7 @@
 #include "parser/CodeBlock.h"
 #include "parser/Lexer.h"
 #include "parser/Script.h"
+#include "parser/ScriptParser.h"
 #include "parser/ast/CommonASTData.h"
 #include "runtime/Context.h"
 #include "runtime/Environment.h"
@@ -41,6 +42,8 @@
 #include "runtime/ErrorObject.h"
 #include "api/internal/ValueAdapter.h"
 
+#include <atomic>
+
 namespace Escargot {
 
 bool V8Operations::isAsyncFunction(ValueRef* value)
@@ -53,6 +56,22 @@ bool V8Operations::isAsyncFunction(ValueRef* value)
 void V8Operations::preserveErrorStack(VMInstanceRef* vm, bool preserve)
 {
     toImpl(vm)->setPreserveErrorStack(preserve);
+}
+
+int V8Operations::nextStackTraceId()
+{
+    static std::atomic<int> next{ 1 };
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+int V8Operations::stackTraceId(ErrorObjectRef* error)
+{
+    auto trace = toImpl(error)->stackTraceData();
+    if (!trace)
+        return 0;
+    if (!trace->embedderTraceId)
+        trace->embedderTraceId = nextStackTraceId();
+    return trace->embedderTraceId;
 }
 
 GCManagedVector<Evaluator::StackTraceData> V8Operations::errorFrames(ContextRef* context, ErrorObjectRef* error, size_t limit)
@@ -86,6 +105,17 @@ GCManagedVector<Evaluator::StackTraceData> V8Operations::errorFrames(ContextRef*
         frame.isEval = code->isEvalCode();
     }
     return result;
+}
+
+bool V8Operations::hasTemplateLiteralObject(ContextRef* context, ValueRef* value)
+{
+    Value candidate = toImpl(value);
+    if (!candidate.isObject() || !candidate.asObject()->isArrayObject())
+        return false;
+    auto* array = candidate.asObject();
+    // The template site array is frozen, so its original prototype identifies its realm.
+    return array->hasRareData() && array->rareData()->m_isTemplateLiteral
+        && array->rawInternalPrototypeObject().unwrap() == toImpl(context)->globalObject()->arrayPrototype();
 }
 
 bool V8Operations::isIteratorObject(ObjectRef* object)
@@ -924,6 +954,38 @@ static ExtendedNodeLOC parameterStart(InterpretedCodeBlock* code)
     return start;
 }
 
+bool V8Operations::isNopFunction(ExecutionStateRef* state, ValueRef* function)
+{
+    Value target = toImpl(function);
+    if (!target.isObject() || !target.asObject()->isScriptFunctionObject())
+        return false;
+    auto* fn = target.asObject()->asScriptFunctionObject();
+    auto* code = fn->interpretedCodeBlock();
+    if (code->isGenerator() || code->isAsync() || code->hasParameterOtherThanIdentifier())
+        return false;
+    if (!code->byteCodeBlock())
+        code->context()->scriptParser().generateFunctionByteCode(*toImpl(state), code);
+    auto* block = code->byteCodeBlock();
+    // Only accept side-effect-free instructions ending in a known undefined
+    // return. In particular a parameter initializer can run arbitrary code.
+    Optional<LoadLiteral*> last;
+    for (size_t pos = 0; pos < block->currentCodeSize();) {
+        auto* op = block->peekCode<ByteCode>(pos);
+        if (op->hasOpcode(Opcode::LoadLiteralOpcode)) {
+            last = static_cast<LoadLiteral*>(op);
+            pos += sizeof(LoadLiteral);
+        } else if (op->hasOpcode(Opcode::GetParameterOpcode)) {
+            if (last && static_cast<GetParameter*>(op)->m_registerIndex == last->m_registerIndex)
+                last = nullptr;
+            pos += sizeof(GetParameter);
+        } else {
+            return op->hasOpcode(Opcode::EndOpcode) && last && last->m_value.isUndefined()
+                && static_cast<End*>(op)->m_registerIndex == last->m_registerIndex;
+        }
+    }
+    return false;
+}
+
 V8Operations::FunctionInfo V8Operations::functionInfo(ValueRef* function)
 {
     FunctionInfo info;
@@ -1177,6 +1239,7 @@ struct V8ContextData : public gc {
     ValueVector slots;
     Vector<Optional<void*>, GCUtil::gc_malloc_atomic_allocator<Optional<void*>>> pointers;
     Optional<Object*> extras;
+    Value promiseHooks[4];
 
     static V8ContextData* ensure(Optional<V8ContextData*>& data)
     {
@@ -1185,6 +1248,21 @@ struct V8ContextData : public gc {
         return data.value();
     }
 };
+
+void V8Operations::setContextPromiseHooks(ContextRef* context, ValueRef* const (&hooks)[4])
+{
+    auto* data = V8ContextData::ensure(toImpl(context)->m_embedderData);
+    for (size_t i = 0; i < 4; ++i)
+        data->promiseHooks[i] = toImpl(hooks[i]);
+}
+
+OptionalRef<ValueRef> V8Operations::contextPromiseHook(ContextRef* context, VMInstanceRef::PromiseHookType type)
+{
+    auto data = toImpl(context)->m_embedderData;
+    if (!data || data->promiseHooks[type].isUndefined())
+        return {};
+    return toRef(data->promiseHooks[type]);
+}
 
 uint32_t V8Operations::contextSlotCount(ContextRef* context)
 {
@@ -1270,6 +1348,10 @@ void V8Operations::visitContextRoots(ContextRef* context, HeapVisitor& visitor)
             if (value.isPointerValue()) {
                 visitor.internal("embedder data", toRef(value));
             }
+        }
+        for (Value hook : data->promiseHooks) {
+            if (hook.isObject())
+                visitor.internal("promise hook", toRef(hook));
         }
         if (data->extras) {
             visitor.internal("extras", toRef(data->extras.value()));

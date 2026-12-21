@@ -196,6 +196,7 @@ struct ObjectRareData : public PointerValue {
     bool m_isCodeLike : 1;
     bool m_hasNamedInterceptor : 1;
     bool m_hasIndexedInterceptor : 1;
+    bool m_isTemplateLiteral : 1;
 #endif
     uint8_t m_arrayObjectFastModeBufferExpandCount : 8;
     union {

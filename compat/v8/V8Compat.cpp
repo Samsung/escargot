@@ -190,6 +190,23 @@ std::vector<StackFrame::Frame> copyFrames(
     return result;
 }
 
+StackTrace::Capture captureFrames(std::vector<StackFrame::Frame> frames, int id = 0)
+{
+    return std::make_shared<const StackTrace::Snapshot>(StackTrace::Snapshot{
+        std::move(frames), id ? id : Escargot::V8Operations::nextStackTraceId() });
+}
+
+StackTrace::Capture errorTrace(Local<Context> context, Escargot::ValueRef* value, size_t limit)
+{
+    if (!limit || context.IsEmpty() || !value->isErrorObject())
+        return {};
+    auto* error = value->asErrorObject();
+    auto frames = Escargot::V8Operations::errorFrames(context->escargotContext(), error, limit);
+    if (!frames.size())
+        return {};
+    return captureFrames(copyFrames(frames, limit), Escargot::V8Operations::stackTraceId(error));
+}
+
 // Both the template and the resulting function trace their extra data. A
 // persistent handle here would root the callback's data even when the data
 // points back to an otherwise unreachable function.
@@ -515,6 +532,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
 
         Escargot::PersistentRefHolder<Escargot::ContextRef> owner;
         bool allowCodeGeneration = true;
+        bool hasPromiseHooks = false;
         std::string codeGenerationError = "Code generation from strings disallowed";
     };
 
@@ -524,7 +542,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         Message::Source source;
         int line = 0;
         int column = 0;
-        std::vector<StackFrame::Frame> frames;
+        StackTrace::Capture trace;
     };
 
     Escargot::PersistentRefHolder<Escargot::VMInstanceRef> vm;
@@ -583,6 +601,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     Optional<HostImportModuleDynamicallyCallback> dynamicImport;
     Optional<LegacyHostImportModuleDynamicallyCallback> legacyDynamicImport;
     Optional<PromiseHook> promiseHook;
+    bool promiseHooksRegistered = false;
     Optional<PromiseRejectCallback> promiseRejection;
     std::vector<BeforeCallEnteredCallback> beforeCall;
     std::vector<CallCompletedCallback> afterCall;
@@ -2818,7 +2837,7 @@ Isolate::Isolate(Optional<Escargot::VMInstanceRef*> vm)
 
 Isolate::~Isolate()
 {
-    if (m_impl->promiseHook)
+    if (m_impl->promiseHooksRegistered)
         escargotVM()->unregisterPromiseHook();
     if (m_impl->promiseRejection)
         escargotVM()->unregisterPromiseRejectCallback();
@@ -3103,7 +3122,8 @@ void Isolate::SetAllowWasmCodeGenerationCallback(
 void Isolate::registerContext(Escargot::ContextRef* context)
 {
     // A collected context's address can be reused before the next API exit.
-    m_impl->contextSettings.erase(context);
+    if (m_impl->contextSettings.erase(context) && m_impl->promiseHooksRegistered)
+        updatePromiseHooks();
     context->setSecurityPolicyCheckCallback(&Isolate::securityPolicyCheck);
 }
 
@@ -3313,13 +3333,17 @@ void Isolate::drainWeakSecondPasses()
     if (m_impl->contextsNeedPrune) {
         m_impl->contextsNeedPrune = false;
         auto& settings = m_impl->contextSettings;
+        bool removedHooks = false;
         for (auto it = settings.begin(); it != settings.end();) {
             if (!it->second.owner.get()) {
+                removedHooks |= it->second.hasPromiseHooks;
                 it = settings.erase(it);
             } else {
                 ++it;
             }
         }
+        if (removedHooks)
+            updatePromiseHooks();
     }
     while (!m_impl->weakSecondPasses.empty()) {
         auto callbacks = std::move(m_impl->weakSecondPasses);
@@ -3375,22 +3399,70 @@ void removeCallback(std::vector<Callback>& callbacks, Callback callback)
 
 } // namespace
 
+void Context::SetPromiseHooks(Local<Function> init, Local<Function> before, Local<Function> after, Local<Function> resolve)
+{
+    // Native hook order is init, resolve, before, after.
+    Local<Function> callbacks[] = { init, resolve, before, after };
+    Escargot::ValueRef* hooks[4];
+    bool active = false;
+    for (size_t i = 0; i < std::size(callbacks); ++i) {
+        if (!callbacks[i].IsEmpty() && callbacks[i]->owner() != m_isolate)
+            return;
+        active |= !callbacks[i].IsEmpty();
+        hooks[i] = callbacks[i].IsEmpty() ? Escargot::ValueRef::createUndefined() : callbacks[i]->escargotValue();
+    }
+    auto* ctx = escargotContext();
+    auto& settings = m_isolate->m_impl->contextSettings;
+    if (!active && !settings.count(ctx))
+        return;
+    settings.try_emplace(ctx, ctx).first->second.hasPromiseHooks = active;
+    Escargot::V8Operations::setContextPromiseHooks(ctx, hooks);
+    m_isolate->updatePromiseHooks();
+}
+
 void Isolate::SetPromiseHook(PromiseHook hook)
 {
-    if (!hook) {
-        if (m_impl->promiseHook)
-            escargotVM()->unregisterPromiseHook();
-        m_impl->promiseHook.reset();
+    m_impl->promiseHook = hook ? Optional<PromiseHook>(hook) : std::nullopt;
+    updatePromiseHooks();
+}
+
+void Isolate::updatePromiseHooks()
+{
+    const auto& settings = m_impl->contextSettings;
+    bool enabled = m_impl->promiseHook || std::any_of(settings.begin(), settings.end(), [](const auto& entry) { return entry.second.hasPromiseHooks; });
+    if (m_impl->promiseHooksRegistered == enabled)
+        return;
+    m_impl->promiseHooksRegistered = enabled;
+    if (!enabled) {
+        escargotVM()->unregisterPromiseHook();
         return;
     }
-    m_impl->promiseHook = hook;
     escargotVM()->registerPromiseHook([](Escargot::ExecutionStateRef* state, Escargot::VMInstanceRef::PromiseHookType type,
                                          Escargot::PromiseObjectRef* promise, Escargot::ValueRef* parent) {
         auto* isolate = Isolate::GetCurrent();
-        if (!isolate || !promise || !isolate->m_impl->promiseHook)
+        if (!isolate || !promise)
+            return;
+        auto callback = Escargot::V8Operations::contextPromiseHook(state->context(), type);
+        if (!callback && !isolate->m_impl->promiseHook)
             return;
         HostCallbackScope scope(isolate, state);
-        isolate->m_impl->promiseHook.value()(static_cast<PromiseHookType>(type), isolate->makeLocal<Promise>(promise), isolate->wrapValue(parent));
+        auto observed = isolate->makeLocal<Promise>(promise);
+        auto parentValue = isolate->wrapValue(parent);
+        auto notifyIsolate = [&] {
+            if (auto hook = isolate->m_impl->promiseHook)
+                hook.value()(static_cast<PromiseHookType>(type), observed, parentValue);
+        };
+        if (type == Escargot::VMInstanceRef::Resolve)
+            notifyIsolate();
+        if (callback) {
+            TryCatch reporting(isolate);
+            reporting.SetVerbose(true);
+            Local<Value> argv[] = { observed, parentValue };
+            auto function = isolate->wrapValue(callback.value()).As<Function>();
+            function->Call(scope.context(), Undefined(isolate), type == Escargot::VMInstanceRef::Init ? 2 : 1, argv);
+        }
+        if (type != Escargot::VMInstanceRef::Resolve)
+            notifyIsolate();
     });
 }
 
@@ -3849,12 +3921,14 @@ void Isolate::setException(Escargot::Evaluator::EvaluatorResult& result)
         m_impl->exceptionInfo.text = std::move(text);
     }
     auto& info = m_impl->exceptionInfo;
-    if (m_impl->stackTraceLimit && !context.IsEmpty() && result.error.value()->isErrorObject()) {
-        auto frames = Escargot::V8Operations::errorFrames(context->escargotContext(), result.error.value()->asErrorObject(), m_impl->stackTraceLimit);
-        info.frames = copyFrames(frames, m_impl->stackTraceLimit);
+    if (m_impl->stackTraceLimit && !info.trace) {
+        info.trace = errorTrace(context, result.error.value(), m_impl->stackTraceLimit);
+        if (!info.trace) {
+            auto frames = copyFrames(result.stackTrace, m_impl->stackTraceLimit);
+            if (!frames.empty())
+                info.trace = captureFrames(std::move(frames));
+        }
     }
-    if (m_impl->stackTraceLimit && info.frames.empty())
-        info.frames = copyFrames(result.stackTrace, m_impl->stackTraceLimit);
     for (size_t i = 0; i < result.stackTrace.size(); ++i) {
         auto& first = result.stackTrace[i];
         if (!first.isAssociatedWithJavaScriptCode || first.loc.index == SIZE_MAX)
@@ -3900,6 +3974,8 @@ void Isolate::captureException()
 {
     if (m_impl->currentTryCatch.has_value() && m_impl->exception.get()) {
         auto& handler = *m_impl->currentTryCatch.value()->m_impl;
+        if (handler.captureMessage && m_impl->stackTraceLimit && !m_impl->exceptionInfo.trace)
+            m_impl->exceptionInfo.trace = errorTrace(GetCurrentContext(), m_impl->exception.get(), m_impl->stackTraceLimit);
         handler.exception.reset(m_impl->exception.get());
         handler.info = handler.captureMessage ? m_impl->exceptionInfo : Impl::ExceptionInfo{};
     }
@@ -3928,7 +4004,7 @@ Local<Message> Isolate::exceptionMessage()
     }
     const auto& info = m_impl->exceptionInfo;
     return makeLocal<Message>(this, info.text, info.sourceName,
-                              info.source, info.line, info.column, info.frames);
+                              info.source, info.line, info.column, info.trace);
 }
 
 // Serialize host access without transferring the VM's thread-local GC,
@@ -4147,6 +4223,12 @@ void Context::Exit()
     if (entry.retained)
         impl.handles.emplace_back(std::move(entry.retained));
     impl.enteredContexts.pop_back();
+}
+
+bool Context::HasTemplateLiteralObject(Local<Value> object)
+{
+    return !object.IsEmpty() && object->owner() == m_isolate
+        && Escargot::V8Operations::hasTemplateLiteralObject(escargotContext(), object->escargotValue());
 }
 
 Local<Object> Context::Global()
@@ -4483,12 +4565,12 @@ Local<String> StackTrace::CurrentScriptNameOrSourceURL(Isolate* isolate)
     return trace->GetFrame(isolate, 0)->GetScriptNameOrSourceURL();
 }
 
-StackTrace::StackTrace(std::vector<StackFrame::Frame> frames)
-    : m_frames(std::move(frames))
+StackTrace::StackTrace(Capture trace)
+    : m_trace(std::move(trace))
 {
 }
 
-Data* StackTrace::clone() const { return new StackTrace(m_frames); }
+Data* StackTrace::clone() const { return new StackTrace(m_trace); }
 
 Local<StackTrace> StackTrace::CurrentStackTrace(Isolate* isolate, int frameLimit, StackTraceOptions)
 {
@@ -4512,27 +4594,27 @@ Local<StackTrace> StackTrace::CurrentStackTrace(Isolate* isolate, int frameLimit
     if (frameLimit > 0 && frames.size() > static_cast<size_t>(frameLimit)) {
         frames.resize(static_cast<size_t>(frameLimit));
     }
-    return isolate->makeLocal<StackTrace>(std::move(frames));
+    return isolate->makeLocal<StackTrace>(captureFrames(std::move(frames)));
 }
 
 Local<StackFrame> StackTrace::GetFrame(Isolate* isolate, int index) const
 {
-    if (index < 0 || static_cast<size_t>(index) >= m_frames.size()) {
+    if (index < 0 || static_cast<size_t>(index) >= m_trace->frames.size()) {
         return {};
     }
-    return isolate->makeLocal<StackFrame>(m_frames[index]);
+    return isolate->makeLocal<StackFrame>(m_trace->frames[index]);
 }
 
 Message::Message(Isolate* isolate, std::string text, std::string sourceName,
                  Source source, int line, int column,
-                 std::vector<StackFrame::Frame> frames)
+                 StackTrace::Capture trace)
     : m_isolate(isolate)
     , m_text(std::move(text))
     , m_sourceName(std::move(sourceName))
     , m_source(std::move(source))
     , m_line(line)
     , m_column(column)
-    , m_frames(std::move(frames))
+    , m_trace(std::move(trace))
 {
 }
 
@@ -4674,7 +4756,7 @@ MaybeLocal<String> Message::GetSourceLine(Local<Context>) const
 
 Local<StackTrace> Message::GetStackTrace() const
 {
-    return m_frames.empty() ? Local<StackTrace>() : m_isolate->makeLocal<StackTrace>(m_frames);
+    return m_trace ? m_isolate->makeLocal<StackTrace>(m_trace) : Local<StackTrace>();
 }
 
 TryCatch::TryCatch(Isolate* isolate)
@@ -4736,7 +4818,7 @@ Local<v8::Message> TryCatch::Message() const
         text = m_impl->exception.get()->toStringWithoutException(context->escargotContext())->toStdUTF8String();
     }
     return m_isolate->makeLocal<v8::Message>(m_isolate, std::move(text), info.sourceName,
-                                             info.source, info.line, info.column, info.frames);
+                                             info.source, info.line, info.column, info.trace);
 }
 
 MaybeLocal<Value> TryCatch::StackTrace(Local<Context> context) const
@@ -4790,7 +4872,7 @@ Local<Message> Exception::CreateMessage(Isolate* isolate, Local<Value> exception
     TryCatch formatting(isolate);
     auto text = value->toStringWithoutException(context->escargotContext())->toStdUTF8String();
     return isolate->makeLocal<Message>(isolate, std::move(text), std::string(), Message::Source(),
-                                       0, 0, std::vector<StackFrame::Frame>());
+                                       0, 0, errorTrace(context, value, isolate->m_impl->stackTraceLimit));
 }
 
 Local<StackTrace> Exception::GetStackTrace(Local<Value> exception)
@@ -4801,18 +4883,15 @@ Local<StackTrace> Exception::GetStackTrace(Local<Value> exception)
     auto* value = exception->escargotValue();
     for (auto handler = isolate->m_impl->currentTryCatch; handler; handler = handler.value()->m_previous) {
         auto& caught = *handler.value()->m_impl;
-        if (caught.exception.get() == value && !caught.info.frames.empty())
-            return isolate->makeLocal<StackTrace>(caught.info.frames);
+        if (caught.exception.get() == value && caught.info.trace)
+            return isolate->makeLocal<StackTrace>(caught.info.trace);
     }
     if (isolate->peekException() == value)
         return isolate->exceptionMessage()->GetStackTrace();
     auto context = isolate->GetCurrentContext();
     auto limit = isolate->m_impl->stackTraceLimit;
-    if (limit && !context.IsEmpty() && value->isErrorObject()) {
-        auto frames = Escargot::V8Operations::errorFrames(context->escargotContext(), value->asErrorObject(), limit);
-        if (frames.size())
-            return isolate->makeLocal<StackTrace>(copyFrames(frames, limit));
-    }
+    if (auto trace = errorTrace(context, value, limit))
+        return isolate->makeLocal<StackTrace>(std::move(trace));
     return {};
 }
 

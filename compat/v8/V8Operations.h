@@ -68,6 +68,8 @@ public:
     static ValueRef* evaluateModule(ExecutionStateRef* state, ScriptRef* script);
     static ValueRef* continuationData(VMInstanceRef* vm);
     static void setContinuationData(VMInstanceRef* vm, ValueRef* value);
+    static void setContextPromiseHooks(ContextRef* context, ValueRef* const (&hooks)[4]);
+    static OptionalRef<ValueRef> contextPromiseHook(ContextRef* context, VMInstanceRef::PromiseHookType type);
     static uint32_t contextSlotCount(ContextRef* context);
     static ValueRef* contextSlot(ContextRef* context, uint32_t index);
     static OptionalRef<void> contextPointer(ContextRef* context, uint32_t index);
@@ -84,6 +86,7 @@ public:
     static bool isFunctionParameter(StringRef* name);
     static FunctionObjectRef* compileFunction(ExecutionStateRef* state, StringRef* name, StringRef* body,
                                               size_t count, StringRef** arguments, size_t scopeCount, ObjectRef** scopes);
+    static bool isNopFunction(ExecutionStateRef* state, ValueRef* function);
     static FunctionInfo functionInfo(ValueRef* function);
     enum class FunctionName { Name,
                               Inferred,
@@ -163,7 +166,10 @@ public:
     static StringRef* functionToString(ExecutionStateRef* state, ValueRef* function);
     static bool isAsyncFunction(ValueRef* value);
     static void preserveErrorStack(VMInstanceRef* vm, bool preserve);
+    static int nextStackTraceId();
+    static int stackTraceId(ErrorObjectRef* error);
     static GCManagedVector<Evaluator::StackTraceData> errorFrames(ContextRef* context, ErrorObjectRef* error, size_t limit);
+    static bool hasTemplateLiteralObject(ContextRef* context, ValueRef* value);
     static bool isIteratorObject(ObjectRef* object);
     static bool isGeneratorObject(ValueRef* value);
     static BigIntRef* bigIntFromWords(ExecutionStateRef* state, int signBit, int wordCount, const uint64_t* words);

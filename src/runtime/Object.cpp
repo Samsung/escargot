@@ -116,6 +116,7 @@ ObjectRareData::ObjectRareData(Optional<Object*> obj)
     , m_isCodeLike(false)
     , m_hasNamedInterceptor(false)
     , m_hasIndexedInterceptor(false)
+    , m_isTemplateLiteral(false)
 #endif
     , m_arrayObjectFastModeBufferExpandCount(0)
     , m_extraData(nullptr)
