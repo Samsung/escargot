@@ -300,7 +300,7 @@ static Value builtinObjectPropertyIsEnumerable(ExecutionState& state, Value this
     Object* O = thisValue.toObject(state);
 
     // Let desc be the result of calling the [[GetOwnProperty]] internal method of O with argument name.
-    ObjectGetResult desc = O->getOwnProperty(state, P);
+    ObjectGetResult desc = O->getOwnPropertyForEnumeration(state, P, Object::EnumerationLookup::Attributes);
 
     // If desc is undefined, return false.
     if (!desc.hasValue())
@@ -466,7 +466,15 @@ static ArrayObject* getOwnPropertyKeys(ExecutionState& state, Value o, GetOwnPro
     auto obj = o.asObject();
     // 3. Let keys be obj.[[OwnPropertyKeys]]().
     // 4. ReturnIfAbrupt(keys).
+#if defined(ESCARGOT_V8_COMPAT)
+    InterceptorKeyFilter filter;
+    filter.skipStrings = true;
+    auto keys = type == GetOwnPropertyKeysType::Symbol && obj->hasPropertyInterceptors()
+        ? obj->interceptorKeys(state, filter)
+        : obj->ownPropertyKeys(state);
+#else
     auto keys = obj->ownPropertyKeys(state);
+#endif
 
     // 5. Let nameList be a new empty List.
     ValueVectorWithInlineStorage nameList;
@@ -578,12 +586,12 @@ static Value builtinObjectAssign(ExecutionState& state, Value thisValue, size_t 
             Value nextKey = keys[i];
             ObjectPropertyName nextPropertyName(state, nextKey);
             // Let desc be ? from.[[GetOwnProperty]](nextKey).
-            auto desc = from->getOwnProperty(state, nextPropertyName);
+            auto desc = from->getOwnPropertyForEnumeration(state, nextPropertyName);
             // If desc is not undefined and desc.[[Enumerable]] is true, then
             if (desc.hasValue() && desc.isEnumerable()) {
                 // Let propValue be ? Get(from, nextKey).
                 Value propValue;
-                if (from->isProxyObject()) {
+                if (from->requiresDynamicEnumeration()) {
                     propValue = from->get(state, nextPropertyName).value(state, from);
                 } else {
                     propValue = desc.value(state, from);

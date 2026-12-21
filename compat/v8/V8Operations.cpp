@@ -1703,6 +1703,18 @@ ArrayObjectRef* V8Operations::previewEntries(ExecutionStateRef* state, ObjectRef
     return toRef(new ArrayObject(exec, entries.data(), entries.size()));
 }
 
+OptionalRef<ValueVectorRef> V8Operations::interceptedKeys(ExecutionStateRef* state, ObjectRef* object, InterceptorKeyFilter filter)
+{
+    auto* source = toImpl(object);
+    if (!source->hasPropertyInterceptors())
+        return {};
+    filter.keepNumbers = true;
+    auto* result = ValueVectorRef::create();
+    for (auto key : source->interceptorKeys(*toImpl(state), filter))
+        result->pushBack(toRef(key));
+    return result;
+}
+
 ObjectRef* V8Operations::cloneObject(ExecutionStateRef* state, ObjectRef* source)
 {
     auto& exec = *toImpl(state);

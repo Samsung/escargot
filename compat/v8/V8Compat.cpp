@@ -1992,9 +1992,21 @@ MaybeLocal<Array> Object::GetPropertyNames(Local<Context> context, KeyCollection
         while (current.hasValue() && !seen->has(state, current.value())) {
             auto* object = current.value();
             seen->add(state, object);
-            auto* keys = object->ownPropertyKeys(state);
+            auto intercepted = Escargot::V8Operations::interceptedKeys(state, object,
+                                                                       { !!(filter & ONLY_ENUMERABLE), !!(filter & SKIP_SYMBOLS), !!(filter & SKIP_STRINGS),
+                                                                         indices == IndexFilter::kSkipIndices, true, !!(filter & ONLY_WRITABLE), !!(filter & ONLY_CONFIGURABLE) });
+            auto* keys = intercepted.hasValue() ? intercepted.value() : object->ownPropertyKeys(state);
             for (size_t i = 0; i < keys->size(); ++i) {
                 auto* key = keys->at(i);
+                if (intercepted.hasValue()) {
+                    if (!seen->has(state, key)) {
+                        seen->add(state, key);
+                        names->pushBack(key->isNumber() && conversion == KeyConversionMode::kConvertToString
+                                            ? key->toString(state)
+                                            : key);
+                    }
+                    continue;
+                }
                 if ((filter & (key->isSymbol() ? SKIP_SYMBOLS : SKIP_STRINGS)) || seen->has(state, key))
                     continue;
                 auto index = key->isSymbol() ? Value::InvalidIndexPropertyValue : key->tryToUseAsIndexProperty(state);

@@ -11,6 +11,7 @@
 
 #include <EscargotPublic.h>
 #include "V8Activity.h"
+#include "V8PropertyFilter.h"
 #include <functional>
 #include <memory>
 #include <vector>
@@ -218,6 +219,7 @@ public:
     static bool canReplaceBuffer(StringRef* string);
     static bool replaceBuffer(StringRef* string, const void* data, size_t size, bool oneByte);
     static StringRef* concat(StringRef* left, StringRef* right);
+    static OptionalRef<ValueVectorRef> interceptedKeys(ExecutionStateRef* state, ObjectRef* object, InterceptorKeyFilter filter);
     static ObjectRef* cloneObject(ExecutionStateRef* state, ObjectRef* source);
     static ArrayObjectRef* previewEntries(ExecutionStateRef* state, ObjectRef* collection, bool& isKeyValue);
     static ArrayObjectRef* collectionEntries(ExecutionStateRef* state, ObjectRef* collection);

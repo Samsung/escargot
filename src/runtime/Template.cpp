@@ -111,7 +111,7 @@ void Template::addNativeDataAccessorProperties(Template* other)
     }
 }
 
-Template::CachedObjectStructure Template::constructObjectStructure(Context* ctx, ObjectStructureItem* baseItems, size_t baseItemCount)
+Template::CachedObjectStructure Template::constructObjectStructure(Context* ctx, ObjectStructureItem* baseItems, size_t baseItemCount, bool preferTransition)
 {
     size_t propertyCount = m_properties.size() + baseItemCount;
     ObjectStructureItemTightVector structureItemVector;
@@ -150,7 +150,7 @@ Template::CachedObjectStructure Template::constructObjectStructure(Context* ctx,
     }
 
     CachedObjectStructure s;
-    s.m_objectStructure = ObjectStructure::create(ctx, std::move(structureItemVector));
+    s.m_objectStructure = ObjectStructure::create(ctx, std::move(structureItemVector), preferTransition);
     s.m_objectStructure->markReferencedByInlineCache();
     s.m_inlineCacheable = isInlineCacheable;
     return s;

@@ -551,7 +551,7 @@ size_t ObjectStructureWithTransition::namedPropertyCount() const
     return propertyCount();
 }
 
-ObjectStructure* ObjectStructureWithTransition::addProperty(const ObjectStructurePropertyName& name, const ObjectStructurePropertyDescriptor& desc)
+Optional<ObjectStructure*> ObjectStructureWithTransition::findTransition(const ObjectStructurePropertyName& name, const ObjectStructurePropertyDescriptor& desc)
 {
     if (m_doesTransitionTableUseMap) {
         auto iter = transitionTableMap()->find(ObjectStructureTransitionMapItem(name, desc));
@@ -567,6 +567,14 @@ ObjectStructure* ObjectStructureWithTransition::addProperty(const ObjectStructur
             }
         }
     }
+    return {};
+}
+
+ObjectStructure* ObjectStructureWithTransition::addProperty(const ObjectStructurePropertyName& name, const ObjectStructurePropertyDescriptor& desc)
+{
+    auto existing = findTransition(name, desc);
+    if (existing)
+        return existing.value();
 
     ObjectStructureItem newItem(name, desc);
     uint32_t index = name.tryToUseAsIndexProperty();

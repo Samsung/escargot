@@ -12546,6 +12546,48 @@ TEST_F(V8CompatSafety, InterceptorsDistinguishAbsenceFromUndefinedAndFailure)
     EXPECT_TRUE(eval("Reflect.set(intercepted,2,9) && intercepted[2] === 9")->IsTrue());
 }
 
+TEST_F(V8CompatSafety, InterceptedKeysPreserveOrderAndQueryOnlyWhenFiltering)
+{
+    static int queries;
+    auto shape = v8::ObjectTemplate::New(isolate());
+    shape->Set(str("stored"), v8::Integer::New(isolate(), 12));
+    auto getter = [](v8::Local<v8::Name> key, const v8::PropertyCallbackInfo<v8::Value>& info) {
+        if (!key->StrictEquals(v8::String::NewFromUtf8Literal(info.GetIsolate(), "virtual")))
+            return v8::Intercepted::kNo;
+        info.GetReturnValue().Set(info.This() == info.HolderV2() ? 33 : 44);
+        return v8::Intercepted::kYes;
+    };
+    auto query = [](v8::Local<v8::Name> key, const v8::PropertyCallbackInfo<v8::Integer>& info) {
+        ++queries;
+        bool hidden = key->StrictEquals(v8::String::NewFromUtf8Literal(info.GetIsolate(), "hidden"));
+        info.GetReturnValue().Set(int32_t(hidden ? v8::DontEnum : v8::None));
+        return v8::Intercepted::kYes;
+    };
+    auto names = [](const v8::PropertyCallbackInfo<v8::Array>& info) {
+        auto* i = info.GetIsolate();
+        auto key = v8::String::NewFromUtf8Literal(i, "virtual");
+        v8::Local<v8::Value> keys[] = { key, v8::String::NewFromUtf8Literal(i, "hidden"), key };
+        info.GetReturnValue().Set(v8::Array::New(i, keys, 3));
+    };
+    auto indices = [](const v8::PropertyCallbackInfo<v8::Array>& info) {
+        auto* i = info.GetIsolate();
+        v8::Local<v8::Value> keys[] = { v8::Integer::New(i, 42), v8::Integer::New(i, 3) };
+        info.GetReturnValue().Set(v8::Array::New(i, keys, 2));
+    };
+    shape->SetHandler(v8::NamedPropertyHandlerConfiguration(getter, nullptr, query, nullptr, names));
+    shape->SetHandler(v8::IndexedPropertyHandlerConfiguration(nullptr, nullptr, nullptr, nullptr, indices));
+    auto target = shape->NewInstance(context).ToLocalChecked();
+    expose("target", target);
+    queries = 0;
+    EXPECT_EQ(text(eval("Reflect.ownKeys(target).join()")), "42,3,stored,virtual,hidden");
+    EXPECT_EQ(queries, 0);
+    EXPECT_EQ(text(eval("Object.keys(target).join()")), "42,3,stored,virtual");
+    EXPECT_EQ(queries, 3);
+    EXPECT_TRUE(eval("target.virtual === 33 && Object.create(target).virtual === 44")->IsTrue());
+    expose("keys", target->GetOwnPropertyNames(context).ToLocalChecked());
+    EXPECT_TRUE(eval("keys[0] === 42 && keys.join() === '42,3,stored,virtual'")->IsTrue());
+}
+
 TEST_F(V8CompatSafety, DeclinedInterceptorsPreserveOrdinaryAndVirtualAttributes)
 {
     static std::string calls;

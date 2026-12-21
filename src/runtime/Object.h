@@ -26,6 +26,9 @@
 #include "runtime/CompressibleHeapPointer.h"
 #include "util/Vector.h"
 #include "util/TightVector.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "../../compat/v8/V8PropertyFilter.h"
+#endif
 
 namespace Escargot {
 
@@ -1077,6 +1080,40 @@ public:
     typedef VectorWithInlineStorage<32, Value, GCUtil::gc_malloc_allocator<Value>> OwnPropertyKeyVector;
     typedef VectorWithInlineStorage<32, std::pair<Value, ObjectStructurePropertyDescriptor>, CompressiblePointerAllocator<std::pair<Value, ObjectStructurePropertyDescriptor>>> OwnPropertyKeyAndDescVector;
     virtual OwnPropertyKeyVector ownPropertyKeys(ExecutionState& state);
+#if defined(ESCARGOT_V8_COMPAT)
+    virtual bool hasPropertyInterceptors() const { return false; }
+    OwnPropertyKeyVector interceptorKeys(ExecutionState& state, InterceptorKeyFilter filter);
+#endif
+    bool requiresDynamicEnumeration() const
+    {
+#if defined(ESCARGOT_V8_COMPAT)
+        if (hasPropertyInterceptors())
+            return true;
+#endif
+        return isProxyObject();
+    }
+    enum class EnumerationLookup { Descriptor,
+                                   Attributes,
+                                   ForIn };
+    ObjectGetResult getOwnPropertyForEnumeration(ExecutionState& state, const ObjectPropertyName& name, EnumerationLookup lookup = EnumerationLookup::Descriptor)
+    {
+#if defined(ESCARGOT_V8_COMPAT)
+        if (hasPropertyInterceptors())
+            return interceptorProperty(state, name, lookup);
+#endif
+        return getOwnProperty(state, name);
+    }
+    OwnPropertyKeyVector forInKeys(ExecutionState& state)
+    {
+#if defined(ESCARGOT_V8_COMPAT)
+        if (hasPropertyInterceptors()) {
+            InterceptorKeyFilter filter;
+            filter.enumerableOnly = filter.skipSymbols = true;
+            return interceptorKeys(state, filter);
+        }
+#endif
+        return ownPropertyKeys(state);
+    }
     virtual bool canUseOwnPropertyKeysFastPath()
     {
         return true;
@@ -1088,6 +1125,8 @@ public:
         return get(state, P, Value(this));
     }
     virtual ObjectGetResult get(ExecutionState& state, const ObjectPropertyName& P, const Value& receiver);
+    template <bool skipInterceptors>
+    ObjectGetResult ordinaryGet(ExecutionState& state, const ObjectPropertyName& name, const Value& receiver);
     virtual bool set(ExecutionState& state, const ObjectPropertyName& P, const Value& v, const Value& receiver);
     bool isRegExp(ExecutionState& state);
 
@@ -1318,6 +1357,7 @@ public:
     // TypeError, so an uncallable Object needs no check at the call site
     virtual Value call(ExecutionState& state, const Value& thisValue, const size_t argc, Value* argv);
 #if defined(ESCARGOT_V8_COMPAT)
+    ObjectGetResult interceptorProperty(ExecutionState& state, const ObjectPropertyName& name, EnumerationLookup lookup);
     virtual Optional<class ObjectTemplateAccess*> deniedAccess(ExecutionState&) { return {}; }
     virtual bool isCallableTemplateObject() const { return false; }
     virtual Value callAsGetter(ExecutionState& state, const Value& receiver)

@@ -30,6 +30,7 @@
 #include "api/internal/ValueAdapter.h"
 #if defined(ESCARGOT_V8_COMPAT)
 #include "runtime/ObjectTemplateAccess.h"
+#include "runtime/SetObject.h"
 #endif
 #include "heap/Heap.h"
 
@@ -37,6 +38,7 @@ namespace Escargot {
 
 class ObjectTemplatePropertyHandlerData : public gc {
     friend class ObjectWithPropertyHandler;
+    friend class Object;
     friend class ObjectTemplate;
 
 public:
@@ -113,6 +115,25 @@ public:
         auto access = m_access.get();
         return access && !access->check(state, this) ? access : Optional<ObjectTemplateAccess*>();
     }
+
+    bool hasPropertyInterceptors() const override
+    {
+        // AccessCheckedObject selects its own enumerator after checking the
+        // caller. Keep those objects on the checked path.
+        if (m_access)
+            return false;
+        return (m_namedPropertyHandler && m_namedPropertyHandler->m_interceptor)
+            || (m_indexedPropertyHandler && m_indexedPropertyHandler->m_interceptor);
+    }
+
+    OwnPropertyKeyVector ownPropertyKeys(ExecutionState& state) override
+    {
+        if (hasPropertyInterceptors())
+            return interceptorKeys(state, InterceptorKeyFilter());
+        return Object::ownPropertyKeys(state);
+    }
+
+    friend class Object;
 
     bool isCallableTemplateObject() const override { return m_callHandler.hasValue(); }
     bool isCallable() const override { return m_callHandler.hasValue(); }
@@ -367,7 +388,10 @@ public:
             return own;
         }
         Optional<Object*> parent = getPrototypeObject(state);
-        return parent ? parent->get(state, P, receiver) : ObjectGetResult();
+        if (!parent)
+            return ObjectGetResult();
+        CHECK_STACK_OVERFLOW(state);
+        return parent->get(state, P, receiver);
     }
 
     virtual bool set(ExecutionState& state, const ObjectPropertyName& P, const Value& v, const Value& receiver) override
@@ -397,8 +421,13 @@ public:
                     desc.setValue(v);
                     return defineOwnProperty(state, P, desc);
                 }
-                // Recheck the receiver after a declined lookup. A host
-                // callback can have installed an own property in the meantime.
+                // V8 takes a cached data-property transition after the first
+                // declined query. A new transition requires a second lookup.
+                if (!P.isIndexString() && structure()->inTransitionMode()) {
+                    auto* shape = static_cast<ObjectStructureWithTransition*>(structure());
+                    if (shape->findTransition(P.toObjectStructurePropertyName(state), ObjectStructurePropertyDescriptor::createDataDescriptor()))
+                        return ordinarySet<true>(state, P, v, receiver);
+                }
                 if (interceptorDescriptor(state, P, propertyHandler.value(), desc) && (desc.isAccessorDescriptor() || !desc.isWritable()))
                     return false;
             }
@@ -443,7 +472,14 @@ private:
                 OptionalRef<ValueRef> result;
                 if (handler->m_getter)
                     result = handler->m_getter(toRef(&state), toRef(this), toRef(this), handler->m_data, key);
-                Value value = result.hasValue() ? toImpl(result.value()) : Object::get(state, P, this).value(state, this);
+                Value value;
+                if (result.hasValue()) {
+                    value = toImpl(result.value());
+                } else {
+                    auto stored = Object::getOwnProperty(state, P);
+                    if (stored.hasValue())
+                        value = stored.value(state, this);
+                }
                 descriptor = ObjectPropertyDescriptor(value);
                 descriptor.setWritable(attributes & Attribute::PropertyAttributeWritable);
                 descriptor.setEnumerable(attributes & Attribute::PropertyAttributeEnumerable);
@@ -543,6 +579,103 @@ private:
 #endif
 };
 
+#if defined(ESCARGOT_V8_COMPAT)
+ObjectGetResult Object::interceptorProperty(ExecutionState& state, const ObjectPropertyName& name, EnumerationLookup lookup)
+{
+    ASSERT(hasPropertyInterceptors());
+    auto* object = static_cast<ObjectWithPropertyHandler*>(this);
+    auto handler = object->propertyHandlerFor(state, name);
+    if (!handler || !handler->m_interceptor)
+        return getOwnProperty(state, name);
+    if (lookup == EnumerationLookup::Descriptor) {
+        ObjectPropertyDescriptor descriptor;
+        if (object->interceptorDescriptor(state, name, handler.value(), descriptor))
+            return ObjectGetResult(Value(), false, descriptor.isEnumerable(), false);
+    } else if (lookup == EnumerationLookup::ForIn) {
+        if (object->hasProperty(state, name))
+            return ObjectGetResult(Value(), false, true, false);
+        return ObjectGetResult();
+    } else {
+        auto* key = toRef(name.toPlainValue());
+        using Attribute = ObjectTemplatePropertyAttribute;
+        if (handler->m_query) {
+            auto attributes = handler->m_query(toRef(&state), toRef(this), toRef(this), handler->m_data, key);
+            if (attributes & Attribute::PropertyAttributeExist)
+                return ObjectGetResult(Value(), false, attributes & Attribute::PropertyAttributeEnumerable, false);
+        } else if (handler->m_getter && handler->m_getter(toRef(&state), toRef(this), toRef(this), handler->m_data, key).hasValue()) {
+            return ObjectGetResult(Value(), false, false, false);
+        }
+    }
+    return Object::getOwnProperty(state, name);
+}
+
+Object::OwnPropertyKeyVector Object::interceptorKeys(ExecutionState& state, InterceptorKeyFilter filter)
+{
+    ASSERT(hasPropertyInterceptors());
+    auto* object = static_cast<ObjectWithPropertyHandler*>(this);
+    // V8 collects stored indices, intercepted indices, stored names and
+    // intercepted names in that order. Numeric indices stay distinct from
+    // strings returned by the named enumerator until final conversion.
+    struct Keys {
+        InterceptorKeyFilter filter;
+        SetObject* seen;
+        OwnPropertyKeyVector indices;
+        OwnPropertyKeyVector names;
+    } keys{ filter, new SetObject(state), {}, {} };
+    Object::enumeration(state, [](ExecutionState& state, Object*, const ObjectPropertyName& name, const ObjectStructurePropertyDescriptor& desc, void* data) {
+        auto& keys = *static_cast<Keys*>(data);
+        auto& filter = keys.filter;
+        auto index = name.tryToUseAsIndexProperty();
+        bool indexed = index != Value::InvalidIndexPropertyValue;
+        Value key = indexed ? Value(index) : name.toPlainValue();
+        if ((indexed && filter.skipIndices) || (key.isSymbol() ? filter.skipSymbols : filter.skipStrings))
+            return true;
+        if ((filter.enumerableOnly && !desc.isEnumerable()) || (filter.configurableOnly && !desc.isConfigurable())
+            || (filter.writableOnly && desc.isDataProperty() && !desc.isWritable()))
+            return true;
+        keys.seen->add(state, key);
+        if (indexed)
+            keys.indices.pushBack(filter.keepNumbers ? key : Value(key.toString(state)));
+        else
+            keys.names.pushBack(key);
+        return true; }, &keys, filter.skipSymbols);
+
+    auto collect = [&](Optional<ObjectTemplatePropertyHandlerData*> handler, bool indexed) {
+        if (!handler || !handler->m_enumerator)
+            return;
+        auto* list = handler->m_enumerator(toRef(&state), toRef(this), toRef(this), handler->m_data);
+        for (size_t i = 0; i < list->size(); ++i) {
+            auto* raw = list->at(i);
+            Value key = toImpl(raw);
+            if (key.isSymbol() ? filter.skipSymbols : filter.skipStrings)
+                continue;
+            // An unfiltered ownKeys request never calls the query callback.
+            // For enumerable keys, query each occurrence before deduplication.
+            if (filter.enumerableOnly && handler->m_query) {
+                auto attrs = handler->m_query(toRef(&state), toRef(this), toRef(this), handler->m_data, raw);
+                if (!(attrs & ObjectTemplatePropertyAttribute::PropertyAttributeEnumerable))
+                    continue;
+            }
+            if (indexed && key.isString()) {
+                auto index = ObjectPropertyName(state, key).tryToUseAsIndexProperty();
+                if (index != Value::InvalidIndexPropertyValue)
+                    key = Value(index);
+            }
+            if (keys.seen->has(state, key))
+                continue;
+            keys.seen->add(state, key);
+            keys.indices.pushBack(key.isNumber() && !filter.keepNumbers ? Value(key.toString(state)) : key);
+        }
+    };
+    if (!filter.skipIndices && !filter.skipStrings)
+        collect(object->m_indexedPropertyHandler, true);
+    for (auto& name : keys.names)
+        keys.indices.pushBack(name);
+    collect(object->m_namedPropertyHandler, false);
+    return keys.indices;
+}
+#endif
+
 void* ObjectWithPropertyHandler::operator new(size_t size)
 {
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
@@ -605,7 +738,11 @@ Object* ObjectTemplate::instantiate(Context* ctx)
             // for inheritance, ObjectTemplate inherits its parent's AccessorProperties of InstanceTemplate
             addNativeDataAccessorProperties(m_constructor->parent()->instanceTemplate());
         }
-        m_cachedObjectStructure = constructObjectStructure(ctx, nullptr, 0);
+        bool preferTransition = false;
+#if defined(ESCARGOT_V8_COMPAT)
+        preferTransition = m_namedPropertyHandler && m_namedPropertyHandler->m_interceptor;
+#endif
+        m_cachedObjectStructure = constructObjectStructure(ctx, nullptr, 0, preferTransition);
     }
     ObjectPropertyValueVector objectPropertyValues;
     constructObjectPropertyValues(ctx, nullptr, 0, objectPropertyValues);

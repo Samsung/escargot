@@ -130,7 +130,7 @@ protected:
     };
 
     void addNativeDataAccessorProperties(Template* other);
-    CachedObjectStructure constructObjectStructure(Context* ctx, ObjectStructureItem* baseItems, size_t baseItemCount);
+    CachedObjectStructure constructObjectStructure(Context* ctx, ObjectStructureItem* baseItems, size_t baseItemCount, bool preferTransition = false);
     void constructObjectPropertyValues(Context* ctx, const BasePropertyValue* baseItems, size_t baseItemCount, ObjectPropertyValueVector& objectPropertyValues);
     void postProcessing(Context* ctx, Object* instantiatedObject);
 

@@ -1407,6 +1407,12 @@ Object::OwnPropertyKeyVector Object::ownPropertyKeys(ExecutionState& state)
 // https://www.ecma-international.org/ecma-262/6.0/#sec-ordinary-object-internal-methods-and-internal-slots-get-p-receiver
 ObjectGetResult Object::get(ExecutionState& state, const ObjectPropertyName& propertyName, const Value& receiver)
 {
+    return ordinaryGet<false>(state, propertyName, receiver);
+}
+
+template <bool skipInterceptors>
+ObjectGetResult Object::ordinaryGet(ExecutionState& state, const ObjectPropertyName& propertyName, const Value& receiver)
+{
     Object* iter = this;
 
     while (true) {
@@ -1421,12 +1427,22 @@ ObjectGetResult Object::get(ExecutionState& state, const ObjectPropertyName& pro
             break;
         }
 
-        if (UNLIKELY(iter->isProxyObject())) {
+        bool dynamicGet = iter->isProxyObject();
+#if defined(ESCARGOT_V8_COMPAT)
+        if (!skipInterceptors && !dynamicGet && iter->hasRareData())
+            dynamicGet = iter->hasPropertyInterceptors();
+#endif
+        if (UNLIKELY(dynamicGet)) {
+            CHECK_STACK_OVERFLOW(state);
             return iter->get(state, propertyName, receiver);
         }
     }
     return ObjectGetResult();
 }
+
+#if defined(ESCARGOT_V8_COMPAT)
+template ObjectGetResult Object::ordinaryGet<true>(ExecutionState&, const ObjectPropertyName&, const Value&);
+#endif
 
 // https://www.ecma-international.org/ecma-262/6.0/#sec-ordinary-object-internal-methods-and-internal-slots-set-p-v-receiver
 bool Object::set(ExecutionState& state, const ObjectPropertyName& propertyName, const Value& v, const Value& receiver)
@@ -2599,6 +2615,19 @@ ValueVectorWithInlineStorage Object::enumerableOwnProperties(ExecutionState& sta
         return properties;
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    if (kind == EnumerableOwnPropertiesType::Key && object->hasPropertyInterceptors()) {
+        InterceptorKeyFilter filter;
+        filter.enumerableOnly = filter.skipSymbols = true;
+        auto keys = object->interceptorKeys(state, filter);
+        ValueVectorWithInlineStorage properties;
+        properties.reserve(keys.size());
+        for (auto& key : keys)
+            properties.pushBack(key);
+        return properties;
+    }
+#endif
+
     // 1. Assert: Type(O) is Object.
     // 2. Let ownKeys be ? O.[[OwnPropertyKeys]]().
     auto ownKeys = object->ownPropertyKeys(state);
@@ -2613,7 +2642,7 @@ ValueVectorWithInlineStorage Object::enumerableOwnProperties(ExecutionState& sta
             auto propertyName = ObjectPropertyName(state, key);
 
             // i. Let desc be ? O.[[GetOwnProperty]](key).
-            auto desc = object->getOwnProperty(state, propertyName);
+            auto desc = object->getOwnPropertyForEnumeration(state, propertyName);
             // ii. If desc is not undefined and desc.[[Enumerable]] is true, then
             if (desc.hasValue() && desc.isEnumerable()) {
                 enumerableOwnPropertiesPushResult(state, properties, object, key, kind);
