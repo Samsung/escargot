@@ -198,6 +198,7 @@ struct ObjectRareData : public PointerValue {
     bool m_hasNamedInterceptor : 1;
     bool m_hasIndexedInterceptor : 1;
     bool m_isTemplateLiteral : 1;
+    bool m_keepApiWrapper : 1;
 #endif
     uint8_t m_arrayObjectFastModeBufferExpandCount : 8;
     union {
@@ -1234,6 +1235,16 @@ public:
         }
         return isArrayObject() && rareData()->m_isSpreadArrayObject;
     }
+
+#if defined(ESCARGOT_V8_COMPAT)
+    // A host may discard a pristine wrapper and recreate it later. Changes
+    // to the initial shape or observation of the object's identity forbid it.
+    void retainApiWrapper()
+    {
+        if (UNLIKELY(hasRareData()))
+            rareData()->m_keepApiWrapper = true;
+    }
+#endif
 
     void* extraData()
     {

@@ -12172,6 +12172,85 @@ TEST_F(V8CompatSafety, CollectionCallbacksRespectFiltersAndPerRegistrationData)
     EXPECT_EQ(skipped, 0);
 }
 
+class V8WrapperRoots final : public v8::EmbedderRootsHandler {
+public:
+    using Ref = v8::TracedReference<v8::Value>;
+
+    bool IsRoot(const Ref& ref) override
+    {
+        EXPECT_NE(&ref, &copy);
+        EXPECT_EQ(ref.WrapperClassId(), 7);
+        ++queries;
+        return false;
+    }
+
+    void ResetRoot(const Ref& ref) override
+    {
+        EXPECT_NE(&ref, &droppable);
+        EXPECT_NE(&ref, &copy);
+        if (droppable == ref)
+            droppable.Reset();
+        else if (copy == ref)
+            copy.Reset();
+        else
+            ADD_FAILURE() << "unexpected wrapper";
+        ++resets;
+    }
+
+    Ref droppable;
+    Ref copy;
+    Ref reachable;
+    Ref modified;
+    Ref hashed;
+    int queries = 0;
+    int resets = 0;
+};
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+makeV8WrapperRoots(v8::Isolate* isolate, V8WrapperRoots& roots)
+{
+    v8::HandleScope handles(isolate);
+    auto context = isolate->GetCurrentContext();
+    auto shape = v8::ObjectTemplate::New(isolate);
+    shape->SetInternalFieldCount(1);
+    auto tag = V8WrapperRoots::Ref::IsDroppable{};
+    auto object = shape->NewInstance(context).ToLocalChecked();
+    V8WrapperRoots::Ref original(isolate, object, tag);
+    roots.droppable = std::move(original);
+    roots.copy = roots.droppable;
+    roots.copy.SetWrapperClassId(7);
+
+    auto reachable = shape->NewInstance(context).ToLocalChecked();
+    context->Global()->Set(context, v8::String::NewFromUtf8Literal(isolate, "liveWrapper"), reachable).Check();
+    roots.reachable.Reset(isolate, reachable, tag);
+    auto modified = shape->NewInstance(context).ToLocalChecked();
+    modified->Set(context, 1, v8::True(isolate)).Check();
+    modified->Delete(context, 1).Check();
+    roots.modified.Reset(isolate, modified, tag);
+    auto hashed = shape->NewInstance(context).ToLocalChecked();
+    EXPECT_NE(hashed->GetIdentityHash(), 0);
+    roots.hashed.Reset(isolate, hashed, tag);
+}
+
+TEST_F(V8CompatSafety, MinorCollectionResetsOnlyUnreachablePristineWrappers)
+{
+    V8WrapperRoots roots;
+    isolate()->SetEmbedderRootsHandler(&roots);
+    makeV8WrapperRoots(isolate(), roots);
+    isolate()->RequestGarbageCollectionForTesting(v8::Isolate::kMinorGarbageCollection, v8::StackState::kNoHeapPointers);
+    isolate()->SetEmbedderRootsHandler(nullptr);
+    EXPECT_EQ(roots.queries, 1);
+    EXPECT_EQ(roots.resets, 2);
+    EXPECT_TRUE(roots.droppable.IsEmpty());
+    EXPECT_TRUE(roots.copy.IsEmpty());
+    EXPECT_FALSE(roots.reachable.IsEmpty());
+    EXPECT_FALSE(roots.modified.IsEmpty());
+    EXPECT_FALSE(roots.hashed.IsEmpty());
+}
+
 TEST_F(V8CompatSafety, HeapTracerVisitsDistinctSlotsAndReceivesStackState)
 {
     using Tracer = v8::EmbedderHeapTracer;

@@ -90,6 +90,7 @@ class Message;
 class Exception;
 class EmbedderHeapTracer;
 class TracedGlobalBase;
+class EmbedderRootsHandler;
 class Platform;
 class MicrotaskQueue;
 class MicrotasksScope;
@@ -2517,6 +2518,7 @@ public:
     void SetCaptureStackTraceForUncaughtExceptions(bool capture, int frameLimit = 10,
                                                    StackTrace::StackTraceOptions options = StackTrace::kOverview);
     void SetEmbedderHeapTracer(EmbedderHeapTracer* tracer);
+    void SetEmbedderRootsHandler(EmbedderRootsHandler* handler);
     EmbedderHeapTracer* GetEmbedderHeapTracer() const;
     bool InContext() const;
     bool AddMessageListener(MessageCallback callback, Local<Value> data = {});
@@ -2611,7 +2613,9 @@ private:
     void visitHeapRoots(const std::function<void(Data*)>& visitor);
     void scheduleMeasurements();
     void completeMeasurements();
-    void collectGarbage(bool lowMemory, StackState stackState);
+    void collectGarbage(bool lowMemory, StackState stackState, bool minor = false);
+    void checkEmbedderRoots();
+    void resetEmbedderRoots();
     void collectObjectStatistics();
     detail::RuntimeStats& runtimeStats();
     void configureHeapBudget(const ResourceConstraints& constraints);
@@ -3742,6 +3746,9 @@ public:
         m_value.reset();
         m_isolate.reset();
         m_weakened = false;
+        m_droppable = false;
+        m_rootState = RootState::Strong;
+        m_minorSurvivals = 0;
         m_wrapperClassId = 0;
     }
     void Reset(Isolate* isolate, Local<Data> value)
@@ -3869,6 +3876,9 @@ protected:
     void copyFrom(const TracedGlobalBase& other)
     {
         m_reference = other.m_reference;
+        // A copy creates an ordinary slot. Only moving a slot transfers
+        // the host's permission to drop the reference without a query.
+        m_minorSurvivals = other.m_minorSurvivals;
         // V8 forbids copying handles with finalization callbacks.
         if (other.m_finalizer.has_value())
             std::abort();
@@ -3883,6 +3893,9 @@ protected:
     void moveFrom(TracedGlobalBase& other)
     {
         m_reference = other.m_reference;
+        m_droppable = std::exchange(other.m_droppable, false);
+        m_minorSurvivals = std::exchange(other.m_minorSurvivals, 0);
+        m_rootState = std::exchange(other.m_rootState, RootState::Strong);
         if (other.m_isolate.has_value()) {
             other.m_isolate.value()->unregisterTracedGlobal(&other);
         }
@@ -3910,6 +3923,14 @@ protected:
     friend class EmbedderHeapTracer;
     bool m_reference = false;
     bool m_stackRoot = false;
+    bool m_droppable = false;
+    enum class RootState : uint8_t { Strong,
+                                     Candidate,
+                                     PendingReset };
+    RootState m_rootState = RootState::Strong;
+    // A new V8 handle can survive its first scavenge in young space.
+    // Its second explicit minor collection promotes it to a strong root.
+    uint8_t m_minorSurvivals = 0;
     bool m_weakened = false;
     std::atomic<bool> m_hasSlot{ false };
     uint16_t m_wrapperClassId = 0;
@@ -3926,6 +3947,19 @@ public:
         : TracedGlobalBase(reference)
     {
         Reset(isolate, value);
+    }
+    struct IsDroppable {};
+    TracedGlobal(Isolate* isolate, Local<T> value, IsDroppable tag)
+        : TracedGlobalBase(reference)
+    {
+        Reset(isolate, value, tag);
+    }
+    using TracedGlobalBase::Reset;
+    void Reset(Isolate* isolate, Local<T> value, IsDroppable)
+    {
+        static_assert(reference, "only a TracedReference can be droppable");
+        TracedGlobalBase::Reset(isolate, value);
+        m_droppable = !value.IsEmpty();
     }
     TracedGlobal(const TracedGlobal&) = default;
     TracedGlobal& operator=(const TracedGlobal&) = default;
@@ -3955,6 +3989,27 @@ public:
         // operations live in the common base and do not depend on T.
         return reinterpret_cast<TracedGlobal<U, reference>&>(const_cast<TracedGlobal&>(*this));
     }
+};
+
+class EmbedderRootsHandler {
+public:
+    enum class RootHandling {
+        kQueryEmbedderForNonDroppableReferences,
+        kDontQueryEmbedderForAnyReference
+    };
+    EmbedderRootsHandler() = default;
+    explicit EmbedderRootsHandler(RootHandling handling)
+        : m_handling(handling)
+    {
+    }
+    virtual ~EmbedderRootsHandler() = default;
+    virtual bool IsRoot(const TracedReference<Value>&) { return true; }
+    virtual void ResetRoot(const TracedReference<Value>&) = 0;
+    virtual bool TryResetRoot(const TracedReference<Value>&) { return false; }
+
+private:
+    friend class Isolate;
+    RootHandling m_handling = RootHandling::kQueryEmbedderForNonDroppableReferences;
 };
 
 class EmbedderHeapTracer {

@@ -1169,8 +1169,24 @@ bool V8Operations::replaceBuffer(StringRef* string, const void* data, size_t siz
 
 uint32_t V8Operations::hash(ValueRef* value)
 {
+    if (value->isObject())
+        toImpl(value).asObject()->retainApiWrapper();
     uint32_t hash = static_cast<uint32_t>(keyedCollectionHash(toImpl(value))) & 0x3fffffff;
     return hash ? hash : 1;
+}
+
+bool V8Operations::canDropWrapper(ObjectRef* object)
+{
+    auto* wrapper = toImpl(object);
+    if (!wrapper->hasRareData() || wrapper->structure()->propertyCount())
+        return false;
+    auto* data = wrapper->rareData();
+    return !data->m_keepApiWrapper && data->m_isExtensible && !wrapper->isEverSetAsPrototypeObject();
+}
+
+bool V8Operations::canCheckEmbedderRoots()
+{
+    return !GC_is_disabled();
 }
 
 ValueRef* V8Operations::toPrimitive(ExecutionStateRef* state, ValueRef* value)

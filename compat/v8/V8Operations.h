@@ -207,6 +207,8 @@ public:
     static void setBacktrackLimit(RegExpObjectRef* regexp, uint32_t limit);
     static ValueRef* regExpExec(ExecutionStateRef* state, RegExpObjectRef* regexp, StringRef* subject);
     static uint32_t hash(ValueRef* value);
+    static bool canDropWrapper(ObjectRef* object);
+    static bool canCheckEmbedderRoots();
     static ValueRef* toPrimitive(ExecutionStateRef* state, ValueRef* value);
     static ValueRef* toNumeric(ExecutionStateRef* state, ValueRef* value);
     static StringRef* detailString(ExecutionStateRef* state, ValueRef* value);

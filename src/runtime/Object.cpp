@@ -117,6 +117,7 @@ ObjectRareData::ObjectRareData(Optional<Object*> obj)
     , m_hasNamedInterceptor(false)
     , m_hasIndexedInterceptor(false)
     , m_isTemplateLiteral(false)
+    , m_keepApiWrapper(false)
 #endif
     , m_arrayObjectFastModeBufferExpandCount(0)
     , m_extraData(nullptr)
@@ -796,6 +797,9 @@ bool Object::setPrototype(ExecutionState& state, const Value& proto)
     }
 
     if (hasRareData()) {
+#if defined(ESCARGOT_V8_COMPAT)
+        rareData()->m_keepApiWrapper = true;
+#endif
         rareData()->m_prototype = o;
     } else {
         m_prototype = o;
@@ -2046,6 +2050,9 @@ ValueVector Object::createListFromArrayLike(ExecutionState& state, Value obj, ui
 
 void Object::deleteOwnProperty(ExecutionState& state, size_t idx)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    retainApiWrapper();
+#endif
     m_structure = m_structure->removeProperty(idx);
     m_values.erase(idx, m_structure->propertyCount() + 1);
 

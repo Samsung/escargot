@@ -134,6 +134,7 @@ bool g_ownsPlatform = false;
 bool g_optimizeForSize = false;
 std::atomic<bool> g_perContextSharedArrayBuffer{ false };
 std::atomic<bool> g_trackHeapObjects{ false };
+std::atomic<bool> g_reclaimUnmodifiedWrappers{ true };
 Optional<Platform*> g_v8Platform;
 std::mutex g_platformMutex;
 thread_local Optional<Isolate*> g_currentIsolate;
@@ -613,6 +614,27 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
 
     void trace(Escargot::Memory::GCMarkingContext& context) override
     {
+        if (checkingRoots) {
+            using State = TracedGlobalBase::RootState;
+            // Classify aliases together, before marking any candidate. Retain
+            // their values until the host can reset the corresponding handles
+            // outside the collector's marking lock.
+            for (auto* handle : tracedGlobals) {
+                if (handle->m_rootState == State::Candidate) {
+                    auto value = handle->tracedValue();
+                    if (value && !context.isMarked(value.value()))
+                        handle->m_rootState = State::PendingReset;
+                }
+            }
+            for (auto* handle : tracedGlobals) {
+                if (handle->m_rootState == State::PendingReset) {
+                    auto value = handle->tracedValue();
+                    if (value && !context.isMarked(value.value()))
+                        context.mark(value.value());
+                }
+            }
+            return;
+        }
         if (!embedderHeapTracer.has_value()) {
             return;
         }
@@ -696,6 +718,8 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     Escargot::PersistentRefHolder<Escargot::ValueRef> exception;
     ExceptionInfo exceptionInfo;
     Optional<EmbedderHeapTracer*> embedderHeapTracer;
+    Optional<EmbedderRootsHandler*> rootsHandler;
+    bool checkingRoots = false;
     std::vector<TracedGlobalBase*> tracedGlobals;
     // The wrapper behind a Global remains at a stable address across moves.
     // A registration number disambiguates reuse during a visitor callback.
@@ -4157,12 +4181,101 @@ void Isolate::RequestGarbageCollectionForTesting(GarbageCollectionType type)
     RequestGarbageCollectionForTesting(type, StackState::kMayContainHeapPointers);
 }
 
-void Isolate::RequestGarbageCollectionForTesting(GarbageCollectionType, StackState stackState)
+void Isolate::RequestGarbageCollectionForTesting(GarbageCollectionType type, StackState stackState)
 {
-    collectGarbage(false, stackState);
+    collectGarbage(false, stackState, type == kMinorGarbageCollection);
 }
 
-void Isolate::collectGarbage(bool lowMemory, StackState stackState)
+void Isolate::SetEmbedderRootsHandler(EmbedderRootsHandler* handler)
+{
+    m_impl->rootsHandler = handler ? Optional<EmbedderRootsHandler*>(handler) : Optional<EmbedderRootsHandler*>();
+}
+
+// Keep the inspected objects out of the caller's conservatively scanned frame.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void
+Isolate::checkEmbedderRoots()
+{
+    Escargot::V8Operations::finishIncrementalCollection();
+    if (!m_impl->rootsHandler || m_impl->embedderHeapTracer)
+        return;
+    auto* handler = m_impl->rootsHandler.value();
+    auto& handles = m_impl->tracedGlobals;
+    Escargot::Memory::disableGC();
+    for (size_t index = 0, count = handles.size(); index < count && index < handles.size(); ++index) {
+        auto* handle = handles[index];
+        if (!handle->m_reference || handle->m_finalizer || handle->m_minorSurvivals >= 2)
+            continue;
+        auto value = handle->tracedValue();
+        if (!value || !value.value()->isObject())
+            continue;
+        auto* object = value.value()->asObject();
+        auto* data = object->extraData();
+        auto magic = extraDataMagic(data);
+        if ((magic != kTemplateFieldsMagic && magic != kObjectFieldsMagic)
+            || usesBufferFields(object) || !Escargot::V8Operations::canDropWrapper(object))
+            continue;
+        if (!handle->m_droppable) {
+            if (handler->m_handling == EmbedderRootsHandler::RootHandling::kDontQueryEmbedderForAnyReference)
+                continue;
+            // The host receives an independent view, never its own slot.
+            HandleScope scope(this);
+            TracedReference<Value> view(this, handle->Get(this).As<Value>());
+            view.SetWrapperClassId(handle->WrapperClassId());
+            bool root = handler->IsRoot(view);
+            if (m_impl->rootsHandler != handler || m_impl->embedderHeapTracer)
+                break;
+            if (root || index >= handles.size() || handles[index] != handle || !(*handle == view))
+                continue;
+        }
+        handle->m_rootState = TracedGlobalBase::RootState::Candidate;
+    }
+    if (!m_impl->embedderHeapTracer && m_impl->rootsHandler == handler) {
+        m_impl->checkingRoots = true;
+        for (auto* handle : handles) {
+            if (handle->m_rootState == TracedGlobalBase::RootState::Candidate)
+                handle->updateTracing(true);
+        }
+    }
+    Escargot::Memory::enableGC();
+}
+
+void Isolate::resetEmbedderRoots()
+{
+    using State = TracedGlobalBase::RootState;
+    auto& handles = m_impl->tracedGlobals;
+    Escargot::Memory::disableGC();
+    m_impl->checkingRoots = false;
+    for (auto* handle : handles) {
+        if (handle->m_rootState != State::Strong) {
+            handle->updateTracing(m_impl->embedderHeapTracer.has_value());
+            if (handle->m_rootState == State::Candidate)
+                handle->m_rootState = State::Strong;
+        }
+    }
+    Escargot::Memory::enableGC();
+    // ResetRoot can remove the current slot as well as other handles.
+    for (size_t index = 0; index < handles.size();) {
+        auto* handle = handles[index];
+        if (handle->m_rootState == State::PendingReset) {
+            handle->m_rootState = State::Strong;
+            if (m_impl->rootsHandler) {
+                HandleScope scope(this);
+                TracedReference<Value> view(this, handle->Get(this).As<Value>());
+                view.SetWrapperClassId(handle->WrapperClassId());
+                m_impl->rootsHandler.value()->ResetRoot(view);
+            }
+        }
+        if (index < handles.size() && handles[index] == handle)
+            ++index;
+    }
+}
+
+void Isolate::collectGarbage(bool lowMemory, StackState stackState, bool minor)
 {
     if (m_impl->collecting || m_impl->inTraceEpilogue
         || (m_impl->embedderHeapTracer && m_impl->embedderHeapTracer.value()->m_markingContext))
@@ -4178,7 +4291,19 @@ void Isolate::collectGarbage(bool lowMemory, StackState stackState)
     // count used to decide whether to prune compiled code.
     if (lowMemory)
         escargotVM()->enterIdleMode();
+    // BDWGC performs a full mark for either request. Only minor requests
+    // apply the embedder's young-reference policy, independently of tracing.
+    bool checkRoots = minor && m_impl->rootsHandler && !m_impl->embedderHeapTracer
+        && g_reclaimUnmodifiedWrappers && Escargot::V8Operations::canCheckEmbedderRoots();
+    if (checkRoots)
+        checkEmbedderRoots();
     Escargot::Memory::gc();
+    for (auto* handle : m_impl->tracedGlobals) {
+        if (handle->m_reference && handle->m_minorSurvivals < 2)
+            handle->m_minorSurvivals = minor ? handle->m_minorSurvivals + 1 : 2;
+    }
+    if (checkRoots)
+        resetEmbedderRoots();
     m_impl->traceFlags = EmbedderHeapTracer::kNoFlags;
     m_impl->nextStackState = StackState::kMayContainHeapPointers;
     drainWeakSecondPasses();
@@ -4732,6 +4857,10 @@ void Isolate::registerWrapper(Escargot::ObjectRef* object)
 void Isolate::unregisterTracedGlobal(TracedGlobalBase* handle)
 {
     auto& handles = m_impl->tracedGlobals;
+    if (!handles.empty() && handles.back() == handle) {
+        handles.pop_back();
+        return;
+    }
     auto it = std::find(handles.begin(), handles.end(), handle);
     if (it != handles.end()) {
         handles.erase(it);
@@ -6874,6 +7003,10 @@ static bool applyFlag(std::string flag)
     std::replace(flag.begin(), flag.end(), '_', '-');
     if (flag == "--optimize-for-size")
         g_optimizeForSize = true;
+    else if (flag == "--reclaim-unmodified-wrappers")
+        g_reclaimUnmodifiedWrappers = true;
+    else if (flag == "--no-reclaim-unmodified-wrappers" || flag == "--noreclaim-unmodified-wrappers")
+        g_reclaimUnmodifiedWrappers = false;
     else if (flag == "--track-gc-object-stats")
         g_trackHeapObjects = true;
     else if (flag == "--no-track-gc-object-stats" || flag == "--notrack-gc-object-stats")
@@ -6941,6 +7074,7 @@ bool V8::Dispose()
     }
     g_trackHeapObjects = false;
     g_perContextSharedArrayBuffer = false;
+    g_reclaimUnmodifiedWrappers = true;
     detail::RuntimeStats::resetFlags();
     g_optimizeForSize = false;
     lock.unlock();
