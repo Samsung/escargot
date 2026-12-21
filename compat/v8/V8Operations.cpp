@@ -2948,6 +2948,20 @@ void V8Operations::setContinuationData(VMInstanceRef* vm, ValueRef* value)
     }
 }
 
+std::string V8Operations::numberText(double value)
+{
+    if (std::isnan(value))
+        return "NaN";
+    if (std::isinf(value))
+        return value < 0 ? "-Infinity" : "Infinity";
+    return String::fromDouble(value)->toNonGCUTF8StringData();
+}
+
+static bool isHeapEdge(Value value, const V8Operations::HeapVisitor& visitor)
+{
+    return value.isPointerValue() || (visitor.exposeNumbers && value.isNumber());
+}
+
 void V8Operations::visitContextRoots(ContextRef* context, HeapVisitor& visitor)
 {
     auto* ctx = toImpl(context);
@@ -2956,15 +2970,15 @@ void V8Operations::visitContextRoots(ContextRef* context, HeapVisitor& visitor)
     auto& record = *ctx->globalDeclarativeRecord();
     for (size_t i = 0; i < storage.size(); ++i) {
         Value value = storage[i];
-        if (value.isPointerValue()) {
+        if (isHeapEdge(value, visitor)) {
             visitor.variable(toRef(record[i].m_name.string()), toRef(value));
         }
     }
     if (auto data = ctx->m_embedderData) {
-        if (data->securityToken.isPointerValue())
+        if (isHeapEdge(data->securityToken, visitor))
             visitor.internal("security token", toRef(data->securityToken));
         for (Value value : data->slots) {
-            if (value.isPointerValue()) {
+            if (isHeapEdge(value, visitor)) {
                 visitor.internal("embedder data", toRef(value));
             }
         }
@@ -3088,7 +3102,7 @@ void V8Operations::visitObjectEdges(ObjectRef* object, HeapVisitor& visitor)
             auto* key = toRef(name.string());
             if (isMutable)
                 visitor.mutableBinding(key);
-            if (value.isPointerValue())
+            if (isHeapEdge(value, visitor))
                 visitor.variable(key, toRef(value));
         };
         Optional<LexicalEnvironment*> current = function->outerEnvironment();
@@ -3146,7 +3160,7 @@ void V8Operations::visitObjectEdges(ObjectRef* object, HeapVisitor& visitor)
         if (!structure->propertyDescriptor(i).isPlainDataProperty())
             continue;
         Value value = obj->m_values[i];
-        if (!value.isPointerValue())
+        if (!isHeapEdge(value, visitor))
             continue;
         if (structure->isIndexProperty(i)) {
             visitor.element(structure->indexPropertyName(i), toRef(value));
@@ -3159,7 +3173,7 @@ void V8Operations::visitObjectEdges(ObjectRef* object, HeapVisitor& visitor)
         auto* array = obj->asArrayObject();
         for (uint32_t i = 0; i < array->fastModeArrayLength(); ++i) {
             Value item = array->getFastModeValue(i);
-            if (item.isPointerValue())
+            if (isHeapEdge(item, visitor))
                 visitor.element(i, toRef(item));
         }
     }
@@ -3170,14 +3184,14 @@ void V8Operations::visitObjectEdges(ObjectRef* object, HeapVisitor& visitor)
         for (const auto& entry : obj->asMapObject()->storage()) {
             Value key = entry.first;
             Value value = entry.second;
-            if (key.isPointerValue())
+            if (isHeapEdge(key, visitor))
                 visitor.internal("key", toRef(key));
-            if (!key.isEmpty() && value.isPointerValue())
+            if (!key.isEmpty() && isHeapEdge(value, visitor))
                 visitor.internal("value", toRef(value));
         }
     } else if (obj->isSetObject()) {
         for (Value entry : obj->asSetObject()->storage()) {
-            if (entry.isPointerValue())
+            if (isHeapEdge(entry, visitor))
                 visitor.internal("value", toRef(entry));
         }
     } else if (obj->isArrayBufferView()) {
@@ -3186,7 +3200,7 @@ void V8Operations::visitObjectEdges(ObjectRef* object, HeapVisitor& visitor)
             visitor.internal("buffer", toRef(buffer.value()));
     } else if (obj->isPromiseObject()) {
         auto* promise = obj->asPromiseObject();
-        if (promise->state() != PromiseObject::Pending && promise->promiseResult().isPointerValue())
+        if (promise->state() != PromiseObject::Pending && isHeapEdge(promise->promiseResult(), visitor))
             visitor.internal("result", toRef(promise->promiseResult()));
     } else if (obj->isProxyObject()) {
         auto* proxy = obj->asProxyObject();

@@ -2215,6 +2215,22 @@ void* Object::GetAlignedPointerFromInternalField(int index) const
     return slot.kind == InternalSlot::Pointer ? slot.pointer.value_or(nullptr) : nullptr;
 }
 
+void detail::visitHeapObject(Escargot::ObjectRef* object, Escargot::V8Operations::HeapVisitor& visitor)
+{
+    Escargot::V8Operations::visitObjectEdges(object, visitor);
+    auto* fields = static_cast<ObjectFieldsData*>(object->extraData());
+    if (extraDataMagic(fields) != kObjectFieldsMagic)
+        return;
+    for (int i = 0; i < fields->count; ++i) {
+        const auto& slot = fields->slots()[i];
+        if (slot.kind != InternalSlot::Value || !slot.pointer)
+            continue;
+        auto* value = static_cast<Escargot::ValueRef*>(slot.pointer.value());
+        if (value->isPointerValue() || (visitor.exposeNumbers && value->isNumber()))
+            visitor.internal(std::to_string(i).c_str(), value);
+    }
+}
+
 void Object::SetInternalField(int index, Local<detail::InternalFieldType> value)
 {
     auto* object = escargotValue()->asObject();

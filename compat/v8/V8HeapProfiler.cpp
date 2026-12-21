@@ -12,6 +12,7 @@
 #include <rapidjson/writer.h>
 
 #include <algorithm>
+#include <chrono>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -40,6 +41,28 @@ struct HeapProfiler::IdTable {
     std::unordered_map<NativeValue*, Entry> objects;
     SnapshotObjectId next = kFirstObject + 1;
 
+    struct Interval {
+        SnapshotObjectId end;
+        uint32_t count;
+        uint32_t size;
+        int64_t elapsed;
+    };
+    struct Tracking {
+        std::chrono::steady_clock::time_point start;
+        std::vector<Interval> intervals;
+    };
+    std::shared_ptr<Tracking> tracking;
+
+    void prune()
+    {
+        for (auto it = objects.begin(); it != objects.end();) {
+            if (!it->second.ref.get())
+                it = objects.erase(it);
+            else
+                ++it;
+        }
+    }
+
     SnapshotObjectId assign(NativeValue* value)
     {
         auto it = objects.find(value);
@@ -62,14 +85,151 @@ HeapProfiler::HeapProfiler(Isolate* isolate)
 
 HeapProfiler::~HeapProfiler() = default;
 
+// Keep the traversal separate from snapshots. A query must not issue IDs,
+// and reading statistics must not create names, edges or a saved snapshot.
+class HeapProfiler::ReachableObjects final : public Ops::HeapVisitor {
+public:
+    explicit ReachableObjects(Isolate* isolate)
+    {
+        isolate->collectGarbage(false, StackState::kMayContainHeapPointers);
+        std::unordered_set<Escargot::ContextRef*> contexts;
+        isolate->visitHeapRoots([&](Data* handle, Optional<std::string_view>) {
+            if (handle->IsContext()) {
+                auto* context = static_cast<Context*>(handle)->escargotContext();
+                if (contexts.insert(context).second)
+                    Ops::visitContextRoots(context, *this);
+            } else if (handle->IsValue() && !handle->isWeakReference()) {
+                if (auto value = handle->nativeValue())
+                    add(value.value());
+            }
+        });
+        forEach([&](NativeValue* value) {
+            if (value->isObject())
+                detail::visitHeapObject(value->asObject(), *this);
+        });
+    }
+
+    template <typename Callback>
+    void forEach(Callback callback)
+    {
+        for (size_t i = 0; i < m_values.get()->size(); ++i)
+            callback(m_values.get()->at(i));
+    }
+
+private:
+    void add(NativeValue* value)
+    {
+        if (value->isPointerValue() && m_seen.insert(value).second)
+            m_values.get()->pushBack(value);
+    }
+
+    bool enterEnvironment(void* environment) override { return m_environments.insert(environment).second; }
+    void property(Escargot::StringRef*, NativeValue* target) override { add(target); }
+    void variable(Escargot::StringRef*, NativeValue* target) override { add(target); }
+    void element(uint32_t, NativeValue* target) override { add(target); }
+    void internal(const char*, NativeValue* target) override { add(target); }
+
+    Escargot::PersistentRefHolder<Escargot::ValueVectorRef> m_values{ Escargot::ValueVectorRef::create() };
+    std::unordered_set<void*> m_environments;
+    std::unordered_set<NativeValue*> m_seen;
+};
+
+void HeapProfiler::QueryObjects(Local<Context> context, QueryObjectPredicate* predicate, std::vector<Global<Object>>* objects)
+{
+    if (context.IsEmpty() || context->GetIsolate() != m_isolate || !predicate || !objects)
+        return;
+    // Finish scanning before allowing the predicate to allocate or mutate.
+    ReachableObjects(m_isolate).forEach([&](NativeValue* value) {
+        if (!value->isObject() || value->isProxyObject())
+            return;
+        HandleScope handles(m_isolate);
+        auto local = m_isolate->wrapValue(value);
+        if (!local->IsExternal() && predicate->Filter(local.As<Object>()))
+            objects->emplace_back(m_isolate, local.As<Object>());
+    });
+}
+
+void HeapProfiler::StartTrackingHeapObjects(bool)
+{
+    ReachableObjects objects(m_isolate);
+    m_ids->prune();
+    objects.forEach([&](NativeValue* value) { m_ids->assign(value); });
+    if (!m_ids->tracking)
+        m_ids->tracking = std::make_shared<IdTable::Tracking>();
+}
+
+SnapshotObjectId HeapProfiler::GetHeapStats(OutputStream* stream, int64_t* timestampUs)
+{
+    if (!stream || !m_ids->tracking)
+        return kUnknownObjectId;
+
+    int chunkSize = std::max(stream->GetChunkSize(), 1);
+    ReachableObjects objects(m_isolate);
+    if (!m_ids->tracking)
+        return kUnknownObjectId;
+    m_ids->prune();
+    auto tracking = m_ids->tracking;
+    auto& intervals = tracking->intervals;
+    auto now = std::chrono::steady_clock::now();
+    if (intervals.empty())
+        tracking->start = now;
+    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - tracking->start).count();
+
+    // New IDs are monotonically increasing. Attribute surviving objects to
+    // the interval in which they first appeared, including changes of size.
+    std::vector<HeapStatsUpdate> totals;
+    for (size_t i = 0; i <= intervals.size(); ++i)
+        totals.emplace_back(static_cast<uint32_t>(i), 0, 0);
+    objects.forEach([&](NativeValue* value) {
+        auto id = m_ids->assign(value);
+        auto it = std::upper_bound(intervals.begin(), intervals.end(), id,
+                                   [](SnapshotObjectId id, const IdTable::Interval& entry) { return id < entry.end; });
+        auto& update = totals[it - intervals.begin()];
+        ++update.count;
+        update.size += static_cast<uint32_t>(Ops::shallowSize(value));
+    });
+    auto last = m_ids->next - 1;
+    intervals.push_back({ m_ids->next, 0, 0, elapsed });
+    // Do not keep an iterator into the profiler across a host callback.
+    // An aborted stream leaves unreported intervals pending for next time.
+    std::vector<HeapStatsUpdate> changed;
+    for (auto update : totals) {
+        auto& interval = intervals[update.index];
+        if (interval.count != update.count || interval.size != update.size) {
+            interval.count = update.count;
+            interval.size = update.size;
+            changed.push_back(update);
+        }
+        if (static_cast<int>(changed.size()) == chunkSize) {
+            if (stream->WriteHeapStatsChunk(changed.data(), chunkSize) == OutputStream::kAbort
+                || m_ids->tracking != tracking)
+                return last;
+            changed.clear();
+        }
+    }
+    if (!changed.empty() && stream->WriteHeapStatsChunk(changed.data(), static_cast<int>(changed.size())) == OutputStream::kAbort)
+        return last;
+    stream->EndOfStream();
+    if (timestampUs)
+        *timestampUs = elapsed;
+    return last;
+}
+
+void HeapProfiler::StopTrackingHeapObjects()
+{
+    m_ids->tracking.reset();
+}
+
 // Hold a traced work list only while scanning. Snapshots keep copied names,
 // sizes and numeric edges, and never retain any of the original JS objects.
 class HeapSnapshotBuilder final : public Ops::HeapVisitor {
 public:
-    explicit HeapSnapshotBuilder(HeapSnapshot* snapshot)
+    HeapSnapshotBuilder(HeapSnapshot* snapshot, const HeapProfiler::HeapSnapshotOptions& options)
         : m_snapshot(*snapshot)
+        , m_options(options)
         , m_pending(Escargot::ValueVectorRef::create())
     {
+        exposeNumbers = options.numerics_mode == HeapProfiler::NumericsMode::kExposeNumericValues;
         m_snapshot.m_nodes.push_back(HeapGraphNode(snapshot, HeapGraphNode::kSynthetic, 1, intern(""), 0));
         for (const char* group : { "(Global handles)", "(Handle scope)" }) {
             auto index = static_cast<uint32_t>(m_snapshot.m_nodes.size());
@@ -84,7 +244,11 @@ public:
             auto* ctx = static_cast<Context*>(handle)->escargotContext();
             if (m_contexts.insert(ctx).second) {
                 ++m_localCount;
+                m_current = kLocalHandleRoot;
                 Ops::visitContextRoots(ctx, *this);
+                m_current = 0;
+                if (m_options.snapshot_mode == HeapProfiler::HeapSnapshotMode::kRegular)
+                    edge(HeapGraphEdge::kShortcut, intern(std::to_string(m_contexts.size())), ctx->globalObject());
             }
             if (retainer)
                 global(ctx->globalObject(), retainer.value(), false);
@@ -102,14 +266,28 @@ public:
         }
     }
 
-    void visit()
+    const char* copyName(const char* name)
+    {
+        return m_copiedNames.emplace(name).first->c_str();
+    }
+
+    bool visit()
     {
         for (size_t i = 0; i < m_pending.get()->size(); ++i) {
+            if (i % 10000 == 0 && !report(i))
+                return false;
             auto* value = m_pending.get()->at(i);
-            if (value->isObject()) {
-                m_current = static_cast<uint32_t>(i + kFirstObject);
-                Ops::visitObjectEdges(value->asObject(), *this);
+            if (!value->isObject())
+                continue;
+            m_current = m_nodes.at(value);
+            if (m_options.global_object_name_resolver && value->isGlobalObject()) {
+                auto* isolate = m_snapshot.m_profiler->m_isolate;
+                HandleScope scope(isolate);
+                auto object = isolate->wrapValue(value).As<Object>();
+                if (auto* name = m_options.global_object_name_resolver->GetName(object))
+                    m_snapshot.m_nodes[m_current].m_name = intern(std::string("global / ") + name);
             }
+            detail::visitHeapObject(value->asObject(), *this);
         }
         // A weak handle alone must never make an object reachable.
         for (auto& weak : m_weak) {
@@ -119,9 +297,15 @@ public:
                     HeapGraphEdge(&m_snapshot, HeapGraphEdge::kWeak, kGlobalHandleRoot, target->second, weak.name));
             }
         }
+        return report(m_pending.get()->size());
     }
 
 private:
+    bool report(size_t done)
+    {
+        return !m_options.control || m_options.control->ReportProgressValue(static_cast<uint32_t>(done), static_cast<uint32_t>(m_pending.get()->size())) == ActivityControl::kContinue;
+    }
+
     struct WeakEdge {
         Escargot::PersistentRefHolder<NativeValue> value;
         uint32_t name;
@@ -189,8 +373,29 @@ private:
         return { HeapGraphNode::kObject, intern("Object") };
     }
 
+    uint32_t number(double value, bool integer)
+    {
+        auto text = intern(Ops::numberText(value));
+        auto& nodes = m_snapshot.m_nodes;
+        auto index = static_cast<uint32_t>(nodes.size());
+        auto entry = m_numbers.try_emplace(text, index);
+        if (!entry.second)
+            return entry.first->second;
+        auto& ids = *m_snapshot.m_profiler->m_ids;
+        nodes.push_back(HeapGraphNode(&m_snapshot, HeapGraphNode::kHeapNumber, ids.next++,
+                                      intern(integer ? "smi number" : "heap number"), 0));
+        nodes.push_back(HeapGraphNode(&m_snapshot, HeapGraphNode::kString, ids.next++, text, 0));
+        nodes[index].m_edges.push_back(HeapGraphEdge(&m_snapshot, HeapGraphEdge::kInternal, index, index + 1, intern("value")));
+        return index;
+    }
+
     void edge(HeapGraphEdge::Type type, uint32_t name, NativeValue* value)
     {
+        if (value->isNumber()) {
+            auto target = number(value->asNumber(), value->isInt32());
+            m_snapshot.m_nodes[m_current].m_edges.push_back(HeapGraphEdge(&m_snapshot, type, m_current, target, name));
+            return;
+        }
         auto result = m_nodes.try_emplace(value, static_cast<uint32_t>(m_snapshot.m_nodes.size()));
         if (result.second) {
             m_pending.get()->pushBack(value);
@@ -220,6 +425,9 @@ private:
     }
 
     HeapSnapshot& m_snapshot;
+    HeapProfiler::HeapSnapshotOptions m_options;
+    std::unordered_set<std::string> m_copiedNames;
+    std::unordered_map<uint32_t, uint32_t> m_numbers;
     Escargot::PersistentRefHolder<Escargot::ValueVectorRef> m_pending;
     std::unordered_set<Escargot::ContextRef*> m_contexts;
     std::unordered_map<NativeValue*, uint32_t> m_nodes;
@@ -227,19 +435,46 @@ private:
     uint32_t m_current = 0;
 };
 
-const HeapSnapshot* HeapProfiler::TakeHeapSnapshot()
+bool HeapProfiler::IsTakingSnapshot()
 {
-    auto& entries = m_ids->objects;
-    for (auto it = entries.begin(); it != entries.end();) {
-        if (!it->second.ref.get())
-            it = entries.erase(it);
-        else
-            ++it;
-    }
+    return m_builder.has_value();
+}
+
+const char* HeapProfiler::CopyNameForHeapSnapshot(const char* name)
+{
+    return m_builder && name ? m_builder.value()->copyName(name) : nullptr;
+}
+
+const HeapSnapshot* HeapProfiler::TakeHeapSnapshot(ActivityControl* control, ObjectNameResolver* resolver, bool hideInternals, bool captureNumericValue)
+{
+    HeapSnapshotOptions options;
+    options.control = control;
+    options.global_object_name_resolver = resolver;
+    options.snapshot_mode = hideInternals ? HeapSnapshotMode::kRegular : HeapSnapshotMode::kExposeInternals;
+    options.numerics_mode = captureNumericValue ? NumericsMode::kExposeNumericValues : NumericsMode::kHideNumericValues;
+    return TakeHeapSnapshot(options);
+}
+
+const HeapSnapshot* HeapProfiler::TakeHeapSnapshot(const HeapSnapshotOptions& options)
+{
+    if (IsTakingSnapshot())
+        return nullptr;
     std::unique_ptr<HeapSnapshot> snapshot(new HeapSnapshot(this));
-    HeapSnapshotBuilder builder(snapshot.get());
+    HeapSnapshotBuilder builder(snapshot.get(), options);
+    m_builder = &builder;
+    struct Reset {
+        Optional<HeapSnapshotBuilder*>& slot;
+        ~Reset() { slot.reset(); }
+    } reset{ m_builder };
+    m_isolate->collectGarbage(false, options.stack_state);
+    m_ids->prune();
     m_isolate->visitHeapRoots([&](Data* handle, Optional<std::string_view> label) { builder.root(handle, label); });
-    builder.visit();
+    if (!builder.visit())
+        return nullptr;
+    if (m_ids->tracking) {
+        for (const auto& interval : m_ids->tracking->intervals)
+            snapshot->m_samples.emplace_back(interval.elapsed, interval.end - 1);
+    }
     m_snapshots.push_back(std::move(snapshot));
     return m_snapshots.back().get();
 }
@@ -275,6 +510,7 @@ Local<Value> HeapProfiler::FindObjectById(SnapshotObjectId id)
 
 void HeapProfiler::ClearObjectIds()
 {
+    StopTrackingHeapObjects();
     m_ids->objects.clear();
 }
 
@@ -452,7 +688,14 @@ void HeapSnapshot::Serialize(OutputStream* stream, SerializationFormat format) c
         }
     }
     writer.EndArray();
-    for (auto* key : { "trace_function_infos", "trace_tree", "samples", "locations" }) {
+    writer.Key("samples");
+    writer.StartArray();
+    for (auto sample : m_samples) {
+        writer.Int64(sample.first);
+        writer.Uint(sample.second);
+    }
+    writer.EndArray();
+    for (auto* key : { "trace_function_infos", "trace_tree", "locations" }) {
         writer.Key(key);
         fields({});
     }
@@ -612,7 +855,7 @@ public:
             while (next < m_pending.get()->size()) {
                 auto* value = m_pending.get()->at(next++);
                 if (value->isObject())
-                    Ops::visitObjectEdges(value->asObject(), *this);
+                    detail::visitHeapObject(value->asObject(), *this);
             }
         };
         for (auto context : contexts) {

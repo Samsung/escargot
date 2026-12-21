@@ -59,6 +59,7 @@ struct HeapClass {
     size_t count;
     size_t size;
 };
+void visitHeapObject(Escargot::ObjectRef* object, Escargot::V8Operations::HeapVisitor& visitor);
 struct HeapMeasurement {
     std::vector<size_t> sizes;
     size_t shared = 0;

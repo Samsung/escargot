@@ -15,6 +15,32 @@ namespace v8 {
 
 using SnapshotObjectId = uint32_t;
 
+struct HeapStatsUpdate {
+    HeapStatsUpdate(uint32_t index, uint32_t count, uint32_t size)
+        : index(index)
+        , count(count)
+        , size(size)
+    {
+    }
+    uint32_t index;
+    uint32_t count;
+    uint32_t size;
+};
+
+class ActivityControl {
+public:
+    enum ControlOption { kContinue,
+                         kAbort };
+    virtual ~ActivityControl() = default;
+    virtual ControlOption ReportProgressValue(uint32_t done, uint32_t total) = 0;
+};
+
+class QueryObjectPredicate {
+public:
+    virtual ~QueryObjectPredicate() = default;
+    virtual bool Filter(Local<Object> object) = 0;
+};
+
 class OutputStream {
 public:
     enum WriteResult { kContinue,
@@ -23,6 +49,7 @@ public:
     virtual void EndOfStream() = 0;
     virtual int GetChunkSize() { return 1024; }
     virtual WriteResult WriteAsciiChunk(char* data, int size) = 0;
+    virtual WriteResult WriteHeapStatsChunk(HeapStatsUpdate*, int) { return kAbort; }
 };
 
 class HeapGraphNode;
@@ -131,15 +158,44 @@ private:
     SnapshotObjectId m_maxId = 1;
     std::vector<HeapGraphNode> m_nodes;
     std::vector<std::string> m_strings;
+    std::vector<std::pair<int64_t, SnapshotObjectId>> m_samples;
 };
 
 class HeapProfiler {
 public:
     ~HeapProfiler();
     static constexpr SnapshotObjectId kUnknownObjectId = 0;
+    static constexpr uint16_t kPersistentHandleNoClassId = 0;
+    void QueryObjects(Local<Context> context, QueryObjectPredicate* predicate, std::vector<Global<Object>>* objects);
+    void StartTrackingHeapObjects(bool trackAllocations = false);
+    SnapshotObjectId GetHeapStats(OutputStream* stream, int64_t* timestampUs = nullptr);
+    void StopTrackingHeapObjects();
     int GetSnapshotCount() { return static_cast<int>(m_snapshots.size()); }
     const HeapSnapshot* GetHeapSnapshot(int index);
-    const HeapSnapshot* TakeHeapSnapshot();
+    class ObjectNameResolver {
+    public:
+        virtual const char* GetName(Local<Object> object) = 0;
+
+    protected:
+        virtual ~ObjectNameResolver() = default;
+    };
+    enum class HeapSnapshotMode { kRegular,
+                                  kExposeInternals };
+    enum class NumericsMode { kHideNumericValues,
+                              kExposeNumericValues };
+    struct HeapSnapshotOptions {
+        HeapSnapshotOptions() {}
+        detail::PointerField<ActivityControl> control;
+        detail::PointerField<ObjectNameResolver> global_object_name_resolver;
+        HeapSnapshotMode snapshot_mode = HeapSnapshotMode::kRegular;
+        NumericsMode numerics_mode = NumericsMode::kHideNumericValues;
+        StackState stack_state = StackState::kMayContainHeapPointers;
+    };
+    const HeapSnapshot* TakeHeapSnapshot(const HeapSnapshotOptions& options = HeapSnapshotOptions());
+    const HeapSnapshot* TakeHeapSnapshot(ActivityControl* control, ObjectNameResolver* resolver = nullptr,
+                                         bool hideInternals = true, bool captureNumericValue = false);
+    bool IsTakingSnapshot();
+    const char* CopyNameForHeapSnapshot(const char* name);
     void DeleteAllHeapSnapshots();
     SnapshotObjectId GetObjectId(Local<Value> value);
     Local<Value> FindObjectById(SnapshotObjectId id);
@@ -152,8 +208,10 @@ private:
     friend class HeapGraphEdge;
     explicit HeapProfiler(Isolate* isolate);
     struct IdTable;
+    class ReachableObjects;
     Isolate* m_isolate;
     std::unique_ptr<IdTable> m_ids;
+    Optional<HeapSnapshotBuilder*> m_builder;
     std::vector<std::unique_ptr<HeapSnapshot>> m_snapshots;
 };
 

@@ -12173,6 +12173,133 @@ TEST_F(V8CompatSafety, HeapSnapshotsDistinguishGlobalRetainersFromWeakHandles)
     EXPECT_TRUE(weak.IsEmpty());
 }
 
+TEST_F(V8CompatSafety, HeapQueriesAndIntervalsKeepStableIdsWithoutSavingSnapshots)
+{
+    struct Picker final : v8::QueryObjectPredicate {
+        v8::Local<v8::Object> target;
+        bool Filter(v8::Local<v8::Object> value) override { return value == target; }
+    } filter;
+    struct Stream final : v8::OutputStream {
+        int GetChunkSize() override { return 1; }
+        WriteResult WriteAsciiChunk(char*, int) override { return kAbort; }
+        WriteResult WriteHeapStatsChunk(v8::HeapStatsUpdate* updates, int count) override
+        {
+            EXPECT_EQ(1, count);
+            changes.push_back(*updates);
+            return stop ? kAbort : kContinue;
+        }
+        void EndOfStream() override { ++ends; }
+        int ends = 0;
+        bool stop = false;
+        std::vector<v8::HeapStatsUpdate> changes;
+    } stream;
+    auto* profiler = isolate()->GetHeapProfiler();
+    filter.target = eval("({item: {}})").As<v8::Object>();
+    std::vector<v8::Global<v8::Object>> found;
+    profiler->QueryObjects(context, &filter, &found);
+    ASSERT_EQ(1u, found.size());
+    EXPECT_TRUE(found.front().Get(isolate()) == filter.target);
+    EXPECT_EQ(0u, profiler->GetObjectId(filter.target));
+
+    profiler->StartTrackingHeapObjects();
+    auto id = profiler->GetObjectId(filter.target);
+    EXPECT_GT(id, 0u);
+    int64_t elapsed = -1;
+    auto first = profiler->GetHeapStats(&stream, &elapsed);
+    EXPECT_GE(first, id);
+    EXPECT_EQ(0, elapsed);
+    ASSERT_EQ(1u, stream.changes.size());
+    EXPECT_EQ(0u, stream.changes[0].index);
+    EXPECT_GT(stream.changes[0].size, 0u);
+    EXPECT_EQ(1, stream.ends);
+
+    auto fresh = eval("[{}, {}, {}]");
+    auto second = profiler->GetHeapStats(&stream);
+    EXPECT_GT(second, first);
+    EXPECT_GT(profiler->GetObjectId(fresh), first);
+    EXPECT_EQ(1u, stream.changes.back().index);
+    EXPECT_GE(stream.changes.back().count, 4u);
+    EXPECT_EQ(2, stream.ends);
+
+    auto last = v8::Object::New(isolate());
+    stream.stop = true;
+    elapsed = -1;
+    profiler->GetHeapStats(&stream, &elapsed);
+    EXPECT_GT(profiler->GetObjectId(last), second);
+    EXPECT_EQ(2, stream.ends);
+    EXPECT_EQ(-1, elapsed);
+    profiler->StopTrackingHeapObjects();
+    EXPECT_EQ(id, profiler->GetObjectId(filter.target));
+    EXPECT_EQ(0, profiler->GetSnapshotCount());
+}
+
+TEST_F(V8CompatSafety, HeapSnapshotOptionsControlCollectionAndExposeInternalFields)
+{
+    struct Control final : v8::ActivityControl, v8::HeapProfiler::ObjectNameResolver {
+        explicit Control(v8::HeapProfiler* profiler)
+            : profiler(profiler)
+        {
+        }
+        ControlOption ReportProgressValue(uint32_t done, uint32_t total) override
+        {
+            EXPECT_TRUE(profiler->IsTakingSnapshot());
+            EXPECT_LE(done, total);
+            finished = done == total;
+            return stop ? kAbort : kContinue;
+        }
+        const char* GetName(v8::Local<v8::Object> global) override
+        {
+            EXPECT_FALSE(global.IsEmpty());
+            return profiler->CopyNameForHeapSnapshot("fixture");
+        }
+        v8::HeapProfiler* profiler;
+        bool stop = true;
+        bool finished = false;
+    } control(isolate()->GetHeapProfiler());
+    auto* profiler = control.profiler;
+    auto shape = v8::ObjectTemplate::New(isolate());
+    shape->SetInternalFieldCount(1);
+    auto box = shape->NewInstance(context).ToLocalChecked();
+    {
+        v8::HandleScope handles(isolate());
+        box->SetInternalField(0, eval("({answer: 42})"));
+    }
+
+    EXPECT_EQ(nullptr, profiler->TakeHeapSnapshot(&control));
+    EXPECT_FALSE(profiler->IsTakingSnapshot());
+    EXPECT_EQ(0, profiler->GetSnapshotCount());
+    control.stop = false;
+    v8::HeapProfiler::HeapSnapshotOptions options;
+    options.control = &control;
+    options.global_object_name_resolver = &control;
+    options.numerics_mode = v8::HeapProfiler::NumericsMode::kExposeNumericValues;
+    auto* snapshot = profiler->TakeHeapSnapshot(options);
+    ASSERT_NE(nullptr, snapshot);
+    EXPECT_TRUE(control.finished);
+    EXPECT_FALSE(profiler->IsTakingSnapshot());
+    auto child = box->GetInternalField(0).As<v8::Value>();
+    auto* node = snapshot->GetNodeById(profiler->GetObjectId(child));
+    ASSERT_NE(nullptr, node);
+    bool found = false;
+    for (int i = 0; i < node->GetChildrenCount(); ++i) {
+        auto* edge = node->GetChild(i);
+        if (text(edge->GetName()) != "answer")
+            continue;
+        auto* number = edge->GetToNode();
+        EXPECT_EQ(v8::HeapGraphNode::kHeapNumber, number->GetType());
+        ASSERT_EQ(1, number->GetChildrenCount());
+        EXPECT_EQ("42", text(number->GetChild(0)->GetToNode()->GetName()));
+        found = true;
+    }
+    EXPECT_TRUE(found);
+    bool labelled = false;
+    for (int i = 0; i < snapshot->GetNodesCount(); ++i) {
+        if (text(snapshot->GetNode(i)->GetName()).find("fixture") != std::string::npos)
+            labelled = true;
+    }
+    EXPECT_TRUE(labelled);
+}
+
 TEST_F(V8CompatSafety, HeapSnapshotsKeepEdgesWithoutInvokingUserCode)
 {
     auto* profiler = isolate()->GetHeapProfiler();

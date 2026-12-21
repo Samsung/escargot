@@ -31,6 +31,7 @@ public:
 
     class HeapVisitor {
     public:
+        bool exposeNumbers = false;
         virtual void property(StringRef* name, ValueRef* target) = 0;
         virtual void element(uint32_t index, ValueRef* target) = 0;
         virtual void internal(const char* name, ValueRef* target) = 0;
@@ -44,6 +45,7 @@ public:
     static void visitContextRoots(ContextRef* context, HeapVisitor& visitor);
     static void visitObjectEdges(ObjectRef* object, HeapVisitor& visitor);
     static size_t shallowSize(ValueRef* value);
+    static std::string numberText(double value);
     static V8ShapeRef* captureShape(ValueRef* value);
     static bool matchesShape(V8ShapeRef* shape, ValueRef* value);
 
