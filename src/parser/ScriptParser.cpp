@@ -496,8 +496,6 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(Optional<Str
     bool allowArguments = (parentCodeBlock ? parentCodeBlock->allowArguments() : true);
 
     InterpretedCodeBlock* topCodeBlock = nullptr;
-    bool stream = !source->hasFlatString();
-    StringView sourceView = stream ? StringView(String::emptyString()) : source->range().toStringView();
     ProgramNode* programNode = nullptr;
     Script* script = nullptr;
 
@@ -506,9 +504,8 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(Optional<Str
         InterpretedCodeBlock::MetadataSharingScope metadataSharing;
         ASTClassInfo* outerClassInfo = esprima::generateClassInfoFrom(m_context, parentCodeBlock.unwrap());
 
-        programNode = esprima::parseProgram(m_context, sourceView, outerClassInfo,
-                                            isModule, strictFromOutside, inWith, allowSC, allowSP, allowNewTarget, allowArguments,
-                                            stream ? Optional<SourceRange>(source->range()) : Optional<SourceRange>());
+        programNode = esprima::parseProgram(m_context, source->range(), outerClassInfo,
+                                            isModule, strictFromOutside, inWith, allowSC, allowSP, allowNewTarget, allowArguments);
 
         script = new Script(srcName, source, programNode->moduleData(), originLineOffset, !parentCodeBlock
 #if defined(ENABLE_CODE_CACHE)
@@ -631,6 +628,12 @@ void ScriptParser::generateFunctionByteCode(ExecutionState& state, InterpretedCo
     CodeCache* codeCache = m_context->vmInstance()->codeCache();
     CodeCacheIndex cacheIndex;
     bool cacheable = codeCache->enabled() && codeBlock->src().length() > codeCache->minSourceLength();
+#if defined(ESCARGOT_V8_COMPAT)
+    // The same text in an ordinary script can denote different bindings,
+    // since the host provides literal names rather than JS escape sequences.
+    if (cacheable && codeBlock->script()->source()->hostParameterEnd())
+        cacheable = false;
+#endif
 
     // Load cache
     if (cacheable) {
@@ -768,8 +771,6 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScriptWithDebugger(
     bool allowArguments = (parentCodeBlock ? parentCodeBlock->allowArguments() : true);
 
     InterpretedCodeBlock* topCodeBlock = nullptr;
-    bool stream = !source->hasFlatString();
-    StringView sourceView = stream ? StringView(String::emptyString()) : source->range().toStringView();
     ProgramNode* programNode = nullptr;
     Script* script = nullptr;
 
@@ -778,8 +779,7 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScriptWithDebugger(
         InterpretedCodeBlock::MetadataSharingScope metadataSharing;
         ASTClassInfo* outerClassInfo = esprima::generateClassInfoFrom(m_context, parentCodeBlock.unwrap());
 
-        programNode = esprima::parseProgram(m_context, sourceView, outerClassInfo, isModule, strictFromOutside, inWith, allowSC, allowSP, allowNewTarget, allowArguments,
-                                            stream ? Optional<SourceRange>(source->range()) : Optional<SourceRange>());
+        programNode = esprima::parseProgram(m_context, source->range(), outerClassInfo, isModule, strictFromOutside, inWith, allowSC, allowSP, allowNewTarget, allowArguments);
 
         script = new Script(srcName, source, programNode->moduleData(), originLineOffset, !parentCodeBlock);
 #if defined(ESCARGOT_V8_COMPAT)

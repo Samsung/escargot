@@ -10932,6 +10932,22 @@ TEST_F(V8CompatSafety, FunctionScriptRebindsOnlyTheFunctionInTheTargetContext)
     EXPECT_FALSE(other->Global()->Has(other, str("originalOnly")).FromJust());
 }
 
+TEST_F(V8CompatSafety, CompiledFunctionNamesAreLiteralAndOnlyApplyToOuterParameters)
+{
+    v8::Local<v8::String> names[] = { str("default"), str("\\u0061"), str("b") };
+    v8::ScriptCompiler::Source source(str("'use strict'; return () => [typeof a, b, arguments[0]]"));
+    auto fn = v8::ScriptCompiler::CompileFunction(context, &source, 3, names).ToLocalChecked();
+    EXPECT_EQ(text(fn->FunctionProtoToString(context).ToLocalChecked()), "function (default, \\u0061, b) {\n'use strict'; return () => [typeof a, b, arguments[0]]\n}");
+    v8::Local<v8::Value> args[] = { str("first"), str("second"), str("third") };
+    auto closure = fn->Call(context, v8::Undefined(isolate()), 3, args).ToLocalChecked().As<v8::Function>();
+    EXPECT_EQ(text(closure->Call(context, v8::Undefined(isolate()), 0, nullptr).ToLocalChecked()), "undefined,third,first");
+
+    v8::TryCatch caught(isolate());
+    v8::ScriptCompiler::Source invalid(str("return function(default) {}"));
+    EXPECT_TRUE(v8::ScriptCompiler::CompileFunction(context, &invalid, 3, names).IsEmpty());
+    EXPECT_TRUE(caught.HasCaught());
+}
+
 TEST_F(V8CompatSafety, CompiledFunctionsResolveExtensionsInScopeOrder)
 {
     v8::Local<v8::Function> closure;

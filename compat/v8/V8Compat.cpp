@@ -7085,9 +7085,9 @@ ScriptCompiler::CachedData* ScriptCompiler::CreateCodeCacheForFunction(Local<Fun
     auto* script = location.script.value();
     auto offset = Escargot::V8Operations::scriptInfo(script).functionBodyOffset;
     auto* source = script->sourceCode();
-    if (offset <= 0 || static_cast<size_t>(offset) + 2 > source->length())
+    if (offset <= 0 || static_cast<size_t>(offset) + 3 > source->length())
         return nullptr;
-    return cacheSource(source->substring(offset, source->length() - 2));
+    return cacheSource(source->substring(offset, source->length() - 3));
 }
 
 MaybeLocal<Script> ScriptCompiler::Compile(Local<Context> context, Source* source,

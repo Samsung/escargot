@@ -120,6 +120,10 @@ public:
     // keeps `string` as is, without copying it
     static ScriptSource* createFromString(String* string);
 
+#if defined(ESCARGOT_V8_COMPAT)
+    uint32_t hostParameterEnd() const { return m_hostParameterEnd; }
+#endif
+
     SourceEncoding encoding() const
     {
         return m_encoding;
@@ -308,6 +312,10 @@ private:
     bool m_hasHashValue;
     bool m_isReloadableUTF8;
     bool m_utf8BufferIsOSAllocated;
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+    uint32_t m_hostParameterEnd = 0;
+#endif
     size_t m_storageLength;
     size_t m_length;
     size_t m_hashValue;

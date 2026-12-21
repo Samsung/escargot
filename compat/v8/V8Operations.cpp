@@ -2196,12 +2196,12 @@ V8Operations::FunctionInfo V8Operations::functionInfo(ValueRef* function)
         info.column = static_cast<int>(start.column);
         auto* script = block->script();
         if (script->m_embedderMetadata && script->m_embedderMetadata->info.functionBodyOffset) {
-            // Compiled bodies are parsed as functions with a two-line prefix.
+            // The host source starts after the wrapper's opening line.
             info.position = std::max(0, info.position - script->m_embedderMetadata->info.functionBodyOffset);
-            if (info.line < 2) {
+            if (info.line == 0)
                 info.column = 0;
-            }
-            info.line = std::max(0, info.line - 2);
+            else
+                --info.line;
         }
     }
     return info;
@@ -2462,16 +2462,27 @@ FunctionObjectRef* V8Operations::compileFunction(ExecutionStateRef* state, Strin
 {
     auto& exec = *toImpl(state);
     auto* context = exec.context();
-    ValueVector parameters;
-    parameters.reserve(count);
+    // CompileFunction supplies names, not a snippet of parameter syntax.
+    // The caller checked each name with isFunctionParameter, so commas
+    // and spaces unambiguously delimit names in the generated prefix.
+    StringBuilder wrapper;
+    wrapper.appendString("(function (", &exec);
     for (size_t i = 0; i < count; ++i) {
-        parameters.pushBack(Value(toImpl(arguments[i])));
+        if (i)
+            wrapper.appendString(", ", &exec);
+        wrapper.appendString(toImpl(arguments[i]), &exec);
     }
-    auto* script = FunctionObject::createFunctionScript(exec, toImpl(name), AtomicString::fromLiteral(exec, "anonymous"),
-                                                        count, parameters.data(), toImpl(body), false, scopeCount != 0)
+    size_t parameterEnd = wrapper.contentLength();
+    wrapper.appendString(") {\n", &exec);
+    wrapper.appendString(toImpl(body), &exec);
+    wrapper.appendString("\n})", &exec);
+    auto* source = ScriptSource::createFromString(wrapper.finalize(&exec));
+    source->m_hostParameterEnd = static_cast<uint32_t>(parameterEnd);
+    auto* script = context->scriptParser().initializeScript(toImpl(body), 1, source, toImpl(name), nullptr,
+                                                            false, false, false, scopeCount != 0, false, false, false, true, false)
                        .scriptThrowsExceptionIfParseError(exec);
     auto* top = script->topCodeBlock();
-    if (!top->hasChildren() || top->children().size() != 1 || top->childBlockAt(0)->src().end != script->source()->length()) {
+    if (!top->hasChildren() || top->children().size() != 1 || top->childBlockAt(0)->src().end + 1 != source->length()) {
         ErrorObject::throwBuiltinError(exec, ErrorCode::SyntaxError, "Invalid function body");
     }
 

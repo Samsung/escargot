@@ -534,7 +534,7 @@ MaybeLocal<Function> ScriptCompiler::CompileFunctionInContext(Local<Context> con
             detail::attachScriptOrigin(script, &source->origin());
             context->GetIsolate()->noteExternalSource(source->source_string());
             auto info = V8Operations::scriptInfo(script);
-            info.functionBodyOffset = static_cast<int>(script->sourceCode()->length() - body->length() - 2);
+            info.functionBodyOffset = static_cast<int>(script->sourceCode()->length() - body->length() - 3);
             V8Operations::setScriptInfo(script, info);
             if (output)
                 *output = context->GetIsolate()->makeLocal<ScriptOrModule>(script);

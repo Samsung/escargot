@@ -73,10 +73,9 @@ struct NativeDeclaration {
 bool collectNativeDeclarations(Context* ctx, StringView source, std::vector<NativeDeclaration>& declarations);
 #endif
 
-ProgramNode* parseProgram(::Escargot::Context* ctx, StringView source, ASTClassInfo* outerClassInfo,
+ProgramNode* parseProgram(::Escargot::Context* ctx, SourceRange source, ASTClassInfo* outerClassInfo,
                           bool isModule, bool strictFromOutside, bool inWith, bool allowSuperCallFromOutside,
-                          bool allowSuperPropertyFromOutside, bool allowNewTargetFromOutside, bool allowArgumentsFromOutside,
-                          Optional<SourceRange> streamingSource = Optional<SourceRange>());
+                          bool allowSuperPropertyFromOutside, bool allowNewTargetFromOutside, bool allowArgumentsFromOutside);
 FunctionNode* parseSingleFunction(::Escargot::Context* ctx, InterpretedCodeBlock* codeBlock);
 
 ASTClassInfo* generateClassInfoFrom(::Escargot::Context* ctx, InterpretedCodeBlock* codeBlock);

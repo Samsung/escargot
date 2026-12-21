@@ -163,6 +163,13 @@ public:
     // V8 accounts for a function at the start of a grouping expression
     // (or after "!") in the enclosing parse rather than the first call.
     size_t eagerFunctionStart = SIZE_MAX;
+    size_t hostParameterEnd = 0;
+    void setHostParameterRange(SourceRange range)
+    {
+        auto end = range.source->hostParameterEnd();
+        if (range.start < end)
+            hostParameterEnd = end - range.start;
+    }
     Optional<std::vector<NativeDeclaration>*> nativeDeclarations;
 #endif
 
@@ -881,6 +888,34 @@ public:
         }
     }
 
+    void expectParameterSeparator(PunctuatorKind separator)
+    {
+#if defined(ESCARGOT_V8_COMPAT)
+        // The API validates each name before joining the list. Read it
+        // literally, including any backslashes, without reclassifying it
+        // as a keyword. Only the outer parameter list has this range.
+        if (UNLIKELY(scanner->index < hostParameterEnd)) {
+            if (!match(separator))
+                throwUnexpectedToken(lookahead);
+            lastMarker.index = scanner->index;
+            lastMarker.lineNumber = scanner->lineNumber;
+            lastMarker.lineStart = scanner->lineStart;
+            if (scanner->sourceCharAt(scanner->index) == ' ')
+                ++scanner->index;
+            startMarker = lastMarker;
+            startMarker.index = scanner->index;
+            while (scanner->index < hostParameterEnd && scanner->sourceCharAt(scanner->index) != ',')
+                ++scanner->index;
+            lookahead.resetResult();
+            lookahead.setResult(Token::IdentifierToken, startMarker.index, scanner->index,
+                                scanner->lineNumber, scanner->lineStart, startMarker.index, scanner->index);
+            hasLineTerminator = false;
+            return;
+        }
+#endif
+        expect(separator);
+    }
+
     void expectCommaSeparator()
     {
         this->expect(PunctuatorKind::Comma);
@@ -1352,6 +1387,12 @@ public:
     void validateParam(ParseFormalParametersResult& options, const Scanner::SmallScannerResult& param, ParserStringView name)
     {
         ASSERT(param);
+#if defined(ESCARGOT_V8_COMPAT)
+        if (UNLIKELY(param.start < hostParameterEnd)) {
+            options.paramSet.push_back(name);
+            return;
+        }
+#endif
         if (UNLIKELY(this->currentScopeContext->m_isGenerator && param.equalsToKeyword(YieldKeyword))) {
             this->throwUnexpectedToken(param, Messages::UnexpectedToken);
         } else if (UNLIKELY(this->currentScopeContext->m_isAsync && param.equalsToKeyword(AwaitKeyword))) {
@@ -1624,7 +1665,7 @@ public:
                 if (this->match(RightParenthesis)) {
                     break;
                 }
-                this->expect(Comma);
+                this->expectParameterSeparator(Comma);
                 if (allowTrailingComma && this->match(RightParenthesis)) {
                     break;
                 }
@@ -5283,7 +5324,7 @@ public:
 
         this->context->inParameterParsing = true;
 
-        this->expect(LeftParenthesis);
+        this->expectParameterSeparator(LeftParenthesis);
         ParseFormalParametersResult options;
         MetaNode node = this->createNode();
 
@@ -5340,7 +5381,7 @@ public:
                 if (this->match(RightParenthesis)) {
                     break;
                 }
-                this->expect(Comma);
+                this->expectParameterSeparator(Comma);
                 if (this->match(RightParenthesis)) {
                     break;
                 }
@@ -5801,7 +5842,7 @@ public:
         }
 
         // parameter list
-        this->expect(LeftParenthesis);
+        this->expectParameterSeparator(LeftParenthesis);
 
         BEGIN_FUNCTION_SCANNING(fnName);
 #if defined(ESCARGOT_V8_COMPAT)
@@ -7570,16 +7611,19 @@ bool collectNativeDeclarations(Context* ctx, StringView source, std::vector<Nati
 }
 #endif
 
-ProgramNode* parseProgram(::Escargot::Context* ctx, StringView source, ASTClassInfo* outerClassInfo, bool isModule, bool strictFromOutside,
-                          bool inWith, bool allowSuperCallFromOutside, bool allowSuperPropertyFromOutside, bool allowNewTargetFromOutside, bool allowArgumentsFromOutside,
-                          Optional<SourceRange> streamingSource)
+ProgramNode* parseProgram(::Escargot::Context* ctx, SourceRange source, ASTClassInfo* outerClassInfo, bool isModule, bool strictFromOutside,
+                          bool inWith, bool allowSuperCallFromOutside, bool allowSuperPropertyFromOutside, bool allowNewTargetFromOutside, bool allowArgumentsFromOutside)
 {
     // GC should be disabled during the parsing process
     ASSERT(GC_is_disabled());
 
-    Parser parser(ctx, source, outerClassInfo, isModule);
-    if (streamingSource) {
-        parser.scannerInstance.resetStreamingSource(streamingSource.value());
+    bool stream = !source.source->hasFlatString();
+    Parser parser(ctx, stream ? StringView(String::emptyString()) : source.toStringView(), outerClassInfo, isModule);
+#if defined(ESCARGOT_V8_COMPAT)
+    parser.setHostParameterRange(source);
+#endif
+    if (stream) {
+        parser.scannerInstance.resetStreamingSource(source);
         parser.setMarkers(ExtendedNodeLOC(1, 0, 0));
     }
     NodeGenerator builder(ctx->astAllocator());
@@ -7604,6 +7648,9 @@ FunctionNode* parseSingleFunction(::Escargot::Context* ctx, InterpretedCodeBlock
     SourceRange functionSource = codeBlock->src();
     bool stream = !functionSource.source->hasFlatString();
     Parser parser(ctx, stream ? StringView(String::emptyString()) : functionSource.toStringView(), nullptr, codeBlock->script()->isModule(), codeBlock->functionStart());
+#if defined(ESCARGOT_V8_COMPAT)
+    parser.setHostParameterRange(functionSource);
+#endif
     if (stream) {
         parser.scannerInstance.resetStreamingSource(functionSource);
         parser.setMarkers(codeBlock->functionStart());
