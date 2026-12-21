@@ -1389,8 +1389,10 @@ OptionalRef<ObjectTemplateAccess> V8Operations::deniedGlobalAccess(ExecutionStat
     auto* proxy = toImpl(object);
     static V8AccessPolicy deny;
     auto target = proxy->target();
-    if (!target)
-        return &deny;
+    if (!target) {
+        auto remote = proxy->remote();
+        return remote ? remote->access : &deny;
+    }
     auto* caller = state.context();
     if (caller->globalObject() == target.value())
         return {};
@@ -1421,6 +1423,35 @@ public:
 
 using V8GlobalProxy = AccessCheckedObject<V8GlobalProxyBase>;
 static_assert(sizeof(V8GlobalProxy) == sizeof(GlobalObjectProxyObject), "Global proxy must use the native GC descriptor");
+
+OptionalRef<ObjectRef> V8Operations::newRemote(ExecutionStateRef* state, ObjectTemplateRef* shape, bool global, OptionalRef<ObjectRef> reuse)
+{
+    auto& exec = *toImpl(state);
+    auto* native = toImpl(shape);
+    auto access = native->accessCheck();
+    if (!access)
+        return {};
+    if (!global)
+        return toRef(native->instantiateRemote(exec));
+
+    Optional<GlobalObjectProxyObject*> proxy;
+    if (reuse) {
+        auto* object = toImpl(reuse.value());
+        if (!object->isGlobalObjectProxyObject())
+            return {};
+        proxy = object->asGlobalObjectProxyObject();
+    } else {
+        proxy = new V8GlobalProxy(exec);
+    }
+    proxy->makeRemote(access.value(), new Object(exec, Object::PrototypeIsNull));
+    return toRef(static_cast<Object*>(proxy.value()));
+}
+
+OptionalRef<ObjectRef> V8Operations::remotePrototype(ObjectRef* proxy)
+{
+    auto remote = toImpl(proxy)->asGlobalObjectProxyObject()->remote();
+    return remote ? toRef(remote->prototype) : nullptr;
+}
 
 bool V8Operations::attachGlobal(ExecutionStateRef* state, OptionalRef<ObjectRef> reuse, OptionalRef<ObjectTemplateRef> shape)
 {
@@ -1644,9 +1675,11 @@ void V8Operations::visitObjectEdges(ObjectRef* object, HeapVisitor& visitor)
         if (handler)
             visitor.internal("handler", toRef(handler.value()));
     } else if (obj->isGlobalObjectProxyObject()) {
-        Optional<GlobalObject*> target = obj->asGlobalObjectProxyObject()->target();
-        if (target)
+        auto* proxy = obj->asGlobalObjectProxyObject();
+        if (auto target = proxy->target())
             visitor.internal("target", toRef(target.value()));
+        else if (auto remote = proxy->remote())
+            visitor.internal("remote prototype", toRef(remote->prototype));
     }
 }
 

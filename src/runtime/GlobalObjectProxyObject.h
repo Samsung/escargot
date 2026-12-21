@@ -55,11 +55,32 @@ public:
     {
         m_target.reset();
     }
+
+    struct Remote : public gc {
+        ObjectTemplateAccess* access;
+        Object* prototype;
+        Remote(ObjectTemplateAccess* access, Object* prototype)
+            : access(access)
+            , prototype(prototype)
+        {
+        }
+    };
+
+    void makeRemote(ObjectTemplateAccess* access, Object* prototype)
+    {
+        detach();
+        m_remote = new Remote(access, prototype);
+    }
+
+    Optional<Remote*> remote() { return m_remote.get(); }
 #endif
 
     void setTarget(GlobalObject* target)
     {
         m_target = target;
+#if defined(ESCARGOT_V8_COMPAT)
+        m_remote.reset();
+#endif
     }
 
     virtual bool isGlobalObjectProxyObject() const override
@@ -112,6 +133,9 @@ public:
 
 protected:
     CompressibleHeapPointer<GlobalObject> m_target;
+#if defined(ESCARGOT_V8_COMPAT)
+    CompressibleHeapPointer<Remote> m_remote;
+#endif
 
     // I use public type directly for performance
     union {

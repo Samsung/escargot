@@ -1632,6 +1632,7 @@ public:
                                                 Local<Private> cacheProperty, Local<Value> data = {},
                                                 Local<Signature> signature = {}, int length = 0,
                                                 SideEffectType effects = SideEffectType::kHasSideEffect);
+    MaybeLocal<Object> NewRemoteInstance();
     void SetAcceptAnyReceiver(bool value);
     void SetCallHandler(FunctionCallback callback, Local<Value> data = {},
                         SideEffectType effects = SideEffectType::kHasSideEffect);
@@ -2254,6 +2255,7 @@ public:
     void SetSecurityToken(Local<Value> token);
     Local<Value> GetSecurityToken();
     void UseDefaultSecurityToken();
+    static MaybeLocal<Object> NewRemoteContext(Isolate* isolate, Local<ObjectTemplate> shape, MaybeLocal<Value> globalObject = {});
     void DetachGlobal();
     using AbortScriptExecutionCallback = void (*)(Isolate*, Local<Context>);
     void SetAbortScriptExecution(AbortScriptExecutionCallback callback);

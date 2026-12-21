@@ -87,6 +87,8 @@ public:
     static OptionalRef<ContextRef> incumbentContext(ExecutionStateRef* state);
     static bool shouldThrowOnError(ExecutionStateRef* state);
     static OptionalRef<ObjectTemplateAccess> deniedGlobalAccess(ExecutionStateRef* state, GlobalObjectProxyObjectRef* proxy);
+    static OptionalRef<ObjectRef> newRemote(ExecutionStateRef* state, ObjectTemplateRef* shape, bool global, OptionalRef<ObjectRef> reuse);
+    static OptionalRef<ObjectRef> remotePrototype(ObjectRef* proxy);
     static bool attachGlobal(ExecutionStateRef* state, OptionalRef<ObjectRef> reuse, OptionalRef<ObjectTemplateRef> shape);
     static bool isGlobalAttached(ContextRef* context);
     static void detachGlobal(ContextRef* context);

@@ -1727,7 +1727,10 @@ Local<Value> Object::GetPrototype()
     // Object.getPrototypeOf(globalThis) observes the global template prototype.
     if (object->isGlobalObjectProxyObject()) {
         Escargot::OptionalRef<Escargot::GlobalObjectRef> target = object->asGlobalObjectProxyObject()->target();
-        return target ? isolate->wrapValue(target.value()) : Local<Value>(Null(isolate));
+        if (target)
+            return isolate->wrapValue(target.value());
+        auto remote = Escargot::V8Operations::remotePrototype(object);
+        return remote ? isolate->wrapValue(remote.value()) : Local<Value>(Null(isolate));
     }
     auto result = Escargot::Evaluator::executeWithDeferredSource(isolate->GetCurrentContext()->escargotContext(), [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object) -> Escargot::ValueRef* { return object->getPrototype(state); }, object);
     if (!result.isSuccessful()) {
@@ -4592,6 +4595,47 @@ Local<Object> Context::Global()
 {
     auto* ctx = escargotContext();
     return m_isolate->makeLocal<Object>(Escargot::V8Operations::isGlobalAttached(ctx) ? ctx->globalObjectProxy() : ctx->globalObject());
+}
+
+namespace {
+MaybeLocal<Object> makeRemoteObject(Isolate* isolate, Local<ObjectTemplate> shape, bool global, MaybeLocal<Value> globalObject)
+{
+    if (shape.IsEmpty() || shape->owner() != isolate)
+        return {};
+    Escargot::OptionalRef<Escargot::ObjectRef> reuse;
+    if (!globalObject.IsEmpty()) {
+        auto value = globalObject.ToLocalChecked();
+        if (!value->IsObject() || value->owner() != isolate)
+            return {};
+        reuse = value->escargotValue()->asObject();
+    }
+    auto context = isolate->GetCurrentContext();
+    if (context.IsEmpty()) {
+        auto scratch = Escargot::ContextRef::create(isolate->escargotVM());
+        context = isolate->makeLocal<Context>(isolate, scratch.get());
+    }
+    auto* native = shape->escargotObjectTemplate();
+    auto result = detail::evaluate(context, [&](Escargot::ExecutionStateRef* state) -> Escargot::ValueRef* {
+        auto object = Escargot::V8Operations::newRemote(state, native, global, reuse);
+        if (!object)
+            return Escargot::ValueRef::createUndefined();
+        object.value()->setExtraData(native->instanceExtraData());
+        return object.value();
+    });
+    if (!result || !result.value()->isObject())
+        return {};
+    return isolate->makeLocal<Object>(result.value()->asObject());
+}
+} // namespace
+
+MaybeLocal<Object> Context::NewRemoteContext(Isolate* isolate, Local<ObjectTemplate> shape, MaybeLocal<Value> globalObject)
+{
+    return makeRemoteObject(isolate, shape, true, globalObject);
+}
+
+MaybeLocal<Object> FunctionTemplate::NewRemoteInstance()
+{
+    return makeRemoteObject(owner(), InstanceTemplate(), false, {});
 }
 
 void Context::DetachGlobal()

@@ -40,6 +40,9 @@ void* GlobalObjectProxyObject::operator new(size_t size)
         GC_word bitmap[(sizeof(GlobalObjectProxyObject) / 4 + GC_WORDSZ - 1) / GC_WORDSZ] = { 0 };
         Object::fillCompressedGCDescriptor(bitmap);
         GC_set_bit(bitmap, offsetof(GlobalObjectProxyObject, m_target) / 4);
+#if defined(ESCARGOT_V8_COMPAT)
+        GC_set_bit(bitmap, offsetof(GlobalObjectProxyObject, m_remote) / 4);
+#endif
         Heap::initializeCompressedType(Heap::CompressedType::GlobalObjectProxyObject, size, bitmap, sizeof(GlobalObjectProxyObject) / 4);
     }
     return Heap::mallocCompressed(Heap::CompressedType::GlobalObjectProxyObject, size);

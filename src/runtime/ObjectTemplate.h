@@ -66,6 +66,7 @@ public:
     void setCallHandler(ObjectTemplateCallHandler* handler) { m_callHandler = handler; }
     void setAccessCheck(ObjectTemplateAccess* check) { m_access = check; }
     Optional<ObjectTemplateAccess*> accessCheck() { return m_access; }
+    Object* instantiateRemote(ExecutionState& state);
     void setImmutablePrototype() { m_immutablePrototype = true; }
     void setCodeLike() { m_codeLike = true; }
     bool isImmutablePrototype() const { return m_immutablePrototype; }

@@ -11705,6 +11705,43 @@ TEST_F(V8CompatSafety, AbortScriptExecutionUsesTheEntryContext)
     EXPECT_EQ(text(eval("++calls")), "2");
 }
 
+TEST_F(V8CompatSafety, RemoteObjectsExposeOnlyTheirAccessHandlers)
+{
+    auto constructor = v8::FunctionTemplate::New(isolate());
+    auto shape = constructor->InstanceTemplate();
+    shape->SetInternalFieldCount(1);
+    shape->Set(str("ordinary"), str("local"));
+    shape->SetAccessCheckCallbackAndHandler(
+        [](v8::Local<v8::Context>, v8::Local<v8::Object>, v8::Local<v8::Value>) { return false; },
+        v8::NamedPropertyHandlerConfiguration([](v8::Local<v8::Name> key, const v8::PropertyCallbackInfo<v8::Value>& info) {
+            if (key->StrictEquals(v8::String::NewFromUtf8Literal(info.GetIsolate(), "name")))
+                info.GetReturnValue().Set(v8::String::NewFromUtf8Literal(info.GetIsolate(), "remote"));
+        }),
+        {});
+
+    auto instance = constructor->NewRemoteInstance().ToLocalChecked();
+    auto proxy = v8::Context::NewRemoteContext(isolate(), shape).ToLocalChecked();
+    EXPECT_TRUE(instance->GetPrototype()->IsNull());
+    EXPECT_TRUE(proxy->GetPrototype()->IsObject());
+    for (auto object : { instance, proxy }) {
+        EXPECT_TRUE(constructor->HasInstance(object));
+        EXPECT_TRUE(object->GetCreationContext().IsEmpty());
+        EXPECT_EQ(object->InternalFieldCount(), 1);
+        expose("foreign", object);
+        EXPECT_EQ(text(eval("foreign.name")), "remote");
+        EXPECT_TRUE(eval("try { foreign.ordinary; false } catch (e) { e instanceof TypeError }")->IsTrue());
+    }
+    auto local = v8::Context::New(isolate(), nullptr, shape, proxy);
+    ASSERT_FALSE(local.IsEmpty());
+    EXPECT_EQ(proxy, local->Global());
+    EXPECT_EQ(proxy->GetCreationContext().ToLocalChecked(), local);
+    EXPECT_EQ(text(run("ordinary", local).ToLocalChecked()), "local");
+    EXPECT_EQ(v8::Context::NewRemoteContext(isolate(), shape, proxy).ToLocalChecked(), proxy);
+    EXPECT_NE(proxy, local->Global());
+    isolate()->LowMemoryNotification();
+    EXPECT_EQ(text(eval("foreign.name")), "remote");
+}
+
 TEST_F(V8CompatSafety, TemplateAccessChecksAndCrossRealmInterceptors)
 {
     struct Policy {

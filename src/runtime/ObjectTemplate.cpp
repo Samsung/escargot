@@ -96,6 +96,14 @@ public:
     }
 
 #if defined(ESCARGOT_V8_COMPAT)
+    ObjectWithPropertyHandler(ExecutionState& state, ObjectTemplateAccess* access)
+        : DerivedObject(state, Object::PrototypeIsNull)
+        , m_namedPropertyHandler(nullptr)
+        , m_indexedPropertyHandler(nullptr)
+        , m_access(access)
+    {
+    }
+
     Optional<ObjectTemplateAccess*> deniedAccess(ExecutionState& state) override
     {
         auto access = m_access.get();
@@ -412,6 +420,14 @@ ObjectTemplate::ObjectTemplate(Optional<FunctionTemplate*> constructor)
     , m_indexedPropertyHandler(nullptr)
 {
 }
+
+#if defined(ESCARGOT_V8_COMPAT)
+Object* ObjectTemplate::instantiateRemote(ExecutionState& state)
+{
+    RELEASE_ASSERT(m_access);
+    return new AccessCheckedObject<ObjectWithPropertyHandler>(state, m_access.value());
+}
+#endif
 
 Object* ObjectTemplate::instantiate(Context* ctx)
 {
