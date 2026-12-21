@@ -157,6 +157,10 @@ public:
     Scanner::ScannerResult lookahead;
 
     Script::ModuleData* moduleData;
+#if defined(ESCARGOT_V8_COMPAT)
+    int moduleSpecifierOffset = -1;
+    int moduleAttributeOffset = -1;
+#endif
 
     ParserContext contextInstance;
     ParserContext* context;
@@ -6604,13 +6608,22 @@ public:
             }
         }
 
-        this->moduleData->m_requestedModules.pushBack(Script::ModuleRequest(src, type));
+        Script::ModuleRequest request(src, type);
+#if defined(ESCARGOT_V8_COMPAT)
+        request.m_specifierOffset = moduleSpecifierOffset;
+        request.m_attributeOffset = moduleAttributeOffset;
+#endif
+        this->moduleData->m_requestedModules.pushBack(request);
     }
 
     template <class ASTBuilder>
     ASTNode parseModuleSpecifier(ASTBuilder& builder)
     {
         MetaNode node = this->createNode();
+#if defined(ESCARGOT_V8_COMPAT)
+        moduleSpecifierOffset = static_cast<int>(node.index);
+        moduleAttributeOffset = -1;
+#endif
 
         if (this->lookahead.type != Token::StringLiteralToken) {
             this->throwError(Messages::InvalidModuleSpecifier);
@@ -6636,6 +6649,9 @@ public:
         this->nextToken();
         expect(LeftBrace);
 
+#if defined(ESCARGOT_V8_COMPAT)
+        moduleAttributeOffset = static_cast<int>(this->lookahead.start);
+#endif
         if ((this->lookahead.type != IdentifierToken && this->lookahead.type != StringLiteralToken)
             || !this->lookahead.valueStringLiteral(this->scanner).equals("type")) {
             this->throwError("Unsupported key in assertion");

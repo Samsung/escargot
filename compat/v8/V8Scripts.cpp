@@ -76,9 +76,12 @@ Local<Integer> ScriptOrigin::ScriptID() const { return Integer::New(Isolate::Get
 
 void detail::attachScriptOrigin(Escargot::ScriptRef* script, const ScriptOrigin* origin)
 {
-    if (!origin)
-        return;
     V8Operations::ScriptInfo info;
+    info.dynamicImport = Isolate::importDynamically;
+    if (!origin) {
+        V8Operations::setScriptInfo(script, info);
+        return;
+    }
     info.id = origin->ScriptId();
     info.lineOffset = origin->LineOffset();
     info.columnOffset = origin->ColumnOffset();
@@ -181,7 +184,20 @@ Local<Value> sourceDirective(Isolate* isolate, Escargot::ScriptRef* script, cons
     return Undefined(isolate);
 }
 
+Local<Value> sourceMappingURL(Isolate* isolate, Escargot::ScriptRef* script)
+{
+    auto origin = V8Operations::scriptInfo(script);
+    if (origin.sourceMap.hasValue() && origin.sourceMap.value()->isString())
+        return isolate->wrapValue(origin.sourceMap.value());
+    return sourceDirective(isolate, script, "sourceMappingURL");
+}
+
 } // namespace
+
+Location Module::SourceOffsetToLocation(int offset) const
+{
+    return scriptPosition(m_script.get(), offset);
+}
 
 int UnboundScript::GetLineNumber(int position) const { return scriptPosition(m_script.get(), position).GetLineNumber(); }
 int UnboundScript::GetColumnNumber(int position) const { return scriptPosition(m_script.get(), position).GetColumnNumber(); }
@@ -189,10 +205,17 @@ Local<Value> UnboundScript::GetSourceURL() const { return sourceDirective(owner(
 
 Local<Value> UnboundScript::GetSourceMappingURL() const
 {
-    auto origin = V8Operations::scriptInfo(m_script.get());
-    if (origin.sourceMap.hasValue() && origin.sourceMap.value()->isString())
-        return owner()->wrapValue(origin.sourceMap.value());
-    return sourceDirective(owner(), m_script.get(), "sourceMappingURL");
+    return sourceMappingURL(owner(), m_script.get());
+}
+
+Local<Value> UnboundModuleScript::GetSourceURL() const
+{
+    return sourceDirective(owner(), m_script.get(), "sourceURL");
+}
+
+Local<Value> UnboundModuleScript::GetSourceMappingURL() const
+{
+    return sourceMappingURL(owner(), m_script.get());
 }
 
 Local<Value> Script::GetResourceName() const

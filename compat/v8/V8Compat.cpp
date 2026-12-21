@@ -115,7 +115,7 @@ public:
                                   Escargot::StringRef*, ModuleType) override
     {
         return LoadModuleResult(Escargot::ErrorObjectRef::Code::TypeError,
-                                Escargot::StringRef::createFromASCII("module loading is not supported"));
+                                Escargot::StringRef::createFromASCII("Unresolved module request"));
     }
 
     void didLoadModule(Escargot::ContextRef*, Escargot::OptionalRef<Escargot::ScriptRef>,
@@ -535,6 +535,9 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::unordered_map<Escargot::ContextRef*, ContextSettings> contextSettings;
     Optional<ModifyCodeGenerationFromStringsCallback> modifyCodeGeneration;
     Optional<AllowWasmCodeGenerationCallback> allowWasmCodeGeneration;
+    Optional<HostInitializeImportMetaObjectCallback> initializeImportMeta;
+    Optional<HostImportModuleDynamicallyCallback> dynamicImport;
+    Optional<LegacyHostImportModuleDynamicallyCallback> legacyDynamicImport;
     MicrotasksPolicy microtasksPolicy = MicrotasksPolicy::kAuto;
     unsigned apiCallDepth = 0;
     unsigned microtasksScopeDepth = 0;
@@ -3151,6 +3154,77 @@ void Isolate::PerformMicrotaskCheckpoint()
     m_impl->runningMicrotasks = false;
 }
 
+void Isolate::SetHostImportModuleDynamicallyCallback(HostImportModuleDynamicallyCallback callback)
+{
+    m_impl->legacyDynamicImport.reset();
+    m_impl->dynamicImport = callback ? Optional<HostImportModuleDynamicallyCallback>(callback) : std::nullopt;
+}
+
+void Isolate::SetHostImportModuleDynamicallyCallback(LegacyHostImportModuleDynamicallyCallback callback)
+{
+    m_impl->dynamicImport.reset();
+    m_impl->legacyDynamicImport = callback ? Optional<LegacyHostImportModuleDynamicallyCallback>(callback) : std::nullopt;
+}
+
+Escargot::PromiseObjectRef* Isolate::importDynamically(Escargot::ExecutionStateRef* state, Escargot::ScriptRef* script,
+                                                       Escargot::StringRef* name, Escargot::PlatformRef::ModuleType type)
+{
+    auto* isolate = GetCurrent();
+    HandleScope handles(isolate);
+    auto context = isolate->GetCurrentContext();
+    if (context.IsEmpty() || context->escargotContext() != state->context())
+        context = isolate->makeLocal<Context>(isolate, state->context());
+    ExecutionContextScope scope(isolate, context);
+    auto specifier = isolate->wrapValue(name).As<String>();
+    MaybeLocal<Promise> result;
+    auto& impl = *isolate->m_impl;
+    if (impl.dynamicImport) {
+        auto origin = detail::scriptOrigin(isolate, script);
+        auto options = origin.GetHostDefinedOptions();
+        if (options.IsEmpty())
+            options = PrimitiveArray::New(isolate, 0);
+        auto* attrs = Escargot::ValueVectorRef::create(type == Escargot::PlatformRef::ModuleES ? 0 : 2);
+        if (attrs->size()) {
+            attrs->set(0, Escargot::StringRef::createFromASCII("type"));
+            attrs->set(1, type == Escargot::PlatformRef::ModuleJSON ? Escargot::StringRef::createFromASCII("json") : Escargot::StringRef::createFromASCII("text"));
+        }
+        result = impl.dynamicImport.value()(context, options, origin.ResourceName(), specifier, isolate->makeLocal<FixedArray>(attrs));
+    } else if (impl.legacyDynamicImport) {
+        result = impl.legacyDynamicImport.value()(context, isolate->makeLocal<ScriptOrModule>(script), specifier);
+    }
+
+    if (auto error = isolate->takeException())
+        state->throwException(error.value());
+    Local<Promise> promise;
+    if (result.ToLocal(&promise))
+        return promise->escargotValue()->asPromiseObject();
+
+    auto* rejected = Escargot::PromiseObjectRef::create(state);
+    rejected->reject(state, Escargot::ErrorObjectRef::create(state, Escargot::ErrorObjectRef::Code::TypeError, Escargot::StringRef::createFromASCII("No dynamic import callback")));
+    return rejected;
+}
+
+void Isolate::SetHostInitializeImportMetaObjectCallback(HostInitializeImportMetaObjectCallback callback)
+{
+    m_impl->initializeImportMeta = callback ? Optional<HostInitializeImportMetaObjectCallback>(callback) : std::nullopt;
+}
+
+void Isolate::initializeImportMeta(Escargot::ExecutionStateRef* state, Escargot::ScriptRef* script, Escargot::ObjectRef* meta)
+{
+    auto* isolate = GetCurrent();
+    auto callback = isolate->m_impl->initializeImportMeta;
+    if (!callback)
+        return;
+    HandleScope handles(isolate);
+    auto context = isolate->GetCurrentContext();
+    if (context.IsEmpty() || context->escargotContext() != state->context())
+        context = isolate->makeLocal<Context>(isolate, state->context());
+    ExecutionContextScope scope(isolate, context);
+    callback.value()(context, isolate->makeLocal<Module>(script), isolate->wrapValue(meta).As<Object>());
+    if (auto error = isolate->takeException())
+        state->throwException(error.value());
+}
+
 void Isolate::SetMicrotasksPolicy(MicrotasksPolicy policy)
 {
     m_impl->microtasksPolicy = policy;
@@ -3821,6 +3895,11 @@ static ScriptCompiler::CachedData* cacheSource(Escargot::StringRef* text)
 ScriptCompiler::CachedData* ScriptCompiler::CreateCodeCache(Local<UnboundScript> script)
 {
     return script.IsEmpty() ? nullptr : cacheSource(script->sourceCode());
+}
+
+ScriptCompiler::CachedData* ScriptCompiler::CreateCodeCache(Local<UnboundModuleScript> module)
+{
+    return module.IsEmpty() ? nullptr : cacheSource(module->sourceCode());
 }
 
 ScriptCompiler::CachedData* ScriptCompiler::CreateCodeCacheForFunction(Local<Function> function)

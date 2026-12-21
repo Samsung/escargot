@@ -638,6 +638,8 @@ ObjectRef* V8Operations::cloneObject(ExecutionStateRef* state, ObjectRef* source
 
 struct V8ScriptMetadata : public gc {
     V8Operations::ScriptInfo info;
+    Optional<V8Operations::SyntheticModuleData*> synthetic;
+    Optional<V8Operations::ImportMetaInitializer> initializeImportMeta;
 };
 
 void V8Operations::setScriptInfo(ScriptRef* script, const ScriptInfo& info)
@@ -645,6 +647,11 @@ void V8Operations::setScriptInfo(ScriptRef* script, const ScriptInfo& info)
     auto* native = toImpl(script);
     if (!native->m_embedderMetadata) {
         native->m_embedderMetadata = new V8ScriptMetadata();
+    }
+    if (native->isModule()) {
+        // The host has already supplied this module. It does not require
+        // a platform notification or registration in the shell's cache.
+        native->moduleData()->m_didCallLoadedCallback = true;
     }
     auto& stored = native->m_embedderMetadata->info;
     stored = info;
@@ -846,6 +853,115 @@ FunctionObjectRef* V8Operations::compileFunction(ExecutionStateRef* state, Strin
     auto* function = new ScriptFunctionObject(exec, context->globalObject()->functionPrototype(), top->childBlockAt(0), outer, true, false);
     function->defineOwnProperty(exec, context->staticStrings().name, ObjectPropertyDescriptor(String::emptyString()));
     return toRef(static_cast<FunctionObject*>(function));
+}
+
+V8Operations::ModuleRequestInfo V8Operations::moduleRequest(ScriptRef* script, size_t index)
+{
+    auto& request = toImpl(script)->moduleData()->m_requestedModules[index];
+    ModuleRequestInfo info;
+    info.identity = &request;
+    info.specifierOffset = request.m_specifierOffset;
+    info.attributeOffset = request.m_attributeOffset;
+    info.type = static_cast<PlatformRef::ModuleType>(request.m_type);
+    if (request.m_resolvedModule)
+        info.resolved = toRef(request.m_resolvedModule.value());
+    return info;
+}
+
+void V8Operations::resolveModule(ScriptRef* script, size_t index, OptionalRef<ScriptRef> target)
+{
+    auto& request = toImpl(script)->moduleData()->m_requestedModules[index];
+    request.m_resolvedModule = target.hasValue() ? toImpl(target.value()) : nullptr;
+}
+
+bool V8Operations::hasTopLevelAwait(ScriptRef* script)
+{
+    auto* native = toImpl(script);
+    return native->topCodeBlock() && native->topCodeBlock()->isAsync();
+}
+
+ValueRef* V8Operations::evaluateModule(ExecutionStateRef* state, ScriptRef* script)
+{
+    auto* native = toImpl(script);
+    // ScriptRef::moduleEvaluate exposes the completion to synchronous
+    // embedders. V8 returns the graph's promise even on a thrown value.
+    native->moduleEvaluation(*toImpl(state));
+    auto& capability = native->moduleData()->m_topLevelCapability;
+    ASSERT(capability.hasValue());
+    return toRef(capability.value().m_promise);
+}
+
+void V8Operations::setImportMetaInitializer(ScriptRef* script, ImportMetaInitializer callback)
+{
+    scriptInfo(script);
+    toImpl(script)->m_embedderMetadata->initializeImportMeta = callback;
+}
+
+void Script::initializeEmbedderImportMeta(ExecutionState& state, Object* meta)
+{
+    auto callback = m_embedderMetadata->initializeImportMeta;
+    if (callback)
+        callback.value()(toRef(&state), toRef(this), toRef(meta));
+}
+
+ScriptRef* V8Operations::createSyntheticModule(ContextRef* context, StringRef* name, ValueVectorRef* exports, SyntheticModuleData* data)
+{
+    auto* native = toImpl(context);
+    auto* module = new Script::ModuleData(Platform::ModuleES, native);
+    for (size_t i = 0; i < exports->size(); ++i) {
+        Script::ExportEntry entry;
+        auto binding = AtomicString(native, toImpl(exports->at(i)->asString()));
+        entry.m_exportName = binding;
+        entry.m_localName = binding;
+        module->m_localExportEntries.push_back(entry);
+    }
+    auto* script = new Script(toImpl(name), ScriptSource::createFromString(String::emptyString()), module, 0, false);
+    ScriptInfo info;
+    info.resource = name;
+    setScriptInfo(toRef(script), info);
+    script->m_embedderMetadata->synthetic = data;
+    return toRef(script);
+}
+
+bool V8Operations::isSyntheticModule(ScriptRef* script)
+{
+    return !toImpl(script)->topCodeBlock();
+}
+
+Script::ModuleExecutionResult Script::evaluateSyntheticModule(ExecutionState& state)
+{
+    if (m_embedderMetadata && m_embedderMetadata->synthetic) {
+        auto* data = m_embedderMetadata->synthetic.value();
+        auto error = data->evaluate(data, toRef(&state), toRef(this));
+        if (error.hasValue())
+            return ModuleExecutionResult(true, toImpl(error.value()));
+    }
+    return ModuleExecutionResult(false, Value());
+}
+
+bool V8Operations::setSyntheticExport(ExecutionStateRef* state, ScriptRef* script, StringRef* name, ValueRef* value)
+{
+    auto* module = toImpl(script)->moduleData();
+    auto& exec = *toImpl(state);
+    AtomicString key(exec, toImpl(name));
+    for (auto& entry : module->m_localExportEntries) {
+        if (entry.m_exportName && entry.m_exportName.value() == key && entry.m_localName) {
+            module->m_moduleRecord->setMutableBinding(exec, entry.m_localName.value(), toImpl(value));
+            return true;
+        }
+    }
+    ErrorObject::throwBuiltinError(exec, ErrorCode::ReferenceError, "Unknown synthetic module export");
+    return false;
+}
+
+Optional<PromiseObject*> Script::importDynamically(ExecutionState& state, String* specifier, Platform::ModuleType type)
+{
+    if (m_embedderMetadata) {
+        auto callback = m_embedderMetadata->info.dynamicImport;
+        if (callback.hasValue())
+            return toImpl(callback.value()(toRef(&state), toRef(this), toRef(specifier), static_cast<PlatformRef::ModuleType>(type)));
+    }
+    return nullptr;
 }
 
 } // namespace Escargot

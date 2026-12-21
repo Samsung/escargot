@@ -89,6 +89,17 @@ Context* Script::context()
 
 Script* Script::loadModuleFromScript(ExecutionState& state, ModuleRequest& request)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    // V8 resolves module requests per graph. A process-wide platform can
+    // belong to a different embedder, including a filesystem-based shell.
+    if (m_embedderMetadata) {
+        for (auto& entry : m_moduleData->m_requestedModules) {
+            if (entry.m_resolvedModule && entry.m_type == request.m_type && entry.m_specifier->equals(request.m_specifier))
+                return entry.m_resolvedModule.value();
+        }
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Unresolved module request");
+    }
+#endif
     Platform::LoadModuleResult result = Global::platform()->onLoadModule(context(), this, request.m_specifier, request.m_type);
     if (!result.script) {
         ErrorObject::throwBuiltinError(state, (ErrorCode)result.errorCode, result.errorMessage->toNonGCUTF8StringData().data());
@@ -976,7 +987,14 @@ Script::ModuleExecutionResult Script::innerModuleEvaluation(ExecutionState& stat
         }
     }
 
-    if (m_topCodeBlock == nullptr) {
+#if defined(ESCARGOT_V8_COMPAT)
+    if (!m_topCodeBlock && md->m_type == Platform::ModuleES) {
+        auto result = evaluateSyntheticModule(state);
+        if (result.gotException)
+            return result;
+    } else
+#endif
+        if (m_topCodeBlock == nullptr) {
         // Synthetic module evaluation
         ModuleEnvironmentRecord* moduleRecord = md->m_moduleRecord;
         moduleRecord->createBinding(state, state.context()->staticStrings().stringStarDefaultStar, false, false, false);
@@ -1054,6 +1072,15 @@ Value Script::moduleInitializeEnvironment(ExecutionState& state)
     }
 
     ModuleEnvironmentRecord* moduleRecord = m_moduleData->m_moduleRecord;
+#if defined(ESCARGOT_V8_COMPAT)
+    if (!m_topCodeBlock) {
+        for (auto& entry : m_moduleData->m_localExportEntries) {
+            if (entry.m_localName)
+                moduleRecord->createBinding(state, entry.m_localName.value(), false, true, true);
+        }
+        return Value(Value::EmptyValue);
+    }
+#endif
 
     const InterpretedCodeBlock::IdentifierInfoVector& vec = m_topCodeBlock->identifierInfos();
     size_t len = vec.size();
@@ -1376,8 +1403,15 @@ Object* Script::importMetaProperty(ExecutionState& state)
         // For each Record { [[Key]], [[Value]] } p that is an element of importMetaValues, do
         //     Perform ! CreateDataPropertyOrThrow(importMeta, p.[[Key]], p.[[Value]]).
         // Perform ! HostFinalizeImportMeta(importMeta, module).
-        importMeta->defineOwnProperty(state, state.context()->staticStrings().lazyURL(),
-                                      ObjectPropertyDescriptor(Value(srcName()), ObjectPropertyDescriptor::AllPresent));
+#if defined(ESCARGOT_V8_COMPAT)
+        if (m_embedderMetadata) {
+            initializeEmbedderImportMeta(state, importMeta);
+        } else
+#endif
+        {
+            importMeta->defineOwnProperty(state, state.context()->staticStrings().lazyURL(),
+                                          ObjectPropertyDescriptor(Value(srcName()), ObjectPropertyDescriptor::AllPresent));
+        }
 
         // Set module.[[ImportMeta]] to importMeta.
         moduleData()->m_importMeta = importMeta;

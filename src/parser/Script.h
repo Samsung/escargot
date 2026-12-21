@@ -55,6 +55,11 @@ public:
         String* m_specifier;
         // Type of the module (cached value of [[Assertions]] where items.[[Key]] is "type")
         Platform::ModuleType m_type;
+#if defined(ESCARGOT_V8_COMPAT)
+        int m_specifierOffset = -1;
+        int m_attributeOffset = -1;
+        Optional<Script*> m_resolvedModule;
+#endif
 
         ModuleRequest()
             : m_specifier(nullptr)
@@ -259,6 +264,9 @@ public:
 
     // https://tc39.es/ecma262/#sec-meta-properties-runtime-semantics-evaluation
     Object* importMetaProperty(ExecutionState& state);
+#if defined(ESCARGOT_V8_COMPAT)
+    Optional<PromiseObject*> importDynamically(ExecutionState& state, String* specifier, Platform::ModuleType type);
+#endif
 
     // https://tc39.es/ecma262/#sec-getmodulenamespace
     ModuleNamespaceObject* getModuleNamespace(ExecutionState& state);
@@ -326,6 +334,10 @@ private:
 
     // https://tc39.es/ecma262/#sec-source-text-module-record-initialize-environment
     Value moduleInitializeEnvironment(ExecutionState& state);
+#if defined(ESCARGOT_V8_COMPAT)
+    ModuleExecutionResult evaluateSyntheticModule(ExecutionState& state);
+    void initializeEmbedderImportMeta(ExecutionState& state, Object* meta);
+#endif
 
     // https://tc39.es/ecma262/#sec-source-text-module-record-execute-module
     // returns gotException and Value

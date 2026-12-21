@@ -6330,6 +6330,16 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
             break;
         }
 
+#if defined(ESCARGOT_V8_COMPAT)
+        // A V8 host resolves the import itself and supplies the resulting
+        // promise. Other platforms load a script for Escargot to evaluate.
+        auto imported = referencingScriptOrModule->importDynamically(state, specifierString, moduleType);
+        if (imported) {
+            registerFile[code->m_resultIndex] = imported.value();
+            break;
+        }
+#endif
+
         // Perform ! HostImportModuleDynamically(referencingScriptOrModule, specifierString, promiseCapability).
         // + https://tc39.es/proposal-top-level-await/#sec-finishdynamicimport
         // Let stepsFulfilled be the steps of a CallDynamicImportResolved function as specified below.

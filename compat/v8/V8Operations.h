@@ -17,18 +17,44 @@ namespace Escargot {
 // cross this boundary. Both sides use the same public Ref representation.
 class ESCARGOT_EXPORT V8Operations {
 public:
+    using DynamicImport = PromiseObjectRef*(ExecutionStateRef*, ScriptRef*, StringRef*, PlatformRef::ModuleType);
     struct ScriptInfo {
         int id = -1;
         int lineOffset = 0;
         int columnOffset = 0;
         int options = 0;
         int functionBodyOffset = 0;
+        OptionalRef<DynamicImport> dynamicImport;
         OptionalRef<ValueRef> resource;
         OptionalRef<ValueRef> sourceMap;
         OptionalRef<ValueVectorRef> hostOptions;
     };
     static ScriptInfo scriptInfo(ScriptRef* script);
     static void setScriptInfo(ScriptRef* script, const ScriptInfo& info);
+    struct SyntheticModuleData {
+        using Evaluate = OptionalRef<ValueRef> (*)(SyntheticModuleData*, ExecutionStateRef*, ScriptRef*);
+        explicit SyntheticModuleData(Evaluate callback)
+            : evaluate(callback)
+        {
+        }
+        Evaluate evaluate;
+    };
+    using ImportMetaInitializer = void (*)(ExecutionStateRef*, ScriptRef*, ObjectRef*);
+    static void setImportMetaInitializer(ScriptRef* script, ImportMetaInitializer callback);
+    static ScriptRef* createSyntheticModule(ContextRef* context, StringRef* name, ValueVectorRef* exports, SyntheticModuleData* data);
+    static bool setSyntheticExport(ExecutionStateRef* state, ScriptRef* script, StringRef* name, ValueRef* value);
+    static bool isSyntheticModule(ScriptRef* script);
+    struct ModuleRequestInfo {
+        PlatformRef::ModuleType type;
+        const void* identity;
+        int specifierOffset;
+        int attributeOffset;
+        OptionalRef<ScriptRef> resolved;
+    };
+    static ModuleRequestInfo moduleRequest(ScriptRef* script, size_t index);
+    static void resolveModule(ScriptRef* script, size_t index, OptionalRef<ScriptRef> target);
+    static bool hasTopLevelAwait(ScriptRef* script);
+    static ValueRef* evaluateModule(ExecutionStateRef* state, ScriptRef* script);
     struct FunctionInfo {
         OptionalRef<ScriptRef> script;
         int line = -1;

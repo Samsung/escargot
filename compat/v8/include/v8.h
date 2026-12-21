@@ -68,11 +68,14 @@ class ValueDeserializer;
 class Promise;
 class External;
 class Script;
-class UnboundScript;
-class ScriptOrigin;
-class PrimitiveArray;
 class Module;
 class ModuleRequest;
+class UnboundModuleScript;
+class FixedArray;
+class UnboundScript;
+class ScriptOrigin;
+class ScriptOrModule;
+class PrimitiveArray;
 class Function;
 class FunctionTemplate;
 class Signature;
@@ -1613,6 +1616,9 @@ using FatalErrorCallback = void (*)(const char*, const char*);
 using OOMErrorCallback = void (*)(const char*, const OOMDetails&);
 using PrepareStackTraceCallback = MaybeLocal<Value> (*)(Local<Context>, Local<Value>, Local<Array>);
 using PromiseRejectCallback = void (*)(PromiseRejectMessage);
+using HostInitializeImportMetaObjectCallback = void (*)(Local<Context>, Local<Module>, Local<Object>);
+using HostImportModuleDynamicallyCallback = MaybeLocal<Promise> (*)(Local<Context>, Local<Data>, Local<Value>, Local<String>, Local<FixedArray>);
+using LegacyHostImportModuleDynamicallyCallback = MaybeLocal<Promise> (*)(Local<Context>, Local<ScriptOrModule>, Local<String>);
 using ModifyCodeGenerationFromStringsCallback2 = ModifyCodeGenerationFromStringsResult (*)(Local<Context>, Local<Value>, bool);
 using AllowWasmCodeGenerationCallback = bool (*)(Local<Context>, Local<String>);
 
@@ -1707,6 +1713,13 @@ public:
     void RequestGarbageCollectionForTesting(GarbageCollectionType type);
     void LowMemoryNotification();
     void PerformMicrotaskCheckpoint();
+    void SetHostInitializeImportMetaObjectCallback(HostInitializeImportMetaObjectCallback callback);
+    void SetHostImportModuleDynamicallyCallback(HostImportModuleDynamicallyCallback callback);
+    void SetHostImportModuleDynamicallyCallback(LegacyHostImportModuleDynamicallyCallback callback);
+    void SetHostImportModuleDynamicallyCallback(std::nullptr_t)
+    {
+        SetHostImportModuleDynamicallyCallback(static_cast<HostImportModuleDynamicallyCallback>(nullptr));
+    }
     void SetMicrotasksPolicy(MicrotasksPolicy policy);
     MicrotasksPolicy GetMicrotasksPolicy() const;
     Local<Value> ThrowException(Local<Value> exception);
@@ -1738,6 +1751,9 @@ public:
     }
 
     Local<Value> wrapValue(Escargot::ValueRef* value);
+    static Escargot::PromiseObjectRef* importDynamically(Escargot::ExecutionStateRef* state, Escargot::ScriptRef* script,
+                                                         Escargot::StringRef* name, Escargot::PlatformRef::ModuleType type);
+    static void initializeImportMeta(Escargot::ExecutionStateRef* state, Escargot::ScriptRef* script, Escargot::ObjectRef* meta);
     void setException(Escargot::ValueRef* value);
     void recordHandledException(Escargot::ValueRef* value);
     void setException(Escargot::Evaluator::EvaluatorResult& result);
@@ -1918,8 +1934,8 @@ public:
     bool IsFixedArray() const override { return true; }
     Data* clone() const override { return new FixedArray(m_values.get()); }
     const void* identity() const override { return m_values.get(); }
-    int Length() const { return static_cast<int>(m_values.get()->size()); }
-    Local<Data> Get(Local<Context> context, int index) const;
+    virtual int Length() const { return static_cast<int>(m_values.get()->size()); }
+    virtual Local<Data> Get(Local<Context> context, int index) const;
     Escargot::ValueVectorRef* values() const { return m_values.get(); }
 
 private:
@@ -2037,6 +2053,105 @@ private:
     mutable Escargot::PersistentRefHolder<Escargot::ScriptRef> m_script;
 };
 
+class UnboundModuleScript : public Data {
+public:
+    explicit UnboundModuleScript(Escargot::ScriptRef* script)
+        : m_script(script)
+    {
+    }
+    Data* clone() const override { return new UnboundModuleScript(m_script.get()); }
+    const void* identity() const override { return m_script.get(); }
+    Local<Value> GetSourceURL() const;
+    Local<Value> GetSourceMappingURL() const;
+    Escargot::StringRef* sourceCode() const { return m_script.get()->sourceCode(); }
+
+private:
+    mutable Escargot::PersistentRefHolder<Escargot::ScriptRef> m_script;
+};
+
+enum class ModuleImportPhase { kSource,
+                               kEvaluation };
+
+class ModuleRequest : public Data {
+public:
+    static ModuleRequest* Cast(Data* value) { return static_cast<ModuleRequest*>(value); }
+    ModuleRequest(Escargot::ScriptRef* script, size_t index)
+        : m_script(script)
+        , m_index(index)
+    {
+    }
+    bool IsModuleRequest() const override { return true; }
+    Data* clone() const override { return new ModuleRequest(m_script.get(), m_index); }
+    const void* identity() const override;
+    Local<String> GetSpecifier() const;
+    ModuleImportPhase GetPhase() const { return ModuleImportPhase::kEvaluation; }
+    int GetSourceOffset() const;
+    Local<FixedArray> GetImportAttributes() const;
+    Local<FixedArray> GetImportAssertions() const { return GetImportAttributes(); }
+
+private:
+    mutable Escargot::PersistentRefHolder<Escargot::ScriptRef> m_script;
+    size_t m_index;
+};
+
+class Module : public Data {
+public:
+    enum Status { kUninstantiated,
+                  kInstantiating,
+                  kInstantiated,
+                  kEvaluating,
+                  kEvaluated,
+                  kErrored };
+    using ResolveCallback = MaybeLocal<Module> (*)(Local<Context>, Local<String>, Local<Module>);
+    using ResolveModuleCallback = MaybeLocal<Module> (*)(Local<Context>, Local<String>, Local<FixedArray>, Local<Module>);
+    using ResolveSourceCallback = MaybeLocal<Object> (*)(Local<Context>, Local<String>, Local<FixedArray>, Local<Module>);
+    explicit Module(Escargot::ScriptRef* script)
+        : m_script(script)
+    {
+    }
+
+    static Module* Cast(Data* value) { return static_cast<Module*>(value); }
+    bool IsModule() const override { return true; }
+    Data* clone() const override { return new Module(m_script.get()); }
+    const void* identity() const override { return m_script.get(); }
+    Status GetStatus() const;
+    Local<Value> GetException() const;
+    Local<FixedArray> GetModuleRequests() const;
+    int GetModuleRequestsLength() const;
+    Local<String> GetModuleRequest(int index) const;
+    Location GetModuleRequestLocation(int index) const;
+    Location SourceOffsetToLocation(int offset) const;
+    int GetIdentityHash() const;
+    int ScriptId() const;
+    using SyntheticModuleEvaluationSteps = MaybeLocal<Value> (*)(Local<Context>, Local<Module>);
+    static Local<Module> CreateSyntheticModule(Isolate* isolate, Local<String> name,
+                                               const MemorySpan<const Local<String>>& exports, SyntheticModuleEvaluationSteps evaluate);
+    static Local<Module> CreateSyntheticModule(Isolate* isolate, Local<String> name,
+                                               const std::vector<Local<String>>& exports, SyntheticModuleEvaluationSteps evaluate)
+    {
+        return CreateSyntheticModule(isolate, name, MemorySpan<const Local<String>>(exports.data(), exports.size()), evaluate);
+    }
+    Maybe<bool> SetSyntheticModuleExport(Isolate* isolate, Local<String> name, Local<Value> value);
+    Maybe<bool> SetSyntheticModuleExport(Local<String> name, Local<Value> value)
+    {
+        return SetSyntheticModuleExport(owner(), name, value);
+    }
+    bool HasTopLevelAwait() const;
+    bool IsGraphAsync() const;
+    bool IsSourceTextModule() const;
+    bool IsSyntheticModule() const;
+    Maybe<bool> InstantiateModule(Local<Context> context, ResolveCallback callback);
+    Maybe<bool> InstantiateModule(Local<Context> context, ResolveModuleCallback callback, ResolveSourceCallback source = nullptr);
+    MaybeLocal<Value> Evaluate(Local<Context> context);
+    Local<Value> GetModuleNamespace();
+    Local<UnboundModuleScript> GetUnboundModuleScript();
+
+private:
+    template <typename Resolve>
+    Maybe<bool> instantiate(Local<Context> context, Resolve resolve);
+    mutable Escargot::PersistentRefHolder<Escargot::ScriptRef> m_script;
+};
+
 class ScriptOrModule : public Data {
 public:
     explicit ScriptOrModule(Escargot::ScriptRef* script)
@@ -2131,6 +2246,9 @@ public:
 
     static MaybeLocal<UnboundScript> CompileUnboundScript(Isolate* isolate, Source* source,
                                                           CompileOptions options = kNoCompileOptions, NoCacheReason reason = kNoCacheNoReason);
+    static MaybeLocal<Module> CompileModule(Isolate* isolate, Source* source, CompileOptions options = kNoCompileOptions,
+                                            NoCacheReason reason = kNoCacheNoReason);
+    static CachedData* CreateCodeCache(Local<UnboundModuleScript> module);
     static uint32_t CachedDataVersionTag();
     static MaybeLocal<Function> CompileFunction(Local<Context> context, Source* source,
                                                 size_t count = 0, Local<String> arguments[] = nullptr, size_t scopeCount = 0, Local<Object> scopes[] = nullptr,

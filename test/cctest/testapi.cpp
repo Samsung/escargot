@@ -8996,6 +8996,158 @@ TEST_F(V8Compat, MessageTextIncludesUncaughtPrefix)
 #if defined(ESCARGOT_TEST_V8_COMPAT)
 class V8CompatSafety : public V8Compat {};
 
+class V8CompatModules : public V8Compat {
+public:
+    using V8Compat::text;
+
+protected:
+    v8::Local<v8::Module> compile(const char* name, const char* body)
+    {
+        v8::ScriptOrigin origin(str(name), 0, 0, false, -1, {}, false, false, true);
+        v8::ScriptCompiler::Source source(str(body), origin);
+        return v8::ScriptCompiler::CompileModule(isolate(), &source).ToLocalChecked();
+    }
+
+    static v8::MaybeLocal<v8::Module> resolve(v8::Local<v8::Context> context, v8::Local<v8::String> name,
+                                              v8::Local<v8::FixedArray> attributes, v8::Local<v8::Module>)
+    {
+        auto* self = static_cast<V8CompatModules*>(context->GetIsolate()->GetData(0));
+        EXPECT_EQ(attributes->Length(), 0);
+        ++self->resolutions;
+        auto key = self->text(name);
+        if (key == "first")
+            return self->first;
+        if (key == "second")
+            return self->second;
+        if (key == "main")
+            return self->main;
+        context->GetIsolate()->ThrowException(name);
+        return {};
+    }
+
+    void SetUp() override
+    {
+        V8Compat::SetUp();
+        isolate()->SetData(0, this);
+    }
+
+    void TearDown() override
+    {
+        isolate()->SetData(0, nullptr);
+    }
+
+    int resolutions = 0;
+    v8::Local<v8::Module> main;
+    v8::Local<v8::Module> first;
+    v8::Local<v8::Module> second;
+};
+
+TEST_F(V8CompatModules, NativeExportsAndHostMetadata)
+{
+    auto name = str("answer");
+    first = v8::Module::CreateSyntheticModule(isolate(), str("host"), v8::MemorySpan<const v8::Local<v8::String>>(&name, 1),
+                                              [](v8::Local<v8::Context> context, v8::Local<v8::Module> module) -> v8::MaybeLocal<v8::Value> {
+                                                  auto* isolate = context->GetIsolate();
+                                                  module->SetSyntheticModuleExport(isolate, v8::String::NewFromUtf8Literal(isolate, "answer"), v8::Integer::New(isolate, 40)).Check();
+                                                  auto resolver = v8::Promise::Resolver::New(context).ToLocalChecked();
+                                                  resolver->Resolve(context, v8::Undefined(isolate)).Check();
+                                                  return resolver->GetPromise();
+                                              });
+    ASSERT_TRUE(first->IsSyntheticModule());
+    isolate()->SetHostInitializeImportMetaObjectCallback([](v8::Local<v8::Context> context, v8::Local<v8::Module>, v8::Local<v8::Object> meta) {
+        auto* isolate = context->GetIsolate();
+        meta->Set(context, v8::String::NewFromUtf8Literal(isolate, "offset"), v8::Integer::New(isolate, 2)).Check();
+    });
+    main = compile("main", "import {answer} from 'first'; export const n = answer + import.meta.offset");
+    ASSERT_TRUE(main->InstantiateModule(context, resolve).FromJust());
+    isolate()->LowMemoryNotification();
+    EXPECT_EQ(main->Evaluate(context).ToLocalChecked().As<v8::Promise>()->State(), v8::Promise::kFulfilled);
+    EXPECT_EQ(text(main->GetModuleNamespace().As<v8::Object>()->Get(context, str("n")).ToLocalChecked()), "42");
+    auto ns = first->GetModuleNamespace().As<v8::Object>();
+    first->SetSyntheticModuleExport(isolate(), name, v8::Integer::New(isolate(), 51)).Check();
+    EXPECT_EQ(text(ns->Get(context, name).ToLocalChecked()), "51");
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(first->SetSyntheticModuleExport(isolate(), str("unknown"), name).IsNothing());
+    EXPECT_TRUE(caught.HasCaught());
+}
+
+TEST_F(V8CompatModules, DynamicImportForwardsHostOptionsAndAttributes)
+{
+    isolate()->SetHostImportModuleDynamicallyCallback([](v8::Local<v8::Context> context, v8::Local<v8::Data> options, v8::Local<v8::Value> resource,
+                                                         v8::Local<v8::String> specifier, v8::Local<v8::FixedArray> attributes) -> v8::MaybeLocal<v8::Promise> {
+        auto* self = static_cast<V8CompatModules*>(context->GetIsolate()->GetData(0));
+        EXPECT_EQ(self->text(resource), "host.js");
+        EXPECT_EQ(self->text(specifier), "data");
+        EXPECT_EQ(attributes->Length(), 2);
+        EXPECT_EQ(self->text(attributes->Get(context, 1).As<v8::Value>()), "json");
+        auto resolver = v8::Promise::Resolver::New(context).ToLocalChecked();
+        resolver->Resolve(context, options.As<v8::PrimitiveArray>()->Get(context->GetIsolate(), 0)).Check();
+        return resolver->GetPromise();
+    });
+    auto options = v8::PrimitiveArray::New(isolate(), 1);
+    options->Set(isolate(), 0, str("loaded"));
+    v8::ScriptOrigin origin(str("host.js"), 0, 0, false, -1, {}, false, false, false, options);
+    auto script = v8::Script::Compile(context, str("import('data', {with: {type: 'json'}})"), &origin).ToLocalChecked();
+    auto result = script->Run(context).ToLocalChecked().As<v8::Promise>();
+    EXPECT_EQ(result->State(), v8::Promise::kFulfilled);
+    EXPECT_EQ(text(result->Result()), "loaded");
+}
+
+TEST_F(V8CompatModules, ErrorsReachTheHostAtTheRightStage)
+{
+    main = compile("main", "import 'unknown'");
+    {
+        v8::TryCatch caught(isolate());
+        EXPECT_TRUE(main->InstantiateModule(context, resolve).IsNothing());
+        ASSERT_TRUE(caught.HasCaught());
+        EXPECT_EQ(text(caught.Exception()), "unknown");
+        EXPECT_EQ(main->GetStatus(), v8::Module::kUninstantiated);
+    }
+    first = compile("first", "export const n = 1; throw 19");
+    main = compile("main", "import {n} from 'first'");
+    ASSERT_TRUE(main->InstantiateModule(context, resolve).FromJust());
+    auto promise = main->Evaluate(context).ToLocalChecked().As<v8::Promise>();
+    EXPECT_EQ(promise->State(), v8::Promise::kRejected);
+    EXPECT_EQ(main->GetStatus(), v8::Module::kErrored);
+    EXPECT_EQ(text(main->GetException()), "19");
+    EXPECT_TRUE(main->GetException()->StrictEquals(promise->Result()));
+}
+
+TEST_F(V8CompatModules, CyclesAndAsyncDependenciesKeepLiveBindings)
+{
+    main = compile("main", "import { f } from 'first'; import { y } from 'second';"
+                           "export function twice(n) { return n * 2 } export const x = f() + y");
+    first = compile("first", "import { twice } from 'main'; export function f() { return twice(10) }");
+    second = compile("second", "export const y = 22");
+    auto requests = main->GetModuleRequests();
+    ASSERT_EQ(requests->Length(), 2);
+    auto request = requests->Get(context, 0).As<v8::ModuleRequest>();
+    EXPECT_EQ(text(request->GetSpecifier()), "first");
+    EXPECT_EQ(request->GetSourceOffset(), 18);
+    EXPECT_EQ(main->GetModuleRequestLocation(0).GetColumnNumber(), 18);
+    ASSERT_TRUE(main->InstantiateModule(context, resolve).FromJust());
+    EXPECT_EQ(resolutions, 3);
+    EXPECT_FALSE(main->IsGraphAsync());
+    isolate()->LowMemoryNotification();
+    auto result = main->Evaluate(context).ToLocalChecked().As<v8::Promise>();
+    EXPECT_EQ(result->State(), v8::Promise::kFulfilled);
+    EXPECT_EQ(main->GetStatus(), v8::Module::kEvaluated);
+    EXPECT_EQ(text(main->GetModuleNamespace().As<v8::Object>()->Get(context, str("x")).ToLocalChecked()), "42");
+
+    first = compile("first", "export const x = await 20");
+    second = compile("second", "export const y = await Promise.resolve().then(() => 22)");
+    main = compile("main", "import {x} from 'first'; import {y} from 'second'; export const sum = x + y");
+    ASSERT_TRUE(main->InstantiateModule(context, resolve).FromJust());
+    EXPECT_TRUE(main->IsGraphAsync());
+    EXPECT_FALSE(main->HasTopLevelAwait());
+    EXPECT_TRUE(first->HasTopLevelAwait());
+    auto promise = main->Evaluate(context).ToLocalChecked().As<v8::Promise>();
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(promise->State(), v8::Promise::kFulfilled);
+    EXPECT_EQ(text(main->GetModuleNamespace().As<v8::Object>()->Get(context, str("sum")).ToLocalChecked()), "42");
+}
+
+
 TEST_F(V8CompatSafety, KeysAndPrivateSlotsDoNotLeakIntoJavaScript)
 {
     auto key = str("key");
