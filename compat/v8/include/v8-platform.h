@@ -12,6 +12,7 @@
 #include "v8-source-location.h"
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <utility>
@@ -223,6 +224,14 @@ private:
     const PagePermissions m_permissions;
 };
 
+class ZoneBackingAllocator {
+public:
+    using MallocFn = void* (*)(size_t);
+    using FreeFn = void (*)(void*);
+    virtual MallocFn GetMallocFn() const { return std::malloc; }
+    virtual FreeFn GetFreeFn() const { return std::free; }
+};
+
 class ThreadIsolatedAllocator {
 public:
     enum class Type { kPkey };
@@ -326,6 +335,11 @@ class Platform {
 public:
     virtual ~Platform() = default;
     virtual PageAllocator* GetPageAllocator() { return nullptr; }
+    virtual ZoneBackingAllocator* GetZoneBackingAllocator()
+    {
+        static ZoneBackingAllocator allocator;
+        return &allocator;
+    }
     virtual ThreadIsolatedAllocator* GetThreadIsolatedAllocator() { return nullptr; }
     virtual std::unique_ptr<ScopedBlockingCall> CreateBlockingScope(BlockingType) { return {}; }
     virtual HighAllocationThroughputObserver* GetHighAllocationThroughputObserver()

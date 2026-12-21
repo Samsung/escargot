@@ -11340,7 +11340,13 @@ TEST(V8CompatLifecycle, SplitInitializationPreservesDataAndReleasesResourcesBefo
     v8::Optional<v8::Isolate*> previous;
     if (auto* current = v8::Isolate::GetCurrent())
         previous = current;
-    auto* isolate = v8::Isolate::Allocate();
+    auto group = v8::IsolateGroup::GetDefault();
+    EXPECT_FALSE(v8::IsolateGroup::CanCreateNewGroups());
+    auto copy = group;
+    auto moved = std::move(copy);
+    EXPECT_NE(copy, moved);
+    auto* isolate = v8::Isolate::Allocate(moved);
+    EXPECT_EQ(isolate->GetGroup(), group);
     int value = 42;
     isolate->SetData(0, &value);
     EXPECT_EQ(isolate->GetData(0), &value);
@@ -11361,6 +11367,12 @@ TEST(V8CompatLifecycle, SplitInitializationPreservesDataAndReleasesResourcesBefo
         EXPECT_TRUE(isolate->IsInUse());
     }
     EXPECT_FALSE(isolate->IsInUse());
+    isolate->DiscardThreadSpecificMetadata();
+    {
+        v8::Isolate::Scope scope(isolate);
+        EXPECT_EQ(isolate->GetGroup(), moved);
+        EXPECT_EQ(isolate->GetData(0), &value);
+    }
     isolate->Deinitialize();
     EXPECT_TRUE(allocator.expired());
     v8::Isolate::Free(isolate);
@@ -13061,6 +13073,11 @@ private:
 TEST_F(V8CompatSafety, ForegroundTasksRespectThreadAndNesting)
 {
     auto platform = v8::platform::NewDefaultPlatform(2);
+    auto* allocator = platform->GetZoneBackingAllocator();
+    ASSERT_NE(allocator, nullptr);
+    auto* allocation = allocator->GetMallocFn()(128);
+    ASSERT_NE(allocation, nullptr);
+    allocator->GetFreeFn()(allocation);
     auto runner = platform->GetForegroundTaskRunner(isolate());
     auto owner = std::this_thread::get_id();
     std::vector<int> order;

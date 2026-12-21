@@ -2513,6 +2513,36 @@ private:
     StackTrace::Capture m_trace;
 };
 
+// Escargot has a single address space for isolates. As in a single-group
+// V8 build, copies refer to that group and moved-from handles are empty.
+class IsolateGroup {
+public:
+    static IsolateGroup GetDefault() { return IsolateGroup(); }
+    static bool CanCreateNewGroups() { return false; }
+    [[noreturn]] static IsolateGroup Create()
+    {
+        detail::Failure::fatal(__FILE__, __LINE__, "Multiple isolate groups are unavailable");
+    }
+    IsolateGroup(const IsolateGroup&) = default;
+    IsolateGroup& operator=(const IsolateGroup&) = default;
+    IsolateGroup(IsolateGroup&& other) noexcept
+        : m_valid(std::exchange(other.m_valid, false))
+    {
+    }
+    IsolateGroup& operator=(IsolateGroup&& other) noexcept
+    {
+        if (this != &other)
+            m_valid = std::exchange(other.m_valid, false);
+        return *this;
+    }
+    bool operator==(const IsolateGroup& other) const { return m_valid == other.m_valid; }
+    bool operator!=(const IsolateGroup& other) const { return !(*this == other); }
+
+private:
+    IsolateGroup() = default;
+    bool m_valid = true;
+};
+
 class Isolate {
 public:
     enum UseCounterFeature {
@@ -2568,8 +2598,11 @@ public:
     };
 
     static Isolate* Allocate();
+    static Isolate* Allocate(const IsolateGroup& group);
+    IsolateGroup GetGroup() const { return IsolateGroup::GetDefault(); }
     static void Initialize(Isolate* isolate, const CreateParams& params);
     static Isolate* New(const CreateParams& params = CreateParams());
+    static Isolate* New(const IsolateGroup& group, const CreateParams& params);
     static Isolate* NewFromEscargot(Escargot::VMInstanceRef* vm);
     static Isolate* GetCurrent();
     static Isolate* TryGetCurrent() { return GetCurrent(); }
@@ -2578,6 +2611,7 @@ public:
     void Enter();
     void Exit();
     bool IsInUse() const;
+    void DiscardThreadSpecificMetadata();
     ArrayBuffer::Allocator* GetArrayBufferAllocator() const;
     void Deinitialize();
     static void Free(Isolate* isolate);
@@ -2633,6 +2667,7 @@ public:
     void SetIsLoading(bool loading);
     void Freeze(bool frozen);
     void SetRAILMode(RAILMode mode);
+    void UpdateLoadStartTime();
     bool IdleNotificationDeadline(double deadlineInSeconds);
     bool IsDead();
     void SetFatalErrorHandler(FatalErrorCallback callback);

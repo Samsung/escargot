@@ -883,7 +883,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         std::shared_ptr<TaskRunner> runner;
         if (g_v8Platform) {
             auto priority = this->priority.load();
-            if (batterySaver || frozen || (idle && !loading))
+            if (batterySaver || frozen || (idle && !isLoading()))
                 priority = Priority::kBestEffort;
             if (priority != Priority::kUserBlocking)
                 runner = g_v8Platform.value()->GetForegroundTaskRunner(isolate, priority == Priority::kBestEffort ? TaskPriority::kBestEffort : TaskPriority::kUserVisible);
@@ -962,12 +962,13 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     size_t measureHandleStorage()
     {
         // The native allocation statistic covers isolate and handle table
-        // storage. These tables only shrink at an explicit low-memory GC.
+        // storage, including inactive entry stacks retained for reuse.
         size_t current = sizeof(Isolate) + sizeof(Impl) + handles.capacity() * sizeof(handles[0])
             + globals.capacity() * sizeof(globals[0])
             + freeGlobals.capacity() * sizeof(freeGlobals[0])
             + tracedGlobals.capacity() * sizeof(tracedGlobals[0])
             + wrappers.capacity() * sizeof(wrappers[0])
+            + previousIsolates.capacity() * sizeof(previousIsolates[0])
             + enteredContexts.capacity() * sizeof(enteredContexts[0]);
         peakHandleStorage = std::max(current, peakHandleStorage);
         return current;
@@ -980,7 +981,12 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::atomic<bool> batterySaver{ false };
     std::atomic<bool> frozen{ false };
     bool idle = false;
-    bool loading = false;
+    std::atomic<double> loadDeadline{ 0 };
+    bool isLoading() const
+    {
+        auto deadline = loadDeadline.load(std::memory_order_relaxed);
+        return deadline && g_v8Platform && g_v8Platform.value()->MonotonicallyIncreasingTime() < deadline;
+    }
     bool sizeModeFromPolicy = false;
     uintptr_t requestedStackLimit = 0;
     std::unordered_map<Escargot::ContextRef*, ContextSettings> contextSettings;
@@ -3745,12 +3751,24 @@ void Isolate::Deinitialize()
 
 Isolate* Isolate::Allocate()
 {
+    return Allocate(IsolateGroup::GetDefault());
+}
+
+Isolate* Isolate::Allocate(const IsolateGroup& group)
+{
+    if (group != IsolateGroup::GetDefault())
+        detail::Failure::fatal(__FILE__, __LINE__, "Cannot allocate an isolate in an empty group");
     return new Isolate();
 }
 
 Isolate* Isolate::New(const CreateParams& params)
 {
-    auto* isolate = Allocate();
+    return New(IsolateGroup::GetDefault(), params);
+}
+
+Isolate* Isolate::New(const IsolateGroup& group, const CreateParams& params)
+{
+    auto* isolate = Allocate(group);
     Initialize(isolate, params);
     return isolate;
 }
@@ -4447,7 +4465,18 @@ void Isolate::SetIdle(bool idle)
 
 void Isolate::SetIsLoading(bool loading)
 {
-    m_impl->loading = loading;
+    if (loading)
+        UpdateLoadStartTime();
+    else
+        m_impl->loadDeadline.store(0, std::memory_order_relaxed);
+}
+
+void Isolate::UpdateLoadStartTime()
+{
+    // A missed end-of-load notification must not suppress idle work
+    // indefinitely. Use the platform clock and V8's seven-second window.
+    if (g_v8Platform)
+        m_impl->loadDeadline.store(g_v8Platform.value()->MonotonicallyIncreasingTime() + 7, std::memory_order_relaxed);
 }
 
 void Isolate::SetRAILMode(RAILMode mode)
@@ -4463,7 +4492,7 @@ bool Isolate::IdleNotificationDeadline(double deadlineInSeconds)
     // Escargot has one synchronous idle pass. Do not start it after the
     // deadline or while loading visible content.
     if (g_v8Platform && deadlineInSeconds > g_v8Platform.value()->MonotonicallyIncreasingTime()
-        && (!m_impl->loading || m_impl->frozen || m_impl->priority == Priority::kBestEffort))
+        && (!m_impl->isLoading() || m_impl->frozen || m_impl->priority == Priority::kBestEffort))
         escargotVM()->enterIdleMode();
     return true;
 }
@@ -6381,6 +6410,17 @@ void Isolate::Exit()
     g_currentIsolate = m_impl->previousIsolates.back();
     m_impl->previousIsolates.pop_back();
     Escargot::V8Operations::applyStackLimit(g_nativeStackLimit, g_currentIsolate ? (*g_currentIsolate)->m_impl->requestedStackLimit : 0);
+}
+
+void Isolate::DiscardThreadSpecificMetadata()
+{
+    // Only the owner enters the VM. Other Locker users leave no thread
+    // state here. Never discard active scopes or persistent handles.
+    if (!m_impl || ownerThread() != std::this_thread::get_id() || IsInUse())
+        return;
+    m_impl->previousIsolates.shrink_to_fit();
+    m_impl->enteredContexts.shrink_to_fit();
+    m_impl->handles.shrink_to_fit();
 }
 
 bool Isolate::IsInUse() const
