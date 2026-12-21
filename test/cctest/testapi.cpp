@@ -10555,6 +10555,38 @@ TEST_F(V8CompatSafety, FunctionNamesAndReportedStack)
     caught.Reset();
 }
 
+TEST(V8CompatLifecycle, SplitInitializationPreservesDataAndReleasesResourcesBeforeFree)
+{
+    v8::Optional<v8::Isolate*> previous;
+    if (auto* current = v8::Isolate::GetCurrent())
+        previous = current;
+    auto* isolate = v8::Isolate::Allocate();
+    int value = 42;
+    isolate->SetData(0, &value);
+    EXPECT_EQ(isolate->GetData(0), &value);
+    EXPECT_EQ(isolate->GetData(1), nullptr);
+    v8::Isolate::CreateParams params;
+    params.array_buffer_allocator_shared.reset(v8::ArrayBuffer::Allocator::NewDefaultAllocator());
+    std::weak_ptr<v8::ArrayBuffer::Allocator> allocator = params.array_buffer_allocator_shared;
+    v8::Isolate::Initialize(isolate, params);
+    params.array_buffer_allocator_shared.reset();
+    EXPECT_EQ(isolate->GetData(0), &value);
+    EXPECT_EQ(v8::Isolate::GetCurrent(), previous.value_or(nullptr));
+    EXPECT_FALSE(allocator.expired());
+    {
+        v8::Isolate::Scope scope(isolate);
+        v8::HandleScope handles(isolate);
+        v8::Context::Scope context(v8::Context::New(isolate));
+        EXPECT_EQ(isolate->GetArrayBufferAllocator(), allocator.lock().get());
+        EXPECT_TRUE(isolate->IsInUse());
+    }
+    EXPECT_FALSE(isolate->IsInUse());
+    isolate->Deinitialize();
+    EXPECT_TRUE(allocator.expired());
+    v8::Isolate::Free(isolate);
+    EXPECT_EQ(v8::Isolate::GetCurrent(), previous.value_or(nullptr));
+}
+
 TEST(V8CompatLifecycle, CommandLineFlagsPreserveApplicationOptions)
 {
     char executable[] = "host";

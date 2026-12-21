@@ -597,7 +597,6 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     detail::ExtensionTemplates extensionTemplates;
     Escargot::PersistentRefHolder<Escargot::ValueRef> exception;
     ExceptionInfo exceptionInfo;
-    std::array<Optional<void*>, 4> dataSlots;
     Optional<EmbedderHeapTracer*> embedderHeapTracer;
     std::vector<TracedGlobalBase*> tracedGlobals;
     // The wrapper behind a Global remains at a stable address across moves.
@@ -637,7 +636,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     {
         // The native allocation statistic covers isolate and handle table
         // storage. These tables only shrink at an explicit low-memory GC.
-        size_t current = sizeof(Impl) + handles.capacity() * sizeof(handles[0])
+        size_t current = sizeof(Isolate) + sizeof(Impl) + handles.capacity() * sizeof(handles[0])
             + tracedGlobals.capacity() * sizeof(tracedGlobals[0])
             + wrappers.capacity() * sizeof(wrappers[0])
             + enteredContexts.capacity() * sizeof(enteredContexts[0]);
@@ -3043,9 +3042,12 @@ bool FunctionTemplate::HasInstance(Local<Value> value)
     return false;
 }
 
-Isolate::Isolate(Optional<Escargot::VMInstanceRef*> vm)
-    : m_impl(new Impl())
+Isolate::Isolate() = default;
+Isolate::~Isolate() = default;
+
+void Isolate::initializeVM(Optional<Escargot::VMInstanceRef*> vm)
 {
+    m_impl.reset(new Impl());
     if (vm.has_value()) {
         m_impl->borrowedVM = true;
         m_impl->vm.reset(vm.value());
@@ -3060,8 +3062,12 @@ Isolate::Isolate(Optional<Escargot::VMInstanceRef*> vm)
     Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_END, Impl::markEnd, m_impl.get());
 }
 
-Isolate::~Isolate()
+void Isolate::Deinitialize()
 {
+    if (!m_impl)
+        return;
+    if (IsInUse() || ownerThread() != std::this_thread::get_id())
+        std::abort();
     Escargot::V8Operations::removeInterruptHandler(escargotVM());
     if (m_impl->promiseHooksRegistered)
         escargotVM()->unregisterPromiseHook();
@@ -3121,11 +3127,26 @@ Isolate::~Isolate()
         Escargot::Globals::finalizeThread();
         g_ownsThreadInitialization = false;
     }
+    m_impl.reset();
     --g_isolateCount;
+}
+
+Isolate* Isolate::Allocate()
+{
+    return new Isolate();
 }
 
 Isolate* Isolate::New(const CreateParams& params)
 {
+    auto* isolate = Allocate();
+    Initialize(isolate, params);
+    return isolate;
+}
+
+void Isolate::Initialize(Isolate* isolate, const CreateParams& params)
+{
+    if (isolate->m_impl)
+        std::abort();
     bool optimizeForSize;
     {
         std::lock_guard<std::mutex> lock(g_platformMutex);
@@ -3144,7 +3165,7 @@ Isolate* Isolate::New(const CreateParams& params)
         }
     }
     ++g_threadIsolateCount;
-    auto* isolate = new Isolate();
+    isolate->initializeVM({});
     isolate->SetAllowAtomicsWait(params.allow_atomics_wait);
     if (optimizeForSize) {
         auto* vm = isolate->escargotVM();
@@ -3158,7 +3179,6 @@ Isolate* Isolate::New(const CreateParams& params)
     } else {
         isolate->m_impl->arrayBufferAllocator.reset(ArrayBuffer::Allocator::NewDefaultAllocator());
     }
-    return isolate;
 }
 
 Isolate* Isolate::NewFromEscargot(Escargot::VMInstanceRef* vm)
@@ -3167,7 +3187,8 @@ Isolate* Isolate::NewFromEscargot(Escargot::VMInstanceRef* vm)
     // adapter retains it without taking over process/thread initialization.
     ++g_threadIsolateCount;
     ++g_isolateCount;
-    auto* isolate = new Isolate(vm);
+    auto* isolate = Allocate();
+    isolate->initializeVM(vm);
     isolate->m_impl->arrayBufferAllocator.reset(ArrayBuffer::Allocator::NewDefaultAllocator());
     return isolate;
 }
@@ -3182,9 +3203,17 @@ Isolate* Isolate::GetCurrent()
     return g_currentIsolate.value_or(nullptr);
 }
 
+void Isolate::Free(Isolate* isolate)
+{
+    if (isolate->m_impl)
+        std::abort();
+    delete isolate;
+}
+
 void Isolate::Dispose()
 {
-    delete this;
+    Deinitialize();
+    Free(this);
 }
 
 Escargot::VMInstanceRef* Isolate::escargotVM() const
@@ -3290,14 +3319,14 @@ int Isolate::GetNumberOfDataSlots()
 
 void Isolate::SetData(uint32_t slot, void* data)
 {
-    if (slot < m_impl->dataSlots.size()) {
-        m_impl->dataSlots[slot] = data == nullptr ? Optional<void*>() : Optional<void*>(data);
+    if (slot < m_dataSlots.size()) {
+        m_dataSlots[slot] = data == nullptr ? Optional<void*>() : Optional<void*>(data);
     }
 }
 
 void* Isolate::GetData(uint32_t slot) const
 {
-    return slot < m_impl->dataSlots.size() ? m_impl->dataSlots[slot].value_or(nullptr) : nullptr;
+    return slot < m_dataSlots.size() ? m_dataSlots[slot].value_or(nullptr) : nullptr;
 }
 
 HeapProfiler* Isolate::GetHeapProfiler()

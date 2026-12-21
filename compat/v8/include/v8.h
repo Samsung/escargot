@@ -2091,6 +2091,8 @@ public:
         Scope& operator=(const Scope&) = delete;
     };
 
+    static Isolate* Allocate();
+    static void Initialize(Isolate* isolate, const CreateParams& params);
     static Isolate* New(const CreateParams& params = CreateParams());
     static Isolate* NewFromEscargot(Escargot::VMInstanceRef* vm);
     static Isolate* GetCurrent();
@@ -2101,6 +2103,8 @@ public:
     void Exit();
     bool IsInUse() const;
     ArrayBuffer::Allocator* GetArrayBufferAllocator() const;
+    void Deinitialize();
+    static void Free(Isolate* isolate);
     void Dispose();
 
     Escargot::VMInstanceRef* escargotVM() const;
@@ -2243,7 +2247,8 @@ public:
     static Escargot::ValueRef* checkGeneratedSource(Escargot::ExecutionStateRef* state, Escargot::ValueRef* input, bool function, bool codeLike);
 
 private:
-    explicit Isolate(Optional<Escargot::VMInstanceRef*> vm = {});
+    Isolate();
+    void initializeVM(Optional<Escargot::VMInstanceRef*> vm);
     ~Isolate();
     void track(Data* value);
     template <typename T>
@@ -2295,6 +2300,8 @@ private:
     friend class Exception;
     friend class ExecutionContextScope;
     struct Impl;
+    // Embedders may read and write these between Allocate and Initialize.
+    std::array<Optional<void*>, 4> m_dataSlots;
     std::unique_ptr<Impl> m_impl;
 };
 
