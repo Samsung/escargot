@@ -26,6 +26,7 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -563,6 +564,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::vector<Wrapper> wrappers;
     bool tracing = false;
     bool wrappersNeedPrune = false;
+    bool inTraceEpilogue = false;
     bool contextsNeedPrune = false;
 
     static void markStart(void* data)
@@ -590,7 +592,10 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         self->disposedContexts = 0;
         if (self->tracing) {
             EmbedderHeapTracer::TraceSummary summary;
+            self->inTraceEpilogue = true;
             self->embedderHeapTracer.value()->TraceEpilogue(&summary);
+            self->embedderBytes = summary.allocated_size;
+            self->inTraceEpilogue = false;
             self->tracing = false;
         }
     }
@@ -615,9 +620,14 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         tracer->m_markingContext = &context;
         if (!tracing) {
             tracing = true;
-            tracer->TracePrologue(EmbedderHeapTracer::kNoFlags);
-            tracer->EnterFinalPause(
-                EmbedderHeapTracer::EmbedderStackState::kMayContainHeapPointers);
+            tracer->TracePrologue(traceFlags);
+            tracer->EnterFinalPause(std::exchange(nextStackState, StackState::kMayContainHeapPointers));
+            if (embedderStackStart) {
+                for (auto* handle : tracedGlobals) {
+                    if (handle->m_stackRoot)
+                        tracer->RegisterEmbedderReference(*handle);
+                }
+            }
         }
         std::vector<std::pair<void*, void*>> references;
         for (auto& wrapper : wrappers) {
@@ -718,8 +728,45 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     Optional<ExceptionPropagationCallback> exceptionPropagation;
     bool reportingException = false;
     Optional<TryCatch*> currentTryCatch;
-    std::vector<GCCallback> gcPrologueCallbacks;
-    std::vector<GCCallback> gcEpilogueCallbacks;
+    struct GCListeners {
+        using Function = std::variant<GCCallback, GCCallbackWithData>;
+        struct Listener {
+            Function callback;
+            detail::PointerField<void> data;
+            GCType filter;
+        };
+        std::vector<Listener> listeners;
+
+        void remove(Function callback, void* data)
+        {
+            listeners.erase(std::remove_if(listeners.begin(), listeners.end(), [&](const Listener& entry) {
+                                return entry.callback == callback && entry.data.unwrap() == data;
+                            }),
+                            listeners.end());
+        }
+
+        void notify(Isolate* isolate, GCCallbackFlags flags)
+        {
+            // The collector is non-generational. Report the actual full
+            // collection even when the host requested a minor collection.
+            auto copy = listeners;
+            for (const auto& entry : copy) {
+                if (!(entry.filter & kGCTypeMarkSweepCompact))
+                    continue;
+                if (auto callback = std::get_if<GCCallback>(&entry.callback))
+                    (*callback)(isolate, kGCTypeMarkSweepCompact, flags);
+                else
+                    std::get<GCCallbackWithData>(entry.callback)(isolate, kGCTypeMarkSweepCompact, flags, entry.data.unwrap());
+            }
+        }
+    };
+    GCListeners gcPrologueCallbacks;
+    GCListeners gcEpilogueCallbacks;
+    bool collecting = false;
+    StackState nextStackState = StackState::kMayContainHeapPointers;
+    EmbedderHeapTracer::TraceFlags traceFlags = EmbedderHeapTracer::kNoFlags;
+    uintptr_t embedderStackStart = 0;
+    size_t embedderBytes = 0;
     int64_t externalAllocatedMemory = 0;
     struct Measurement {
         std::unique_ptr<MeasureMemoryDelegate> delegate;
@@ -3394,6 +3441,11 @@ void Isolate::Deinitialize()
         escargotVM()->unregisterPromiseRejectCallback();
     if (g_v8Platform.has_value())
         platform::NotifyIsolateShutdown(g_v8Platform.value(), this);
+    if (m_impl->embedderHeapTracer) {
+        Impl::markEnd(m_impl.get());
+        m_impl->embedderHeapTracer.value()->isolate_ = nullptr;
+        m_impl->embedderHeapTracer.reset();
+    }
     Escargot::Memory::removeGCMarkingListener(m_impl.get());
     Escargot::Memory::removeGCEventListener(Escargot::Memory::MARK_START, Impl::markStart, m_impl.get());
     Escargot::Memory::removeGCEventListener(Escargot::Memory::MARK_END, Impl::collectionFinished, m_impl.get());
@@ -3807,6 +3859,7 @@ void Isolate::collectObjectStatistics()
     size_t live = Escargot::V8Operations::bytecodeMemory(escargotVM());
     for (auto& entry : sizes.classes)
         live += entry.size;
+    live += std::min(m_impl->embedderBytes, SIZE_MAX - live);
     if (m_impl->trackHeapObjects)
         m_impl->objectStats = std::move(sizes.classes);
     m_impl->statsEpoch = m_impl->gcEpoch;
@@ -4099,23 +4152,47 @@ void Isolate::ContextDisposedNotification(ContextDependants dependants)
     ContextDisposedNotification(dependants == ContextDependants::kSomeDependants);
 }
 
-void Isolate::RequestGarbageCollectionForTesting(GarbageCollectionType)
+void Isolate::RequestGarbageCollectionForTesting(GarbageCollectionType type)
 {
-    // The collector has no separate young generation.
-    LowMemoryNotification();
+    RequestGarbageCollectionForTesting(type, StackState::kMayContainHeapPointers);
+}
+
+void Isolate::RequestGarbageCollectionForTesting(GarbageCollectionType, StackState stackState)
+{
+    collectGarbage(false, stackState);
+}
+
+void Isolate::collectGarbage(bool lowMemory, StackState stackState)
+{
+    if (m_impl->collecting || m_impl->inTraceEpilogue
+        || (m_impl->embedderHeapTracer && m_impl->embedderHeapTracer.value()->m_markingContext))
+        return;
+    m_impl->collecting = true;
+    auto flags = lowMemory ? kNoGCCallbackFlags : kGCCallbackFlagForced;
+    m_impl->gcPrologueCallbacks.notify(this, flags);
+    if (stackState == StackState::kNoHeapPointers && m_impl->embedderHeapTracer)
+        m_impl->embedderHeapTracer.value()->NotifyEmptyEmbedderStack();
+    m_impl->nextStackState = stackState;
+    m_impl->traceFlags = lowMemory ? EmbedderHeapTracer::kReduceMemory : EmbedderHeapTracer::kForced;
+    // Enter idle mode before the explicit collection resets the allocation
+    // count used to decide whether to prune compiled code.
+    if (lowMemory)
+        escargotVM()->enterIdleMode();
+    Escargot::Memory::gc();
+    m_impl->traceFlags = EmbedderHeapTracer::kNoFlags;
+    m_impl->nextStackState = StackState::kMayContainHeapPointers;
+    drainWeakSecondPasses();
+    m_impl->gcEpilogueCallbacks.notify(this, flags);
+    m_impl->collecting = false;
 }
 
 void Isolate::LowMemoryNotification()
 {
+    if (m_impl->collecting || m_impl->inTraceEpilogue
+        || (m_impl->embedderHeapTracer && m_impl->embedderHeapTracer.value()->m_markingContext))
+        return;
     Escargot::V8Activity activity(escargotVM(), Escargot::V8Activity::Kind::LowMemory);
-    for (GCCallback callback : m_impl->gcPrologueCallbacks) {
-        callback(this, kGCTypeMarkSweepCompact, kNoGCCallbackFlags);
-    }
-    // Idle collection also prunes compiled code. Enter it before an explicit
-    // collection resets the allocation count used by its collection guard.
-    escargotVM()->enterIdleMode();
-    Escargot::Memory::gc();
-    drainWeakSecondPasses();
+    collectGarbage(true, StackState::kMayContainHeapPointers);
     // A large, short-lived HandleScope can set a high-water mark that
     // outlives its objects. Release unused capacity on explicit pressure.
     m_impl->measureHandleStorage();
@@ -4126,37 +4203,50 @@ void Isolate::LowMemoryNotification()
     } else {
         m_impl->wrappers.shrink_to_fit();
     }
-    for (GCCallback callback : m_impl->gcEpilogueCallbacks) {
-        callback(this, kGCTypeMarkSweepCompact, kNoGCCallbackFlags);
-    }
 }
 
-void Isolate::AddGCPrologueCallback(GCCallback callback)
+void Isolate::AddGCPrologueCallback(GCCallback callback, GCType filter)
 {
-    if (callback != nullptr) {
-        m_impl->gcPrologueCallbacks.push_back(callback);
-    }
-}
-
-void Isolate::AddGCEpilogueCallback(GCCallback callback)
-{
-    if (callback != nullptr) {
-        m_impl->gcEpilogueCallbacks.push_back(callback);
-    }
+    if (callback)
+        m_impl->gcPrologueCallbacks.listeners.push_back({ callback, nullptr, filter });
 }
 
 void Isolate::RemoveGCPrologueCallback(GCCallback callback)
 {
-    auto& callbacks = m_impl->gcPrologueCallbacks;
-    callbacks.erase(std::remove(callbacks.begin(), callbacks.end(), callback),
-                    callbacks.end());
+    m_impl->gcPrologueCallbacks.remove(callback, nullptr);
+}
+
+void Isolate::AddGCPrologueCallback(GCCallbackWithData callback, void* data, GCType filter)
+{
+    if (callback)
+        m_impl->gcPrologueCallbacks.listeners.push_back({ callback, data, filter });
+}
+
+void Isolate::RemoveGCPrologueCallback(GCCallbackWithData callback, void* data)
+{
+    m_impl->gcPrologueCallbacks.remove(callback, data);
+}
+
+void Isolate::AddGCEpilogueCallback(GCCallback callback, GCType filter)
+{
+    if (callback)
+        m_impl->gcEpilogueCallbacks.listeners.push_back({ callback, nullptr, filter });
 }
 
 void Isolate::RemoveGCEpilogueCallback(GCCallback callback)
 {
-    auto& callbacks = m_impl->gcEpilogueCallbacks;
-    callbacks.erase(std::remove(callbacks.begin(), callbacks.end(), callback),
-                    callbacks.end());
+    m_impl->gcEpilogueCallbacks.remove(callback, nullptr);
+}
+
+void Isolate::AddGCEpilogueCallback(GCCallbackWithData callback, void* data, GCType filter)
+{
+    if (callback)
+        m_impl->gcEpilogueCallbacks.listeners.push_back({ callback, data, filter });
+}
+
+void Isolate::RemoveGCEpilogueCallback(GCCallbackWithData callback, void* data)
+{
+    m_impl->gcEpilogueCallbacks.remove(callback, data);
 }
 
 int64_t Isolate::AdjustAmountOfExternalAllocatedMemory(int64_t change)
@@ -4392,16 +4482,111 @@ void Isolate::DateTimeConfigurationChangeNotification(TimeZoneDetection detectio
     }
 }
 
+EmbedderHeapTracer::~EmbedderHeapTracer()
+{
+    if (auto* owner = isolate())
+        owner->SetEmbedderHeapTracer(nullptr);
+}
+
+void EmbedderHeapTracer::IterateTracedGlobalHandles(TracedGlobalHandleVisitor* visitor)
+{
+    auto* owner = isolate();
+    if (!owner || !visitor)
+        return;
+    // Stack handles are roots, not entries in the embedder's handle table.
+    // As with TracedGlobal::As, the visitor gets a view of the original slot.
+    auto& handles = owner->m_impl->tracedGlobals;
+    size_t index = 0;
+    for (size_t left = handles.size(); left && index < handles.size(); --left) {
+        auto* handle = handles[index];
+        if (!handle->m_stackRoot && !handle->IsEmpty()) {
+            if (handle->m_reference)
+                visitor->VisitTracedReference(*reinterpret_cast<const TracedReference<Value>*>(handle));
+            else
+                visitor->VisitTracedGlobalHandle(*reinterpret_cast<const TracedGlobal<Value>*>(handle));
+        }
+        if (index < handles.size() && handles[index] == handle)
+            ++index;
+    }
+}
+
+void EmbedderHeapTracer::SetStackStart(void* start)
+{
+    if (auto* owner = isolate()) {
+        NotifyEmptyEmbedderStack();
+        owner->m_impl->embedderStackStart = reinterpret_cast<uintptr_t>(start);
+    }
+}
+
+void EmbedderHeapTracer::NotifyEmptyEmbedderStack()
+{
+    if (auto* owner = isolate()) {
+        for (auto* handle : owner->m_impl->tracedGlobals)
+            handle->m_stackRoot = false;
+    }
+}
+
+void EmbedderHeapTracer::FinalizeTracing()
+{
+    auto* owner = isolate();
+    if (!owner || m_markingContext || owner->m_impl->inTraceEpilogue || !owner->m_impl->tracing)
+        return;
+    Escargot::V8Operations::finishIncrementalCollection();
+    owner->drainWeakSecondPasses();
+}
+
+void EmbedderHeapTracer::GarbageCollectionForTesting(EmbedderStackState state)
+{
+    if (auto* owner = isolate())
+        owner->RequestGarbageCollectionForTesting(Isolate::kFullGarbageCollection, state);
+}
+
+void EmbedderHeapTracer::IncreaseAllocatedSize(size_t bytes)
+{
+    auto* owner = isolate();
+    if (!owner || !bytes)
+        return;
+    auto& total = owner->m_impl->embedderBytes;
+    total += std::min(bytes, SIZE_MAX - total);
+    if (!m_markingContext && !owner->m_impl->inTraceEpilogue)
+        Escargot::V8Operations::accountEmbedderAllocation(owner->escargotVM(), bytes);
+}
+
+void EmbedderHeapTracer::DecreaseAllocatedSize(size_t bytes)
+{
+    if (auto* owner = isolate()) {
+        auto& total = owner->m_impl->embedderBytes;
+        total -= std::min(bytes, total);
+    }
+}
+
+void EmbedderHeapTracer::ResetHandleInNonTracingGC(const TracedReference<Value>& handle)
+{
+    if (isolate() && handle.m_isolate.value_or(nullptr) == isolate())
+        const_cast<TracedReference<Value>&>(handle).Reset();
+}
+
 void Isolate::SetEmbedderHeapTracer(EmbedderHeapTracer* tracer)
 {
+    if (GetEmbedderHeapTracer() == tracer)
+        return;
+    if (tracer && tracer->isolate())
+        tracer->isolate()->SetEmbedderHeapTracer(nullptr);
     // Changing holder strength allocates. Do not collect halfway through a
     // detach, before all non-finalizable handles have become roots again.
     Escargot::Memory::disableGC();
     Impl::markEnd(m_impl.get());
+    if (m_impl->embedderHeapTracer)
+        m_impl->embedderHeapTracer.value()->isolate_ = nullptr;
+    if (tracer)
+        tracer->isolate_ = this;
+    m_impl->embedderStackStart = 0;
+    m_impl->embedderBytes = 0;
     m_impl->embedderHeapTracer = tracer == nullptr
         ? Optional<EmbedderHeapTracer*>()
         : Optional<EmbedderHeapTracer*>(tracer);
     for (TracedGlobalBase* handle : m_impl->tracedGlobals) {
+        handle->m_stackRoot = false;
         handle->updateTracing(tracer != nullptr);
     }
     Escargot::Memory::enableGC();
@@ -4526,6 +4711,10 @@ void Isolate::VisitWeakHandles(PersistentHandleVisitor* visitor)
 
 void Isolate::registerTracedGlobal(TracedGlobalBase* handle)
 {
+    uintptr_t start = m_impl->embedderStackStart;
+    uintptr_t current = reinterpret_cast<uintptr_t>(&start);
+    uintptr_t address = reinterpret_cast<uintptr_t>(handle);
+    handle->m_stackRoot = start && address >= std::min(start, current) && address <= std::max(start, current);
     m_impl->tracedGlobals.push_back(handle);
     handle->updateTracing(m_impl->embedderHeapTracer.has_value());
 }
@@ -4582,7 +4771,7 @@ void Isolate::drainWeakSecondPasses()
             // Avoid a graph walk while the entire heap fits the budget.
             size_t capacity, freeBytes;
             Escargot::V8Operations::heapUsage(capacity, freeBytes);
-            checkBudget = capacity - freeBytes >= m_impl->heapBudget;
+            checkBudget = capacity - freeBytes >= m_impl->heapBudget - std::min(m_impl->heapBudget, m_impl->embedderBytes);
         }
         if (m_impl->trackHeapObjects || checkBudget)
             collectObjectStatistics();

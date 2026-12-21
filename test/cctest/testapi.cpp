@@ -12149,6 +12149,88 @@ TEST_F(V8CompatSafety, AtomicsWaitCanBeDisabledForAnIsolate)
 }
 #endif
 
+TEST_F(V8CompatSafety, CollectionCallbacksRespectFiltersAndPerRegistrationData)
+{
+    int first = 0;
+    int second = 0;
+    int skipped = 0;
+    v8::Isolate::GCCallbackWithData increment = [](v8::Isolate*, v8::GCType type, v8::GCCallbackFlags flags, void* data) {
+        EXPECT_EQ(type, v8::kGCTypeMarkSweepCompact);
+        EXPECT_TRUE(flags & v8::kGCCallbackFlagForced);
+        ++*static_cast<int*>(data);
+    };
+    isolate()->AddGCEpilogueCallback(increment, &first);
+    isolate()->AddGCEpilogueCallback(increment, &second, v8::kGCTypeMarkSweepCompact);
+    isolate()->AddGCEpilogueCallback(increment, &skipped, v8::kGCTypeScavenge);
+    isolate()->RequestGarbageCollectionForTesting(v8::Isolate::kFullGarbageCollection);
+    isolate()->RemoveGCEpilogueCallback(increment, &second);
+    isolate()->RequestGarbageCollectionForTesting(v8::Isolate::kFullGarbageCollection);
+    isolate()->RemoveGCEpilogueCallback(increment, &first);
+    isolate()->RemoveGCEpilogueCallback(increment, &skipped);
+    EXPECT_EQ(first, 2);
+    EXPECT_EQ(second, 1);
+    EXPECT_EQ(skipped, 0);
+}
+
+TEST_F(V8CompatSafety, HeapTracerVisitsDistinctSlotsAndReceivesStackState)
+{
+    using Tracer = v8::EmbedderHeapTracer;
+    class Trace final : public Tracer {
+    public:
+        void RegisterV8References(const std::vector<std::pair<void*, void*>>&) override {}
+        void TracePrologue(TraceFlags flags) override { forced |= (flags & kForced) != 0; }
+        bool AdvanceTracing(double) override { return true; }
+        bool IsTracingDone() override { return true; }
+        void EnterFinalPause(EmbedderStackState state) override { empty |= state == EmbedderStackState::kNoHeapPointers; }
+        bool forced = false;
+        bool empty = false;
+    } tracer;
+    class Visitor final : public Tracer::TracedGlobalHandleVisitor {
+    public:
+        void VisitTracedGlobalHandle(const v8::TracedGlobal<v8::Value>& ref) override { global += ref.WrapperClassId(); }
+        void VisitTracedReference(const v8::TracedReference<v8::Value>& ref) override { reference += ref.WrapperClassId(); }
+        int global = 0;
+        int reference = 0;
+    } visitor;
+    EXPECT_EQ(tracer.isolate(), nullptr);
+    isolate()->SetEmbedderHeapTracer(&tracer);
+    EXPECT_EQ(tracer.isolate(), isolate());
+    auto object = v8::Object::New(isolate());
+    v8::TracedGlobal<v8::Object> global(isolate(), object);
+    v8::TracedReference<v8::Value> reference(isolate(), object);
+    global.SetWrapperClassId(4);
+    reference.SetWrapperClassId(7);
+    tracer.IterateTracedGlobalHandles(&visitor);
+    EXPECT_EQ(visitor.global, 4);
+    EXPECT_EQ(visitor.reference, 7);
+    global.Reset();
+    reference.Reset();
+    tracer.IterateTracedGlobalHandles(&visitor);
+    EXPECT_EQ(visitor.global, 4);
+    EXPECT_EQ(visitor.reference, 7);
+    struct StackFrame {
+        v8::TracedReference<v8::Object> reference;
+        int anchor = 0;
+    } frame;
+    tracer.SetStackStart(&frame.anchor);
+    frame.reference.Reset(isolate(), object);
+    frame.reference.SetWrapperClassId(8);
+    tracer.IterateTracedGlobalHandles(&visitor);
+    EXPECT_EQ(visitor.reference, 7);
+    tracer.NotifyEmptyEmbedderStack();
+    tracer.IterateTracedGlobalHandles(&visitor);
+    EXPECT_EQ(visitor.reference, 15);
+    frame.reference.Reset();
+    tracer.SetStackStart(nullptr);
+    tracer.IncreaseAllocatedSize(256);
+    tracer.DecreaseAllocatedSize(256);
+    tracer.GarbageCollectionForTesting(Tracer::EmbedderStackState::kNoHeapPointers);
+    EXPECT_TRUE(tracer.forced);
+    EXPECT_TRUE(tracer.empty);
+    isolate()->SetEmbedderHeapTracer(nullptr);
+    EXPECT_EQ(tracer.isolate(), nullptr);
+}
+
 TEST_F(V8CompatSafety, BrowserAsyncResolverCopiesTracedHandles)
 {
     V8TestHeapTracer tracer;

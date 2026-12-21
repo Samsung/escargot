@@ -254,6 +254,21 @@ void V8Operations::setAllowAtomicsWait(VMInstanceRef* vm, bool allow)
         data->allowAtomicsWait = allow;
 }
 
+void V8Operations::finishIncrementalCollection()
+{
+    if (GC_is_incremental_mode() && !GC_is_disabled()) {
+        while (GC_collect_a_little()) {}
+        GC_invoke_finalizers();
+    }
+}
+
+void V8Operations::accountEmbedderAllocation(VMInstanceRef* vm, size_t bytes)
+{
+    auto* instance = toImpl(vm);
+    instance->collectGarbageForExternalAllocation(bytes);
+    instance->accountExternalAllocation(bytes);
+}
+
 void V8Operations::setActivityListener(VMInstanceRef* vm, V8Activity::Listener listener, void* data)
 {
     if (auto entry = toImpl(vm)->v8Data()) {

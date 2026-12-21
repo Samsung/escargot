@@ -117,13 +117,13 @@ template <typename T, typename M = NonCopyablePersistentTraits<T>>
 class Persistent;
 template <typename T>
 using PersistentBase = Global<T>;
-template <typename T>
+template <typename T, bool reference = false>
 class TracedGlobal;
 using TracedReferenceBase = TracedGlobalBase;
 template <typename T>
-using BasicTracedReference = TracedGlobal<T>;
+using BasicTracedReference = TracedGlobal<T, true>;
 template <typename T>
-using TracedReference = TracedGlobal<T>;
+using TracedReference = BasicTracedReference<T>;
 
 namespace internal {
 // Node-API passes Locals through a single pointer-sized slot and copies the
@@ -205,8 +205,8 @@ public:
 
     template <typename U>
     static Local<T> New(Isolate* isolate, const Global<U>& global);
-    template <typename U>
-    static Local<T> New(Isolate* isolate, const TracedGlobal<U>& global);
+    template <typename U, bool reference>
+    static Local<T> New(Isolate* isolate, const TracedGlobal<U, reference>& global);
     static Local<T> New(Isolate* isolate, Local<T> value);
 
 private:
@@ -1323,8 +1323,8 @@ public:
 
     template <typename U>
     void Set(const Global<U>& handle) const { Set(handle.Get(m_isolate)); }
-    template <typename U>
-    void Set(const TracedGlobal<U>& handle) const { Set(handle.Get(m_isolate)); }
+    template <typename U, bool reference>
+    void Set(const TracedGlobal<U, reference>& handle) const { Set(handle.Get(m_isolate)); }
     template <typename Handle>
     void SetNonEmpty(const Handle& handle) const { Set(handle); }
     void SetUndefined() const { *m_slot = Escargot::ValueRef::createUndefined(); }
@@ -2007,12 +2007,31 @@ struct ModifyCodeGenerationFromStringsResult {
 
 enum GCType {
     kGCTypeScavenge = 1 << 0,
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
     kGCTypeMarkSweepCompact = 1 << 1,
     kGCTypeIncrementalMarking = 1 << 2,
     kGCTypeProcessWeakCallbacks = 1 << 3,
+    kGCTypeAll = (1 << 4) - 1,
+#else
+    kGCTypeMinorMarkSweep = 1 << 1,
+    kGCTypeMarkSweepCompact = 1 << 2,
+    kGCTypeIncrementalMarking = 1 << 3,
+    kGCTypeProcessWeakCallbacks = 1 << 4,
+    kGCTypeAll = (1 << 5) - 1,
+#endif
 };
-enum GCCallbackFlags { kNoGCCallbackFlags = 0 };
-using GCCallback = void (*)(Isolate*, GCType, GCCallbackFlags);
+enum GCCallbackFlags {
+    kNoGCCallbackFlags = 0,
+    kGCCallbackFlagConstructRetainedObjectInfos = 1 << 1,
+    kGCCallbackFlagForced = 1 << 2,
+    kGCCallbackFlagSynchronousPhantomCallbackProcessing = 1 << 3,
+    kGCCallbackFlagCollectAllAvailableGarbage = 1 << 4,
+    kGCCallbackFlagCollectAllExternalMemory = 1 << 5,
+    kGCCallbackScheduleIdleGarbageCollection = 1 << 6,
+};
+using GCCallback = void (*)(GCType, GCCallbackFlags);
+enum class StackState { kMayContainHeapPointers,
+                        kNoHeapPointers };
 using NearHeapLimitCallback = size_t (*)(void*, size_t, size_t);
 enum class MicrotasksPolicy { kExplicit,
                               kScoped,
@@ -2419,10 +2438,16 @@ public:
     using AtomicsWaitCallback = void (*)(AtomicsWaitEvent, Local<SharedArrayBuffer>, size_t, int64_t, double, AtomicsWaitWakeHandle*, void*);
     void SetAtomicsWaitCallback(AtomicsWaitCallback callback, void* data);
     void RunMicrotasks() { PerformMicrotaskCheckpoint(); }
-    void AddGCPrologueCallback(GCCallback callback);
-    void AddGCEpilogueCallback(GCCallback callback);
+    using GCCallback = void (*)(Isolate*, GCType, GCCallbackFlags);
+    using GCCallbackWithData = void (*)(Isolate*, GCType, GCCallbackFlags, void*);
+    void AddGCPrologueCallback(GCCallback callback, GCType filter = kGCTypeAll);
+    void AddGCPrologueCallback(GCCallbackWithData callback, void* data = nullptr, GCType filter = kGCTypeAll);
+    void AddGCEpilogueCallback(GCCallback callback, GCType filter = kGCTypeAll);
+    void AddGCEpilogueCallback(GCCallbackWithData callback, void* data = nullptr, GCType filter = kGCTypeAll);
     void RemoveGCPrologueCallback(GCCallback callback);
+    void RemoveGCPrologueCallback(GCCallbackWithData callback, void* data = nullptr);
     void RemoveGCEpilogueCallback(GCCallback callback);
+    void RemoveGCEpilogueCallback(GCCallbackWithData callback, void* data = nullptr);
     int64_t AdjustAmountOfExternalAllocatedMemory(int64_t change);
     void SetStackLimit(uintptr_t stackLimit);
     void DateTimeConfigurationChangeNotification(TimeZoneDetection detection);
@@ -2436,6 +2461,7 @@ public:
     enum GarbageCollectionType { kFullGarbageCollection,
                                  kMinorGarbageCollection };
     void RequestGarbageCollectionForTesting(GarbageCollectionType type);
+    void RequestGarbageCollectionForTesting(GarbageCollectionType type, StackState stackState);
     void LowMemoryNotification();
     class SuppressMicrotaskExecutionScope {
     public:
@@ -2585,6 +2611,7 @@ private:
     void visitHeapRoots(const std::function<void(Data*)>& visitor);
     void scheduleMeasurements();
     void completeMeasurements();
+    void collectGarbage(bool lowMemory, StackState stackState);
     void collectObjectStatistics();
     detail::RuntimeStats& runtimeStats();
     void configureHeapBudget(const ResourceConstraints& constraints);
@@ -3801,6 +3828,10 @@ public:
     }
 
 protected:
+    explicit TracedGlobalBase(bool reference)
+        : m_reference(reference)
+    {
+    }
     struct Finalizer {
         Optional<TracedGlobalBase*> owner;
         Isolate* isolate;
@@ -3837,6 +3868,7 @@ protected:
 
     void copyFrom(const TracedGlobalBase& other)
     {
+        m_reference = other.m_reference;
         // V8 forbids copying handles with finalization callbacks.
         if (other.m_finalizer.has_value())
             std::abort();
@@ -3850,6 +3882,7 @@ protected:
 
     void moveFrom(TracedGlobalBase& other)
     {
+        m_reference = other.m_reference;
         if (other.m_isolate.has_value()) {
             other.m_isolate.value()->unregisterTracedGlobal(&other);
         }
@@ -3874,30 +3907,37 @@ protected:
     friend class Isolate;
     std::unique_ptr<Data> m_value;
     Optional<Finalizer*> m_finalizer;
+    friend class EmbedderHeapTracer;
+    bool m_reference = false;
+    bool m_stackRoot = false;
     bool m_weakened = false;
     std::atomic<bool> m_hasSlot{ false };
     uint16_t m_wrapperClassId = 0;
 };
 
-template <typename T>
+template <typename T, bool reference>
 class TracedGlobal final : public TracedGlobalBase {
 public:
-    TracedGlobal() = default;
-    TracedGlobal(Isolate* isolate, Local<T> value)
-        : TracedGlobalBase(isolate, value)
+    TracedGlobal()
+        : TracedGlobalBase(reference)
     {
+    }
+    TracedGlobal(Isolate* isolate, Local<T> value)
+        : TracedGlobalBase(reference)
+    {
+        Reset(isolate, value);
     }
     TracedGlobal(const TracedGlobal&) = default;
     TracedGlobal& operator=(const TracedGlobal&) = default;
     TracedGlobal(TracedGlobal&&) = default;
     TracedGlobal& operator=(TracedGlobal&&) = default;
     template <typename U, typename = typename std::enable_if<std::is_convertible<U*, T*>::value>::type>
-    TracedGlobal(const TracedGlobal<U>& other)
+    TracedGlobal(const TracedGlobal<U, reference>& other)
         : TracedGlobalBase(other)
     {
     }
     template <typename U, typename = typename std::enable_if<std::is_convertible<U*, T*>::value>::type>
-    TracedGlobal& operator=(const TracedGlobal<U>& other)
+    TracedGlobal& operator=(const TracedGlobal<U, reference>& other)
     {
         TracedGlobalBase::operator=(other);
         return *this;
@@ -3907,13 +3947,13 @@ public:
         return IsEmpty() ? Local<T>() : isolate->adoptLocal(static_cast<T*>(m_value->clone()));
     }
     template <typename U>
-    TracedGlobal<U>& As() const
+    TracedGlobal<U, reference>& As() const
     {
         static_assert(std::is_base_of<U, T>::value || std::is_base_of<T, U>::value,
                       "invalid traced handle cast");
         // As in V8, As is a view of the same handle. All state and finalizer
         // operations live in the common base and do not depend on T.
-        return reinterpret_cast<TracedGlobal<U>&>(const_cast<TracedGlobal&>(*this));
+        return reinterpret_cast<TracedGlobal<U, reference>&>(const_cast<TracedGlobal&>(*this));
     }
 };
 
@@ -3922,20 +3962,36 @@ public:
     enum TraceFlags : uint64_t { kNoFlags = 0,
                                  kReduceMemory = 1,
                                  kForced = 4 };
-    enum class EmbedderStackState { kMayContainHeapPointers,
-                                    kNoHeapPointers };
+    using EmbedderStackState = StackState;
+    class TracedGlobalHandleVisitor {
+    public:
+        virtual ~TracedGlobalHandleVisitor() = default;
+        virtual void VisitTracedGlobalHandle(const TracedGlobal<Value>&) {}
+        virtual void VisitTracedReference(const TracedReference<Value>&) {}
+    };
     struct TraceSummary {
         double time = 0;
         size_t allocated_size = 0;
     };
-    virtual ~EmbedderHeapTracer() = default;
+    virtual ~EmbedderHeapTracer();
+    Isolate* isolate() const { return isolate_.unwrap(); }
+    void IterateTracedGlobalHandles(TracedGlobalHandleVisitor* visitor);
+    void SetStackStart(void* start);
+    void NotifyEmptyEmbedderStack();
+    void FinalizeTracing();
+    void GarbageCollectionForTesting(EmbedderStackState state);
+    void IncreaseAllocatedSize(size_t bytes);
+    void DecreaseAllocatedSize(size_t bytes);
+    virtual bool IsRootForNonTracingGC(const TracedReference<Value>&) { return true; }
+    virtual bool IsRootForNonTracingGC(const TracedGlobal<Value>&) { return true; }
+    virtual void ResetHandleInNonTracingGC(const TracedReference<Value>& handle);
     virtual void RegisterV8References(
         const std::vector<std::pair<void*, void*>>& embedderFields)
         = 0;
-    virtual void TracePrologue(TraceFlags flags) = 0;
+    virtual void TracePrologue(TraceFlags) {}
     virtual bool AdvanceTracing(double deadlineInMs) = 0;
     virtual bool IsTracingDone() = 0;
-    virtual void TraceEpilogue(TraceSummary* summary) = 0;
+    virtual void TraceEpilogue(TraceSummary*) {}
     virtual void EnterFinalPause(EmbedderStackState stackState) = 0;
     void RegisterEmbedderReference(const TracedGlobalBase& handle)
     {
@@ -3944,6 +4000,9 @@ public:
             m_markingContext.value()->mark(value.value());
         }
     }
+
+protected:
+    detail::PointerField<Isolate> isolate_;
 
 private:
     Optional<Escargot::Memory::GCMarkingContext*> m_markingContext;
@@ -3965,8 +4024,8 @@ Local<T> Local<T>::New(Isolate* isolate, const Global<U>& global)
 }
 
 template <typename T>
-template <typename U>
-Local<T> Local<T>::New(Isolate* isolate, const TracedGlobal<U>& global)
+template <typename U, bool reference>
+Local<T> Local<T>::New(Isolate* isolate, const TracedGlobal<U, reference>& global)
 {
     return Local<T>::Cast(global.Get(isolate));
 }

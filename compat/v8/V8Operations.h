@@ -223,6 +223,8 @@ public:
                            Terminated,
                            Stopped,
                            NotEqual };
+    static void finishIncrementalCollection();
+    static void accountEmbedderAllocation(VMInstanceRef* vm, size_t bytes);
     static void setActivityListener(VMInstanceRef* vm, V8Activity::Listener listener, void* data);
     using UseCounterCallback = void (*)(VMInstanceRef*, unsigned);
     static void setUseCounterCallback(VMInstanceRef* vm, UseCounterCallback callback);
