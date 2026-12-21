@@ -10989,15 +10989,44 @@ TEST(V8CompatLifecycle, SizeFlagRespectsThreadOwnership)
     auto* isolated = v8::Isolate::New(params);
     EXPECT_EQ(GC_get_free_space_divisor(), host);
     EXPECT_TRUE(isolated->escargotVM()->config() & sizeFlag);
+    isolated->EnableMemorySavingsMode();
+    isolated->DisableMemorySavingsMode();
+    EXPECT_TRUE(isolated->escargotVM()->config() & sizeFlag);
     isolated->Dispose();
     const auto hostConfig = g_instance->config();
     auto* borrowed = v8::Isolate::NewFromEscargot(g_instance.get());
+    borrowed->SetMemorySaverMode(true);
+    borrowed->IsolateInBackgroundNotification();
     EXPECT_EQ(borrowed->escargotVM()->config(), hostConfig);
     EXPECT_EQ(GC_get_free_space_divisor(), host);
     borrowed->Dispose();
     v8::V8::SetFlagsFromString(flags, sizeof(flags) - 1);
     EXPECT_EQ(workerDivisor(false), baseline);
     EXPECT_TRUE(v8::V8::Dispose());
+}
+
+TEST_F(V8CompatSafety, MemoryHintsComposeWithoutChangingCollectorPolicy)
+{
+    auto* vm = isolate()->escargotVM();
+    auto original = vm->config();
+    auto divisor = GC_get_free_space_divisor();
+    constexpr auto flag = static_cast<size_t>(VMInstanceRef::ConfigFlag::OptimizeForSize);
+    EXPECT_FALSE(isolate()->IsDead());
+    EXPECT_FALSE(isolate()->HasPendingBackgroundTasks());
+    isolate()->SetMemorySaverMode(true);
+    EXPECT_EQ(original | flag, vm->config());
+    auto answer = eval("(()=>{ const base = 40; return () => base + 2 })()");
+    isolate()->IsolateInBackgroundNotification();
+    isolate()->SetMemorySaverMode(false);
+    EXPECT_EQ(original | flag, vm->config());
+    isolate()->Freeze(true);
+    isolate()->IsolateInForegroundNotification();
+    EXPECT_EQ(original | flag, vm->config());
+    isolate()->LowMemoryNotification();
+    isolate()->Freeze(false);
+    EXPECT_EQ(original, vm->config());
+    EXPECT_EQ(42, answer.As<v8::Function>()->Call(context, context->Global(), 0, nullptr).ToLocalChecked()->Int32Value(context).FromJust());
+    EXPECT_EQ(divisor, GC_get_free_space_divisor());
 }
 
 TEST(V8CompatLifecycle, BorrowHostPlatformOnWorker)

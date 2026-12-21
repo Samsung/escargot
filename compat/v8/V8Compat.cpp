@@ -766,6 +766,13 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     size_t phantomResets = 0;
     int disposedContexts = 0;
     std::atomic<MemoryPressureLevel> pressure{ MemoryPressureLevel::kNone };
+    std::atomic<Priority> priority{ Priority::kUserBlocking };
+    std::atomic<bool> memorySaver{ false };
+    std::atomic<bool> batterySaver{ false };
+    std::atomic<bool> frozen{ false };
+    bool idle = false;
+    bool loading = false;
+    bool sizeModeFromPolicy = false;
     uintptr_t requestedStackLimit = 0;
     std::unordered_map<Escargot::ContextRef*, ContextSettings> contextSettings;
     std::function<ModifyCodeGenerationFromStringsResult(Local<Context>, Local<Value>, bool)> modifyCodeGeneration;
@@ -826,6 +833,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
             tasks.swap(impl.interrupts);
         }
         // Embedders may request more interrupts or termination from a callback.
+        isolate->updateMemoryPolicy();
         isolate->handleMemoryPressure();
         for (const auto& task : tasks)
             task.callback(isolate, task.data.value_or(nullptr));
@@ -3620,7 +3628,17 @@ void Isolate::scheduleMeasurements()
         }))
         return;
     m_impl->measurementPosted = true;
-    auto runner = g_v8Platform ? g_v8Platform.value()->GetForegroundTaskRunner(this) : nullptr;
+    std::shared_ptr<TaskRunner> runner;
+    if (g_v8Platform) {
+        auto priority = m_impl->priority.load();
+        if (m_impl->batterySaver || m_impl->frozen || (m_impl->idle && !m_impl->loading))
+            priority = Priority::kBestEffort;
+        if (priority != Priority::kUserBlocking)
+            runner = g_v8Platform.value()->GetForegroundTaskRunner(this, priority == Priority::kBestEffort ? TaskPriority::kBestEffort : TaskPriority::kUserVisible);
+        // Older embedders implement only the single-argument overload.
+        if (!runner)
+            runner = g_v8Platform.value()->GetForegroundTaskRunner(this);
+    }
     if (!runner) {
         // Hosts without a foreground runner drive completion at a checkpoint.
         EnqueueMicrotask([](void*) {
@@ -3789,6 +3807,91 @@ void Isolate::recordPhantomReset() { ++m_impl->phantomResets; }
 size_t Isolate::NumberOfPhantomHandleResetsSinceLastCall() { return std::exchange(m_impl->phantomResets, 0); }
 void Isolate::ClearKeptObjects() { Escargot::V8Operations::clearKeptObjects(escargotVM()); }
 void Isolate::SetAllowAtomicsWait(bool allow) { Escargot::V8Operations::setAllowAtomicsWait(escargotVM(), allow); }
+
+void Isolate::SetPriority(Priority priority)
+{
+    if (m_impl->priority.exchange(priority) != priority)
+        updateMemoryPolicy();
+}
+
+void Isolate::SetMemorySaverMode(bool enabled)
+{
+    if (m_impl->memorySaver.exchange(enabled) != enabled)
+        updateMemoryPolicy();
+}
+
+void Isolate::Freeze(bool frozen)
+{
+    if (m_impl->frozen.exchange(frozen) != frozen)
+        updateMemoryPolicy();
+}
+
+void Isolate::updateMemoryPolicy()
+{
+    if (m_impl->borrowedVM)
+        return;
+    if (ownerThread() != std::this_thread::get_id()) {
+        Escargot::V8Operations::requestInterrupt(escargotVM());
+        return;
+    }
+    // Keep a command-line or host setting intact when the last transient
+    // request is withdrawn. Never retune the thread's shared collector.
+    auto* vm = escargotVM();
+    constexpr size_t sizeFlag = static_cast<size_t>(Escargot::VMInstanceRef::ConfigFlag::OptimizeForSize);
+    bool compact = m_impl->memorySaver || m_impl->frozen || m_impl->priority == Priority::kBestEffort;
+    if (compact && !(vm->config() & sizeFlag)) {
+        m_impl->sizeModeFromPolicy = true;
+        vm->setConfig(vm->config() | sizeFlag);
+    } else if (!compact && m_impl->sizeModeFromPolicy) {
+        m_impl->sizeModeFromPolicy = false;
+        vm->setConfig(vm->config() & ~sizeFlag);
+    }
+}
+
+void Isolate::SetBatterySaverMode(bool enabled)
+{
+    m_impl->batterySaver = enabled;
+}
+
+void Isolate::SetIdle(bool idle)
+{
+    m_impl->idle = idle;
+}
+
+void Isolate::SetIsLoading(bool loading)
+{
+    m_impl->loading = loading;
+}
+
+void Isolate::SetRAILMode(RAILMode mode)
+{
+    SetIdle(mode == PERFORMANCE_IDLE);
+    SetIsLoading(mode == PERFORMANCE_LOAD);
+}
+
+bool Isolate::IdleNotificationDeadline(double deadlineInSeconds)
+{
+    if (ownerThread() != std::this_thread::get_id())
+        return false;
+    // Escargot has one synchronous idle pass. Do not start it after the
+    // deadline or while loading visible content.
+    if (g_v8Platform && deadlineInSeconds > g_v8Platform.value()->MonotonicallyIncreasingTime()
+        && (!m_impl->loading || m_impl->frozen || m_impl->priority == Priority::kBestEffort))
+        escargotVM()->enterIdleMode();
+    return true;
+}
+
+bool Isolate::IsDead()
+{
+    return !m_impl;
+}
+
+bool Isolate::HasPendingBackgroundTasks()
+{
+    // Stream and cache tasks are driven by the embedder. The VM's own
+    // async waiters require foreground work to settle their promises.
+    return escargotVM()->hasPendingJobFromAnotherThread();
+}
 
 void Isolate::MemoryPressureNotification(MemoryPressureLevel level)
 {
@@ -4665,6 +4768,9 @@ void MicrotaskQueue::PerformCheckpoint(Isolate* isolate)
     } active(*m_impl, isolate->m_impl->runningMicrotasks);
     isolate->drainWeakSecondPasses();
     HandleScope handles(isolate);
+    auto* vm = isolate->escargotVM();
+    if (vm->hasPendingJobFromAnotherThread() && vm->hasCompletedJobFromAnotherThread())
+        vm->executePendingJobFromAnotherThread();
     auto* queue = m_impl->queue.get();
     while (queue->hasNextJob()) {
         auto result = queue->executeNext(isolate->escargotVM());

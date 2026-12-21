@@ -1987,6 +1987,13 @@ private:
     size_t m_available = 0;
 };
 
+enum RAILMode : unsigned {
+    PERFORMANCE_RESPONSE,
+    PERFORMANCE_ANIMATION,
+    PERFORMANCE_IDLE,
+    PERFORMANCE_LOAD
+};
+
 enum class MemoryPressureLevel { kNone,
                                  kModerate,
                                  kCritical };
@@ -2344,6 +2351,23 @@ public:
     bool GetHeapSpaceStatistics(HeapSpaceStatistics* statistics, size_t index) const;
     bool GetHeapCodeAndMetadataStatistics(HeapCodeStatistics* statistics) const;
     size_t NumberOfPhantomHandleResetsSinceLastCall();
+    enum class Priority { kBestEffort,
+                          kUserVisible,
+                          kUserBlocking };
+    void SetPriority(Priority priority);
+    void IsolateInForegroundNotification() { SetPriority(Priority::kUserBlocking); }
+    void IsolateInBackgroundNotification() { SetPriority(Priority::kBestEffort); }
+    void SetMemorySaverMode(bool enabled);
+    void EnableMemorySavingsMode() { SetMemorySaverMode(true); }
+    void DisableMemorySavingsMode() { SetMemorySaverMode(false); }
+    void SetBatterySaverMode(bool enabled);
+    void SetIdle(bool idle);
+    void SetIsLoading(bool loading);
+    void Freeze(bool frozen);
+    void SetRAILMode(RAILMode mode);
+    bool IdleNotificationDeadline(double deadlineInSeconds);
+    bool IsDead();
+    bool HasPendingBackgroundTasks();
     void MemoryPressureNotification(MemoryPressureLevel level);
     int ContextDisposedNotification(bool dependentContext = true);
     void ContextDisposedNotification(ContextDependants dependants);
@@ -2496,6 +2520,7 @@ private:
     void unregisterGlobal();
     void recordPhantomReset();
     void handleMemoryPressure();
+    void updateMemoryPolicy();
     void visitHandles(PersistentHandleVisitor* visitor, bool weakOnly);
     size_t handleCount() const;
     std::shared_ptr<ArrayBuffer::Allocator> arrayBufferAllocator() const;
@@ -4048,6 +4073,7 @@ private:
 
 class V8 {
 public:
+    static bool InitializeICU(const char* dataFile = nullptr) { return InitializeICUDefaultLocation(nullptr, dataFile); }
     static bool InitializeICUDefaultLocation(const char* executable, const char* dataFile = nullptr);
     static void InitializeExternalStartupData(const char* directory);
     static void InitializePlatform(Platform* platform);
