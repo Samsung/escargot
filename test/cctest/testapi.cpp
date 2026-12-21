@@ -11622,6 +11622,44 @@ static v8::Local<v8::Value> evalNested(v8::Local<v8::Context> target, const char
     return v8::Script::Compile(target, text).ToLocalChecked()->Run(target).ToLocalChecked();
 }
 
+TEST_F(V8CompatSafety, ExceptionPropagationPreservesOriginalAndIdentifiesCallback)
+{
+    auto base = v8::FunctionTemplate::New(isolate());
+    auto child = v8::FunctionTemplate::New(isolate());
+    child->Inherit(base);
+    auto method = v8::FunctionTemplate::New(isolate(), [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        auto* owner = info.GetIsolate();
+        auto message = v8::String::NewFromUtf8Literal(owner, "original");
+        owner->ThrowException(info.Length() ? message.As<v8::Value>() : v8::Exception::Error(message));
+    });
+    method->SetClassName(str("read"));
+    method->SetInterfaceName(str("Host"));
+    method->SetExceptionContext(v8::ExceptionContext::kOperation);
+    child->InstanceTemplate()->Set(str("operation"), method);
+    auto instance = child->InstanceTemplate()->NewInstance(context).ToLocalChecked();
+    EXPECT_TRUE(base->HasInstance(instance));
+    EXPECT_FALSE(base->IsLeafTemplateForApiObject(instance));
+    EXPECT_TRUE(child->IsLeafTemplateForApiObject(instance));
+    context->Global()->Set(context, str("host"), instance).Check();
+
+    int calls = 0;
+    isolate()->SetData(0, &calls);
+    isolate()->SetExceptionPropagationCallback([](v8::ExceptionPropagationMessage message) {
+        auto* owner = message.GetIsolate();
+        ++*static_cast<int*>(owner->GetData(0));
+        EXPECT_EQ(message.GetExceptionContext(), v8::ExceptionContext::kOperation);
+        EXPECT_TRUE(message.GetException()->IsNativeError());
+        EXPECT_TRUE(message.GetInterfaceName()->StrictEquals(v8::String::NewFromUtf8Literal(owner, "Host")));
+        EXPECT_TRUE(message.GetPropertyName()->StrictEquals(v8::String::NewFromUtf8Literal(owner, "read")));
+        owner->ThrowException(v8::String::NewFromUtf8Literal(owner, "ignored"));
+    });
+    EXPECT_EQ(text(eval("try{host.operation()}catch(e){e.message}")), "original");
+    EXPECT_EQ(text(eval("try{host.operation(1)}catch(e){e}")), "original");
+    EXPECT_EQ(calls, 1);
+    isolate()->SetExceptionPropagationCallback(nullptr);
+    isolate()->SetData(0, nullptr);
+}
+
 TEST_F(V8CompatSafety, StackGuardFollowsNestedIsolateScopes)
 {
     uintptr_t here = reinterpret_cast<uintptr_t>(&here);

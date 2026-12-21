@@ -1712,6 +1712,53 @@ public:
     Escargot::ObjectTemplateRef* escargotObjectTemplate() const;
 };
 
+enum class ExceptionContext : uint32_t {
+    kUnknown,
+    kConstructor,
+    kOperation,
+    kAttributeGet,
+    kAttributeSet,
+    kIndexedQuery,
+    kIndexedGetter,
+    kIndexedDescriptor,
+    kIndexedSetter,
+    kIndexedDefiner,
+    kIndexedDeleter,
+    kNamedQuery,
+    kNamedGetter,
+    kNamedDescriptor,
+    kNamedSetter,
+    kNamedDefiner,
+    kNamedDeleter,
+    kNamedEnumerator,
+};
+
+class ExceptionPropagationMessage {
+public:
+    ExceptionPropagationMessage(Isolate* isolate, Local<Object> exception, Local<String> interfaceName,
+                                Local<String> propertyName, ExceptionContext context)
+        : m_isolate(isolate)
+        , m_exception(exception)
+        , m_interfaceName(interfaceName)
+        , m_propertyName(propertyName)
+        , m_context(context)
+    {
+    }
+    Isolate* GetIsolate() const { return m_isolate; }
+    Local<Object> GetException() const { return m_exception; }
+    Local<String> GetInterfaceName() const { return m_interfaceName; }
+    Local<String> GetPropertyName() const { return m_propertyName; }
+    ExceptionContext GetExceptionContext() const { return m_context; }
+
+private:
+    Isolate* m_isolate;
+    Local<Object> m_exception;
+    Local<String> m_interfaceName;
+    Local<String> m_propertyName;
+    ExceptionContext m_context;
+};
+using ExceptionPropagationCallback = void (*)(ExceptionPropagationMessage);
+
 class FunctionTemplate : public Template {
 public:
     static FunctionTemplate* Cast(v8::Data* value) { return static_cast<FunctionTemplate*>(value); }
@@ -1738,6 +1785,9 @@ public:
     Local<ObjectTemplate> InstanceTemplate();
     Local<ObjectTemplate> PrototypeTemplate();
     void SetClassName(Local<String> name);
+    void SetInterfaceName(Local<String> name);
+    void SetExceptionContext(ExceptionContext context);
+    bool IsLeafTemplateForApiObject(Local<Value> value) const;
     void SetLength(int length);
     void ReadOnlyPrototype();
     void Inherit(Local<FunctionTemplate> parent);
@@ -2293,6 +2343,7 @@ public:
         return ThrowError(String::NewFromUtf8Literal(this, message));
     }
     void SetPrepareStackTraceCallback(PrepareStackTraceCallback callback);
+    void SetExceptionPropagationCallback(ExceptionPropagationCallback callback);
     void SetCaptureStackTraceForUncaughtExceptions(bool capture, int frameLimit = 10,
                                                    StackTrace::StackTraceOptions options = StackTrace::kOverview);
     void SetEmbedderHeapTracer(EmbedderHeapTracer* tracer);

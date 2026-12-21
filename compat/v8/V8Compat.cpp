@@ -227,6 +227,77 @@ struct CallbackData {
     Optional<Escargot::FunctionTemplateRef*> receiver;
     Optional<Escargot::FunctionTemplateRef*> functionTemplate;
     bool acceptAnyReceiver = true;
+    Optional<Escargot::StringRef*> interfaceName{};
+    Optional<Escargot::StringRef*> className{};
+    ExceptionContext exceptionContext = ExceptionContext::kUnknown;
+};
+
+// Propagation is synchronous with ThrowException, even if a native TryCatch
+// consumes the exception before the callback returns. Keep the active API
+// entry on the stack so nested JavaScript calls report their own metadata.
+struct ApiExceptionScope;
+thread_local Optional<ApiExceptionScope*> g_apiExceptionScope;
+
+struct ApiExceptionScope {
+    Optional<ApiExceptionScope*> previous = g_apiExceptionScope;
+    size_t depth = g_callbackDepth;
+    Isolate* isolate;
+    ExceptionContext context;
+    Optional<CallbackData*> function;
+    Optional<Escargot::ObjectRef*> holder;
+    Optional<Escargot::ValueRef*> key;
+
+    ApiExceptionScope(CallbackData* data, bool constructing)
+        : isolate(data->isolate)
+        , context(constructing ? ExceptionContext::kConstructor : data->exceptionContext)
+        , function(data)
+    {
+        g_apiExceptionScope = this;
+    }
+    ApiExceptionScope(Isolate* owner, ExceptionContext kind, Escargot::ObjectRef* object, Optional<Escargot::ValueRef*> name)
+        : isolate(owner)
+        , context(kind)
+        , holder(object)
+        , key(name)
+    {
+        g_apiExceptionScope = this;
+    }
+    ~ApiExceptionScope()
+    {
+        g_apiExceptionScope = previous;
+    }
+
+    void report(ExceptionPropagationCallback callback, Local<Object> exception)
+    {
+        HandleScope handles(isolate);
+        TryCatch ignore(isolate);
+        auto interfaceName = String::Empty(isolate);
+        auto propertyName = interfaceName;
+        if (function) {
+            auto* data = function.value();
+            if (data->interfaceName)
+                interfaceName = isolate->wrapValue(data->interfaceName.value()).As<String>();
+            if (data->className)
+                propertyName = isolate->wrapValue(data->className.value()).As<String>();
+        } else if (holder) {
+            interfaceName = isolate->wrapValue(holder.value()).As<Object>()->GetConstructorName();
+            if (key) {
+                auto name = isolate->wrapValue(key.value());
+                if (name->IsSymbol()) {
+                    auto description = name.As<Symbol>()->Description(isolate);
+                    if (description->IsString()) {
+                        auto left = String::NewFromUtf8Literal(isolate, "[");
+                        auto right = String::NewFromUtf8Literal(isolate, "]");
+                        propertyName = String::Concat(isolate, String::Concat(isolate, left, description.As<String>()), right);
+                    }
+                } else {
+                    propertyName = name->ToString(isolate->GetCurrentContext()).FromMaybe(propertyName);
+                }
+            }
+        }
+        callback(ExceptionPropagationMessage(isolate, exception, interfaceName, propertyName, context));
+        ignore.Reset();
+    }
 };
 
 CallbackData* makeCallbackData(Isolate* isolate, FunctionCallback callback, Local<Value> data)
@@ -408,6 +479,7 @@ Escargot::ValueRef* runFunctionCallback(Escargot::ExecutionStateRef* state,
     auto target = newTarget.hasValue() ? isolate->wrapValue(newTarget.value()) : Local<Value>();
     FunctionCallbackInfo<Value> info(isolate, std::move(arguments), receiver, data, undefined, target);
     if (callbackData->callback.has_value()) {
+        ApiExceptionScope active(callbackData, newTarget.hasValue());
         callbackData->callback.value()(info);
     } else {
         info.GetReturnValue().Set(receiver);
@@ -645,6 +717,8 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::vector<Listener> messageListeners;
     int stackTraceLimit = 0;
     Optional<PrepareStackTraceCallback> prepareStackTrace;
+    Optional<ExceptionPropagationCallback> exceptionPropagation;
+    bool reportingException = false;
     Optional<TryCatch*> currentTryCatch;
     std::vector<GCCallback> gcPrologueCallbacks;
     std::vector<GCCallback> gcEpilogueCallbacks;
@@ -2444,7 +2518,8 @@ namespace {
 template <typename T, typename Callback>
 Escargot::OptionalRef<Escargot::ValueRef> invokePropertyCallback(
     Isolate* isolate, Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
-    Escargot::ValueRef* receiver, Optional<Escargot::ValueRef*> data, Callback callback, bool write = false)
+    Escargot::ValueRef* receiver, Optional<Escargot::ValueRef*> data, ExceptionContext kind,
+    Optional<Escargot::ValueRef*> key, Callback callback, bool write = false)
 {
     HandleScope handles(isolate);
     auto context = isolate->makeLocal<Context>(isolate, state->context());
@@ -2453,6 +2528,7 @@ Escargot::OptionalRef<Escargot::ValueRef> invokePropertyCallback(
     PropertyCallbackInfo<T> info(isolate, isolate->wrapValue(self).As<Object>(),
                                  isolate->wrapValue(receiver->toObject(state)).As<Object>(),
                                  isolate->wrapValue(data.value_or(Escargot::ValueRef::createUndefined())), write && Escargot::V8Operations::shouldThrowOnError(state));
+    ApiExceptionScope active(isolate, kind, self, key);
     callback(info);
     auto exception = isolate->takeException();
     if (exception.has_value())
@@ -2502,7 +2578,7 @@ struct AccessorData : Escargot::ObjectRef::NativeDataAccessorPropertyData {
             HandleScope scope(record->isolate);
             checkReceiver(state, record->receiverTemplate.value(), record->isolate->wrapValue(receiver));
         }
-        auto result = invokePropertyCallback<Value>(record->isolate, state, self, receiver, record->data, [&](const auto& info) {
+        auto result = invokePropertyCallback<Value>(record->isolate, state, self, receiver, record->data, ExceptionContext::kAttributeGet, record->name, [&](const auto& info) {
             record->getter(record->isolate->wrapValue(record->name).template As<Key>(), info);
         });
         auto* value = result.hasValue() ? result.value() : Escargot::ValueRef::createUndefined();
@@ -2522,8 +2598,8 @@ struct AccessorData : Escargot::ObjectRef::NativeDataAccessorPropertyData {
         }
         if (!record->setter)
             return false;
-        invokePropertyCallback<void>(record->isolate, state, self, receiver, record->data, [&](const auto& info) { record->setter.value()(record->isolate->wrapValue(record->name).template As<Key>(),
-                                                                                                                                          record->isolate->wrapValue(input), info); }, true);
+        invokePropertyCallback<void>(record->isolate, state, self, receiver, record->data, ExceptionContext::kAttributeSet, record->name, [&](const auto& info) { record->setter.value()(record->isolate->wrapValue(record->name).template As<Key>(),
+                                                                                                                                                                                         record->isolate->wrapValue(input), info); }, true);
         return true;
     }
 };
@@ -2546,6 +2622,8 @@ struct PropertyHandlerData {
         this->configuration.data = {};
     }
 
+    static constexpr bool indexed = std::is_same<Key, uint32_t>::value;
+
     Key key(Escargot::ExecutionStateRef* state, Escargot::ValueRef* name)
     {
         if constexpr (std::is_same<Key, uint32_t>::value) {
@@ -2558,9 +2636,9 @@ struct PropertyHandlerData {
     template <typename T, typename Callback>
     Escargot::OptionalRef<Escargot::ValueRef> invoke(
         Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
-        Escargot::ValueRef* receiver, Callback callback, bool write = false)
+        Escargot::ValueRef* receiver, ExceptionContext kind, Optional<Escargot::ValueRef*> name, Callback callback, bool write = false)
     {
-        return invokePropertyCallback<T>(isolate, state, self, receiver, data, callback, write);
+        return invokePropertyCallback<T>(isolate, state, self, receiver, data, kind, name, callback, write);
     }
 
     static Escargot::OptionalRef<Escargot::ValueRef> getter(
@@ -2568,7 +2646,7 @@ struct PropertyHandlerData {
         Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name)
     {
         auto* handler = static_cast<PropertyHandlerData*>(data);
-        return handler->template invoke<Value>(state, self, receiver, [&](const auto& info) {
+        return handler->template invoke<Value>(state, self, receiver, indexed ? ExceptionContext::kIndexedGetter : ExceptionContext::kNamedGetter, name, [&](const auto& info) {
             handler->configuration.getter(handler->key(state, name), info);
         });
     }
@@ -2577,7 +2655,7 @@ struct PropertyHandlerData {
         Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name, Escargot::ValueRef* value)
     {
         auto* handler = static_cast<PropertyHandlerData*>(data);
-        auto result = handler->template invoke<Value>(state, self, receiver, [&](const auto& info) { handler->configuration.setter(handler->key(state, name), handler->isolate->wrapValue(value), info); }, true);
+        auto result = handler->template invoke<Value>(state, self, receiver, indexed ? ExceptionContext::kIndexedSetter : ExceptionContext::kNamedSetter, name, [&](const auto& info) { handler->configuration.setter(handler->key(state, name), handler->isolate->wrapValue(value), info); }, true);
         // Any returned value means the assignment was intercepted, including
         // false/undefined. Native handlers use a boolean success result.
         return result.hasValue() ? Escargot::OptionalRef<Escargot::ValueRef>(Escargot::ValueRef::create(true))
@@ -2588,7 +2666,7 @@ struct PropertyHandlerData {
         Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name)
     {
         auto* handler = static_cast<PropertyHandlerData*>(data);
-        auto result = handler->template invoke<Integer>(state, self, receiver, [&](const auto& info) {
+        auto result = handler->template invoke<Integer>(state, self, receiver, indexed ? ExceptionContext::kIndexedQuery : ExceptionContext::kNamedQuery, name, [&](const auto& info) {
             handler->configuration.query(handler->key(state, name), info);
         });
         using Attribute = Escargot::ObjectTemplatePropertyAttribute;
@@ -2609,14 +2687,14 @@ struct PropertyHandlerData {
         Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name)
     {
         auto* handler = static_cast<PropertyHandlerData*>(data);
-        return handler->template invoke<Boolean>(state, self, receiver, [&](const auto& info) { handler->configuration.deleter(handler->key(state, name), info); }, true);
+        return handler->template invoke<Boolean>(state, self, receiver, indexed ? ExceptionContext::kIndexedDeleter : ExceptionContext::kNamedDeleter, name, [&](const auto& info) { handler->configuration.deleter(handler->key(state, name), info); }, true);
     }
     static Escargot::ValueVectorRef* enumerator(
         Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
         Escargot::ValueRef* receiver, void* data)
     {
         auto* handler = static_cast<PropertyHandlerData*>(data);
-        auto result = handler->template invoke<Array>(state, self, receiver, [&](const auto& info) {
+        auto result = handler->template invoke<Array>(state, self, receiver, ExceptionContext::kNamedEnumerator, {}, [&](const auto& info) {
             handler->configuration.enumerator(info);
         });
         auto* keys = Escargot::ValueVectorRef::create();
@@ -2634,7 +2712,7 @@ struct PropertyHandlerData {
         const Escargot::ObjectPropertyDescriptorRef& descriptor)
     {
         auto* handler = static_cast<PropertyHandlerData*>(data);
-        auto result = handler->template invoke<Value>(state, self, receiver, [&](const auto& info) {
+        auto result = handler->template invoke<Value>(state, self, receiver, indexed ? ExceptionContext::kIndexedDefiner : ExceptionContext::kNamedDefiner, name, [&](const auto& info) {
             PropertyDescriptor desc(handler->isolate, descriptor);
             handler->configuration.definer(handler->key(state, name), desc, info); }, true);
         return result.hasValue() ? Escargot::OptionalRef<Escargot::ValueRef>(Escargot::ValueRef::create(true))
@@ -2645,7 +2723,7 @@ struct PropertyHandlerData {
         Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name)
     {
         auto* handler = static_cast<PropertyHandlerData*>(data);
-        return handler->template invoke<Value>(state, self, receiver, [&](const auto& info) {
+        return handler->template invoke<Value>(state, self, receiver, indexed ? ExceptionContext::kIndexedDescriptor : ExceptionContext::kNamedDescriptor, name, [&](const auto& info) {
             handler->configuration.descriptor(handler->key(state, name), info);
         });
     }
@@ -2985,9 +3063,23 @@ Local<ObjectTemplate> FunctionTemplate::PrototypeTemplate()
 
 void FunctionTemplate::SetClassName(Local<String> name)
 {
+    auto* record = static_cast<CallbackData*>(escargotFunctionTemplate()->instanceExtraData());
+    record->className = name->escargotValue()->asString();
     escargotFunctionTemplate()->setName(
         Escargot::AtomicStringRef::create(Isolate::GetCurrent()->escargotVM(),
                                           name->escargotValue()->asString()));
+}
+
+void FunctionTemplate::SetInterfaceName(Local<String> name)
+{
+    auto* record = static_cast<CallbackData*>(escargotFunctionTemplate()->instanceExtraData());
+    record->interfaceName = name->escargotValue()->asString();
+}
+
+void FunctionTemplate::SetExceptionContext(ExceptionContext context)
+{
+    auto* record = static_cast<CallbackData*>(escargotFunctionTemplate()->instanceExtraData());
+    record->exceptionContext = context;
 }
 
 void FunctionTemplate::Inherit(Local<FunctionTemplate> parent)
@@ -3072,18 +3164,30 @@ void Template::SetPrivate(Local<Private> key, Local<Data> value, PropertyAttribu
                                        });
 }
 
+static Optional<Escargot::FunctionTemplateRef*> apiObjectConstructor(Local<Value> value)
+{
+    if (value.IsEmpty() || !value->IsObject())
+        return {};
+    Optional<void*> data;
+    if (auto* record = value->escargotValue()->asObject()->extraData())
+        data = record;
+    if (!data)
+        return {};
+    if (extraDataMagic(data.value()) == kTemplateFieldsMagic)
+        return static_cast<TemplateFieldsData*>(data.value())->constructor;
+    if (extraDataMagic(data.value()) == kObjectFieldsMagic)
+        return static_cast<ObjectFieldsData*>(data.value())->constructor;
+    return {};
+}
+
+bool FunctionTemplate::IsLeafTemplateForApiObject(Local<Value> value) const
+{
+    return apiObjectConstructor(value) == escargotFunctionTemplate();
+}
+
 bool FunctionTemplate::HasInstance(Local<Value> value)
 {
-    if (value.IsEmpty() || !value->IsObject()) {
-        return false;
-    }
-    void* data = value->escargotValue()->asObject()->extraData();
-    Optional<Escargot::FunctionTemplateRef*> constructor;
-    if (extraDataMagic(data) == kTemplateFieldsMagic) {
-        constructor = static_cast<TemplateFieldsData*>(data)->constructor;
-    } else if (extraDataMagic(data) == kObjectFieldsMagic) {
-        constructor = static_cast<ObjectFieldsData*>(data)->constructor;
-    }
+    auto constructor = apiObjectConstructor(value);
     while (constructor.has_value()) {
         if (constructor.value() == escargotFunctionTemplate()) {
             return true;
@@ -4731,8 +4835,21 @@ Local<Value> Isolate::ThrowException(Local<Value> exception)
     if (exception.IsEmpty()) {
         exception = wrapValue(Escargot::ValueRef::createUndefined());
     }
+    if (m_impl->exceptionPropagation && !m_impl->reportingException && g_apiExceptionScope && exception->IsObject()) {
+        auto* entry = g_apiExceptionScope.value();
+        if (entry->isolate == this && entry->depth == g_callbackDepth) {
+            m_impl->reportingException = true;
+            entry->report(m_impl->exceptionPropagation.value(), exception.As<Object>());
+            m_impl->reportingException = false;
+        }
+    }
     setException(exception->escargotValue());
     return Undefined(this);
+}
+
+void Isolate::SetExceptionPropagationCallback(ExceptionPropagationCallback callback)
+{
+    m_impl->exceptionPropagation = callback ? Optional<ExceptionPropagationCallback>(callback) : std::nullopt;
 }
 
 void Isolate::SetPrepareStackTraceCallback(PrepareStackTraceCallback callback)
