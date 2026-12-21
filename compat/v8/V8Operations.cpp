@@ -73,6 +73,11 @@ bool V8Operations::isAsyncFunction(ValueRef* value)
 }
 
 struct V8VMData : public gc {
+    explicit V8VMData(V8Operations::InterruptHandler interruptHandler)
+        : interruptHandler(interruptHandler)
+    {
+    }
+    V8Operations::InterruptHandler interruptHandler;
     struct WeakBuffer {
         Optional<ArrayBufferObject*> target;
         void* operator new(size_t size) { return GC_MALLOC_ATOMIC(size); }
@@ -616,7 +621,7 @@ WaitEvent suspendWaiter(ExecutionState& state, ArrayBuffer* buffer, size_t offse
             // The interrupt callback may itself wake this waiter.
             lock.unlock();
             try {
-                vm->handleInterrupt();
+                vm->handleInterrupt(state);
             } catch (const VMInstance::ExecutionTerminated&) {
                 result = WaitEvent::Terminated;
             }
@@ -686,8 +691,12 @@ void V8Operations::cancelAsyncWaiters(VMInstanceRef* vm)
 
 void V8Operations::installInterruptHandler(VMInstanceRef* vm, InterruptHandler handler, void* data)
 {
-    toImpl(vm)->installInterruptHandler(handler, data);
-    toImpl(vm)->setV8Data(new V8VMData);
+    toImpl(vm)->setV8Data(new V8VMData(handler));
+    toImpl(vm)->installInterruptHandler([](void* data, ExecutionState& state) {
+        auto hooks = state.context()->vmInstance()->v8Data();
+        return hooks && hooks->interruptHandler(data, toRef(&state));
+    },
+                                        data);
 }
 
 void V8Operations::removeInterruptHandler(VMInstanceRef* vm)
@@ -696,10 +705,12 @@ void V8Operations::removeInterruptHandler(VMInstanceRef* vm)
     toImpl(vm)->setV8Data(nullptr);
 }
 
-void V8Operations::requestInterrupt(VMInstanceRef* vm)
+void V8Operations::requestInterrupt(VMInstanceRef* vm, bool wakeWaiters)
 {
     auto* native = toImpl(vm);
     native->requestInterrupt();
+    if (!wakeWaiters)
+        return;
 #if defined(ENABLE_THREADING)
     // Serialize registration and lock the same mutex as the wait predicate
     // so an interrupt between the predicate and sleep cannot be lost.

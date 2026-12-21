@@ -17,6 +17,9 @@
 namespace v8 {
 namespace detail {
 
+void collectCpuSample(CpuProfiles& profiles, Optional<Escargot::ExecutionStateRef*> state, bool manual,
+                      std::optional<uint64_t> traceId = std::nullopt, bool idle = false, Optional<CpuProfile*> target = {});
+
 class CallbackStateScope {
 public:
     explicit CallbackStateScope(Escargot::ExecutionStateRef* state);

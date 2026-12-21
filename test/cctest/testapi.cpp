@@ -12423,6 +12423,202 @@ TEST_F(V8CompatSafety, HeapSnapshotsDistinguishGlobalRetainersFromWeakHandles)
     EXPECT_TRUE(weak.IsEmpty());
 }
 
+struct ProfileTestStream final : v8::OutputStream {
+    int GetChunkSize() override { return 79; }
+    WriteResult WriteAsciiChunk(char* bytes, int size) override
+    {
+        EXPECT_LE(size, GetChunkSize());
+        EXPECT_GT(size, 0);
+        data.append(bytes, size);
+        return stop ? kAbort : kContinue;
+    }
+    void EndOfStream() override { ++ends; }
+    std::string data;
+    bool stop = false;
+    int ends = 0;
+};
+
+TEST_F(V8CompatSafety, CpuProfilerPreservesCallSitesAndEmbedderStates)
+{
+    auto* profiler = v8::CpuProfiler::New(isolate());
+    profiler->SetSamplingInterval(1000000);
+    auto named = profiler->Start(str("named"), v8::kCallerLineNumbers, true);
+    auto duplicate = profiler->Start(str("named"));
+    EXPECT_EQ(v8::CpuProfilingStatus::kStarted, named.status);
+    EXPECT_EQ(v8::CpuProfilingStatus::kAlreadyStarted, duplicate.status);
+    EXPECT_EQ(named.id, duplicate.id);
+    EXPECT_EQ(nullptr, profiler->StopProfiling(str("missing")));
+    EXPECT_EQ(nullptr, profiler->Stop(0));
+    auto unnamed = profiler->Start(v8::CpuProfilingOptions{});
+    EXPECT_NE(named.id, unnamed.id);
+    expose("sample", v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& args) {
+                         auto* isolate = args.GetIsolate();
+                         {
+                             v8::EmbedderStateScope scope(isolate, isolate->GetCurrentContext(), static_cast<v8::EmbedderStateTag>(17));
+                             v8::CpuProfiler::CollectSample(isolate, 1234);
+                         }
+                         v8::CpuProfiler::CollectSample(isolate);
+                     }).ToLocalChecked());
+    {
+        v8::EmbedderStateScope scope(isolate(), context, v8::EmbedderStateTag::OTHER);
+        eval("function outer(){inner()}\nfunction inner(){sample()}\nouter();\nouter();\n//# sourceURL=한글.js");
+    }
+    auto* aggregate = profiler->Stop(unnamed.id);
+    ASSERT_NE(nullptr, aggregate);
+    EXPECT_EQ(0, aggregate->GetTitle()->Length());
+    auto* profile = profiler->StopProfiling(str("named"));
+    ASSERT_NE(nullptr, profile);
+    EXPECT_EQ(nullptr, profiler->Stop(named.id));
+    EXPECT_EQ("named", text(profile->GetTitle()));
+    auto* root = profile->GetTopDownRoot();
+    EXPECT_EQ(nullptr, root->GetParent());
+    EXPECT_STREQ("(root)", root->GetFunctionNameStr());
+    unsigned tagged = 0;
+    int64_t last = profile->GetStartTime();
+    for (int i = 0; i < profile->GetSamplesCount(); ++i) {
+        EXPECT_GE(profile->GetSampleTimestamp(i), last);
+        last = profile->GetSampleTimestamp(i);
+        auto* leaf = profile->GetSample(i);
+        if (leaf->GetSourceType() != v8::CpuProfileNode::kCallback)
+            continue;
+        EXPECT_EQ(v8::EXTERNAL, profile->GetSampleState(i));
+        EXPECT_EQ(tagged % 2 ? 1 : 17, static_cast<int>(profile->GetSampleEmbedderState(i)));
+        auto* inner = leaf->GetParent();
+        ASSERT_NE(nullptr, inner);
+        EXPECT_EQ("inner", text(inner->GetFunctionName()));
+        EXPECT_EQ(1, inner->GetLineNumber());
+        EXPECT_EQ(15, inner->GetColumnNumber());
+        EXPECT_EQ("한글.js", text(inner->GetScriptResourceName()));
+        auto* outer = inner->GetParent();
+        ASSERT_NE(nullptr, outer);
+        EXPECT_STREQ("outer", outer->GetFunctionNameStr());
+        EXPECT_EQ(tagged < 2 ? 3 : 4, outer->GetLineNumber());
+        EXPECT_EQ(outer->GetScriptId(), inner->GetScriptId());
+        ASSERT_NE(nullptr, outer->GetParent());
+        EXPECT_EQ(root, outer->GetParent()->GetParent());
+        ++tagged;
+    }
+    EXPECT_EQ(4u, tagged);
+    EXPECT_LE(last, profile->GetEndTime());
+
+    ProfileTestStream stream;
+    stream.stop = true;
+    profile->Serialize(&stream);
+    EXPECT_EQ(0, stream.ends);
+    EXPECT_EQ(79u, stream.data.size());
+    stream.data.clear();
+    stream.stop = false;
+    profile->Serialize(&stream);
+    EXPECT_EQ(1, stream.ends);
+    for (unsigned char ch : stream.data)
+        ASSERT_LT(ch, 128);
+    expose("cpu", v8::JSON::Parse(context, str(stream.data.c_str())).ToLocalChecked());
+    EXPECT_EQ("true", text(eval(R"(
+        cpu.nodes.filter(n => n.callFrame.functionName === 'outer').length === 2 &&
+        cpu.samples.length === cpu.timeDeltas.length && cpu.timeDeltas.every(n => n >= 0) &&
+        cpu.samples.every(id => cpu.nodes.some(n => n.id === id)) &&
+        cpu.nodes.some(n => n.callFrame.url === '한글.js' && n.callFrame.columnNumber === 14)
+    )")));
+    profile->Delete();
+    stream.data.clear();
+    aggregate->Serialize(&stream);
+    expose("cpu", v8::JSON::Parse(context, str(stream.data.c_str())).ToLocalChecked());
+    EXPECT_EQ("true", text(eval("cpu.nodes.filter(n => n.callFrame.functionName === 'outer').length === 1")));
+    aggregate->Delete();
+    profiler->Dispose();
+}
+
+TEST_F(V8CompatSafety, CpuProfilerSamplesInterpreterLoopsAndStopsItsTimer)
+{
+    auto* profiler = v8::CpuProfiler::New(isolate());
+    profiler->SetSamplingInterval(500);
+    profiler->SetUsePreciseSampling(false);
+    v8::CpuProfiler::UseDetailedSourcePositionsForProfiling(isolate());
+    auto timeline = profiler->Start(v8::CpuProfilingOptions{});
+    EXPECT_EQ(v8::CpuProfilingStatus::kStarted, profiler->StartProfiling(str("counts")));
+    eval("function hot(end) {\n let sum = 0;\n while (Date.now() < end) {\n"
+         " for (let i = 0; i < 10000; ++i) sum += i;\n }\n return sum;\n}\n"
+         "hot(Date.now() + 75);\n//# sourceURL=busy.js");
+    auto* profile = profiler->Stop(timeline.id);
+    ASSERT_NE(nullptr, profile);
+    auto* counts = profiler->StopProfiling(v8::String::Empty(isolate()));
+    ASSERT_NE(nullptr, counts);
+    EXPECT_EQ(0, counts->GetSamplesCount());
+    bool found = false;
+    for (int i = 0; i < profile->GetSamplesCount(); ++i) {
+        auto* sample = profile->GetSample(i);
+        if (std::string(sample->GetFunctionNameStr()) != "hot" || !sample->GetHitLineCount())
+            continue;
+        EXPECT_EQ(v8::JS, profile->GetSampleState(i));
+        EXPECT_EQ(v8::CpuProfileNode::kScript, sample->GetSourceType());
+        EXPECT_STREQ("busy.js", sample->GetScriptResourceNameStr());
+        EXPECT_EQ(1, sample->GetLineNumber());
+        EXPECT_GT(sample->GetHitCount(), 0u);
+        std::vector<v8::CpuProfileNode::LineTick> ticks(sample->GetHitLineCount());
+        EXPECT_FALSE(sample->GetLineTicks(ticks.data(), static_cast<unsigned>(ticks.size() - 1)));
+        EXPECT_TRUE(sample->GetLineTicks(ticks.data(), static_cast<unsigned>(ticks.size())));
+        for (const auto& tick : ticks) {
+            EXPECT_GT(tick.hit_count, 0u);
+            EXPECT_GT(tick.line, 0);
+        }
+        found = true;
+        break;
+    }
+    EXPECT_TRUE(found);
+    counts->Delete();
+    profile->Delete();
+    profiler->Start(str("dispose while recording"), true);
+    profiler->Dispose();
+    EXPECT_EQ("42", text(eval("6 * 7")));
+}
+
+TEST_F(V8CompatSafety, CpuProfilerFiltersContextsAndLimitsRecordedSamples)
+{
+    struct Limit final : v8::DiscardedSamplesDelegate {
+        explicit Limit(std::vector<v8::ProfilerId>& ids)
+            : ids(ids)
+        {
+        }
+        void Notify() override { ids.push_back(GetId()); }
+        std::vector<v8::ProfilerId>& ids;
+    };
+    std::vector<v8::ProfilerId> discarded;
+    auto* first = v8::CpuProfiler::New(isolate());
+    auto* second = v8::CpuProfiler::New(isolate(), v8::kStandardNaming, v8::kEagerLogging);
+    first->SetSamplingInterval(1000000);
+    second->SetSamplingInterval(1000000);
+    auto filtered = first->Start(v8::CpuProfilingOptions(v8::kLeafNodeLineNumbers, 100, 0, context));
+    auto limited = second->Start(str("limited"), v8::CpuProfilingOptions(v8::kLeafNodeLineNumbers, 2),
+                                 std::make_unique<Limit>(discarded));
+    auto sample = [](const v8::FunctionCallbackInfo<v8::Value>& args) {
+        v8::CpuProfiler::CollectSample(args.GetIsolate());
+    };
+    {
+        auto foreign = v8::Context::New(isolate());
+        v8::Context::Scope scope(foreign);
+        auto callback = v8::Function::New(foreign, sample).ToLocalChecked();
+        ASSERT_TRUE(foreign->Global()->Set(foreign, str("sample"), callback).FromJust());
+        ASSERT_FALSE(run("function ignoreMe(){sample()} ignoreMe()", foreign).IsEmpty());
+    }
+    expose("sample", v8::Function::New(context, sample).ToLocalChecked());
+    eval("function keepMe(){sample()} keepMe(); keepMe();");
+    auto* profile = second->Stop(limited.id);
+    ASSERT_NE(nullptr, profile);
+    EXPECT_EQ(2, profile->GetSamplesCount());
+    ASSERT_EQ(1u, discarded.size());
+    EXPECT_EQ(limited.id, discarded.front());
+    profile->Delete();
+    second->Dispose();
+    profile = first->Stop(filtered.id);
+    ASSERT_NE(nullptr, profile);
+    ProfileTestStream stream;
+    profile->Serialize(&stream);
+    EXPECT_NE(std::string::npos, stream.data.find("keepMe"));
+    EXPECT_EQ(std::string::npos, stream.data.find("ignoreMe"));
+    profile->Delete();
+    first->Dispose();
+}
+
 TEST_F(V8CompatSafety, HeapQueriesAndIntervalsKeepStableIdsWithoutSavingSnapshots)
 {
     struct Picker final : v8::QueryObjectPredicate {
@@ -12656,20 +12852,7 @@ TEST_F(V8CompatSafety, HeapSnapshotsKeepEdgesWithoutInvokingUserCode)
     EXPECT_TRUE(cycle);
     EXPECT_EQ("0", text(eval("hits")));
 
-    struct Stream final : v8::OutputStream {
-        int GetChunkSize() override { return 79; }
-        WriteResult WriteAsciiChunk(char* bytes, int size) override
-        {
-            EXPECT_LE(size, GetChunkSize());
-            EXPECT_GT(size, 0);
-            data.append(bytes, size);
-            return stop ? kAbort : kContinue;
-        }
-        void EndOfStream() override { ++ends; }
-        std::string data;
-        bool stop = false;
-        int ends = 0;
-    } stream;
+    ProfileTestStream stream;
     stream.stop = true;
     snapshot->Serialize(&stream);
     EXPECT_EQ(0, stream.ends);

@@ -240,7 +240,7 @@ public:
     static StringRef* detailString(ExecutionStateRef* state, ValueRef* value);
     static StringRef* functionToString(ExecutionStateRef* state, ValueRef* function);
     static bool isAsyncFunction(ValueRef* value);
-    using InterruptHandler = bool (*)(void*);
+    using InterruptHandler = bool (*)(void*, ExecutionStateRef*);
     static void heapUsage(size_t& capacity, size_t& available);
     static size_t externalMemory(VMInstanceRef* vm);
     static size_t bytecodeMemory(VMInstanceRef* vm);
@@ -307,7 +307,7 @@ public:
     static ValueRef* stackHeader(ExecutionStateRef* state, ObjectRef* object);
     static void installInterruptHandler(VMInstanceRef* vm, InterruptHandler handler, void* data);
     static void removeInterruptHandler(VMInstanceRef* vm);
-    static void requestInterrupt(VMInstanceRef* vm);
+    static void requestInterrupt(VMInstanceRef* vm, bool wakeWaiters = true);
     static void preserveErrorStack(VMInstanceRef* vm, bool preserve);
     static int nextStackTraceId();
     static int stackTraceLimit(ExecutionStateRef* state);

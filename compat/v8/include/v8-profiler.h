@@ -10,6 +10,9 @@
 #define ESCARGOT_V8_PROFILER_H
 
 #include "v8.h"
+#include "v8-embedder-state-scope.h"
+#include "v8-unwinder.h"
+#include <climits>
 
 namespace v8 {
 
@@ -51,6 +54,197 @@ public:
     virtual int GetChunkSize() { return 1024; }
     virtual WriteResult WriteAsciiChunk(char* data, int size) = 0;
     virtual WriteResult WriteHeapStatsChunk(HeapStatsUpdate*, int) { return kAbort; }
+};
+
+using ProfilerId = uint32_t;
+
+struct CpuProfileDeoptFrame {
+    int script_id;
+    size_t position;
+};
+
+struct CpuProfileDeoptInfo {
+    const char* deopt_reason;
+    std::vector<CpuProfileDeoptFrame> stack;
+};
+
+enum CpuProfilingMode { kLeafNodeLineNumbers,
+                        kCallerLineNumbers };
+enum CpuProfilingNamingMode { kStandardNaming,
+                              kDebugNaming };
+enum CpuProfilingLoggingMode { kLazyLogging,
+                               kEagerLogging };
+enum class CpuProfilingStatus { kStarted,
+                                kAlreadyStarted,
+                                kErrorTooManyProfilers };
+
+struct CpuProfilingResult {
+    const ProfilerId id;
+    const CpuProfilingStatus status;
+};
+
+class DiscardedSamplesDelegate {
+public:
+    virtual ~DiscardedSamplesDelegate() = default;
+    virtual void Notify() = 0;
+    ProfilerId GetId() const { return m_id; }
+
+private:
+    friend class CpuProfiler;
+    ProfilerId m_id = 0;
+};
+
+class CpuProfilingOptions {
+public:
+    static constexpr unsigned kNoSampleLimit = UINT_MAX;
+    CpuProfilingOptions(CpuProfilingMode mode = kLeafNodeLineNumbers, unsigned maxSamples = kNoSampleLimit,
+                        int interval = 0, MaybeLocal<Context> filter = {});
+    CpuProfilingMode mode() const { return m_mode; }
+    unsigned max_samples() const { return m_maxSamples; }
+    int sampling_interval_us() const { return m_interval; }
+
+private:
+    friend struct detail::CpuProfiles;
+    CpuProfilingMode m_mode;
+    unsigned m_maxSamples;
+    int m_interval;
+    Global<Context> m_filter;
+};
+
+class CpuProfileNode {
+public:
+    struct LineTick {
+        int line;
+        unsigned hit_count;
+    };
+    enum SourceType { kScript,
+                      kBuiltin,
+                      kCallback,
+                      kInternal,
+                      kUnresolved };
+    static constexpr int kNoLineNumberInfo = Message::kNoLineNumberInfo;
+    static constexpr int kNoColumnNumberInfo = Message::kNoColumnInfo;
+
+    Local<String> GetFunctionName() const;
+    const char* GetFunctionNameStr() const { return m_name.c_str(); }
+    int GetScriptId() const { return m_scriptId; }
+    Local<String> GetScriptResourceName() const;
+    const char* GetScriptResourceNameStr() const { return m_resource.c_str(); }
+    bool IsScriptSharedCrossOrigin() const { return m_shared; }
+    int GetLineNumber() const { return m_line; }
+    int GetColumnNumber() const { return m_column; }
+    unsigned GetHitLineCount() const { return static_cast<unsigned>(m_ticks.size()); }
+    bool GetLineTicks(LineTick* entries, unsigned length) const;
+    const char* GetBailoutReason() const { return ""; }
+    unsigned GetHitCount() const { return m_hits; }
+    unsigned GetNodeId() const { return m_id; }
+    SourceType GetSourceType() const { return m_type; }
+    int GetChildrenCount() const { return static_cast<int>(m_children.size()); }
+    const CpuProfileNode* GetChild(int index) const;
+    const CpuProfileNode* GetParent() const { return m_parent.value_or(nullptr); }
+    const std::vector<CpuProfileDeoptInfo>& GetDeoptInfos() const;
+
+private:
+    friend class CpuProfile;
+    friend struct detail::CpuProfiles;
+    CpuProfileNode(Isolate* isolate, unsigned id, Optional<CpuProfileNode*> parent)
+        : m_isolate(isolate)
+        , m_id(id)
+        , m_parent(parent)
+    {
+    }
+
+    Isolate* m_isolate;
+    unsigned m_id;
+    Optional<CpuProfileNode*> m_parent;
+    std::vector<CpuProfileNode*> m_children;
+    std::vector<LineTick> m_ticks;
+    std::string m_name;
+    std::string m_resource;
+    int m_scriptId = 0;
+    int m_line = kNoLineNumberInfo;
+    int m_column = kNoColumnNumberInfo;
+    int m_definitionLine = kNoLineNumberInfo;
+    SourceType m_type = kInternal;
+    bool m_shared = false;
+    unsigned m_hits = 0;
+};
+
+class CpuProfiler;
+
+class CpuProfile {
+public:
+    enum SerializationFormat { kJSON };
+    Local<String> GetTitle() const;
+    const CpuProfileNode* GetTopDownRoot() const { return m_nodes.front().get(); }
+    int GetSamplesCount() const { return static_cast<int>(m_samples.size()); }
+    const CpuProfileNode* GetSample(int index) const;
+    int64_t GetSampleTimestamp(int index) const;
+    int64_t GetStartTime() const { return m_start; }
+    int64_t GetEndTime() const { return m_end; }
+    StateTag GetSampleState(int index) const;
+    EmbedderStateTag GetSampleEmbedderState(int index) const;
+    void Serialize(OutputStream* stream, SerializationFormat format = kJSON) const;
+    void Delete();
+
+private:
+    friend class CpuProfiler;
+    friend struct detail::CpuProfiles;
+    CpuProfile(CpuProfiler* profiler, ProfilerId id, std::string title, CpuProfilingOptions options,
+               std::unique_ptr<DiscardedSamplesDelegate> delegate);
+
+    struct Sample {
+        CpuProfileNode* node;
+        int64_t time;
+        StateTag state;
+        EmbedderStateTag embedderState;
+        std::optional<uint64_t> traceId;
+    };
+    CpuProfiler* m_profiler;
+    ProfilerId m_id;
+    std::string m_title;
+    CpuProfilingOptions m_options;
+    std::unique_ptr<DiscardedSamplesDelegate> m_delegate;
+    int64_t m_start;
+    int64_t m_end = 0;
+    int64_t m_nextSample;
+    int m_interval;
+    std::vector<std::unique_ptr<CpuProfileNode>> m_nodes;
+    std::vector<Sample> m_samples;
+};
+
+class CpuProfiler {
+public:
+    static CpuProfiler* New(Isolate* isolate, CpuProfilingNamingMode naming = kDebugNaming, CpuProfilingLoggingMode logging = kLazyLogging);
+    static void CollectSample(Isolate* isolate, std::optional<uint64_t> traceId = std::nullopt);
+    static void UseDetailedSourcePositionsForProfiling(Isolate* isolate);
+    void Dispose();
+    void SetSamplingInterval(int us);
+    void SetUsePreciseSampling(bool precise);
+    CpuProfilingResult Start(CpuProfilingOptions options, std::unique_ptr<DiscardedSamplesDelegate> delegate = {});
+    CpuProfilingResult Start(Local<String> title, CpuProfilingOptions options, std::unique_ptr<DiscardedSamplesDelegate> delegate = {});
+    CpuProfilingResult Start(Local<String> title, CpuProfilingMode mode, bool recordSamples = false, unsigned maxSamples = CpuProfilingOptions::kNoSampleLimit);
+    CpuProfilingResult Start(Local<String> title, bool recordSamples = false);
+    CpuProfilingStatus StartProfiling(Local<String> title, CpuProfilingOptions options, std::unique_ptr<DiscardedSamplesDelegate> delegate = {});
+    CpuProfilingStatus StartProfiling(Local<String> title, CpuProfilingMode mode, bool recordSamples = false, unsigned maxSamples = CpuProfilingOptions::kNoSampleLimit);
+    CpuProfilingStatus StartProfiling(Local<String> title, bool recordSamples = false);
+    CpuProfile* Stop(ProfilerId id);
+    CpuProfile* StopProfiling(Local<String> title);
+
+private:
+    friend class CpuProfile;
+    friend struct detail::CpuProfiles;
+    CpuProfiler(Isolate* isolate, CpuProfilingNamingMode naming, CpuProfilingLoggingMode logging);
+    ~CpuProfiler() = default;
+    bool recording() const;
+    void sampleBoundary(CpuProfile* profile);
+
+    Isolate* m_isolate;
+    CpuProfilingNamingMode m_naming;
+    CpuProfilingLoggingMode m_logging;
+    int m_interval = 1000;
+    bool m_precise = true;
+    std::vector<std::unique_ptr<CpuProfile>> m_profiles;
 };
 
 class EmbedderGraph {

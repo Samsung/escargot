@@ -325,7 +325,7 @@ public:
 
 #if defined(ESCARGOT_V8_COMPAT)
     struct ExecutionTerminated {};
-    using InterruptHandler = bool (*)(void*);
+    using InterruptHandler = bool (*)(void*, ExecutionState&);
     void installInterruptHandler(InterruptHandler handler, void* data)
     {
         m_interruptHandler = handler;
@@ -339,7 +339,7 @@ public:
     }
     void requestInterrupt() { m_interruptPending.store(true, std::memory_order_release); }
     bool interruptPending() const { return m_interruptPending.load(std::memory_order_relaxed); }
-    void handleInterrupt();
+    void handleInterrupt(ExecutionState& state);
     bool preserveErrorStack() const { return m_preserveErrorStack; }
     void setPreserveErrorStack(bool preserve) { m_preserveErrorStack = preserve; }
     Optional<V8ContinuationData*> continuationData() const { return m_continuationData; }

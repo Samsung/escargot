@@ -8,8 +8,7 @@
 
 #include "v8-profiler.h"
 #include "V8CompatInternal.h"
-
-#include <rapidjson/writer.h>
+#include "V8ProfilerStream.h"
 
 #include <algorithm>
 #include <chrono>
@@ -812,45 +811,12 @@ const HeapGraphNode* HeapGraphEdge::GetToNode() const
     return m_snapshot->GetNode(m_to);
 }
 
-namespace {
-class SnapshotStream {
-public:
-    using Ch = char;
-    explicit SnapshotStream(OutputStream* out)
-        : m_output(out)
-        , m_buffer(std::max(1, out->GetChunkSize()))
-    {
-    }
-    void Put(char ch)
-    {
-        if (aborted)
-            return;
-        m_buffer[m_used++] = ch;
-        if (m_used == m_buffer.size())
-            Flush();
-    }
-    void Flush()
-    {
-        if (m_used && !aborted) {
-            aborted = m_output->WriteAsciiChunk(m_buffer.data(), static_cast<int>(m_used)) == OutputStream::kAbort;
-            m_used = 0;
-        }
-    }
-    bool aborted = false;
-
-private:
-    OutputStream* m_output;
-    std::vector<char> m_buffer;
-    size_t m_used = 0;
-};
-} // namespace
-
 void HeapSnapshot::Serialize(OutputStream* stream, SerializationFormat format) const
 {
     if (!stream || format != kJSON)
         return;
-    SnapshotStream out(stream);
-    rapidjson::Writer<SnapshotStream, rapidjson::UTF8<>, rapidjson::ASCII<>> writer(out);
+    detail::ProfilerStream out(stream);
+    detail::ProfileWriter writer(out);
     auto fields = [&](std::initializer_list<const char*> names) {
         writer.StartArray();
         for (auto* name : names)

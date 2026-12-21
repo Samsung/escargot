@@ -770,6 +770,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     Escargot::PersistentRefHolder<Escargot::VMInstanceRef> vm;
     std::shared_ptr<ArrayBuffer::Allocator> arrayBufferAllocator;
     std::unique_ptr<HeapProfiler> heapProfiler;
+    std::shared_ptr<detail::CpuProfiles> cpuProfiles;
     std::vector<std::unique_ptr<Data>> handles;
     struct EnteredContext {
         Optional<Context*> previous;
@@ -1061,10 +1062,12 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::vector<Interrupt> interrupts;
     std::vector<std::pair<uint32_t, bool>> globalReleases;
 
-    static bool deliverInterrupts(void* data)
+    static bool deliverInterrupts(void* data, Escargot::ExecutionStateRef* state)
     {
         auto* isolate = static_cast<Isolate*>(data);
         auto& impl = *isolate->m_impl;
+        if (impl.cpuProfiles)
+            detail::collectCpuSample(*impl.cpuProfiles, state, false);
         std::vector<Interrupt> tasks;
         std::vector<std::pair<uint32_t, bool>> releases;
         {
@@ -3745,6 +3748,8 @@ void Isolate::Deinitialize()
     }
     m_impl->wasmStreams.clear();
 #endif
+    // Join the profiling timer before disconnecting the VM interrupt hook.
+    m_impl->cpuProfiles.reset();
     m_impl->taskTarget.reset();
     if (!m_impl->borrowedVM && escargotVM()->hasPendingJobFromAnotherThread())
         Escargot::V8Operations::cancelAsyncWaiters(escargotVM());
@@ -4064,6 +4069,23 @@ void Isolate::SetData(uint32_t slot, void* data)
 void* Isolate::GetData(uint32_t slot) const
 {
     return slot < m_dataSlots.size() ? m_dataSlots[slot].value_or(nullptr) : nullptr;
+}
+
+std::shared_ptr<detail::CpuProfiles>& Isolate::cpuProfiles()
+{
+    return m_impl->cpuProfiles;
+}
+
+void CpuProfiler::CollectSample(Isolate* isolate, std::optional<uint64_t> traceId)
+{
+    auto& profiles = isolate->cpuProfiles();
+    if (profiles)
+        detail::collectCpuSample(*profiles, g_callbackState, true, traceId, isolate->m_impl->idle);
+}
+
+void CpuProfiler::sampleBoundary(CpuProfile* profile)
+{
+    detail::collectCpuSample(*m_isolate->cpuProfiles(), g_callbackState, true, std::nullopt, m_isolate->m_impl->idle, profile);
 }
 
 HeapProfiler* Isolate::GetHeapProfiler()

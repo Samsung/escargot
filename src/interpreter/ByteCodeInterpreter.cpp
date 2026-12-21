@@ -923,7 +923,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
         auto* vm = state->context()->vmInstance(); \
         if (UNLIKELY(vm->interruptPending())) {    \
             PUBLISH_PROGRAM_COUNTER();             \
-            vm->handleInterrupt();                 \
+            vm->handleInterrupt(*state);           \
         }                                          \
     } while (0)
 #define CHECK_LOOP_INTERRUPT(target)                         \

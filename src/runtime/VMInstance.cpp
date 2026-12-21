@@ -1110,10 +1110,10 @@ void VMInstance::convertArraysWithDirtyPrototypeChainIntoNonFastMode(ExecutionSt
 }
 
 #if defined(ESCARGOT_V8_COMPAT)
-void VMInstance::handleInterrupt()
+void VMInstance::handleInterrupt(ExecutionState& state)
 {
     if (m_interruptPending.exchange(false, std::memory_order_acquire)
-        && m_interruptHandler && m_interruptData && m_interruptHandler.value()(m_interruptData.value())) {
+        && m_interruptHandler && m_interruptData && m_interruptHandler.value()(m_interruptData.value(), state)) {
         // A host termination must bypass JavaScript catch/finally handlers.
         throw ExecutionTerminated{};
     }

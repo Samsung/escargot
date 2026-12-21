@@ -352,6 +352,7 @@ IF (ESCARGOT_V8_COMPAT)
         compat/v8/V8Stack.cpp
         compat/v8/V8Statistics.cpp
         compat/v8/V8HeapProfiler.cpp
+        compat/v8/V8CpuProfiler.cpp
         compat/v8/V8Platform.cpp
         compat/v8/V8Tracing.cpp
         compat/v8/V8Wasm.cpp
