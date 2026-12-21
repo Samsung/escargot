@@ -348,6 +348,7 @@ IF (ESCARGOT_V8_COMPAT)
         compat/v8/V8Modules.cpp
         compat/v8/V8Scripts.cpp
         compat/v8/V8Strings.cpp
+        compat/v8/V8HeapProfiler.cpp
         compat/v8/V8Platform.cpp
         compat/v8/V8Serialization.cpp)
     ADD_LIBRARY (escargot_v8 STATIC ${V8_COMPAT_SOURCES})
@@ -358,6 +359,8 @@ IF (ESCARGOT_V8_COMPAT)
     TARGET_COMPILE_FEATURES (escargot_v8 PUBLIC cxx_std_17)
     TARGET_INCLUDE_DIRECTORIES (escargot_v8 PUBLIC
         ${PROJECT_SOURCE_DIR}/compat/v8/include ${PROJECT_SOURCE_DIR}/src/api)
+    TARGET_INCLUDE_DIRECTORIES (escargot_v8 SYSTEM PRIVATE
+        ${PROJECT_SOURCE_DIR}/third_party/rapidjson/include)
     TARGET_COMPILE_DEFINITIONS (escargot_v8 PRIVATE ${ESCARGOT_DEFINITIONS})
     TARGET_COMPILE_DEFINITIONS (escargot_v8 PUBLIC ${ESCARGOT_CONFIG_DEFINITIONS})
     IF (ESCARGOT_V8_COMPAT_COBALT)

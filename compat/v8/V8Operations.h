@@ -17,6 +17,17 @@ namespace Escargot {
 // cross this boundary. Both sides use the same public Ref representation.
 class ESCARGOT_EXPORT V8Operations {
 public:
+    class HeapVisitor {
+    public:
+        virtual void property(StringRef* name, ValueRef* target) = 0;
+        virtual void element(uint32_t index, ValueRef* target) = 0;
+        virtual void internal(const char* name, ValueRef* target) = 0;
+        virtual void variable(StringRef* name, ValueRef* target) = 0;
+    };
+    static void visitContextRoots(ContextRef* context, HeapVisitor& visitor);
+    static void visitObjectEdges(ObjectRef* object, HeapVisitor& visitor);
+    static size_t shallowSize(ValueRef* value);
+
     using DynamicImport = PromiseObjectRef*(ExecutionStateRef*, ScriptRef*, StringRef*, PlatformRef::ModuleType);
     struct ScriptInfo {
         int id = -1;

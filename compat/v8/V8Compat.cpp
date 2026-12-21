@@ -7,6 +7,7 @@
  */
 
 #include "V8CompatInternal.h"
+#include "v8-profiler.h"
 #include "internal/PlatformLifecycle.h"
 #include <libplatform/libplatform.h>
 
@@ -495,6 +496,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
 
     Escargot::PersistentRefHolder<Escargot::VMInstanceRef> vm;
     std::shared_ptr<ArrayBuffer::Allocator> arrayBufferAllocator;
+    std::unique_ptr<HeapProfiler> heapProfiler;
     std::vector<std::unique_ptr<Data>> handles;
     struct EnteredContext {
         Optional<Context*> previous;
@@ -2846,6 +2848,29 @@ void Isolate::SetData(uint32_t slot, void* data)
 void* Isolate::GetData(uint32_t slot) const
 {
     return slot < m_impl->dataSlots.size() ? m_impl->dataSlots[slot].value_or(nullptr) : nullptr;
+}
+
+HeapProfiler* Isolate::GetHeapProfiler()
+{
+    if (!m_impl->heapProfiler)
+        m_impl->heapProfiler.reset(new HeapProfiler(this));
+    return m_impl->heapProfiler.get();
+}
+
+void Isolate::visitHeapRoots(const std::function<void(Data*)>& visitor)
+{
+    if (m_impl->currentContext)
+        visitor(m_impl->currentContext.value());
+    for (const auto& scope : m_impl->enteredContexts) {
+        if (scope.retained)
+            visitor(scope.retained.get());
+    }
+    for (const auto& handle : m_impl->handles)
+        visitor(handle.get());
+    for (auto* handle : m_impl->tracedGlobals) {
+        if (!handle->m_weakened && handle->m_value)
+            visitor(handle->m_value.get());
+    }
 }
 
 void Isolate::GetHeapStatistics(HeapStatistics* statistics) const

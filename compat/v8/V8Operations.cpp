@@ -18,6 +18,7 @@
 #include "runtime/GlobalObject.h"
 #include "runtime/GlobalObjectProxyObject.h"
 #include "runtime/VMInstance.h"
+#include "runtime/PromiseObject.h"
 #include "runtime/ProxyObject.h"
 #include "runtime/ArrayObject.h"
 #include "runtime/ArrayBufferObject.h"
@@ -1053,6 +1054,107 @@ void V8Operations::setContinuationData(VMInstanceRef* vm, ValueRef* value)
         instance->setContinuationData(nullptr);
     } else {
         instance->setContinuationData(new V8ContinuationData(toImpl(value)));
+    }
+}
+
+void V8Operations::visitContextRoots(ContextRef* context, HeapVisitor& visitor)
+{
+    auto* ctx = toImpl(context);
+    visitor.internal("global", toRef(ctx->globalObject()));
+    auto& storage = *ctx->globalDeclarativeStorage();
+    auto& record = *ctx->globalDeclarativeRecord();
+    for (size_t i = 0; i < storage.size(); ++i) {
+        Value value = storage[i];
+        if (value.isPointerValue()) {
+            visitor.variable(toRef(record[i].m_name.string()), toRef(value));
+        }
+    }
+    if (auto data = ctx->m_embedderData) {
+        for (Value value : data->slots) {
+            if (value.isPointerValue()) {
+                visitor.internal("embedder data", toRef(value));
+            }
+        }
+        if (data->extras) {
+            visitor.internal("extras", toRef(data->extras.value()));
+        }
+    }
+}
+
+size_t V8Operations::shallowSize(ValueRef* value)
+{
+    auto v = toImpl(value);
+    if (!v.isPointerValue())
+        return 0;
+    Optional<void*> base = GC_base(v.asPointerValue());
+    return base ? GC_size(base.value()) : 0;
+}
+
+void V8Operations::visitObjectEdges(ObjectRef* object, HeapVisitor& visitor)
+{
+    auto* obj = toImpl(object);
+    // Read storage directly. Even asking for own keys or a prototype via
+    // ordinary lookup can run a host interceptor or a proxy trap.
+    if (auto prototype = obj->rawInternalPrototypeObject()) {
+        visitor.internal("[[Prototype]]", toRef(prototype.value()));
+    }
+    auto* structure = obj->structure();
+    for (size_t i = 0; i < structure->propertyCount(); ++i) {
+        if (!structure->propertyDescriptor(i).isPlainDataProperty())
+            continue;
+        Value value = obj->m_values[i];
+        if (!value.isPointerValue())
+            continue;
+        if (structure->isIndexProperty(i)) {
+            visitor.element(structure->indexPropertyName(i), toRef(value));
+        } else {
+            Value name = structure->nonIndexPropertyName(i).toValue();
+            visitor.property(toRef(name.isSymbol() ? name.asSymbol()->symbolDescriptiveString() : name.asString()), toRef(value));
+        }
+    }
+    if (obj->isArrayObject() && obj->asArrayObject()->isFastModeArray()) {
+        auto* array = obj->asArrayObject();
+        for (uint32_t i = 0; i < array->fastModeArrayLength(); ++i) {
+            Value item = array->getFastModeValue(i);
+            if (item.isPointerValue())
+                visitor.element(i, toRef(item));
+        }
+    }
+
+    else if (obj->isMapObject()) {
+        for (const auto& entry : obj->asMapObject()->storage()) {
+            Value key = entry.first;
+            Value value = entry.second;
+            if (key.isPointerValue())
+                visitor.internal("key", toRef(key));
+            if (!key.isEmpty() && value.isPointerValue())
+                visitor.internal("value", toRef(value));
+        }
+    } else if (obj->isSetObject()) {
+        for (Value entry : obj->asSetObject()->storage()) {
+            if (entry.isPointerValue())
+                visitor.internal("value", toRef(entry));
+        }
+    } else if (obj->isArrayBufferView()) {
+        Optional<ArrayBuffer*> buffer = obj->asArrayBufferView()->buffer();
+        if (buffer)
+            visitor.internal("buffer", toRef(buffer.value()));
+    } else if (obj->isPromiseObject()) {
+        auto* promise = obj->asPromiseObject();
+        if (promise->state() != PromiseObject::Pending && promise->promiseResult().isPointerValue())
+            visitor.internal("result", toRef(promise->promiseResult()));
+    } else if (obj->isProxyObject()) {
+        auto* proxy = obj->asProxyObject();
+        Optional<Object*> target = proxy->target();
+        Optional<Object*> handler = proxy->handler();
+        if (target)
+            visitor.internal("target", toRef(target.value()));
+        if (handler)
+            visitor.internal("handler", toRef(handler.value()));
+    } else if (obj->isGlobalObjectProxyObject()) {
+        Optional<GlobalObject*> target = obj->asGlobalObjectProxyObject()->target();
+        if (target)
+            visitor.internal("target", toRef(target.value()));
     }
 }
 

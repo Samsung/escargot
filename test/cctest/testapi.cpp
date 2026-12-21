@@ -29,6 +29,7 @@ using namespace Escargot;
 #endif
 
 #if defined(ESCARGOT_TEST_V8_COMPAT)
+#include "v8-profiler.h"
 #include "v8.h"
 #include "libplatform/libplatform.h"
 #include <atomic>
@@ -10650,6 +10651,86 @@ TEST_F(V8CompatSafety, CallbackDataFollowsFunctionAndTemplateLifetime)
     auto function = keptTemplate.Get(isolate())->GetFunction(context).ToLocalChecked();
     EXPECT_EQ(text(function->Call(context, context->Global(), 0, nullptr).ToLocalChecked()), "template");
     EXPECT_EQ(text(keptFunction.Get(isolate())->Call(context, context->Global(), 0, nullptr).ToLocalChecked()), "function");
+}
+
+TEST_F(V8CompatSafety, HeapSnapshotsKeepEdgesWithoutInvokingUserCode)
+{
+    auto* profiler = isolate()->GetHeapProfiler();
+    auto root = eval(R"(
+        let hits = 0;
+        const marker = { get fail() { ++hits; throw Error(); } };
+        marker.self = marker;
+        marker.items = [, marker, '한글'];
+        marker.proxy = new Proxy({}, {
+            getPrototypeOf() { ++hits; throw Error(); },
+            ownKeys() { ++hits; throw Error(); }
+        });
+        globalThis.snapshotMarker = marker;
+        marker
+    )");
+    EXPECT_EQ(0, profiler->GetSnapshotCount());
+    auto* snapshot = profiler->TakeHeapSnapshot();
+    ASSERT_NE(nullptr, snapshot);
+    auto id = profiler->GetObjectId(root);
+    ASSERT_NE(v8::HeapProfiler::kUnknownObjectId, id);
+    EXPECT_TRUE(profiler->FindObjectById(id) == root);
+    auto* node = snapshot->GetNodeById(id);
+    ASSERT_NE(nullptr, node);
+    EXPECT_EQ(v8::HeapGraphNode::kObject, node->GetType());
+    EXPECT_GT(node->GetShallowSize(), 0u);
+    bool cycle = false;
+    for (int i = 0; i < node->GetChildrenCount(); ++i) {
+        auto* edge = node->GetChild(i);
+        EXPECT_EQ(node, edge->GetFromNode());
+        if (text(edge->GetName()) == "self")
+            cycle = edge->GetToNode() == node;
+    }
+    EXPECT_TRUE(cycle);
+    EXPECT_EQ("0", text(eval("hits")));
+
+    struct Stream final : v8::OutputStream {
+        int GetChunkSize() override { return 79; }
+        WriteResult WriteAsciiChunk(char* bytes, int size) override
+        {
+            EXPECT_LE(size, GetChunkSize());
+            EXPECT_GT(size, 0);
+            data.append(bytes, size);
+            return stop ? kAbort : kContinue;
+        }
+        void EndOfStream() override { ++ends; }
+        std::string data;
+        bool stop = false;
+        int ends = 0;
+    } stream;
+    stream.stop = true;
+    snapshot->Serialize(&stream);
+    EXPECT_EQ(0, stream.ends);
+    EXPECT_EQ(79u, stream.data.size());
+    stream.data.clear();
+    stream.stop = false;
+    snapshot->Serialize(&stream);
+    EXPECT_EQ(1, stream.ends);
+    for (unsigned char ch : stream.data)
+        ASSERT_LT(ch, 128);
+    auto json = v8::JSON::Parse(context, str(stream.data.c_str())).ToLocalChecked();
+    expose("dump", json);
+    EXPECT_EQ("true", text(eval(R"(
+        const meta = dump.snapshot.meta;
+        const width = meta.node_fields.length;
+        dump.strings.includes("snapshotMarker") && dump.strings.includes("한글") &&
+        dump.nodes.length === width * dump.snapshot.node_count &&
+        dump.edges.length === meta.edge_fields.length * dump.snapshot.edge_count &&
+        dump.edges.every((item, i) => i % 3 !== 2 || (item % width === 0 && item < dump.nodes.length))
+    )")));
+    auto* next = profiler->TakeHeapSnapshot();
+    EXPECT_EQ(id, profiler->GetObjectId(root));
+    EXPECT_EQ(2, profiler->GetSnapshotCount());
+    const_cast<v8::HeapSnapshot*>(snapshot)->Delete();
+    EXPECT_EQ(next, profiler->GetHeapSnapshot(0));
+    profiler->DeleteAllHeapSnapshots();
+    profiler->ClearObjectIds();
+    EXPECT_EQ(0, profiler->GetSnapshotCount());
+    EXPECT_EQ(v8::HeapProfiler::kUnknownObjectId, profiler->GetObjectId(root));
 }
 
 TEST_F(V8CompatSafety, HeapStatisticsReportCurrentCapacity)

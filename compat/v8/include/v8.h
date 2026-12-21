@@ -1587,6 +1587,8 @@ private:
     mutable Escargot::PersistentRefHolder<Escargot::FunctionTemplateRef> m_receiver;
 };
 
+class HeapProfiler;
+
 class HeapStatistics {
 public:
     size_t total_heap_size() const { return m_totalHeapSize; }
@@ -1765,6 +1767,7 @@ public:
     void* GetData(uint32_t slot) const;
     Local<Value> GetContinuationPreservedEmbedderData();
     void SetContinuationPreservedEmbedderData(Local<Value> data);
+    HeapProfiler* GetHeapProfiler();
     void GetHeapStatistics(HeapStatistics* statistics) const;
     void AddGCPrologueCallback(GCCallback callback);
     void AddGCEpilogueCallback(GCCallback callback);
@@ -1882,6 +1885,8 @@ private:
     friend class Context;
     friend class Script;
     friend class EmbedderHeapTracer;
+    friend class HeapProfiler;
+    void visitHeapRoots(const std::function<void(Data*)>& visitor);
     friend class Locker;
     friend class Unlocker;
     friend class ApiCallScope;
@@ -2897,6 +2902,7 @@ protected:
     }
 
     Optional<Isolate*> m_isolate;
+    friend class Isolate;
     std::unique_ptr<Data> m_value;
     Optional<Finalizer*> m_finalizer;
     bool m_weakened = false;
