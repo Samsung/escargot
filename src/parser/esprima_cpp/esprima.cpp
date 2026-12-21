@@ -160,6 +160,7 @@ public:
 #if defined(ESCARGOT_V8_COMPAT)
     int moduleSpecifierOffset = -1;
     int moduleAttributeOffset = -1;
+    Optional<std::vector<NativeDeclaration>*> nativeDeclarations;
 #endif
 
     ParserContext contextInstance;
@@ -3757,10 +3758,42 @@ public:
 
     // ECMA-262 13.2 Block
 
+#if defined(ESCARGOT_V8_COMPAT)
+    bool startsNativeDeclaration()
+    {
+        if (lookahead.type != Token::IdentifierToken || lookahead.end - lookahead.start != 6 || !scanner->sourceSliceAsString(lookahead.start, lookahead.end)->equals("native"))
+            return false;
+        auto saved = scanner->saveState();
+        collectComments();
+        ALLOC_TOKEN(next);
+        scanner->lex(next);
+        scanner->restoreState(saved);
+        return next->type == Token::KeywordToken && next->valueKeywordKind == FunctionKeyword
+            && next->lineNumber == lookahead.lineNumber;
+    }
+#endif
+
     template <class ASTBuilder>
     ASTNode parseStatementListItem(ASTBuilder& builder)
     {
         checkRecursiveLimit();
+
+#if defined(ESCARGOT_V8_COMPAT)
+        if (UNLIKELY(nativeDeclarations) && startsNativeDeclaration()) {
+            size_t start = lookahead.start;
+            nextToken();
+            expectKeyword(FunctionKeyword);
+            if (lookahead.type != Token::IdentifierToken)
+                throwUnexpectedToken(lookahead);
+            size_t nameStart = lookahead.start;
+            size_t nameEnd = lookahead.end;
+            nextToken();
+            expect(LeftParenthesis);
+            expect(RightParenthesis);
+            nativeDeclarations->push_back({ start, lookahead.end, nameStart, nameEnd });
+            return parseEmptyStatement(builder);
+        }
+#endif
 
         ASTNode statement = nullptr;
         this->context->isAssignmentTarget = true;
@@ -7453,6 +7486,37 @@ public:
         }
     }
 };
+
+#if defined(ESCARGOT_V8_COMPAT)
+// Extensions alone admit native declarations. Collect ranges using the
+// statement grammar so literal text, comments and regexps stay untouched.
+bool collectNativeDeclarations(Context* ctx, StringView source, std::vector<NativeDeclaration>& declarations)
+{
+    struct ParsingScope {
+        Context* ctx;
+        explicit ParsingScope(Context* ctx)
+            : ctx(ctx)
+        {
+            GC_disable();
+        }
+        ~ParsingScope()
+        {
+            ctx->astAllocator().reset();
+            GC_enable();
+        }
+    } scope(ctx);
+    try {
+        Parser parser(ctx, source, nullptr, false);
+        parser.nativeDeclarations = &declarations;
+        NodeGenerator builder(ctx->astAllocator());
+        parser.parseProgram(builder);
+        return true;
+    } catch (Error* error) {
+        delete error;
+        return false;
+    }
+}
+#endif
 
 ProgramNode* parseProgram(::Escargot::Context* ctx, StringView source, ASTClassInfo* outerClassInfo, bool isModule, bool strictFromOutside,
                           bool inWith, bool allowSuperCallFromOutside, bool allowSuperPropertyFromOutside, bool allowNewTargetFromOutside, bool allowArgumentsFromOutside,

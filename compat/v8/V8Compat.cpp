@@ -590,6 +590,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     Optional<Context*> currentContext;
     Optional<Context*> enteredContext;
     Optional<Context::BackupIncumbentScope*> incumbent;
+    detail::ExtensionTemplates extensionTemplates;
     Escargot::PersistentRefHolder<Escargot::ValueRef> exception;
     ExceptionInfo exceptionInfo;
     std::array<Optional<void*>, 4> dataSlots;
@@ -2998,6 +2999,7 @@ Isolate::~Isolate()
         m_impl->customQueues.back()->detach();
     m_impl->defaultQueue->detach();
     m_impl->contextSettings.clear();
+    m_impl->extensionTemplates.clear();
     m_impl->apiSymbols.clear();
     m_impl->privateSymbols.clear();
     m_impl->privateData.reset(nullptr);
@@ -4470,11 +4472,11 @@ Context::Context(Isolate* isolate, Escargot::ContextRef* context)
 
 Data* Context::clone() const { return new Context(m_isolate, escargotContext()); }
 
-Local<Context> Context::New(Isolate* isolate, void* extensions,
+Local<Context> Context::New(Isolate* isolate, ExtensionConfiguration* extensions,
                             MaybeLocal<ObjectTemplate> shape, MaybeLocal<Value> globalObject,
                             DeserializeInternalFieldsCallback deserialize, MicrotaskQueue* queue)
 {
-    if (extensions || deserialize.callback.unwrap()
+    if (deserialize.callback.unwrap()
         || (queue && queue->m_impl->owner != isolate))
         return {};
     Escargot::OptionalRef<Escargot::ObjectRef> reuse;
@@ -4528,6 +4530,11 @@ Local<Context> Context::New(Isolate* isolate, void* extensions,
     auto local = isolate->makeLocal<Context>(isolate, context.get());
     if (queue)
         local->SetMicrotaskQueue(queue);
+    ExecutionContextScope scope(isolate, local);
+    if (!detail::installExtensions(local, extensions, isolate->m_impl->extensionTemplates)) {
+        local->DetachGlobal();
+        return {};
+    }
     return local;
 }
 
@@ -5405,7 +5412,7 @@ void V8::SetFlagsFromString(const char* flags, int length)
 
 bool V8::Dispose()
 {
-    std::lock_guard<std::mutex> lock(g_platformMutex);
+    std::unique_lock<std::mutex> lock(g_platformMutex);
     if (g_isolateCount != 0) {
         return false;
     }
@@ -5414,6 +5421,8 @@ bool V8::Dispose()
         g_ownsPlatform = false;
     }
     g_optimizeForSize = false;
+    lock.unlock();
+    detail::clearExtensions();
     return true;
 }
 

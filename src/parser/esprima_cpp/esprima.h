@@ -63,6 +63,16 @@ struct Error : public gc {
 #define DISABLE_PARAM_CHECK 0xFFFF
 #endif
 
+#if defined(ESCARGOT_V8_COMPAT)
+struct NativeDeclaration {
+    size_t start;
+    size_t end;
+    size_t nameStart;
+    size_t nameEnd;
+};
+bool collectNativeDeclarations(Context* ctx, StringView source, std::vector<NativeDeclaration>& declarations);
+#endif
+
 ProgramNode* parseProgram(::Escargot::Context* ctx, StringView source, ASTClassInfo* outerClassInfo,
                           bool isModule, bool strictFromOutside, bool inWith, bool allowSuperCallFromOutside,
                           bool allowSuperPropertyFromOutside, bool allowNewTargetFromOutside, bool allowArgumentsFromOutside,

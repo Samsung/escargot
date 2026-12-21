@@ -14,6 +14,7 @@
 #include "parser/Lexer.h"
 #include "parser/Script.h"
 #include "parser/ScriptParser.h"
+#include "parser/esprima_cpp/esprima.h"
 #include "parser/ast/CommonASTData.h"
 #include "runtime/Context.h"
 #include "runtime/Environment.h"
@@ -1101,6 +1102,29 @@ ValueRef* V8Operations::functionName(ExecutionStateRef* state, ValueRef* functio
         return toRef(object->asFunctionObject()->codeBlock()->functionName().string());
     }
     return toRef(String::emptyString());
+}
+
+bool V8Operations::collectNativeDeclarations(ContextRef* context, StringRef* source, std::vector<NativeDeclaration>& declarations)
+{
+    std::vector<esprima::NativeDeclaration> ranges;
+    if (!esprima::collectNativeDeclarations(toImpl(context), StringView(toImpl(source)), ranges))
+        return false;
+    declarations.reserve(ranges.size());
+    for (const auto& item : ranges)
+        declarations.push_back({ item.start, item.end, item.nameStart, item.nameEnd });
+    return true;
+}
+
+ValueRef* V8Operations::runExtension(ExecutionStateRef* state, StringRef* code, StringRef* name, OptionalRef<ObjectRef> bindings)
+{
+    auto& exec = *toImpl(state);
+    auto* source = ScriptSource::createFromString(toImpl(code));
+    auto* script = exec.context()->scriptParser().initializeScript(nullptr, 0, source, toImpl(name), nullptr, false, false, false, bindings.hasValue()).scriptThrowsExceptionIfParseError(exec);
+    scriptInfo(toRef(script));
+    Optional<Object*> nativeBindings;
+    if (bindings)
+        nativeBindings = toImpl(bindings.value());
+    return toRef(script->executeWithBindings(exec, false, false, nativeBindings));
 }
 
 bool V8Operations::isFunctionParameter(StringRef* name)

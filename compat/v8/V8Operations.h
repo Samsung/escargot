@@ -10,6 +10,7 @@
 #define ESCARGOT_V8_OPERATIONS_H
 
 #include <EscargotPublic.h>
+#include <vector>
 
 namespace Escargot {
 
@@ -101,6 +102,14 @@ public:
         int column = -1;
         int position = -1;
     };
+    struct NativeDeclaration {
+        size_t start;
+        size_t end;
+        size_t nameStart;
+        size_t nameEnd;
+    };
+    static bool collectNativeDeclarations(ContextRef* context, StringRef* source, std::vector<NativeDeclaration>& declarations);
+    static ValueRef* runExtension(ExecutionStateRef* state, StringRef* code, StringRef* name, OptionalRef<ObjectRef> bindings);
     static bool isFunctionParameter(StringRef* name);
     static FunctionObjectRef* compileFunction(ExecutionStateRef* state, StringRef* name, StringRef* body,
                                               size_t count, StringRef** arguments, size_t scopeCount, ObjectRef** scopes);

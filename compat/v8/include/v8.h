@@ -2191,6 +2191,49 @@ private:
     bool m_escaped = false;
 };
 
+class Extension {
+public:
+    Extension(const char* name, const char* source = nullptr, int dependencyCount = 0, const char** dependencies = nullptr, int sourceLength = -1);
+    virtual ~Extension();
+    Extension(const Extension&) = delete;
+    Extension& operator=(const Extension&) = delete;
+    virtual Local<FunctionTemplate> GetNativeFunctionTemplate(Isolate*, Local<String>) { return {}; }
+    const char* name() const { return m_name.c_str(); }
+    size_t source_length() const { return m_source->length(); }
+    const String::ExternalOneByteStringResource* source() const { return m_source.get(); }
+    int dependency_count() const { return m_dependencyCount; }
+    const char** dependencies() const { return m_dependencies.value_or(nullptr); }
+    void set_auto_enable(bool value) { m_autoEnable = value; }
+    bool auto_enable() const { return m_autoEnable; }
+
+private:
+    std::string m_name;
+    std::unique_ptr<String::ExternalOneByteStringResource> m_source;
+    int m_dependencyCount;
+    Optional<const char**> m_dependencies;
+    bool m_autoEnable = false;
+};
+
+void RegisterExtension(std::unique_ptr<Extension> extension);
+
+class ExtensionConfiguration {
+public:
+    ExtensionConfiguration() = default;
+    ExtensionConfiguration(int count, const char* names[])
+    {
+        if (names && count > 0) {
+            m_names = names;
+            m_count = count;
+        }
+    }
+    const char** begin() const { return m_names.value_or(nullptr); }
+    const char** end() const { return m_names ? m_names.value() + m_count : nullptr; }
+
+private:
+    Optional<const char**> m_names;
+    int m_count = 0;
+};
+
 class Context : public Data {
 public:
     static Context* Cast(v8::Data* value) { return static_cast<Context*>(value); }
@@ -2198,7 +2241,7 @@ public:
     explicit Context(Isolate* isolate, Escargot::ContextRef* context);
     Data* clone() const override;
     const void* identity() const override { return escargotContext(); }
-    static Local<Context> New(Isolate* isolate, void* extensions = nullptr,
+    static Local<Context> New(Isolate* isolate, ExtensionConfiguration* extensions = nullptr,
                               MaybeLocal<ObjectTemplate> globalTemplate = {}, MaybeLocal<Value> globalObject = {},
                               DeserializeInternalFieldsCallback deserialize = {}, MicrotaskQueue* queue = nullptr);
     MicrotaskQueue* GetMicrotaskQueue();

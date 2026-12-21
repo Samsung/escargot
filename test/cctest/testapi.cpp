@@ -11589,6 +11589,68 @@ TEST_F(V8CompatSafety, ThrownObjectIsFormattedOnlyWhenReporting)
     EXPECT_EQ(text(caught.Message()->Get()), "Uncaught outside JavaScript");
 }
 
+TEST_F(V8CompatSafety, ExtensionsRespectDependenciesScopesAndSourceText)
+{
+    struct Native : v8::Extension {
+        explicit Native(const char** deps)
+            : Extension("escargot/native",
+                        "events.push('extension'); let lexical = 'ok';"
+                        "const text = 'native function text();';"
+                        "const regex = /native function example/;"
+                        "native /* host */ function echo();"
+                        "function later(x) { native function local(); return local(x); }"
+                        "events.push(echo(42));",
+                        1, deps)
+        {
+        }
+
+        v8::Local<v8::FunctionTemplate> GetNativeFunctionTemplate(v8::Isolate* isolate, v8::Local<v8::String> name) override
+        {
+            ++*static_cast<int*>(isolate->GetData(0));
+            return v8::FunctionTemplate::New(isolate, [](const v8::FunctionCallbackInfo<v8::Value>& args) {
+                args.GetReturnValue().Set(args[0]);
+            });
+        }
+    };
+    int requests = 0;
+    isolate()->SetData(0, &requests);
+    static const char* deps[] = { "escargot/dependency" };
+    v8::RegisterExtension(std::make_unique<v8::Extension>(deps[0], "var events = ['base']"));
+    v8::RegisterExtension(std::make_unique<Native>(deps));
+    const char* names[] = { "escargot/native", deps[0], "escargot/native" };
+    v8::ExtensionConfiguration extensions(3, names);
+    for (int i = 0; i < 2; ++i) {
+        auto other = v8::Context::New(isolate(), &extensions);
+        ASSERT_FALSE(other.IsEmpty());
+        isolate()->LowMemoryNotification();
+        EXPECT_EQ(text(run("[events, lexical, text, regex.source, typeof local, later(7), echo.name].join('|')", other).ToLocalChecked()),
+                  "base,extension,42|ok|native function text();|native function example|undefined|7|echo");
+    }
+    EXPECT_EQ(requests, 2);
+    isolate()->SetData(0, nullptr);
+    EXPECT_EQ(text(eval("typeof echo")), "undefined");
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(v8::Script::Compile(context, str("native function echo();")).IsEmpty());
+    EXPECT_TRUE(caught.HasCaught());
+}
+
+TEST_F(V8CompatSafety, InvalidExtensionGraphsDoNotConsumeDetachedGlobals)
+{
+    static const char* deps[] = { "escargot/cycle" };
+    v8::RegisterExtension(std::make_unique<v8::Extension>(deps[0], nullptr, 1, deps));
+    auto target = v8::Context::New(isolate());
+    auto proxy = target->Global();
+    target->DetachGlobal();
+    v8::ExtensionConfiguration cycle(1, deps);
+    EXPECT_TRUE(v8::Context::New(isolate(), &cycle, {}, proxy).IsEmpty());
+    const char* names[] = { "escargot/missing" };
+    v8::ExtensionConfiguration missing(1, names);
+    EXPECT_TRUE(v8::Context::New(isolate(), &missing, {}, proxy).IsEmpty());
+    auto fresh = v8::Context::New(isolate(), nullptr, {}, proxy);
+    ASSERT_FALSE(fresh.IsEmpty());
+    EXPECT_EQ(fresh->Global(), proxy);
+}
+
 TEST_F(V8CompatSafety, IncumbentContextFollowsScriptAndBackupScopes)
 {
     auto other = v8::Context::New(isolate());

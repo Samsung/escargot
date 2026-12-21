@@ -364,6 +364,13 @@ static void testDeclareGlobalFunctions(ExecutionState& state, InterpretedCodeBlo
 
 Value Script::execute(ExecutionState& state, bool isExecuteOnEvalFunction, bool inStrictMode)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    return executeWithBindings(state, isExecuteOnEvalFunction, inStrictMode, {});
+}
+
+Value Script::executeWithBindings(ExecutionState& state, bool isExecuteOnEvalFunction, bool inStrictMode, Optional<Object*> bindings)
+{
+#endif
     if (UNLIKELY(isExecuted())) {
         if (!m_canExecuteAgain) {
             ESCARGOT_LOG_ERROR("You cannot re-execute this type of Script object");
@@ -406,7 +413,14 @@ Value Script::execute(ExecutionState& state, bool isExecuteOnEvalFunction, bool 
     codeExecutionState->setParent(&state);
 
     EnvironmentRecord* globalRecord = new GlobalEnvironmentRecord(state, m_topCodeBlock, context()->globalObject(), context()->globalDeclarativeRecord(), context()->globalDeclarativeStorage());
-    LexicalEnvironment* globalLexicalEnvironment = new LexicalEnvironment(globalRecord, nullptr);
+    // Global let and const initialization targets the innermost record.
+    // Use an outer environment for the extension's private lookup names.
+    Optional<LexicalEnvironment*> outer;
+#if defined(ESCARGOT_V8_COMPAT)
+    if (bindings)
+        outer = new LexicalEnvironment(new ObjectEnvironmentRecord(bindings.value()), nullptr);
+#endif
+    LexicalEnvironment* globalLexicalEnvironment = new LexicalEnvironment(globalRecord, outer.unwrap());
     newState->setLexicalEnvironment(globalLexicalEnvironment, m_topCodeBlock->isStrict());
 
     EnvironmentRecord* globalVariableRecord = globalRecord;

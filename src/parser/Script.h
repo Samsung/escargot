@@ -40,6 +40,7 @@ class Script : public gc {
 #if defined(ESCARGOT_V8_COMPAT)
     friend class V8Operations;
     Optional<V8ScriptMetadata*> m_embedderMetadata;
+    Value executeWithBindings(ExecutionState& state, bool eval, bool strict, Optional<Object*> bindings);
 #endif
     friend class ScriptParser;
     friend class InterpretedCodeBlock;

@@ -11,9 +11,14 @@
 
 #include "v8.h"
 #include "V8Operations.h"
+#include <map>
 
 namespace v8 {
 namespace detail {
+
+using ExtensionTemplates = std::map<std::pair<Extension*, std::string>, Escargot::PersistentRefHolder<Escargot::FunctionTemplateRef>>;
+bool installExtensions(Local<Context> context, ExtensionConfiguration* configuration, ExtensionTemplates& templates);
+void clearExtensions();
 
 void attachScriptOrigin(Escargot::ScriptRef* script, const ScriptOrigin* origin);
 ScriptOrigin scriptOrigin(Isolate* isolate, Escargot::ScriptRef* script);
