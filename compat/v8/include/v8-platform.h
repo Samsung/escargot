@@ -149,6 +149,104 @@ public:
     virtual bool CanAllocateSharedPages() { return false; }
 };
 
+using PlatformSharedMemoryHandle = intptr_t;
+constexpr PlatformSharedMemoryHandle kInvalidSharedMemoryHandle = -1;
+
+#if defined(_WIN32)
+inline PlatformSharedMemoryHandle SharedMemoryHandleFromFileMapping(void* mapping) { return reinterpret_cast<intptr_t>(mapping); }
+inline void* FileMappingFromSharedMemoryHandle(PlatformSharedMemoryHandle handle) { return reinterpret_cast<void*>(handle); }
+#elif defined(__APPLE__)
+inline PlatformSharedMemoryHandle SharedMemoryHandleFromMachMemoryEntry(unsigned int entry) { return static_cast<intptr_t>(entry); }
+inline unsigned int MachMemoryEntryFromSharedMemoryHandle(PlatformSharedMemoryHandle handle) { return static_cast<unsigned int>(handle); }
+#elif defined(__Fuchsia__)
+inline PlatformSharedMemoryHandle SharedMemoryHandleFromVMO(uint32_t vmo) { return static_cast<intptr_t>(vmo); }
+inline uint32_t VMOFromSharedMemoryHandle(PlatformSharedMemoryHandle handle) { return static_cast<uint32_t>(handle); }
+#else
+inline PlatformSharedMemoryHandle SharedMemoryHandleFromFileDescriptor(int fd) { return fd; }
+inline int FileDescriptorFromSharedMemoryHandle(PlatformSharedMemoryHandle handle) { return static_cast<int>(handle); }
+#endif
+
+enum class PagePermissions {
+    kNoAccess,
+    kRead,
+    kReadWrite,
+    kReadWriteExecute,
+    kReadExecute
+};
+
+// The embedder supplies the mapping operations and owns its address spaces.
+class VirtualAddressSpace {
+public:
+    using Address = uintptr_t;
+    static constexpr Address kNoHint = 0;
+
+    VirtualAddressSpace(size_t pageSize, size_t granularity, Address base, size_t length, PagePermissions permissions)
+        : m_pageSize(pageSize)
+        , m_granularity(granularity)
+        , m_base(base)
+        , m_length(length)
+        , m_permissions(permissions)
+    {
+    }
+    virtual ~VirtualAddressSpace() = default;
+    size_t page_size() const { return m_pageSize; }
+    size_t allocation_granularity() const { return m_granularity; }
+    Address base() const { return m_base; }
+    size_t size() const { return m_length; }
+    PagePermissions max_page_permissions() const { return m_permissions; }
+    bool Contains(Address address) const { return address >= m_base && address - m_base < m_length; }
+
+    virtual void SetRandomSeed(int64_t seed) = 0;
+    virtual Address RandomPageAddress() = 0;
+    virtual Address AllocatePages(Address hint, size_t size, size_t alignment, PagePermissions permissions) = 0;
+    virtual void FreePages(Address address, size_t size) = 0;
+    virtual bool SetPagePermissions(Address address, size_t size, PagePermissions permissions) = 0;
+    virtual bool AllocateGuardRegion(Address address, size_t size) = 0;
+    virtual void FreeGuardRegion(Address address, size_t size) = 0;
+    virtual Address AllocateSharedPages(Address hint, size_t size, PagePermissions permissions,
+                                        PlatformSharedMemoryHandle handle, uint64_t offset)
+        = 0;
+    virtual void FreeSharedPages(Address address, size_t size) = 0;
+    virtual bool CanAllocateSubspaces() = 0;
+    virtual std::unique_ptr<VirtualAddressSpace> AllocateSubspace(Address hint, size_t size, size_t alignment,
+                                                                  PagePermissions permissions)
+        = 0;
+    virtual bool RecommitPages(Address address, size_t size, PagePermissions permissions) = 0;
+    virtual bool DiscardSystemPages(Address, size_t) { return true; }
+    virtual bool DecommitPages(Address address, size_t size) = 0;
+
+private:
+    const size_t m_pageSize;
+    const size_t m_granularity;
+    const Address m_base;
+    const size_t m_length;
+    const PagePermissions m_permissions;
+};
+
+class ThreadIsolatedAllocator {
+public:
+    enum class Type { kPkey };
+    virtual ~ThreadIsolatedAllocator() = default;
+    virtual void* Allocate(size_t size) = 0;
+    virtual void Free(void* object) = 0;
+    virtual Type Type() const = 0;
+    virtual int Pkey() const { return -1; }
+};
+
+enum class BlockingType { kMayBlock,
+                          kWillBlock };
+
+class ScopedBlockingCall {
+public:
+    virtual ~ScopedBlockingCall() = default;
+};
+
+class HighAllocationThroughputObserver {
+public:
+    virtual void EnterSection() {}
+    virtual void LeaveSection() {}
+};
+
 enum class TaskPriority { kBestEffort,
                           kUserVisible,
                           kUserBlocking };
@@ -227,6 +325,13 @@ class Platform {
 public:
     virtual ~Platform() = default;
     virtual PageAllocator* GetPageAllocator() { return nullptr; }
+    virtual ThreadIsolatedAllocator* GetThreadIsolatedAllocator() { return nullptr; }
+    virtual std::unique_ptr<ScopedBlockingCall> CreateBlockingScope(BlockingType) { return {}; }
+    virtual HighAllocationThroughputObserver* GetHighAllocationThroughputObserver()
+    {
+        static HighAllocationThroughputObserver observer;
+        return &observer;
+    }
     virtual void OnCriticalMemoryPressure() {}
     virtual bool OnCriticalMemoryPressure(size_t) { return false; }
     virtual int NumberOfWorkerThreads() = 0;

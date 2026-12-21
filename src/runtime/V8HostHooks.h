@@ -18,6 +18,16 @@ struct V8VMData;
 
 class V8HostHooks {
 public:
+    class AllocationSection {
+    public:
+        explicit AllocationSection(ExecutionState& state);
+        ~AllocationSection();
+        AllocationSection(const AllocationSection&) = delete;
+        AllocationSection& operator=(const AllocationSection&) = delete;
+
+    private:
+        std::function<void()> m_finish;
+    };
     static Context* createShadowRealm(ExecutionState& state);
     static bool isWrapperError(ExecutionState& state, Object* object);
     static std::function<void()> asyncWaitCompletion(ExecutionState& state);

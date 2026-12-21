@@ -19,6 +19,9 @@
 
 #include "Escargot.h"
 #include "runtime/JSON.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8HostHooks.h"
+#endif
 #include "runtime/Context.h"
 #include "runtime/StringObject.h"
 #include "runtime/StringView.h"
@@ -1320,6 +1323,9 @@ Value JSON::parse(ExecutionState& state, Value text, Value reviver)
 {
     // 1, 2, 3
     String* JText = text.toString(state);
+#if defined(ESCARGOT_V8_COMPAT)
+    V8HostHooks::AllocationSection allocationSection(state);
+#endif
     const size_t len = JText->length();
     auto accessData = JText->bufferAccessData();
 

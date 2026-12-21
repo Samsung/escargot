@@ -83,6 +83,7 @@ struct V8VMData : public gc {
 #endif
     Optional<V8Operations::SourcePolicy> policy;
     Optional<V8Operations::CreateRealm> createRealm;
+    Optional<V8Operations::BeginAllocationSection> beginAllocationSection;
     Optional<V8Operations::WrapperError> wrapperError;
     Optional<V8Operations::StackFormatter> formatter;
     bool formattingStack = false;
@@ -108,12 +109,26 @@ struct V8VMData : public gc {
     }
 };
 
-void V8Operations::setHostHooks(VMInstanceRef* vm, CreateRealm realm, WrapperError error)
+void V8Operations::setHostHooks(VMInstanceRef* vm, CreateRealm realm, WrapperError error, BeginAllocationSection beginSection)
 {
     if (auto data = toImpl(vm)->v8Data()) {
         data->createRealm = realm;
         data->wrapperError = error;
+        data->beginAllocationSection = beginSection;
     }
+}
+
+V8HostHooks::AllocationSection::AllocationSection(ExecutionState& state)
+{
+    auto data = state.context()->vmInstance()->v8Data();
+    if (data && data->beginAllocationSection)
+        m_finish = data->beginAllocationSection.value()();
+}
+
+V8HostHooks::AllocationSection::~AllocationSection()
+{
+    if (m_finish)
+        m_finish();
 }
 
 Context* V8HostHooks::createShadowRealm(ExecutionState& state)

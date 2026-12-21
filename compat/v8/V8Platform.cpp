@@ -306,11 +306,32 @@ public:
         std::unique_lock<std::mutex> lock(m_mutex);
         m_cancelled = true;
         m_changed.notify_all();
-        if (wait)
+        if (wait && m_active) {
+            lock.unlock();
+            auto blocking = m_platform->CreateBlockingScope(BlockingType::kWillBlock);
+            lock.lock();
             m_changed.wait(lock, [this] { return !m_active; });
+            lock.unlock();
+        }
     }
 
 private:
+    void waitForWorker(std::unique_lock<std::mutex>& lock)
+    {
+        // Both creation and destruction are embedder calls. Check the
+        // predicate again after each unlocked transition.
+        lock.unlock();
+        auto blocking = m_platform->CreateBlockingScope(BlockingType::kWillBlock);
+        lock.lock();
+        m_changed.wait(lock, [this] {
+            return m_cancelled || !m_active
+                || (m_active < m_slots.size() && m_active < m_task->GetMaxConcurrency(m_active));
+        });
+        lock.unlock();
+        blocking.reset();
+        lock.lock();
+    }
+
     void run(bool joining, size_t generation)
     {
         std::unique_lock<std::mutex> lock(m_mutex);
@@ -330,14 +351,14 @@ private:
                     m_cancelled = true;
                     return;
                 }
-                m_changed.wait(lock);
+                waitForWorker(lock);
                 continue;
             }
             size_t index = std::find(m_slots.begin(), m_slots.end(), false) - m_slots.begin();
             if (index == m_slots.size()) {
                 if (!joining)
                     return;
-                m_changed.wait(lock);
+                waitForWorker(lock);
                 continue;
             }
             m_slots[index] = true;

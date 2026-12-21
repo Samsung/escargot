@@ -3337,7 +3337,16 @@ void Isolate::initializeVM(Optional<Escargot::VMInstanceRef*> vm)
         bool result = isolate->m_impl->wrapperError.value()(isolate, wrapper);
         if (auto exception = isolate->takeException())
             state->throwException(exception.value());
-        return result; });
+        return result; }, []() -> std::function<void()> {
+        if (!g_v8Platform)
+            return {};
+        auto* observer = g_v8Platform.value()->GetHighAllocationThroughputObserver();
+        if (!observer)
+            return {};
+        // V8 leaves the normal allocation section for the high-throughput
+        // operation and re-enters it on scope exit, including exceptions.
+        observer->LeaveSection();
+        return [observer] { observer->EnterSection(); }; });
     Escargot::V8Operations::setStackFormatter(escargotVM(), [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object, Escargot::ObjectRef* constructor, const Escargot::GCManagedVector<Escargot::V8Operations::CallSite>& sites, bool nested) -> Escargot::ValueRef* {
         auto* isolate = Isolate::GetCurrent();
         if (!isolate)
