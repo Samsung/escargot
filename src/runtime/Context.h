@@ -32,6 +32,7 @@
 namespace Escargot {
 
 class VMInstance;
+class JobQueue;
 class ScriptParser;
 class ObjectStructure;
 class ControlFlowRecord;
@@ -91,6 +92,7 @@ class Context : public gc {
     friend class ContextRef;
 #if defined(ESCARGOT_V8_COMPAT)
     friend class V8Operations;
+    friend class JobQueueRef;
 #endif
     friend class VirtualIdDisabler;
 #if defined(ENABLE_CODE_CACHE)
@@ -316,6 +318,10 @@ public:
         return m_defaultPrivateMemberStructure;
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    Optional<JobQueue*> microtaskQueue() const { return m_microtaskQueue; }
+#endif
+
     bool useV8SourcePositions() const
     {
 #if defined(ESCARGOT_V8_COMPAT)
@@ -473,6 +479,7 @@ private:
 #if defined(ESCARGOT_V8_COMPAT)
     Optional<struct V8ContextData*> m_embedderData;
     bool m_v8SourcePositions = false;
+    Optional<JobQueue*> m_microtaskQueue;
 #endif
 
 #ifdef ESCARGOT_DEBUGGER

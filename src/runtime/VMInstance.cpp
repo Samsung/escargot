@@ -1111,15 +1111,24 @@ void VMInstance::handleInterrupt()
 }
 #endif
 
+JobQueue* VMInstance::jobQueueFor(Context* context)
+{
+#if defined(ESCARGOT_V8_COMPAT)
+    if (auto queue = context->microtaskQueue())
+        return queue.value();
+#endif
+    return m_jobQueue;
+}
+
 void VMInstance::enqueueJob(Job* job)
 {
-    m_jobQueue->enqueueJob(job);
+    jobQueueFor(job->relatedContext())->enqueueJob(job);
     Global::platform()->markJSJobEnqueued(job->relatedContext());
 }
 
 void VMInstance::enqueueFinalizationRegistryCleanupJob(FinalizationRegistryCleanupJob* job)
 {
-    m_jobQueue->enqueueJobFromFinalizer(job);
+    jobQueueFor(job->relatedContext())->enqueueJobFromFinalizer(job);
     Global::platform()->markFinalizationRegistryCleanupJobEnqueued(job->relatedContext());
 }
 
@@ -1130,7 +1139,12 @@ bool VMInstance::hasPendingJob()
 
 SandBox::SandBoxResult VMInstance::executePendingJob()
 {
-    auto* job = m_jobQueue->nextJob();
+    return executePendingJob(m_jobQueue);
+}
+
+SandBox::SandBoxResult VMInstance::executePendingJob(JobQueue* queue)
+{
+    auto* job = queue->nextJob();
 #if defined(ESCARGOT_V8_COMPAT)
     struct RestoreContinuation {
         VMInstance* vm;

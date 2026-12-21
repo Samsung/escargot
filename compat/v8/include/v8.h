@@ -86,6 +86,7 @@ class Exception;
 class EmbedderHeapTracer;
 class TracedGlobalBase;
 class Platform;
+class MicrotaskQueue;
 class MicrotasksScope;
 class TryCatch;
 #define ESCARGOT_V8_TYPED_ARRAY_LIST(F)                    \
@@ -1721,6 +1722,47 @@ private:
 };
 } // namespace detail
 
+struct StartupData {
+    detail::PointerField<const char> data;
+    int raw_size = 0;
+};
+
+struct DeserializeInternalFieldsCallback {
+    using CallbackFunction = void (*)(Local<Object>, int, StartupData, void*);
+    DeserializeInternalFieldsCallback(CallbackFunction function = nullptr, void* argument = nullptr)
+        : callback(function)
+        , data(argument)
+    {
+    }
+    detail::PointerField<std::remove_pointer_t<CallbackFunction>> callback;
+    detail::PointerField<void> data;
+};
+
+class MicrotaskQueue {
+public:
+    static std::unique_ptr<MicrotaskQueue> New(Isolate* isolate, MicrotasksPolicy policy = MicrotasksPolicy::kAuto);
+    ~MicrotaskQueue();
+    MicrotaskQueue(const MicrotaskQueue&) = delete;
+    MicrotaskQueue& operator=(const MicrotaskQueue&) = delete;
+    void EnqueueMicrotask(Isolate* isolate, Local<Function> task);
+    void EnqueueMicrotask(Isolate* isolate, MicrotaskCallback callback, void* data = nullptr);
+    void AddMicrotasksCompletedCallback(MicrotasksCompletedCallbackWithData callback, void* data = nullptr);
+    void RemoveMicrotasksCompletedCallback(MicrotasksCompletedCallbackWithData callback, void* data = nullptr);
+    void PerformCheckpoint(Isolate* isolate);
+    bool IsRunningMicrotasks() const;
+    int GetMicrotasksScopeDepth() const;
+
+private:
+    friend class Isolate;
+    friend class ApiCallScope;
+    friend class Context;
+    friend class MicrotasksScope;
+    struct Impl;
+    MicrotaskQueue(Isolate* isolate, MicrotasksPolicy policy, bool isDefault);
+    void detach();
+    std::unique_ptr<Impl> m_impl;
+};
+
 class PersistentHandleVisitor {
 public:
     virtual ~PersistentHandleVisitor() = default;
@@ -1890,6 +1932,17 @@ public:
                                  kMinorGarbageCollection };
     void RequestGarbageCollectionForTesting(GarbageCollectionType type);
     void LowMemoryNotification();
+    class SuppressMicrotaskExecutionScope {
+    public:
+        explicit SuppressMicrotaskExecutionScope(Isolate* isolate, MicrotaskQueue* queue = nullptr);
+        ~SuppressMicrotaskExecutionScope();
+        SuppressMicrotaskExecutionScope(const SuppressMicrotaskExecutionScope&) = delete;
+        SuppressMicrotaskExecutionScope& operator=(const SuppressMicrotaskExecutionScope&) = delete;
+
+    private:
+        MicrotaskQueue* m_queue;
+    };
+
     void RequestInterrupt(InterruptCallback callback, void* data);
     void TerminateExecution();
     void CancelTerminateExecution();
@@ -1975,6 +2028,7 @@ private:
     friend class Object;
     friend class Symbol;
     friend class String;
+    friend class MicrotaskQueue;
     void updatePromiseHooks();
     void registerExternalString(Escargot::StringRef* string, String::ExternalStringResourceBase* resource);
     Optional<String::ExternalStringResourceBase*> externalResource(Escargot::StringRef* string);
@@ -2102,7 +2156,10 @@ public:
     Data* clone() const override;
     const void* identity() const override { return escargotContext(); }
     static Local<Context> New(Isolate* isolate, void* extensions = nullptr,
-                              Local<ObjectTemplate> globalTemplate = {});
+                              MaybeLocal<ObjectTemplate> globalTemplate = {}, MaybeLocal<Value> globalObject = {},
+                              DeserializeInternalFieldsCallback deserialize = {}, MicrotaskQueue* queue = nullptr);
+    MicrotaskQueue* GetMicrotaskQueue();
+    void SetMicrotaskQueue(MicrotaskQueue* queue);
     Escargot::ContextRef* escargotContext() const { return m_context.get(); }
     Isolate* GetIsolate() const { return m_isolate; }
     void Enter();
@@ -3156,6 +3213,8 @@ public:
     enum Type { kRunMicrotasks,
                 kDoNotRunMicrotasks };
     MicrotasksScope(Isolate* isolate, Type type);
+    MicrotasksScope(Local<Context> context, Type type);
+    MicrotasksScope(Isolate* isolate, MicrotaskQueue* queue, Type type);
     ~MicrotasksScope();
     MicrotasksScope(const MicrotasksScope&) = delete;
     MicrotasksScope& operator=(const MicrotasksScope&) = delete;
@@ -3165,6 +3224,7 @@ public:
 
 private:
     Isolate* m_isolate;
+    MicrotaskQueue* m_queue;
     Type m_type;
 };
 

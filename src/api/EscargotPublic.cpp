@@ -72,6 +72,9 @@
 #include "runtime/serialization/Serializer.h"
 #include "interpreter/ByteCode.h"
 #include "api/internal/ValueAdapter.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "api/internal/JobQueueRef.h"
+#endif
 #if defined(ENABLE_CODE_CACHE)
 #include "codecache/CodeCache.h"
 #endif
@@ -1753,11 +1756,12 @@ Evaluator::EvaluatorResult VMInstanceRef::executePendingJob(Evaluator::StackTrac
     return toEvaluatorResultRef(result, source);
 }
 
-void VMInstanceRef::enqueueEvaluateJob(ContextRef* relalatedContext, EvaluateJobCallback callback, void* data)
+static EvaluateJob* makeEvaluateJob(ContextRef* context, VMInstanceRef::EvaluateJobCallback callback, void* data)
 {
+    using EvaluateJobCallback = VMInstanceRef::EvaluateJobCallback;
     struct Holder : public gc {
         EvaluateJobCallback callback;
-        void* data;
+        Optional<void*> data;
         Holder(EvaluateJobCallback callback, void* data)
             : callback(callback)
             , data(data)
@@ -1765,12 +1769,54 @@ void VMInstanceRef::enqueueEvaluateJob(ContextRef* relalatedContext, EvaluateJob
         }
     };
 
-    auto job = new EvaluateJob(toImpl(relalatedContext), [](ExecutionState& state, void* data) -> Value {
+    return new EvaluateJob(toImpl(context), [](ExecutionState& state, void* data) -> Value {
         Holder* holder = reinterpret_cast<Holder*>(data);
-        return toImpl(holder->callback(toRef(&state), holder->data)); }, new Holder(callback, data));
-
-    toImpl(this)->enqueueJob(job);
+        return toImpl(holder->callback(toRef(&state), holder->data.unwrap())); }, new Holder(callback, data));
 }
+
+void VMInstanceRef::enqueueEvaluateJob(ContextRef* context, EvaluateJobCallback callback, void* data)
+{
+    toImpl(this)->enqueueJob(makeEvaluateJob(context, callback, data));
+}
+
+#if defined(ESCARGOT_V8_COMPAT)
+JobQueueRef* JobQueueRef::create()
+{
+    return toRef(new JobQueue());
+}
+
+JobQueueRef* JobQueueRef::defaultQueue(VMInstanceRef* vm)
+{
+    return toRef(toImpl(vm)->jobQueue());
+}
+
+void JobQueueRef::setContextQueue(ContextRef* context, OptionalRef<JobQueueRef> queue)
+{
+    toImpl(context)->m_microtaskQueue = queue ? Optional<JobQueue*>(toImpl(queue.value())) : Optional<JobQueue*>();
+}
+
+void JobQueueRef::enqueue(ContextRef* context, VMInstanceRef::EvaluateJobCallback callback, void* data)
+{
+    toImpl(this)->enqueueJob(makeEvaluateJob(context, callback, data));
+    Global::platform()->markJSJobEnqueued(toImpl(context));
+}
+
+bool JobQueueRef::hasNextJob()
+{
+    return toImpl(this)->hasNextJob();
+}
+
+Evaluator::EvaluatorResult JobQueueRef::executeNext(VMInstanceRef* vm)
+{
+    auto result = toImpl(vm)->executePendingJob(toImpl(this));
+    return toEvaluatorResultRef(result, Evaluator::StackTraceSource::Deferred);
+}
+
+void JobQueueRef::discardMicrotasks()
+{
+    toImpl(this)->discardMicrotasks();
+}
+#endif
 
 bool VMInstanceRef::hasPendingJobFromAnotherThread()
 {
@@ -2440,7 +2486,7 @@ PersistentRefHolder<ContextRef> ContextRef::create(VMInstanceRef* vminstanceref)
 void ContextRef::clearRelatedQueuedJobs()
 {
     Context* imp = toImpl(this);
-    imp->vmInstance()->jobQueue()->clearJobRelatedWithSpecificContext(imp);
+    imp->vmInstance()->jobQueueFor(imp)->clearJobRelatedWithSpecificContext(imp);
 }
 
 ContextRef* ExecutionStateRef::context()

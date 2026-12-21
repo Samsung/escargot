@@ -168,7 +168,6 @@ public:
     using InterruptHandler = bool (*)(void*);
     static void installInterruptHandler(VMInstanceRef* vm, InterruptHandler handler, void* data);
     static void removeInterruptHandler(VMInstanceRef* vm);
-    static void discardMicrotasks(VMInstanceRef* vm);
     static void requestInterrupt(VMInstanceRef* vm);
     static void preserveErrorStack(VMInstanceRef* vm, bool preserve);
     static int nextStackTraceId();

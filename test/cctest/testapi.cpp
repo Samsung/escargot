@@ -9428,6 +9428,57 @@ TEST_F(V8CompatSafety, BacktrackLimitsArePerRegExpAndPerExecution)
     EXPECT_TRUE(eval("!limited.test('\\uAC00aaaaaaaaaa!aaa') && limited.lastIndex === 0 && limited.test('aaa')")->IsTrue());
 }
 
+TEST_F(V8CompatSafety, CustomMicrotaskQueuesRespectCreationContextAndScopes)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    auto queue = v8::MicrotaskQueue::New(isolate(), v8::MicrotasksPolicy::kScoped);
+    auto other = v8::Context::New(isolate(), nullptr, {}, {}, {}, queue.get());
+    ASSERT_FALSE(other.IsEmpty());
+    EXPECT_EQ(queue.get(), other->GetMicrotaskQueue());
+    EXPECT_NE(queue.get(), context->GetMicrotaskQueue());
+    std::string events;
+    auto record = [](void* data) { static_cast<std::string*>(data)->push_back('x'); };
+    auto complete = [](v8::Isolate*, void* data) { static_cast<std::string*>(data)->push_back('!'); };
+    queue->AddMicrotasksCompletedCallback(complete, &events);
+    auto task = run("var n = 0; (() => { ++n })", other).ToLocalChecked().As<v8::Function>();
+    auto pending = run("Promise.resolve(4).then(x => x+1)", other).ToLocalChecked().As<v8::Promise>();
+    isolate()->EnqueueMicrotask(task);
+    isolate()->PerformMicrotaskCheckpoint();
+    EXPECT_EQ(pending->State(), v8::Promise::kPending);
+    {
+        v8::MicrotasksScope scope(other, v8::MicrotasksScope::kRunMicrotasks);
+        EXPECT_EQ(1, queue->GetMicrotasksScopeDepth());
+        EXPECT_EQ(0, context->GetMicrotaskQueue()->GetMicrotasksScopeDepth());
+        queue->EnqueueMicrotask(isolate(), record, &events);
+        queue->PerformCheckpoint(isolate());
+        EXPECT_TRUE(events.empty());
+    }
+    EXPECT_EQ(events, "x!");
+    EXPECT_EQ(pending->State(), v8::Promise::kFulfilled);
+    EXPECT_EQ(1, run("n", other).ToLocalChecked()->Int32Value(other).FromJust());
+    queue->RemoveMicrotasksCompletedCallback(complete, &events);
+    {
+        v8::Isolate::SuppressMicrotaskExecutionScope block(isolate(), queue.get());
+        queue->EnqueueMicrotask(isolate(), record, &events);
+        queue->PerformCheckpoint(isolate());
+        EXPECT_EQ(events, "x!");
+    }
+    queue->PerformCheckpoint(isolate());
+    EXPECT_EQ(events, "x!x");
+    queue.reset();
+    EXPECT_EQ(context->GetMicrotaskQueue(), other->GetMicrotaskQueue());
+}
+
+TEST_F(V8CompatSafety, AutomaticCheckpointsUseTheExecutionContext)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    auto queue = v8::MicrotaskQueue::New(isolate(), v8::MicrotasksPolicy::kAuto);
+    auto other = v8::Context::New(isolate(), nullptr, {}, {}, {}, queue.get());
+    auto promise = run("Promise.resolve(5).then(x => x+1)", other).ToLocalChecked().As<v8::Promise>();
+    EXPECT_EQ(promise->State(), v8::Promise::kFulfilled);
+    EXPECT_EQ(context, isolate()->GetCurrentContext());
+}
+
 TEST_F(V8CompatSafety, PromiseHooksAreScopedToContextsAndCanBeCleared)
 {
     isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);

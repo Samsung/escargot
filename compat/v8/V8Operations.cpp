@@ -22,7 +22,6 @@
 #include "runtime/GlobalObjectProxyObject.h"
 #include "runtime/VMInstance.h"
 #include "runtime/PromiseObject.h"
-#include "runtime/JobQueue.h"
 #include "runtime/ProxyObject.h"
 #include "runtime/ArrayObject.h"
 #include "runtime/ArrayBufferObject.h"
@@ -62,11 +61,6 @@ void V8Operations::installInterruptHandler(VMInstanceRef* vm, InterruptHandler h
 void V8Operations::removeInterruptHandler(VMInstanceRef* vm)
 {
     toImpl(vm)->removeInterruptHandler();
-}
-
-void V8Operations::discardMicrotasks(VMInstanceRef* vm)
-{
-    toImpl(vm)->jobQueue()->discardMicrotasks();
 }
 
 void V8Operations::requestInterrupt(VMInstanceRef* vm)

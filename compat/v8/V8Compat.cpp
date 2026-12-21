@@ -9,6 +9,7 @@
 #include "V8CompatInternal.h"
 #include "v8-profiler.h"
 #include "internal/PlatformLifecycle.h"
+#include "internal/JobQueueRef.h"
 #include <libplatform/libplatform.h>
 
 #include <algorithm>
@@ -434,6 +435,25 @@ Optional<Escargot::ScriptSourceRef*> Message::Source::text() const
     return {};
 }
 
+struct MicrotaskQueue::Impl {
+    using Completion = std::pair<MicrotasksCompletedCallbackWithData, Optional<void*>>;
+    Impl(Isolate* owner, MicrotasksPolicy policy, bool isDefault)
+        : owner(owner)
+        , policy(policy)
+        , queue(isDefault ? Escargot::JobQueueRef::defaultQueue(owner->escargotVM()) : Escargot::JobQueueRef::create())
+    {
+    }
+
+    Optional<Isolate*> owner;
+    MicrotasksPolicy policy;
+    Escargot::PersistentRefHolder<Escargot::JobQueueRef> queue;
+    std::vector<Completion> completed;
+    std::vector<MicrotasksCompletedCallback> legacyCompleted;
+    int scopeDepth = 0;
+    int suppressDepth = 0;
+    bool running = false;
+};
+
 struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::thread::id ownerThread = std::this_thread::get_id();
     std::recursive_mutex lockerMutex;
@@ -533,6 +553,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         Escargot::PersistentRefHolder<Escargot::ContextRef> owner;
         bool allowCodeGeneration = true;
         bool hasPromiseHooks = false;
+        Optional<MicrotaskQueue*> queue;
         std::string codeGenerationError = "Code generation from strings disallowed";
     };
 
@@ -605,9 +626,17 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     Optional<PromiseRejectCallback> promiseRejection;
     std::vector<BeforeCallEnteredCallback> beforeCall;
     std::vector<CallCompletedCallback> afterCall;
-    using Completion = std::pair<MicrotasksCompletedCallbackWithData, Optional<void*>>;
-    std::vector<Completion> microtasksCompleted;
-    std::vector<MicrotasksCompletedCallback> legacyMicrotasksCompleted;
+    std::unique_ptr<MicrotaskQueue> defaultQueue;
+    std::vector<MicrotaskQueue*> customQueues;
+    MicrotaskQueue* queueFor(Local<Context> context)
+    {
+        if (!customQueues.empty() && !context.IsEmpty()) {
+            auto found = contextSettings.find(context->escargotContext());
+            if (found != contextSettings.end() && found->second.queue)
+                return found->second.queue.value();
+        }
+        return defaultQueue.get();
+    }
     void notifyCallHooks(Isolate* isolate, const std::vector<CallCompletedCallback>& callbacks)
     {
         if (callbacks.empty() || notifyingCallHooks)
@@ -619,7 +648,6 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         notifyingCallHooks = false;
     }
     bool notifyingCallHooks = false;
-    MicrotasksPolicy microtasksPolicy = MicrotasksPolicy::kAuto;
     struct Interrupt {
         InterruptCallback callback;
         Optional<void*> data;
@@ -648,8 +676,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     }
 
     unsigned apiCallDepth = 0;
-    unsigned microtasksScopeDepth = 0;
-    bool runningMicrotasks = false;
+    unsigned runningMicrotasks = 0;
     bool runningWeakSecondPasses = false;
     std::vector<std::function<void()>> weakSecondPasses;
 };
@@ -681,8 +708,9 @@ class ApiCallScope {
 public:
     enum Hooks { kSkipHooks,
                  kNotifyHooks };
-    explicit ApiCallScope(Isolate* isolate, Hooks hooks = kSkipHooks)
-        : m_isolate(isolate)
+    explicit ApiCallScope(Local<Context> context, Hooks hooks = kSkipHooks)
+        : m_isolate(context->GetIsolate())
+        , m_contextScope(m_isolate, context)
         , m_hooks(hooks)
     {
         auto& impl = *m_isolate->m_impl;
@@ -719,8 +747,10 @@ public:
                 if (impl.currentTryCatch.has_value()) {
                     m_isolate->takeException();
                 }
-            } else if (!m_isolate->IsExecutionTerminating() && impl.microtasksPolicy == MicrotasksPolicy::kAuto) {
-                m_isolate->PerformMicrotaskCheckpoint();
+            } else if (!m_isolate->IsExecutionTerminating()) {
+                auto* queue = impl.queueFor(m_isolate->GetCurrentContext());
+                if (queue->m_impl->policy == MicrotasksPolicy::kAuto)
+                    queue->PerformCheckpoint(m_isolate);
             }
             if (m_hooks == kNotifyHooks)
                 impl.notifyCallHooks(m_isolate, impl.afterCall);
@@ -737,6 +767,7 @@ private:
     };
     std::unique_ptr<SuspendedException> m_suspended;
     Isolate* m_isolate;
+    ExecutionContextScope m_contextScope;
     Hooks m_hooks;
 };
 
@@ -747,8 +778,7 @@ Optional<Escargot::ValueRef*> detail::evaluateRaw(Local<Context> context, Operat
     if (context.IsEmpty())
         return {};
     auto* isolate = context->GetIsolate();
-    ApiCallScope callScope(isolate);
-    ExecutionContextScope contextScope(isolate, context);
+    ApiCallScope callScope(context);
     auto result = Escargot::Evaluator::executeWithDeferredSource(context->escargotContext(), action, data);
     if (!result.isSuccessful()) {
         isolate->setException(result);
@@ -840,7 +870,7 @@ bool Value::IsExternal() const
 
 Maybe<double> Value::NumberValue(Local<Context> context) const
 {
-    ApiCallScope callScope(context->GetIsolate(), ApiCallScope::kNotifyHooks);
+    ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
         [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* value) {
@@ -856,7 +886,7 @@ Maybe<double> Value::NumberValue(Local<Context> context) const
 
 Maybe<int32_t> Value::Int32Value(Local<Context> context) const
 {
-    ApiCallScope callScope(context->GetIsolate(), ApiCallScope::kNotifyHooks);
+    ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
         [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* value) {
@@ -890,7 +920,7 @@ Maybe<uint32_t> Value::Uint32Value(Local<Context> context) const
 
 Maybe<int64_t> Value::IntegerValue(Local<Context> context) const
 {
-    ApiCallScope callScope(context->GetIsolate(), ApiCallScope::kNotifyHooks);
+    ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
         [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* value) {
@@ -953,7 +983,7 @@ Local<String> Value::TypeOf(Isolate* isolate) const
 
 MaybeLocal<Number> Value::ToNumber(Local<Context> context) const
 {
-    ApiCallScope callScope(context->GetIsolate());
+    ApiCallScope callScope(context);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
         [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* value) {
@@ -969,7 +999,7 @@ MaybeLocal<Number> Value::ToNumber(Local<Context> context) const
 
 MaybeLocal<Object> Value::ToObject(Local<Context> context) const
 {
-    ApiCallScope callScope(context->GetIsolate());
+    ApiCallScope callScope(context);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
         [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* value) {
@@ -985,7 +1015,7 @@ MaybeLocal<Object> Value::ToObject(Local<Context> context) const
 
 MaybeLocal<String> Value::ToString(Local<Context> context) const
 {
-    ApiCallScope callScope(context->GetIsolate());
+    ApiCallScope callScope(context);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
         [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* value) -> Escargot::ValueRef* {
@@ -1375,7 +1405,7 @@ bool Value::StrictEquals(Local<Value> other) const
 
 Maybe<bool> Value::Equals(Local<Context> context, Local<Value> other) const
 {
-    ApiCallScope callScope(context->GetIsolate(), ApiCallScope::kNotifyHooks);
+    ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
     auto result = Escargot::Evaluator::executeWithDeferredSource(context->escargotContext(), [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* left, Escargot::ValueRef* right) -> Escargot::ValueRef* { return Escargot::ValueRef::create(left->abstractEqualsTo(state, right)); }, escargotValue(), other->escargotValue());
     if (!result.isSuccessful()) {
         context->GetIsolate()->setException(result);
@@ -1387,7 +1417,7 @@ Maybe<bool> Value::Equals(Local<Context> context, Local<Value> other) const
 Maybe<bool> Object::DefineOwnProperty(Local<Context> context, Local<Name> key,
                                       Local<Value> value, PropertyAttribute attributes)
 {
-    ApiCallScope callScope(context->GetIsolate());
+    ApiCallScope callScope(context);
     auto result = Escargot::Evaluator::executeWithDeferredSource(context->escargotContext(), [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object, Escargot::ValueRef* key, Escargot::ValueRef* value, int attributes) -> Escargot::ValueRef* { return Escargot::ValueRef::create(object->defineDataProperty(state, key, value,
                                                                                                                                                                                                                                                                                                                            !(attributes & ReadOnly), !(attributes & DontEnum), !(attributes & DontDelete))); }, escargotValue()->asObject(), key->escargotValue(), value->escargotValue(), static_cast<int>(attributes));
     if (!result.isSuccessful()) {
@@ -1412,7 +1442,7 @@ MaybeLocal<Context> Object::GetCreationContext()
 
 Maybe<bool> Object::Delete(Local<Context> context, Local<Value> key)
 {
-    ApiCallScope callScope(context->GetIsolate());
+    ApiCallScope callScope(context);
     auto result = Escargot::Evaluator::executeWithDeferredSource(context->escargotContext(), [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object, Escargot::ValueRef* key) -> Escargot::ValueRef* { return Escargot::ValueRef::create(object->deleteOwnProperty(state, key)); }, escargotValue()->asObject(), key->escargotValue());
     if (!result.isSuccessful()) {
         context->GetIsolate()->setException(result);
@@ -1428,7 +1458,7 @@ Maybe<bool> Object::Delete(Local<Context> context, uint32_t index)
 
 MaybeLocal<Value> Object::Get(Local<Context> context, Local<Value> key)
 {
-    ApiCallScope callScope(context->GetIsolate());
+    ApiCallScope callScope(context);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
         [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object,
@@ -1450,7 +1480,7 @@ MaybeLocal<Value> Object::Get(Local<Context> context, uint32_t index)
 
 Maybe<bool> Object::Has(Local<Context> context, Local<Value> key)
 {
-    ApiCallScope callScope(context->GetIsolate(), ApiCallScope::kNotifyHooks);
+    ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
         [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object, Escargot::ValueRef* name) -> Escargot::ValueRef* {
@@ -1472,7 +1502,7 @@ Maybe<bool> Object::Has(Local<Context> context, uint32_t index)
 static Maybe<bool> hasOwnProperty(Local<Context> context, Escargot::ObjectRef* object,
                                   Escargot::ValueRef* key)
 {
-    ApiCallScope callScope(context->GetIsolate(), ApiCallScope::kNotifyHooks);
+    ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
         [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* target,
@@ -1603,7 +1633,7 @@ Maybe<PropertyAttribute> Object::GetPropertyAttributes(Local<Context> context, L
 
 Maybe<bool> Object::Set(Local<Context> context, Local<Value> key, Local<Value> value)
 {
-    ApiCallScope callScope(context->GetIsolate(), ApiCallScope::kNotifyHooks);
+    ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
         [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object,
@@ -1627,7 +1657,7 @@ MaybeLocal<Value> Object::CallAsFunction(Local<Context> context,
                                          Local<Value> receiver, int argc,
                                          Local<Value> argv[])
 {
-    ApiCallScope callScope(context->GetIsolate(), ApiCallScope::kNotifyHooks);
+    ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
     if (argc < 0 || (argc != 0 && argv == nullptr)) {
         return {};
     }
@@ -1691,7 +1721,7 @@ Local<Value> Object::GetPrototype()
 
 Maybe<bool> Object::SetPrototype(Local<Context> context, Local<Value> prototype)
 {
-    ApiCallScope callScope(context->GetIsolate());
+    ApiCallScope callScope(context);
     auto result = Escargot::Evaluator::executeWithDeferredSource(context->escargotContext(), [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object, Escargot::ValueRef* prototype) -> Escargot::ValueRef* { return Escargot::ValueRef::create(object->setPrototype(state, prototype)); }, escargotValue()->asObject(), prototype->escargotValue());
     if (!result.isSuccessful()) {
         context->GetIsolate()->setException(result);
@@ -1808,7 +1838,7 @@ Local<Array> Array::New(Isolate* isolate, Local<Value>* elements, size_t length)
     auto context = isolate->GetCurrentContext();
     if (context.IsEmpty())
         return {};
-    ApiCallScope callScope(isolate);
+    ApiCallScope callScope(context);
     std::vector<Escargot::ValueRef*> values;
     values.reserve(length);
     for (size_t i = 0; i < length; ++i) {
@@ -1993,7 +2023,7 @@ MaybeLocal<Promise> Promise::Then(Local<Context> context,
                                   Local<Function> onFulfilled,
                                   Local<Function> onRejected)
 {
-    ApiCallScope callScope(context->GetIsolate());
+    ApiCallScope callScope(context);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
         [](Escargot::ExecutionStateRef* state, Escargot::PromiseObjectRef* promise,
@@ -2062,7 +2092,7 @@ Local<Promise> Promise::Resolver::GetPromise() const
 Maybe<bool> Promise::Resolver::Resolve(Local<Context> context, Local<Value> value)
 {
     Isolate* isolate = context->GetIsolate();
-    ApiCallScope callScope(isolate, ApiCallScope::kNotifyHooks);
+    ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
     auto* promise = escargotValue()->asPromiseObject();
     if (promise->state() != Escargot::PromiseObjectRef::Pending) {
         return true;
@@ -2075,7 +2105,8 @@ Maybe<bool> Promise::Resolver::Resolve(Local<Context> context, Local<Value> valu
            Escargot::PersistentRefHolder<Escargot::ValueRef>* exception) -> Escargot::ValueRef* {
 #if defined(ESCARGOT_V8_COMPAT_COBALT)
             auto caught = promise->resolveWithCheckpoint(state, resolution, [](Escargot::ExecutionStateRef*) {
-                Isolate::GetCurrent()->PerformMicrotaskCheckpoint();
+                auto* isolate = Isolate::GetCurrent();
+                isolate->GetCurrentContext()->GetMicrotaskQueue()->PerformCheckpoint(isolate);
             });
 #else
             auto caught = promise->resolve(state, resolution);
@@ -2100,7 +2131,7 @@ Maybe<bool> Promise::Resolver::Resolve(Local<Context> context, Local<Value> valu
 Maybe<bool> Promise::Resolver::Reject(Local<Context> context, Local<Value> value)
 {
     Isolate* isolate = context->GetIsolate();
-    ApiCallScope callScope(isolate, ApiCallScope::kNotifyHooks);
+    ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
     auto* promise = escargotValue()->asPromiseObject();
     if (promise->state() != Escargot::PromiseObjectRef::Pending) {
         return true;
@@ -2111,7 +2142,8 @@ Maybe<bool> Promise::Resolver::Reject(Local<Context> context, Local<Value> value
            Escargot::ValueRef* reason) -> Escargot::ValueRef* {
 #if defined(ESCARGOT_V8_COMPAT_COBALT)
             promise->rejectWithCheckpoint(state, reason, [](Escargot::ExecutionStateRef*) {
-                Isolate::GetCurrent()->PerformMicrotaskCheckpoint();
+                auto* isolate = Isolate::GetCurrent();
+                isolate->GetCurrentContext()->GetMicrotaskQueue()->PerformCheckpoint(isolate);
             });
 #else
             promise->reject(state, reason);
@@ -2160,7 +2192,7 @@ MaybeLocal<Function> Function::New(Local<Context> context, FunctionCallback call
 MaybeLocal<Value> Function::Call(Local<Context> context, Local<Value> receiver,
                                  int argc, Local<Value> argv[])
 {
-    ApiCallScope callScope(context->GetIsolate(), ApiCallScope::kNotifyHooks);
+    ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
     if (argc < 0 || (argc != 0 && argv == nullptr)) {
         return {};
     }
@@ -2194,7 +2226,7 @@ MaybeLocal<Object> Function::NewInstance(Local<Context> context, int argc, Local
         owner()->ThrowException(Exception::TypeError(String::NewFromUtf8Literal(owner(), "Value is not a constructor")));
         return {};
     }
-    ApiCallScope callScope(context->GetIsolate(), ApiCallScope::kNotifyHooks);
+    ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
     if (argc < 0 || (argc != 0 && argv == nullptr))
         return {};
     std::vector<Escargot::ValueRef*> arguments;
@@ -2864,6 +2896,7 @@ Isolate::Isolate(Optional<Escargot::VMInstanceRef*> vm)
     } else {
         m_impl->vm = Escargot::VMInstanceRef::create();
     }
+    m_impl->defaultQueue.reset(new MicrotaskQueue(this, MicrotasksPolicy::kAuto, true));
     Escargot::V8Operations::installInterruptHandler(escargotVM(), Impl::deliverInterrupts, this);
     Escargot::Memory::addGCMarkingListener(m_impl.get());
     Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_START, Impl::markStart, m_impl.get());
@@ -2897,6 +2930,9 @@ Isolate::~Isolate()
     m_impl->exceptionInfo = {};
     m_impl->handles.clear();
     m_impl->enteredContexts.clear();
+    while (!m_impl->customQueues.empty())
+        m_impl->customQueues.back()->detach();
+    m_impl->defaultQueue->detach();
     m_impl->contextSettings.clear();
     m_impl->apiSymbols.clear();
     m_impl->privateSymbols.clear();
@@ -3554,28 +3590,64 @@ void Isolate::SetPromiseRejectCallback(PromiseRejectCallback callback)
     });
 }
 
-void Isolate::EnqueueMicrotask(Local<Function> task)
+MicrotaskQueue::MicrotaskQueue(Isolate* isolate, MicrotasksPolicy policy, bool isDefault)
+    : m_impl(new Impl(isolate, policy, isDefault))
 {
-    if (task.IsEmpty() || task->GetIsolate() != this)
+    if (!isDefault)
+        isolate->m_impl->customQueues.push_back(this);
+}
+
+std::unique_ptr<MicrotaskQueue> MicrotaskQueue::New(Isolate* isolate, MicrotasksPolicy policy)
+{
+    return std::unique_ptr<MicrotaskQueue>(new MicrotaskQueue(isolate, policy, false));
+}
+
+MicrotaskQueue::~MicrotaskQueue()
+{
+    detach();
+}
+
+void MicrotaskQueue::detach()
+{
+    if (!m_impl->owner)
         return;
-    HandleScope handles(this);
-    auto context = task->GetCreationContext().FromMaybe(GetCurrentContext());
+    auto& isolate = *m_impl->owner.value()->m_impl;
+    for (auto& entry : isolate.contextSettings) {
+        auto& settings = entry.second;
+        if (settings.queue == this) {
+            if (auto* context = settings.owner.get())
+                Escargot::JobQueueRef::setContextQueue(context, {});
+            settings.queue.reset();
+        }
+    }
+    auto& queues = isolate.customQueues;
+    queues.erase(std::remove(queues.begin(), queues.end(), this), queues.end());
+    m_impl->owner.reset();
+    m_impl->queue.reset(nullptr);
+}
+
+void MicrotaskQueue::EnqueueMicrotask(Isolate* isolate, Local<Function> task)
+{
+    if (m_impl->owner != isolate || task.IsEmpty() || task->GetIsolate() != isolate)
+        return;
+    HandleScope handles(isolate);
+    auto context = task->GetCreationContext().FromMaybe(isolate->GetCurrentContext());
     if (context.IsEmpty())
         return;
-    escargotVM()->enqueueEvaluateJob(context->escargotContext(), [](Escargot::ExecutionStateRef* state, void* data) -> Escargot::ValueRef* {
-        HostCallbackScope scope(GetCurrent(), state);
+    m_impl->queue.get()->enqueue(context->escargotContext(), [](Escargot::ExecutionStateRef* state, void* data) -> Escargot::ValueRef* {
+        HostCallbackScope scope(Isolate::GetCurrent(), state);
         auto* function = static_cast<Escargot::ValueRef*>(data);
         return function->call(state, Escargot::ValueRef::createUndefined(), 0, nullptr); }, task->escargotValue());
 }
 
-void Isolate::EnqueueMicrotask(MicrotaskCallback callback, void* data)
+void MicrotaskQueue::EnqueueMicrotask(Isolate* isolate, MicrotaskCallback callback, void* data)
 {
-    if (!callback)
+    if (!callback || m_impl->owner != isolate)
         return;
-    HandleScope handles(this);
-    auto context = GetCurrentContext();
+    HandleScope handles(isolate);
+    auto context = isolate->GetCurrentContext();
     if (context.IsEmpty())
-        context = Context::New(this);
+        context = Context::New(isolate);
     if (context.IsEmpty())
         return;
     struct Task {
@@ -3583,14 +3655,28 @@ void Isolate::EnqueueMicrotask(MicrotaskCallback callback, void* data)
         Optional<void*> data;
     };
     auto* task = new (Escargot::Memory::gcMalloc(sizeof(Task))) Task{ callback, data ? Optional<void*>(data) : std::nullopt };
-    escargotVM()->enqueueEvaluateJob(context->escargotContext(), [](Escargot::ExecutionStateRef* state, void* raw) -> Escargot::ValueRef* {
-        auto* isolate = GetCurrent();
-        HostCallbackScope scope(isolate, state);
+    m_impl->queue.get()->enqueue(context->escargotContext(), [](Escargot::ExecutionStateRef* state, void* raw) -> Escargot::ValueRef* {
+        auto* owner = Isolate::GetCurrent();
+        HostCallbackScope scope(owner, state);
         auto* task = static_cast<Task*>(raw);
         task->callback(task->data.value_or(nullptr));
-        if (auto error = isolate->takeException())
+        if (auto error = owner->takeException())
             state->throwException(error.value());
         return Escargot::ValueRef::createUndefined(); }, task);
+}
+
+void Isolate::EnqueueMicrotask(Local<Function> task)
+{
+    if (task.IsEmpty() || task->GetIsolate() != this)
+        return;
+    HandleScope handles(this);
+    auto context = task->GetCreationContext().FromMaybe(GetCurrentContext());
+    m_impl->queueFor(context)->EnqueueMicrotask(this, task);
+}
+
+void Isolate::EnqueueMicrotask(MicrotaskCallback callback, void* data)
+{
+    m_impl->defaultQueue->EnqueueMicrotask(this, callback, data);
 }
 
 void Isolate::AddBeforeCallEnteredCallback(BeforeCallEnteredCallback callback)
@@ -3620,55 +3706,87 @@ void Isolate::RemoveCallCompletedCallback(CallCompletedCallback callback)
 void Isolate::AddMicrotasksCompletedCallback(MicrotasksCompletedCallback callback)
 {
     if (callback)
-        addCallback(m_impl->legacyMicrotasksCompleted, callback);
+        addCallback(m_impl->defaultQueue->m_impl->legacyCompleted, callback);
 }
 
 void Isolate::RemoveMicrotasksCompletedCallback(MicrotasksCompletedCallback callback)
 {
     if (callback)
-        removeCallback(m_impl->legacyMicrotasksCompleted, callback);
+        removeCallback(m_impl->defaultQueue->m_impl->legacyCompleted, callback);
 }
 
 void Isolate::AddMicrotasksCompletedCallback(MicrotasksCompletedCallbackWithData callback, void* data)
 {
-    if (callback)
-        addCallback(m_impl->microtasksCompleted, Impl::Completion{ callback, data ? Optional<void*>(data) : std::nullopt });
+    m_impl->defaultQueue->AddMicrotasksCompletedCallback(callback, data);
 }
 
 void Isolate::RemoveMicrotasksCompletedCallback(MicrotasksCompletedCallbackWithData callback, void* data)
 {
+    m_impl->defaultQueue->RemoveMicrotasksCompletedCallback(callback, data);
+}
+
+void MicrotaskQueue::AddMicrotasksCompletedCallback(MicrotasksCompletedCallbackWithData callback, void* data)
+{
     if (callback)
-        removeCallback(m_impl->microtasksCompleted, Impl::Completion{ callback, data ? Optional<void*>(data) : std::nullopt });
+        addCallback(m_impl->completed, Impl::Completion{ callback, data ? Optional<void*>(data) : std::nullopt });
+}
+
+void MicrotaskQueue::RemoveMicrotasksCompletedCallback(MicrotasksCompletedCallbackWithData callback, void* data)
+{
+    if (callback)
+        removeCallback(m_impl->completed, Impl::Completion{ callback, data ? Optional<void*>(data) : std::nullopt });
 }
 
 void Isolate::PerformMicrotaskCheckpoint()
 {
-    drainWeakSecondPasses();
-    if (m_impl->runningMicrotasks || m_impl->microtasksScopeDepth != 0) {
+    m_impl->defaultQueue->PerformCheckpoint(this);
+}
+
+void MicrotaskQueue::PerformCheckpoint(Isolate* isolate)
+{
+    if (m_impl->owner != isolate || m_impl->running || m_impl->scopeDepth || m_impl->suppressDepth)
         return;
-    }
-    m_impl->runningMicrotasks = true;
-    HandleScope handles(this);
-    while (escargotVM()->hasPendingJob()) {
-        auto result = escargotVM()->executePendingJob(Escargot::Evaluator::StackTraceSource::Deferred);
+    struct Checkpoint {
+        Checkpoint(Impl& state, unsigned& count)
+            : state(state)
+            , count(count)
+        {
+            state.running = true;
+            ++count;
+        }
+        ~Checkpoint()
+        {
+            --count;
+            state.running = false;
+        }
+        Impl& state;
+        unsigned& count;
+    } active(*m_impl, isolate->m_impl->runningMicrotasks);
+    isolate->drainWeakSecondPasses();
+    HandleScope handles(isolate);
+    auto* queue = m_impl->queue.get();
+    while (queue->hasNextJob()) {
+        auto result = queue->executeNext(isolate->escargotVM());
         if (!result.isSuccessful()) {
-            if (IsExecutionTerminating())
-                Escargot::V8Operations::discardMicrotasks(escargotVM());
-            setException(result);
+            if (isolate->IsExecutionTerminating())
+                queue->discardMicrotasks();
+            isolate->setException(result);
             break;
         }
     }
     // A listener may remove itself or enqueue work for the next checkpoint.
-    if (!m_impl->microtasksCompleted.empty() || !m_impl->legacyMicrotasksCompleted.empty()) {
-        auto listeners = m_impl->microtasksCompleted;
-        auto legacy = m_impl->legacyMicrotasksCompleted;
+    if (!m_impl->completed.empty() || !m_impl->legacyCompleted.empty()) {
+        auto listeners = m_impl->completed;
+        auto legacy = m_impl->legacyCompleted;
         for (const auto& listener : listeners)
-            listener.first(this, listener.second.value_or(nullptr));
+            listener.first(isolate, listener.second.value_or(nullptr));
         for (auto callback : legacy)
-            callback(this);
+            callback(isolate);
     }
-    m_impl->runningMicrotasks = false;
 }
+
+bool MicrotaskQueue::IsRunningMicrotasks() const { return m_impl->running; }
+int MicrotaskQueue::GetMicrotasksScopeDepth() const { return m_impl->scopeDepth; }
 
 void Isolate::SetHostImportModuleDynamicallyCallback(HostImportModuleDynamicallyCallback callback)
 {
@@ -3737,39 +3855,59 @@ void Isolate::initializeImportMeta(Escargot::ExecutionStateRef* state, Escargot:
 
 void Isolate::SetMicrotasksPolicy(MicrotasksPolicy policy)
 {
-    m_impl->microtasksPolicy = policy;
+    m_impl->defaultQueue->m_impl->policy = policy;
 }
 
 MicrotasksPolicy Isolate::GetMicrotasksPolicy() const
 {
-    return m_impl->microtasksPolicy;
+    return m_impl->defaultQueue->m_impl->policy;
+}
+
+Isolate::SuppressMicrotaskExecutionScope::SuppressMicrotaskExecutionScope(Isolate* isolate, MicrotaskQueue* queue)
+    : m_queue(queue ? queue : isolate->m_impl->defaultQueue.get())
+{
+    ++m_queue->m_impl->suppressDepth;
+}
+
+Isolate::SuppressMicrotaskExecutionScope::~SuppressMicrotaskExecutionScope()
+{
+    --m_queue->m_impl->suppressDepth;
 }
 
 MicrotasksScope::MicrotasksScope(Isolate* isolate, Type type)
+    : MicrotasksScope(isolate, nullptr, type)
+{
+}
+
+MicrotasksScope::MicrotasksScope(Local<Context> context, Type type)
+    : MicrotasksScope(context->GetIsolate(), context->GetMicrotaskQueue(), type)
+{
+}
+
+MicrotasksScope::MicrotasksScope(Isolate* isolate, MicrotaskQueue* queue, Type type)
     : m_isolate(isolate)
+    , m_queue(queue ? queue : isolate->m_impl->defaultQueue.get())
     , m_type(type)
 {
-    if (m_type == kRunMicrotasks) {
-        ++m_isolate->m_impl->microtasksScopeDepth;
-    }
+    if (type == kRunMicrotasks)
+        ++m_queue->m_impl->scopeDepth;
 }
 
 MicrotasksScope::~MicrotasksScope()
 {
-    if (m_type == kRunMicrotasks && --m_isolate->m_impl->microtasksScopeDepth == 0
-        && m_isolate->GetMicrotasksPolicy() == MicrotasksPolicy::kScoped) {
-        m_isolate->PerformMicrotaskCheckpoint();
-    }
+    auto& queue = *m_queue->m_impl;
+    if (m_type == kRunMicrotasks && --queue.scopeDepth == 0 && queue.policy == MicrotasksPolicy::kScoped)
+        m_queue->PerformCheckpoint(m_isolate);
 }
 
 int MicrotasksScope::GetCurrentDepth(Isolate* isolate)
 {
-    return static_cast<int>(isolate->m_impl->microtasksScopeDepth);
+    return isolate->m_impl->defaultQueue->GetMicrotasksScopeDepth();
 }
 
 bool MicrotasksScope::IsRunningMicrotasks(Isolate* isolate)
 {
-    return isolate->m_impl->runningMicrotasks;
+    return isolate->m_impl->defaultQueue->IsRunningMicrotasks();
 }
 
 void MicrotasksScope::PerformCheckpoint(Isolate* isolate)
@@ -4242,10 +4380,13 @@ Context::Context(Isolate* isolate, Escargot::ContextRef* context)
 Data* Context::clone() const { return new Context(m_isolate, escargotContext()); }
 
 Local<Context> Context::New(Isolate* isolate, void* extensions,
-                            Local<ObjectTemplate> globalTemplate)
+                            MaybeLocal<ObjectTemplate> shape, MaybeLocal<Value> globalObject,
+                            DeserializeInternalFieldsCallback deserialize, MicrotaskQueue* queue)
 {
-    if (extensions != nullptr)
+    if (extensions || !globalObject.IsEmpty() || deserialize.callback.unwrap()
+        || (queue && queue->m_impl->owner != isolate))
         return {};
+    auto globalTemplate = shape.FromMaybe({});
     auto context = Escargot::ContextRef::create(isolate->escargotVM());
     isolate->registerContext(context.get());
     auto builtins = Escargot::Evaluator::executeWithDeferredSource(context.get(),
@@ -4281,7 +4422,34 @@ Local<Context> Context::New(Isolate* isolate, void* extensions,
             return {};
         }
     }
-    return isolate->makeLocal<Context>(isolate, context.get());
+    auto local = isolate->makeLocal<Context>(isolate, context.get());
+    if (queue)
+        local->SetMicrotaskQueue(queue);
+    return local;
+}
+
+MicrotaskQueue* Context::GetMicrotaskQueue()
+{
+    return m_isolate->m_impl->queueFor(Local<Context>(this));
+}
+
+void Context::SetMicrotaskQueue(MicrotaskQueue* queue)
+{
+    auto& isolate = *m_isolate->m_impl;
+    if (queue && queue->m_impl->owner != m_isolate)
+        return;
+    auto* target = queue ? queue : isolate.defaultQueue.get();
+    if (target == GetMicrotaskQueue())
+        return;
+    auto* context = escargotContext();
+    auto& settings = isolate.contextSettings.try_emplace(context, context).first->second;
+    if (target == isolate.defaultQueue.get()) {
+        settings.queue.reset();
+        Escargot::JobQueueRef::setContextQueue(context, {});
+    } else {
+        settings.queue = target;
+        Escargot::JobQueueRef::setContextQueue(context, target->m_impl->queue.get());
+    }
 }
 
 void Context::Enter()
@@ -4426,7 +4594,7 @@ MaybeLocal<Value> Script::Run(Local<Context> context)
             return {};
         return fresh->Run(context);
     }
-    ApiCallScope callScope(context->GetIsolate(), ApiCallScope::kNotifyHooks);
+    ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
         [](Escargot::ExecutionStateRef* state, Escargot::ScriptRef* script) {

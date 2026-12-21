@@ -317,6 +317,7 @@ public:
     {
         return m_jobQueue;
     }
+    JobQueue* jobQueueFor(Context* context);
 
 #if defined(ESCARGOT_V8_COMPAT)
     struct ExecutionTerminated {};
@@ -345,6 +346,7 @@ public:
     void enqueueFinalizationRegistryCleanupJob(FinalizationRegistryCleanupJob* job);
     bool hasPendingJob();
     SandBox::SandBoxResult executePendingJob();
+    SandBox::SandBoxResult executePendingJob(JobQueue* queue);
 
     bool hasPendingJobFromAnotherThread();
     // Non-blocking: true if a job from another thread (e.g. an Atomics.wait/waitAsync
