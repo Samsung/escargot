@@ -133,6 +133,8 @@ protected:
 #if defined(ESCARGOT_V8_COMPAT)
         , m_v8EagerFunction(false)
         , m_v8ContainsClass(false)
+        , m_v8ArrowExpressionBody(false)
+        , m_v8ArrowParameter(false)
 #endif
         , m_constructedObjectPropertyCount(0)
         , m_pruningCount(0)
@@ -143,10 +145,14 @@ protected:
     bool m_metadataShared : 1;
     bool m_hasParentScope : 1;
 #if defined(ESCARGOT_V8_COMPAT)
-    // Parsing events only. These do not affect bytecode generation.
+    // API parse events and optional compile hints share the spare flag bits.
     friend class V8UseCounter;
+    friend class V8Operations;
+    friend class Script;
     bool m_v8EagerFunction : 1;
     bool m_v8ContainsClass : 1;
+    bool m_v8ArrowExpressionBody : 1;
+    bool m_v8ArrowParameter : 1;
 #endif
     // The common header fits in four bytes. A top-level interpreted block
     // stores its Context in the slot used for the parent of nested functions.

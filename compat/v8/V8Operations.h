@@ -60,6 +60,16 @@ public:
     };
     static ScriptInfo scriptInfo(ScriptRef* script);
     static void setScriptInfo(ScriptRef* script, const ScriptInfo& info);
+    struct CompileOptions {
+        bool produce;
+        bool eager;
+        bool followAll;
+        bool followPerFunction;
+        std::function<bool(int)> consume;
+    };
+    static ValueRef* configureCompilation(ExecutionStateRef* state, ScriptRef* script, const CompileOptions* options);
+    static std::vector<int> compileHints(ScriptRef* script);
+    static void inheritCompileHints(ScriptRef* script, ScriptRef* parent);
     struct SyntheticModuleData {
         using Evaluate = OptionalRef<ValueRef> (*)(SyntheticModuleData*, ExecutionStateRef*, ScriptRef*);
         explicit SyntheticModuleData(Evaluate callback)

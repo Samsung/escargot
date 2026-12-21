@@ -10661,6 +10661,63 @@ TEST_F(V8CompatSafety, NativeAccessorPreservesReceiverAndCallbackData)
     EXPECT_TRUE(eval("try { child.value = null; false } catch (e) { e instanceof TypeError }")->BooleanValue(isolate()));
 }
 
+TEST_F(V8CompatSafety, CompileHintsFollowCallsAndNestedFunctionBoundaries)
+{
+    using Compiler = v8::ScriptCompiler;
+    auto code = str("function f(){ function z(){return 3} return z()} function g(){return 5} f(); f;");
+    Compiler::Source source(code);
+    auto script = Compiler::Compile(context, &source, Compiler::kProduceCompileHints).ToLocalChecked();
+    auto collector = script->GetCompileHintsCollector();
+    EXPECT_TRUE(collector->GetCompileHints(isolate()).empty());
+    auto function = script->Run(context).ToLocalChecked().As<v8::Function>();
+    EXPECT_EQ(script->GetProducedCompileHints(), (std::vector<int>{ 10, 24 }));
+    EXPECT_EQ(text(function->Call(context, context->Global(), 0, nullptr).ToLocalChecked()), "3");
+    EXPECT_EQ(collector->GetCompileHints(isolate()), (std::vector<int>{ 10, 24 }));
+    auto callback = [](int position, void* data) {
+        static_cast<std::vector<int>*>(data)->push_back(position);
+        return position == 10;
+    };
+    std::vector<int> requests;
+    Compiler::Source next(code, v8::ScriptOrigin(str("next.js")), callback, &requests);
+    auto consumer = Compiler::Compile(context, &next, Compiler::kConsumeCompileHints).ToLocalChecked();
+    EXPECT_EQ(requests, (std::vector<int>{ 10, 24, 59 }));
+    EXPECT_TRUE(consumer->Run(context).ToLocalChecked()->IsFunction());
+    EXPECT_TRUE(consumer->GetProducedCompileHints().empty());
+    EXPECT_EQ(requests.size(), 3u);
+
+    requests.clear();
+    Compiler::Source arrows(str("var a=(x=()=>3)=>()=>x(); a()()"), v8::ScriptOrigin(str("arrows.js")), callback, &requests);
+    auto nested = Compiler::Compile(context, &arrows, Compiler::kConsumeCompileHints).ToLocalChecked();
+    EXPECT_EQ(requests, (std::vector<int>{ 9, 6, 17 }));
+    EXPECT_EQ(text(nested->Run(context).ToLocalChecked()), "3");
+}
+
+TEST_F(V8CompatSafety, CompileHintsRespectDirectiveKindAndSourceBoundaries)
+{
+    using Compiler = v8::ScriptCompiler;
+    auto positions = [&](const std::string& prefix, int option) {
+        auto code = prefix + "function f(){return 1} function b(){return 2} f();b();";
+        Compiler::Source source(str(code.c_str()));
+        auto flags = static_cast<Compiler::CompileOptions>(Compiler::kProduceCompileHints | option);
+        auto script = Compiler::Compile(context, &source, flags).ToLocalChecked();
+        EXPECT_EQ(text(script->Run(context).ToLocalChecked()), "2");
+        auto positions = script->GetProducedCompileHints();
+        for (auto& value : positions)
+            value -= static_cast<int>(prefix.size());
+        return positions;
+    };
+    constexpr int all = Compiler::kFollowCompileHintsMagicComment;
+    constexpr int selected = Compiler::kFollowCompileHintsPerFunctionMagicComment;
+    std::vector<int> both{ 10, 33 };
+    EXPECT_TRUE(positions("//# allFunctionsCalledOnLoad\n", all).empty());
+    EXPECT_EQ(positions("//# allFunctionsCalledOnLoad\n", selected), both);
+    EXPECT_EQ(positions("var x;\n//# allFunctionsCalledOnLoad\n", all), both);
+    EXPECT_EQ(positions("//# functionsCalledOnLoad=W\n", selected), (std::vector<int>{ 33 }));
+    EXPECT_TRUE(positions("//# functionsCalledOnLoad=WqB\n", selected).empty());
+    EXPECT_EQ(positions("//# functionsCalledOnLoad=W!\n", selected), both);
+    EXPECT_EQ(positions("var x = `//# functionsCalledOnLoad=W\n`; ", selected), both);
+}
+
 TEST_F(V8CompatSafety, StreamingRetainsSplitSourceAndReportsParseErrors)
 {
     using Compiler = v8::ScriptCompiler;
@@ -10698,6 +10755,14 @@ TEST_F(V8CompatSafety, StreamingRetainsSplitSourceAndReportsParseErrors)
     EXPECT_EQ(text(script->GetResourceName()), "stream.js");
     EXPECT_GE(source.compilation_details().background_time_in_microseconds, 0);
     EXPECT_GE(source.compilation_details().foreground_time_in_microseconds, 0);
+
+    Source hints(new Feed({ "class C", "{m(){return 9}};", "new C().m();" }), Source::UTF8);
+    task.reset(Compiler::StartStreaming(isolate(), &hints, v8::ScriptType::kClassic, Compiler::kProduceCompileHints));
+    ASSERT_TRUE(task);
+    task->Run();
+    auto compiled = Compiler::Compile(context, &hints, str("class C{m(){return 9}};new C().m();"), origin).ToLocalChecked();
+    EXPECT_EQ(text(compiled->Run(context).ToLocalChecked()), "9");
+    EXPECT_EQ(compiled->GetProducedCompileHints(), (std::vector<int>{ 0, 9 }));
 
     Source invalid(new Feed({ "export ", "const ;" }), Source::ONE_BYTE);
     task.reset(Compiler::StartStreaming(isolate(), &invalid, v8::ScriptType::kModule));

@@ -516,6 +516,10 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScript(Optional<Str
                             cacheIndex.m_srcHash
 #endif
         );
+#if defined(ESCARGOT_V8_COMPAT)
+        if (programNode->compileHintComments)
+            script->setCompileHintComments(programNode->compileHintComments.value(), programNode->loc().index);
+#endif
         // A host-supplied outer object environment requires dynamic name
         // lookup in child functions, just like a lexical with statement.
         if (inWithOperation && !parentCodeBlock)
@@ -697,6 +701,8 @@ void ScriptParser::generateFunctionByteCode(ExecutionState& state, InterpretedCo
 #if defined(ESCARGOT_V8_COMPAT)
     if (!codeBlock->hasDynamicSourceCode() || codeBlock->isClassConstructor())
         V8UseCounter::countParse(m_context, codeBlock);
+    if (codeBlock->script()->m_embedderMetadata)
+        codeBlock->script()->recordLazyCompilation(codeBlock);
 #endif
 }
 
@@ -776,6 +782,10 @@ ScriptParser::InitializeScriptResult ScriptParser::initializeScriptWithDebugger(
                                             stream ? Optional<SourceRange>(source->range()) : Optional<SourceRange>());
 
         script = new Script(srcName, source, programNode->moduleData(), originLineOffset, !parentCodeBlock);
+#if defined(ESCARGOT_V8_COMPAT)
+        if (programNode->compileHintComments)
+            script->setCompileHintComments(programNode->compileHintComments.value(), programNode->loc().index);
+#endif
         // A host-supplied outer object environment requires dynamic name
         // lookup in child functions, just like a lexical with statement.
         if (inWithOperation && !parentCodeBlock)

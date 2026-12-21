@@ -2172,6 +2172,7 @@ using PromiseRejectCallback = void (*)(PromiseRejectMessage);
 using HostCreateShadowRealmContextCallback = MaybeLocal<Context> (*)(Local<Context>);
 using IsJSApiWrapperNativeErrorCallback = bool (*)(Isolate*, Local<Object>);
 using SharedArrayBufferConstructorEnabledCallback = bool (*)(Local<Context>);
+using JavaScriptCompileHintsMagicEnabledCallback = bool (*)(Local<Context>);
 using HostInitializeImportMetaObjectCallback = void (*)(Local<Context>, Local<Module>, Local<Object>);
 using HostImportModuleDynamicallyCallback = MaybeLocal<Promise> (*)(Local<Context>, Local<Data>, Local<Value>, Local<String>, Local<FixedArray>);
 using LegacyHostImportModuleDynamicallyCallback = MaybeLocal<Promise> (*)(Local<Context>, Local<ScriptOrModule>, Local<String>);
@@ -2596,6 +2597,7 @@ public:
     void SetHostCreateShadowRealmContextCallback(HostCreateShadowRealmContextCallback callback);
     void SetIsJSApiWrapperNativeErrorCallback(IsJSApiWrapperNativeErrorCallback callback);
     void SetSharedArrayBufferConstructorEnabledCallback(SharedArrayBufferConstructorEnabledCallback callback);
+    void SetJavaScriptCompileHintsMagicEnabledCallback(JavaScriptCompileHintsMagicEnabledCallback callback);
     void InstallConditionalFeatures(Local<Context> context);
     void SetHostInitializeImportMetaObjectCallback(HostInitializeImportMetaObjectCallback callback);
     void SetHostImportModuleDynamicallyCallback(HostImportModuleDynamicallyCallback callback);
@@ -3018,6 +3020,23 @@ private:
     Local<Data> m_hostOptions;
 };
 
+class CompileHintsCollector : public Data {
+public:
+    explicit CompileHintsCollector(Escargot::OptionalRef<Escargot::ScriptRef> script)
+        : m_script(script.get())
+    {
+    }
+    Data* clone() const override
+    {
+        return new CompileHintsCollector(m_script.get());
+    }
+    const void* identity() const override { return m_script.get(); }
+    std::vector<int> GetCompileHints(Isolate* isolate) const;
+
+private:
+    mutable Escargot::PersistentRefHolder<Escargot::ScriptRef> m_script;
+};
+
 class Script : public Data {
 public:
     explicit Script(Escargot::ScriptRef* script);
@@ -3042,10 +3061,14 @@ public:
                                             const ScriptOrigin* origin = nullptr);
     MaybeLocal<Value> Run(Local<Context> context);
     MaybeLocal<Value> Run(Local<Context> context, Local<Data> hostDefinedOptions);
+    std::vector<int> GetProducedCompileHints() const;
+    Local<CompileHintsCollector> GetCompileHintsCollector() const;
     Local<UnboundScript> GetUnboundScript();
     Local<Value> GetResourceName() const;
 
 private:
+    friend class ScriptCompiler;
+    friend class UnboundScript;
     mutable Escargot::PersistentRefHolder<Escargot::ScriptRef> m_script;
     mutable Escargot::PersistentRefHolder<Escargot::ValueRef> m_function;
 };
@@ -3172,6 +3195,7 @@ public:
 private:
     template <typename Resolve>
     Maybe<bool> instantiate(Local<Context> context, Resolve resolve);
+    friend class ScriptCompiler;
     mutable Escargot::PersistentRefHolder<Escargot::ScriptRef> m_script;
 };
 
@@ -3372,6 +3396,14 @@ public:
         }
         Source(Local<String> source, const ScriptOrigin& origin,
                CachedData* cachedData = nullptr, ConsumeCodeCacheTask* task = nullptr);
+        Source(Local<String> source, const ScriptOrigin& origin, CompileHintCallback callback, void* data)
+            : Source(source, origin)
+        {
+            if (callback)
+                m_compileHint = callback;
+            if (data)
+                m_hintData = data;
+        }
         const CachedData* GetCachedData() const { return m_cachedData.get(); }
         const CompilationDetails& GetCompilationDetails() const { return m_details; }
         ScriptOriginOptions GetResourceOptions() const { return m_origin.Options(); }
@@ -3384,6 +3416,8 @@ public:
         ScriptOrigin m_origin;
         friend class ScriptCompiler;
         void checkCache(CompileOptions options);
+        Optional<CompileHintCallback> m_compileHint;
+        Optional<void*> m_hintData;
         std::unique_ptr<CachedData> m_cachedData;
         std::unique_ptr<ConsumeCodeCacheTask> m_task;
         CompilationDetails m_details;
@@ -3407,6 +3441,7 @@ public:
                                       CompileOptions options = kNoCompileOptions, NoCacheReason reason = kNoCacheNoReason);
 
 private:
+    static bool applyCompileOptions(Local<Context> context, Escargot::ScriptRef* script, CompileOptions options, CompileHintCallback callback, void* data);
     static MaybeLocal<Module> compileModuleSource(Local<Context> context, Escargot::ScriptSourceRef* text, const ScriptOrigin& origin);
 };
 

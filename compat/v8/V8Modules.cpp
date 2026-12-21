@@ -102,9 +102,12 @@ MaybeLocal<Module> ScriptCompiler::CompileModule(Isolate* isolate, Source* sourc
     source->checkCache(options);
     auto* text = Escargot::ScriptSourceRef::createFromString(source->source_string()->escargotValue()->asString());
     auto result = compileModuleSource(context, text, source->origin());
-    if (!result.IsEmpty())
-        isolate->noteExternalSource(source->source_string());
-    return result;
+    Local<Module> module;
+    if (!result.ToLocal(&module)
+        || !applyCompileOptions(context, module->m_script.get(), options, source->m_compileHint.value_or(nullptr), source->m_hintData.value_or(nullptr)))
+        return {};
+    isolate->noteExternalSource(source->source_string());
+    return module;
 }
 
 MaybeLocal<Module> ScriptCompiler::compileModuleSource(Local<Context> context, Escargot::ScriptSourceRef* text, const ScriptOrigin& origin)

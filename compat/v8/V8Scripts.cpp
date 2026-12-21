@@ -97,6 +97,9 @@ struct ScriptStreamingData {
     State state = State::Initial;
     ScriptType type = ScriptType::kClassic;
     v8::Optional<Isolate*> owner;
+    ScriptCompiler::CompileOptions options = ScriptCompiler::kNoCompileOptions;
+    v8::Optional<CompileHintCallback> hint;
+    v8::Optional<void*> hintData;
     ScriptCompiler::CompilationDetails details;
     std::string bytes;
     std::u16string units;
@@ -117,7 +120,7 @@ ScriptCompiler::CompilationDetails& ScriptCompiler::StreamedSource::compilation_
 }
 
 ScriptCompiler::ScriptStreamingTask* ScriptCompiler::StartStreaming(Isolate* isolate, StreamedSource* source,
-                                                                    ScriptType type, CompileOptions options, CompileHintCallback, void*)
+                                                                    ScriptType type, CompileOptions options, CompileHintCallback hint, void* hintData)
 {
     using State = internal::ScriptStreamingData::State;
     if (!isolate || !source || !CompileOptionsIsValid(options) || options == kConsumeCodeCache)
@@ -127,6 +130,11 @@ ScriptCompiler::ScriptStreamingTask* ScriptCompiler::StartStreaming(Isolate* iso
         return nullptr;
     data->owner = isolate;
     data->type = type;
+    data->options = options;
+    if (hint)
+        data->hint = hint;
+    if (hintData)
+        data->hintData = hintData;
     data->state = State::Scheduled;
     return new ScriptStreamingTask(data);
 }
@@ -158,7 +166,12 @@ MaybeLocal<Script> ScriptCompiler::Compile(Local<Context> context, StreamedSourc
     if (context.IsEmpty() || !source || fullSource.IsEmpty() || !source->impl()->canCompile(context->GetIsolate(), ScriptType::kClassic))
         return {};
     detail::CompilationTimer timer(source->compilation_details().foreground_time_in_microseconds);
-    return Script::CompileSource(context, source->impl()->takeSource(context->GetIsolate()), &origin);
+    auto* data = source->impl();
+    Local<Script> result;
+    if (!Script::CompileSource(context, data->takeSource(context->GetIsolate()), &origin).ToLocal(&result)
+        || !applyCompileOptions(context, result->m_script.get(), data->options, data->hint.value_or(nullptr), data->hintData.value_or(nullptr)))
+        return {};
+    return result;
 }
 
 MaybeLocal<Module> ScriptCompiler::CompileModule(Local<Context> context, StreamedSource* source, Local<String> fullSource, const ScriptOrigin& origin)
@@ -166,7 +179,12 @@ MaybeLocal<Module> ScriptCompiler::CompileModule(Local<Context> context, Streame
     if (context.IsEmpty() || !source || fullSource.IsEmpty() || !source->impl()->canCompile(context->GetIsolate(), ScriptType::kModule))
         return {};
     detail::CompilationTimer timer(source->compilation_details().foreground_time_in_microseconds);
-    return compileModuleSource(context, source->impl()->takeSource(context->GetIsolate()), origin);
+    auto* data = source->impl();
+    Local<Module> result;
+    if (!compileModuleSource(context, data->takeSource(context->GetIsolate()), origin).ToLocal(&result)
+        || !applyCompileOptions(context, result->m_script.get(), data->options, data->hint.value_or(nullptr), data->hintData.value_or(nullptr)))
+        return {};
+    return result;
 }
 
 Local<Data> FixedArray::Get(Local<Context>, int index) const
@@ -374,6 +392,21 @@ Local<Value> UnboundModuleScript::GetSourceMappingURL() const
     return sourceMappingURL(owner(), m_script.get());
 }
 
+std::vector<int> Script::GetProducedCompileHints() const
+{
+    return m_script.get() ? V8Operations::compileHints(m_script.get()) : std::vector<int>();
+}
+
+Local<CompileHintsCollector> Script::GetCompileHintsCollector() const
+{
+    return owner()->makeLocal<CompileHintsCollector>(m_script.get());
+}
+
+std::vector<int> CompileHintsCollector::GetCompileHints(Isolate* isolate) const
+{
+    return isolate == owner() && m_script.get() ? V8Operations::compileHints(m_script.get()) : std::vector<int>();
+}
+
 Local<Value> Script::GetResourceName() const
 {
     if (!m_script.get())
@@ -411,7 +444,31 @@ Local<Script> UnboundScript::BindToCurrentContext()
     if (context->escargotContext() == m_script.get()->context() && !m_script.get()->isExecuted())
         return owner()->makeLocal<Script>(m_script.get());
     auto origin = detail::scriptOrigin(owner(), m_script.get());
-    return Script::CompileSource(context, m_script.get()->source(), &origin).FromMaybe({});
+    Local<Script> script;
+    if (!Script::CompileSource(context, m_script.get()->source(), &origin).ToLocal(&script))
+        return {};
+    V8Operations::inheritCompileHints(script->m_script.get(), m_script.get());
+    return script;
+}
+
+bool ScriptCompiler::applyCompileOptions(Local<Context> context, Escargot::ScriptRef* script, CompileOptions options, CompileHintCallback callback, void* data)
+{
+    if (options == kNoCompileOptions || options == kConsumeCodeCache)
+        return true;
+    std::function<bool(int)> consume;
+    if ((options & kConsumeCompileHints) && callback)
+        consume = [=](int position) { return callback(position, data); };
+    const V8Operations::CompileOptions configuration{
+        !!(options & kProduceCompileHints),
+        !!(options & kEagerCompile),
+        !!(options & kFollowCompileHintsMagicComment),
+        !!(options & kFollowCompileHintsPerFunctionMagicComment),
+        std::move(consume)
+    };
+    auto result = Escargot::Evaluator::executeWithDeferredSource(context->escargotContext(), V8Operations::configureCompilation, script, &configuration);
+    if (!result.isSuccessful())
+        context->GetIsolate()->setException(result);
+    return result.isSuccessful();
 }
 
 MaybeLocal<UnboundScript> ScriptCompiler::CompileUnboundScript(Isolate* isolate, Source* source, CompileOptions options, NoCacheReason reason)

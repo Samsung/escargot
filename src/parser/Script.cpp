@@ -93,7 +93,7 @@ Script* Script::loadModuleFromScript(ExecutionState& state, ModuleRequest& reque
 #if defined(ESCARGOT_V8_COMPAT)
     // V8 resolves module requests per graph. A process-wide platform can
     // belong to a different embedder, including a filesystem-based shell.
-    if (m_embedderMetadata) {
+    if (hasEmbedderOrigin()) {
         for (auto& entry : m_moduleData->m_requestedModules) {
             if (entry.m_resolvedModule && entry.m_type == request.m_type && entry.m_specifier->equals(request.m_specifier))
                 return entry.m_resolvedModule.value();
@@ -1432,7 +1432,7 @@ Object* Script::importMetaProperty(ExecutionState& state)
         //     Perform ! CreateDataPropertyOrThrow(importMeta, p.[[Key]], p.[[Value]]).
         // Perform ! HostFinalizeImportMeta(importMeta, module).
 #if defined(ESCARGOT_V8_COMPAT)
-        if (m_embedderMetadata) {
+        if (hasEmbedderOrigin()) {
             initializeEmbedderImportMeta(state, importMeta);
         } else
 #endif

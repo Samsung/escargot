@@ -352,8 +352,25 @@ inline StringView SourceRange::toStringView() const
     return StringView(decoded, 0, decoded->length());
 }
 
+#if defined(ESCARGOT_V8_COMPAT)
+// Only recognized // directives allocate storage. Keep offsets into
+// the original source so UTF-8 and UTF-16 inputs use the same positions.
+struct V8CompileHintComment : public gc {
+    V8CompileHintComment(size_t offset, Optional<V8CompileHintComment*> previous)
+        : offset(offset)
+        , previous(previous)
+    {
+    }
+    size_t offset;
+    Optional<V8CompileHintComment*> previous;
+};
+#endif
+
 class ClassSourceText : public gc {
 public:
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class Script;
+#endif
     explicit ClassSourceText(SourceRange range)
         : m_range(range)
         , m_string(nullptr)

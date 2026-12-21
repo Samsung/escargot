@@ -39,8 +39,13 @@ struct V8ScriptMetadata;
 class Script : public gc {
 #if defined(ESCARGOT_V8_COMPAT)
     friend class V8Operations;
+    friend class V8UseCounter;
+    bool hasEmbedderOrigin() const;
+    bool hasCompileAllDirective() const;
     Optional<V8ScriptMetadata*> m_embedderMetadata;
     void inheritImportOptions(Script* source);
+    void setCompileHintComments(V8CompileHintComment* comments, size_t firstToken);
+    void recordLazyCompilation(InterpretedCodeBlock* block);
     Value executeWithBindings(ExecutionState& state, bool eval, bool strict, Optional<Object*> bindings);
 #endif
     friend class ScriptParser;
@@ -237,7 +242,7 @@ public:
     {
         m_hostDefinedData = source->m_hostDefinedData;
 #if defined(ESCARGOT_V8_COMPAT)
-        if (source->m_embedderMetadata)
+        if (source->hasEmbedderOrigin())
             inheritImportOptions(source);
 #endif
     }
@@ -293,6 +298,7 @@ public:
     Object* importMetaProperty(ExecutionState& state);
 #if defined(ESCARGOT_V8_COMPAT)
     Optional<PromiseObject*> importDynamically(ExecutionState& state, String* specifier, Platform::ModuleType type);
+    void inheritClassCompileHints(Script* parent, ClassSourceText* source);
 #endif
 
     // https://tc39.es/ecma262/#sec-getmodulenamespace

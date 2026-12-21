@@ -548,6 +548,9 @@ public:
     ::Escargot::esprima::ParserContext* parserContext;
     StringBufferAccessData sourceCodeAccessData;
     Optional<ScriptSource*> streamingSource;
+#if defined(ESCARGOT_V8_COMPAT)
+    Optional<V8CompileHintComment*> compileHintComments;
+#endif
     size_t streamingSourceStart;
     static const size_t utf16WindowCapacity = 1024;
     mutable char16_t utf16Window[utf16WindowCapacity];

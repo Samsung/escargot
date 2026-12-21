@@ -941,6 +941,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     Optional<HostCreateShadowRealmContextCallback> createShadowRealm;
     Optional<IsJSApiWrapperNativeErrorCallback> wrapperError;
     Optional<SharedArrayBufferConstructorEnabledCallback> sharedArrayBufferEnabled;
+    Optional<JavaScriptCompileHintsMagicEnabledCallback> compileHintsMagicEnabled;
     bool perContextSharedArrayBuffer = g_perContextSharedArrayBuffer.load(std::memory_order_relaxed);
     Optional<HostImportModuleDynamicallyCallback> dynamicImport;
     Optional<LegacyHostImportModuleDynamicallyCallback> legacyDynamicImport;
@@ -5575,6 +5576,11 @@ void Isolate::SetIsJSApiWrapperNativeErrorCallback(IsJSApiWrapperNativeErrorCall
     m_impl->wrapperError = callback ? Optional<IsJSApiWrapperNativeErrorCallback>(callback) : std::nullopt;
 }
 
+void Isolate::SetJavaScriptCompileHintsMagicEnabledCallback(JavaScriptCompileHintsMagicEnabledCallback callback)
+{
+    m_impl->compileHintsMagicEnabled = callback ? Optional<JavaScriptCompileHintsMagicEnabledCallback>(callback) : std::nullopt;
+}
+
 void Isolate::SetSharedArrayBufferConstructorEnabledCallback(SharedArrayBufferConstructorEnabledCallback callback)
 {
     m_impl->sharedArrayBufferEnabled = callback ? Optional<SharedArrayBufferConstructorEnabledCallback>(callback) : std::nullopt;
@@ -6590,6 +6596,7 @@ MaybeLocal<Value> Script::Run(Local<Context> context)
         Local<Script> fresh;
         if (!CompileSource(context, m_script.get()->source(), &origin).ToLocal(&fresh))
             return {};
+        Escargot::V8Operations::inheritCompileHints(fresh->m_script.get(), m_script.get());
         return fresh->Run(context);
     }
     ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
@@ -6777,7 +6784,11 @@ MaybeLocal<Script> ScriptCompiler::Compile(Local<Context> context, Source* sourc
         return {};
     detail::CompilationTimer timer(source->m_details.foreground_time_in_microseconds);
     source->checkCache(options);
-    return Script::Compile(context, source->source_string(), &source->origin());
+    Local<Script> script;
+    if (!Script::Compile(context, source->source_string(), &source->origin()).ToLocal(&script)
+        || !applyCompileOptions(context, script->m_script.get(), options, source->m_compileHint.value_or(nullptr), source->m_hintData.value_or(nullptr)))
+        return {};
+    return script;
 }
 
 void ScriptCompiler::Source::checkCache(CompileOptions options)

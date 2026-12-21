@@ -975,6 +975,8 @@ void InterpretedCodeBlock::recordGlobalParsingInfo(ASTScopeContext* scopeCtx, bo
 #if defined(ESCARGOT_V8_COMPAT)
     m_v8EagerFunction = scopeCtx->m_v8EagerFunction;
     m_v8ContainsClass = scopeCtx->m_v8ContainsClass;
+    m_v8ArrowExpressionBody = scopeCtx->m_v8ArrowExpressionBody;
+    m_v8ArrowParameter = scopeCtx->m_v8ArrowParameter;
 #endif
     mutableMetadata().m_isClassConstructor = scopeCtx->m_isClassConstructor;
     mutableMetadata().m_isDerivedClassConstructor = scopeCtx->m_isDerivedClassConstructor;
@@ -1025,6 +1027,8 @@ void InterpretedCodeBlock::recordFunctionParsingInfo(ASTScopeContext* scopeCtx, 
 #if defined(ESCARGOT_V8_COMPAT)
     m_v8EagerFunction = scopeCtx->m_v8EagerFunction;
     m_v8ContainsClass = scopeCtx->m_v8ContainsClass;
+    m_v8ArrowExpressionBody = scopeCtx->m_v8ArrowExpressionBody;
+    m_v8ArrowParameter = scopeCtx->m_v8ArrowParameter;
 #endif
     mutableMetadata().m_hasEval = scopeCtx->m_hasEval;
     mutableMetadata().m_hasEvalInParameter = scopeCtx->m_hasEvalInParameter;

@@ -883,6 +883,24 @@ void Scanner::skipSingleLine()
 
 void Scanner::skipSingleLineComment(void)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    if (UNLIKELY(peekChar(index) == '#' && index >= 2 && peekChar(index - 2) == '/' && peekChar(index - 1) == '/'
+                 && isWhiteSpace(peekChar(index + 1)))) {
+        size_t offset = index + 2;
+        auto matches = [&](const char* name) {
+            size_t cursor = offset;
+            while (*name) {
+                if (peekChar(cursor++) != *name++)
+                    return false;
+            }
+            return true;
+        };
+        if ((!compileHintComments || offset > compileHintComments->offset)
+            && (matches("allFunctionsCalledOnLoad") || matches("functionsCalledOnLoad="))) {
+            compileHintComments = new V8CompileHintComment(offset, compileHintComments);
+        }
+    }
+#endif
     while (!this->eof()) {
         char16_t ch = this->peekCharWithoutEOF();
         ++this->index;

@@ -8,6 +8,7 @@
 
 #include "Escargot.h"
 #include "V8Operations.h"
+#include <unordered_map>
 #include "interpreter/ByteCode.h"
 #include "runtime/SandBox.h"
 #include "parser/CodeBlock.h"
@@ -363,6 +364,8 @@ void V8UseCounter::countParse(Context* context, InterpretedCodeBlock* block)
         data->useCounter.value()(toRef(vm), kSloppyMode);
     if (strict && data->useCounter)
         data->useCounter.value()(toRef(vm), kStrictMode);
+    if (block == block->script()->topCodeBlock() && block->script()->hasCompileAllDirective() && data->useCounter)
+        data->useCounter.value()(toRef(vm), kCompileHintsMagicAll);
 }
 
 void V8Operations::setWaitCallback(VMInstanceRef* vm, WaitCallback callback)
@@ -1684,11 +1687,81 @@ ObjectRef* V8Operations::cloneObject(ExecutionStateRef* state, ObjectRef* source
     return toRef(copy);
 }
 
+struct V8Compilation : public gc {
+    using Positions = Vector<int, GCUtil::gc_malloc_atomic_allocator<int>>;
+    Optional<Positions*> produced;
+    Optional<V8CompileHintComment*> comments;
+    bool compileAll = false;
+    int implicitConstructor = -1;
+};
+
 struct V8ScriptMetadata : public gc {
+    Optional<V8Compilation*> compilation;
     V8Operations::ScriptInfo info;
     Optional<V8Operations::SyntheticModuleData*> synthetic;
     Optional<V8Operations::ImportMetaInitializer> initializeImportMeta;
 };
+
+bool Script::hasEmbedderOrigin() const
+{
+    // A directive can also occur in a script parsed by a non-V8 host.
+    // Only an attached origin opts a module into the adapter's loader.
+    return m_embedderMetadata && m_embedderMetadata->info.id >= 0;
+}
+
+bool Script::hasCompileAllDirective() const
+{
+    return m_embedderMetadata && m_embedderMetadata->compilation && m_embedderMetadata->compilation->compileAll;
+}
+
+void Script::setCompileHintComments(V8CompileHintComment* comments, size_t firstToken)
+{
+    if (!m_embedderMetadata)
+        m_embedderMetadata = new V8ScriptMetadata();
+    auto* state = new V8Compilation();
+    state->comments = comments;
+    for (Optional<V8CompileHintComment*> comment = comments; comment; comment = comment->previous) {
+        size_t name = comment->offset;
+        if (name >= firstToken || source()->charAt(name) != 'a')
+            continue;
+        size_t end = name + sizeof("allFunctionsCalledOnLoad") - 1;
+        if (end == source()->length() || EscargotLexer::isWhiteSpaceOrLineTerminator(source()->charAt(end))) {
+            state->compileAll = true;
+            break;
+        }
+    }
+    m_embedderMetadata->compilation = state;
+}
+
+void Script::inheritClassCompileHints(Script* parent, ClassSourceText* source)
+{
+    // The default constructor has its own synthetic source. Keep only the
+    // collector and class offset, never a reference to the parent script.
+    if (!parent->m_embedderMetadata || !parent->m_embedderMetadata->compilation
+        || !parent->m_embedderMetadata->compilation->produced)
+        return;
+    size_t start = source->m_range.start;
+    if (!source->m_range.source) {
+        auto* text = source->string();
+        if (!text->isStringView())
+            return;
+        auto* view = static_cast<StringView*>(text);
+        if (!view->hasUnderlyingString())
+            return;
+        start = view->start();
+        auto* original = parent->sourceCode();
+        if (original->isStringView())
+            start -= static_cast<StringView*>(original)->start();
+    }
+    if (start > INT_MAX)
+        return;
+    auto* state = new V8Compilation();
+    state->produced = parent->m_embedderMetadata->compilation->produced;
+    state->implicitConstructor = static_cast<int>(start);
+    if (!m_embedderMetadata)
+        m_embedderMetadata = new V8ScriptMetadata();
+    m_embedderMetadata->compilation = state;
+}
 
 void Script::inheritImportOptions(Script* source)
 {
@@ -1786,6 +1859,193 @@ static ExtendedNodeLOC parameterStart(InterpretedCodeBlock* code)
         ++pos.index;
     }
     return start;
+}
+
+// The compiler directive encodes signed deltas from the end of the
+// comment as base64 VLQs. Drop the entire list on a malformed group.
+static bool readCompileHintPositions(ScriptSource* source, size_t cursor, size_t end, std::vector<int>& positions)
+{
+    int64_t position = end;
+    uint64_t encoded = 0;
+    unsigned shift = 0;
+    while (cursor < end) {
+        char16_t c = source->charAt(cursor++);
+        if (EscargotLexer::isWhiteSpace(c))
+            break;
+        unsigned digit;
+        if (c >= 'A' && c <= 'Z')
+            digit = c - 'A';
+        else if (c >= 'a' && c <= 'z')
+            digit = c - 'a' + 26;
+        else if (c >= '0' && c <= '9')
+            digit = c - '0' + 52;
+        else if (c == '+' || c == '/')
+            digit = c == '+' ? 62 : 63;
+        else
+            return false;
+        encoded |= uint64_t(digit & 31) << shift;
+        if (encoded > UINT32_MAX)
+            return false;
+        if (digit & 32) {
+            shift += 5;
+            if (shift > 30)
+                return false;
+            continue;
+        }
+        int64_t delta = encoded >> 1;
+        position += (encoded & 1) ? -delta : delta;
+        if (position < INT_MIN || position > INT_MAX)
+            return false;
+        positions.push_back(static_cast<int>(position));
+        shift = 0;
+        encoded = 0;
+    }
+    return shift == 0;
+}
+
+void Script::recordLazyCompilation(InterpretedCodeBlock* block)
+{
+    auto state = m_embedderMetadata->compilation;
+    if (!state || !state->produced || block->m_v8EagerFunction
+        || block->isOneExpressionOnlyVirtualArrowFunctionExpression()
+        || block->isFunctionBodyOnlyVirtualArrowFunctionExpression())
+        return;
+    int position = state->implicitConstructor >= 0 ? state->implicitConstructor : static_cast<int>(parameterStart(block).index);
+    auto& positions = *state->produced.value();
+    if (std::find(positions.begin(), positions.end(), position) == positions.end())
+        positions.pushBack(position);
+}
+
+std::vector<int> V8Operations::compileHints(ScriptRef* script)
+{
+    auto metadata = toImpl(script)->m_embedderMetadata;
+    if (!metadata || !metadata->compilation || !metadata->compilation->produced)
+        return {};
+    auto& positions = *metadata->compilation->produced.value();
+    if (!positions.size())
+        return {};
+    return { positions.begin(), positions.end() };
+}
+
+void V8Operations::inheritCompileHints(ScriptRef* script, ScriptRef* parent)
+{
+    auto metadata = toImpl(parent)->m_embedderMetadata;
+    if (!metadata || !metadata->compilation || !metadata->compilation->produced)
+        return;
+    auto* native = toImpl(script);
+    if (!native->m_embedderMetadata)
+        native->m_embedderMetadata = new V8ScriptMetadata();
+    native->m_embedderMetadata->compilation = metadata->compilation;
+}
+
+struct V8Directive {
+    size_t start;
+    std::vector<int> positions;
+
+    bool matches(int position) const
+    {
+        // V8 allows the source line ending and the delimiter to be counted
+        // differently by the producer.
+        auto first = std::lower_bound(positions.begin(), positions.end(), position - 3);
+        return first != positions.end() && *first <= int64_t(position) + 3;
+    }
+};
+
+ValueRef* V8Operations::configureCompilation(ExecutionStateRef* state, ScriptRef* script, const CompileOptions* options)
+{
+    auto& exec = *toImpl(state);
+    auto* native = toImpl(script);
+    if (!native->m_embedderMetadata)
+        native->m_embedderMetadata = new V8ScriptMetadata();
+    auto& compilation = native->m_embedderMetadata->compilation;
+    bool all = options->eager || (options->followAll && native->hasCompileAllDirective());
+    std::vector<V8Directive> directives;
+    if (!all && options->followPerFunction && compilation && compilation->comments) {
+        auto* source = native->source();
+        for (auto comment = compilation->comments; comment; comment = comment->previous) {
+            size_t name = comment->offset;
+            if (source->charAt(name) == 'a')
+                continue;
+            size_t cursor = name + sizeof("functionsCalledOnLoad=") - 1;
+            while (cursor < source->length() && EscargotLexer::isWhiteSpace(source->charAt(cursor)))
+                ++cursor;
+            size_t end = cursor;
+            while (end < source->length() && !EscargotLexer::isLineTerminator(source->charAt(end)))
+                ++end;
+            directives.push_back({ end, {} });
+            auto& directive = directives.back();
+            if (!readCompileHintPositions(source, cursor, end, directive.positions))
+                directive.positions.clear();
+            std::sort(directive.positions.begin(), directive.positions.end());
+        }
+        std::reverse(directives.begin(), directives.end());
+    }
+
+    if (all || options->consume || !directives.empty()) {
+        // A skipped function hides its descendants until the lazy parse.
+        // Visit children in source order and never retain the host callback.
+        struct Pending {
+            InterpretedCodeBlock* block;
+            bool visitParameters;
+        };
+        std::vector<Pending> pending;
+        // A parenthesized arrow head is first parsed as an expression.
+        // Its default values can therefore appear in both scope trees.
+        // Consult the host only once for a given source position.
+        std::unordered_map<int, bool> decisions;
+        auto enqueue = [&](InterpretedCodeBlock* parent) {
+            if (parent->hasChildren()) {
+                for (size_t i = parent->children().size(); i; --i)
+                    if (!parent->childBlockAt(i - 1)->m_v8ArrowParameter)
+                        pending.push_back({ parent->childBlockAt(i - 1), true });
+            }
+        };
+        enqueue(native->topCodeBlock());
+        while (!pending.empty()) {
+            auto entry = pending.back();
+            pending.pop_back();
+            auto* block = entry.block;
+            // Arrow parameters are parsed before the arrow is known. A
+            // concise expression body also exposes its own nested functions.
+            if (entry.visitParameters && block->isArrowFunctionExpression() && block->hasChildren()) {
+                pending.push_back({ block, false });
+                for (size_t i = block->children().size(); i; --i) {
+                    auto* child = block->childBlockAt(i - 1);
+                    if (child->m_v8ArrowParameter)
+                        pending.push_back({ child, true });
+                }
+                continue;
+            }
+            bool eager = all || block->m_v8EagerFunction
+                || block->isOneExpressionOnlyVirtualArrowFunctionExpression()
+                || block->isFunctionBodyOnlyVirtualArrowFunctionExpression();
+            if (!eager) {
+                int position = static_cast<int>(parameterStart(block).index);
+                auto directive = std::upper_bound(directives.begin(), directives.end(), static_cast<size_t>(position),
+                                                  [](size_t p, const V8Directive& d) { return p < d.start; });
+                eager = directive != directives.begin() && std::prev(directive)->matches(position);
+                if (!eager && options->consume) {
+                    auto decision = decisions.emplace(position, false);
+                    if (decision.second)
+                        decision.first->second = options->consume(position);
+                    eager = decision.first->second;
+                }
+            }
+            if (eager && !block->byteCodeBlock()) {
+                block->m_v8EagerFunction = true;
+                exec.context()->scriptParser().generateFunctionByteCode(exec, block);
+            }
+            if (eager || block->m_v8ArrowExpressionBody)
+                enqueue(block);
+        }
+    }
+
+    if (options->produce) {
+        if (!compilation)
+            compilation = new V8Compilation();
+        compilation->produced = new V8Compilation::Positions();
+    }
+    return ValueRef::createUndefined();
 }
 
 bool V8Operations::isNopFunction(ExecutionStateRef* state, ValueRef* function)

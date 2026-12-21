@@ -564,7 +564,7 @@ public:
     static void createArrayOperation(ExecutionState& state, CreateArray* createArray, ByteCodeBlock* byteCodeBlock, Value* registerFile);
     static void createFunctionOperation(ExecutionState& state, CreateFunction* createFunction, ByteCodeBlock* byteCodeBlock, Value* registerFile);
     static ArrayObject* createRestElementOperation(ExecutionState& state, ByteCodeBlock* byteCodeBlock, size_t programCounter);
-    static void initializeClassOperation(ExecutionState& state, InitializeClass* code, Value* registerFile);
+    static void initializeClassOperation(ExecutionState& state, InitializeClass* code, Value* registerFile, ByteCodeBlock* byteCodeBlock);
     static void superOperation(ExecutionState& state, SuperReference* code, Value* registerFile);
     static void complexSetObjectOperation(ExecutionState& state, ComplexSetObjectOperation* code, Value* registerFile, ByteCodeBlock* byteCodeBlock);
     static void complexGetObjectOperation(ExecutionState& state, ComplexGetObjectOperation* code, Value* registerFile, ByteCodeBlock* byteCodeBlock);
@@ -2441,7 +2441,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             :
         {
             InitializeClass* code = (InitializeClass*)programCounter;
-            InterpreterSlowPath::initializeClassOperation(*state, code, registerFile);
+            InterpreterSlowPath::initializeClassOperation(*state, code, registerFile, byteCodeBlock);
             ADVANCE_AND_DISPATCH(InitializeClass);
         }
 
@@ -5552,7 +5552,7 @@ NEVER_INLINE InterpreterSlowPath::Continuation InterpreterSlowPath::tryOperation
     }
 }
 
-NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& state, InitializeClass* code, Value* registerFile)
+NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& state, InitializeClass* code, Value* registerFile, ByteCodeBlock* byteCodeBlock)
 {
     publishProgramCounter(state, code);
     if (code->m_stage == InitializeClass::CreateClass) {
@@ -5633,6 +5633,11 @@ NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& 
             }
         }
 
+#if defined(ESCARGOT_V8_COMPAT)
+        if (!code->m_codeBlock) {
+            constructor->interpretedCodeBlock()->script()->inheritClassCompileHints(byteCodeBlock->m_codeBlock->script(), code->m_classSrc);
+        }
+#endif
         constructor->asFunctionObject()->setFunctionPrototype(state, proto);
 
         // Perform CreateMethodProperty(proto, "constructor", F).

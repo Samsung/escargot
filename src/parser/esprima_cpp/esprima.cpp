@@ -3482,6 +3482,11 @@ public:
 
                 MetaNode node = this->startNode(startToken);
                 MetaNode bodyStart = this->createNode();
+#if defined(ESCARGOT_V8_COMPAT)
+                this->currentScopeContext->m_v8ArrowExpressionBody = !this->match(LeftBrace);
+                for (Optional<ASTScopeContext*> child = this->currentScopeContext->firstChild(); child; child = child->nextSibling())
+                    child->m_v8ArrowParameter = true;
+#endif
 
                 if (this->match(LeftBrace)) {
                     this->parseFunctionSourceElements(newBuilder);
@@ -7315,6 +7320,9 @@ public:
         this->currentScopeContext->m_bodyEndLOC.column = endNode.column;
 #endif
         ProgramNode* programNode = builder.createProgramNode(container, this->currentScopeContext, this->moduleData, std::move(this->numeralLiteralVector));
+#if defined(ESCARGOT_V8_COMPAT)
+        programNode->compileHintComments = scanner->compileHintComments;
+#endif
 
         if (UNLIKELY(this->outerClassInfo != nullptr)) {
             testClassPrivateNameRules(this->outerClassInfo);
