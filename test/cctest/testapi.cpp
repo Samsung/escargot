@@ -5722,6 +5722,23 @@ clearWeakTestStack()
     GC_clear_stack(nullptr);
 }
 
+TEST(WeakPtr, PersistentHandlesToImmortalValues)
+{
+    PersistentRefHolder<StringRef> empty(StringRef::emptyString());
+    PersistentRefHolder<ValueRef> integer(ValueRef::create(42));
+    empty.setWeak();
+    integer.setWeak();
+    Memory::gc();
+    EXPECT_TRUE(empty.isWeak());
+    EXPECT_TRUE(integer.isWeak());
+    EXPECT_EQ(StringRef::emptyString(), empty.get());
+    EXPECT_EQ(ValueRef::create(42), integer.get());
+    empty.clearWeak();
+    integer.clearWeak();
+    EXPECT_FALSE(empty.isWeak());
+    EXPECT_FALSE(integer.isWeak());
+}
+
 TEST(WeakPtr, Basic)
 {
     PersistentRefHolder<VMInstanceRef> instance = VMInstanceRef::create();
@@ -7968,18 +7985,26 @@ createV8WeakObject(v8::Isolate* isolate, V8WeakState* first,
     EXPECT_TRUE(first->handle->IsWeak());
 }
 
+template <size_t size>
 #if defined(__GNUC__)
 __attribute__((noinline))
 #endif
 static void
-clearV8WeakStack()
+reuseV8StackSlots()
 {
-    // BDWGC conservatively scans native stack words. Reuse the creation frame
-    // so an expired Local's old pointer does not keep the object alive.
-    volatile unsigned char cleared[128 * 1024];
+    volatile unsigned char cleared[size];
     for (size_t i = 0; i < sizeof(cleared); ++i) {
         cleared[i] = 0;
     }
+}
+
+static void clearV8WeakStack()
+{
+    // BDWGC scans expired stack words too. A large ASan array leaves a
+    // red zone near the caller, where a later GC frame can reuse an old
+    // handle's address. A second, smaller frame covers those slots.
+    reuseV8StackSlots<128 * 1024>();
+    reuseV8StackSlots<512>();
     GC_clear_stack(nullptr);
 }
 

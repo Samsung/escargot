@@ -863,7 +863,12 @@ void PersistentRefHolderBase::setWeak()
     void* target = *oldHolder;
     void** newHolder = reinterpret_cast<void**>(GC_MALLOC_ATOMIC_UNCOLLECTABLE(sizeof(void*)));
     *newHolder = target;
-    GC_GENERAL_REGISTER_DISAPPEARING_LINK_SAFE(newHolder, target);
+    // Immortal values such as the static empty string have no GC allocation
+    // to watch. Registering a null base makes the collector query its mark bit.
+    Optional<void*> base = GC_base(target);
+    if (base) {
+        GC_general_register_disappearing_link(newHolder, base.value());
+    }
 
     m_holder = newHolder;
     GC_FREE(oldHolder);
