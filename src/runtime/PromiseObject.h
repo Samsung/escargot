@@ -109,7 +109,7 @@ public:
     }
 
     void fulfill(ExecutionState& state, Value value);
-    void reject(ExecutionState& state, Value reason);
+    void reject(ExecutionState& state, Value reason, bool reportUnhandled = true);
 
     typedef Vector<PromiseReaction, GCUtil::gc_malloc_allocator<PromiseReaction> > Reactions;
     void triggerPromiseReactions(ExecutionState& state, Reactions& reactions);
