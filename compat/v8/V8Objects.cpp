@@ -82,6 +82,46 @@ Local<Context> Object::GetCreationContextChecked() { return GetCreationContext()
 Local<Context> Object::GetCreationContextChecked(Isolate* isolate) { return GetCreationContext(isolate).ToLocalChecked(); }
 Local<Context> Object::CreationContext() { return GetCreationContext().FromMaybe({}); }
 
+Local<Context> Object::CreationContext(const PersistentBase<Object>& object)
+{
+    return object.m_value->CreationContext();
+}
+
+MaybeLocal<Context> Object::GetCreationContext(const PersistentBase<Object>& object)
+{
+    return object.m_value->GetCreationContext();
+}
+
+MaybeLocal<Context> Object::GetCreationContext(Isolate* isolate, const PersistentBase<Object>& object)
+{
+    return object.m_value->GetCreationContext(isolate);
+}
+
+Isolate* Object::GetIsolate(const TracedReference<Object>& object)
+{
+    return object.m_value->owner();
+}
+
+int Object::InternalFieldCount(const PersistentBase<Object>& object)
+{
+    return object.m_value->InternalFieldCount();
+}
+
+int Object::InternalFieldCount(const BasicTracedReference<Object>& object)
+{
+    return static_cast<Object*>(object.m_value.get())->InternalFieldCount();
+}
+
+void* Object::GetAlignedPointerFromInternalField(const PersistentBase<Object>& object, int index)
+{
+    return object.m_value->GetAlignedPointerFromInternalField(index);
+}
+
+void* Object::GetAlignedPointerFromInternalField(const BasicTracedReference<Object>& object, int index)
+{
+    return static_cast<Object*>(object.m_value.get())->GetAlignedPointerFromInternalField(index);
+}
+
 Local<String> Object::GetConstructorName()
 {
     return detail::evaluateLocal<String>(owner()->GetCurrentContext(), [&](Escargot::ExecutionStateRef* state) {

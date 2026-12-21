@@ -863,6 +863,14 @@ public:
     void* GetAlignedPointerFromEmbedderDataInCreationContext(int index);
     void* GetAlignedPointerFromEmbedderDataInCreationContext(Isolate* isolate, int index);
     Local<Context> CreationContext();
+    static Local<Context> CreationContext(const PersistentBase<Object>& object);
+    static MaybeLocal<Context> GetCreationContext(const PersistentBase<Object>& object);
+    static MaybeLocal<Context> GetCreationContext(Isolate* isolate, const PersistentBase<Object>& object);
+    static Isolate* GetIsolate(const TracedReference<Object>& object);
+    static int InternalFieldCount(const PersistentBase<Object>& object);
+    static int InternalFieldCount(const BasicTracedReference<Object>& object);
+    static void* GetAlignedPointerFromInternalField(const PersistentBase<Object>& object, int index);
+    static void* GetAlignedPointerFromInternalField(const BasicTracedReference<Object>& object, int index);
     bool IsCallable() const { return escargotValue()->isCallable(); }
     bool IsConstructor() const { return escargotValue()->isConstructible(); }
     bool IsApiWrapper() const;
@@ -912,6 +920,7 @@ public:
                                   PropertyAttribute attributes = None);
     MaybeLocal<Value> Get(Local<Context> context, Local<Value> key);
     MaybeLocal<Value> Get(Local<Context> context, uint32_t index);
+    MaybeLocal<Value> Get(Local<Context> context, Local<Value> key, MaybeLocal<Object> receiver);
     MaybeLocal<Array> GetPropertyNames(Local<Context> context);
     MaybeLocal<Array> GetPropertyNames(Local<Context> context, KeyCollectionMode mode,
                                        PropertyFilter filter, IndexFilter indices,
@@ -930,6 +939,7 @@ public:
     Maybe<bool> HasOwnProperty(Local<Context> context, Local<Name> key);
     Maybe<bool> HasOwnProperty(Local<Context> context, uint32_t index);
     Maybe<bool> Set(Local<Context> context, Local<Value> key, Local<Value> value);
+    Maybe<bool> Set(Local<Context> context, Local<Value> key, Local<Value> value, MaybeLocal<Object> receiver);
     Maybe<bool> Set(Local<Context> context, uint32_t index, Local<Value> value);
     MaybeLocal<Value> CallAsFunction(Local<Context> context,
                                      Local<Value> receiver, int argc,
@@ -1740,9 +1750,9 @@ public:
                              Local<Value> data = {}, PropertyAttribute attributes = None,
                              SideEffectType getterEffect = SideEffectType::kHasSideEffect,
                              SideEffectType setterEffect = SideEffectType::kHasSideEffect);
-    void SetAccessorProperty(Local<Name> name, Local<FunctionTemplate> getter,
-                             Local<FunctionTemplate> setter = Local<FunctionTemplate>(),
-                             PropertyAttribute attributes = None);
+    void SetAccessorProperty(Local<Name> name, Local<FunctionTemplate> getter = {},
+                             Local<FunctionTemplate> setter = {},
+                             PropertyAttribute attributes = None, AccessControl settings = DEFAULT);
 
 protected:
     explicit Template(Escargot::TemplateRef* value);
@@ -2541,7 +2551,7 @@ public:
     void RemoveGCEpilogueCallback(GCCallbackWithData callback, void* data = nullptr);
     int64_t AdjustAmountOfExternalAllocatedMemory(int64_t change);
     void SetStackLimit(uintptr_t stackLimit);
-    void DateTimeConfigurationChangeNotification(TimeZoneDetection detection);
+    void DateTimeConfigurationChangeNotification(TimeZoneDetection detection = TimeZoneDetection::kSkip);
     void SetModifyCodeGenerationFromStringsCallback(
         ModifyCodeGenerationFromStringsCallback callback);
     void SetModifyCodeGenerationFromStringsCallback(v8::ModifyCodeGenerationFromStringsCallback callback);
@@ -3031,6 +3041,7 @@ public:
     static MaybeLocal<Script> CompileSource(Local<Context> context, Escargot::ScriptSourceRef* source,
                                             const ScriptOrigin* origin = nullptr);
     MaybeLocal<Value> Run(Local<Context> context);
+    MaybeLocal<Value> Run(Local<Context> context, Local<Data> hostDefinedOptions);
     Local<UnboundScript> GetUnboundScript();
     Local<Value> GetResourceName() const;
 
@@ -3049,8 +3060,8 @@ public:
     }
     Local<Script> BindToCurrentContext();
     int GetId() const;
-    int GetLineNumber(int position) const;
-    int GetColumnNumber(int position) const;
+    int GetLineNumber(int position = 0) const;
+    int GetColumnNumber(int position = 0) const;
     Local<Value> GetScriptName() const;
     Local<Value> GetSourceURL() const;
     Local<Value> GetSourceMappingURL() const;
@@ -3721,6 +3732,7 @@ private:
     friend class Isolate;
     template <typename, typename>
     friend class Persistent;
+    friend class Object;
     // Some source embedders borrow the leading Local for a strong handle.
     // The Global owns this clone independently of any HandleScope.
     Local<T> m_value;
@@ -3870,6 +3882,7 @@ public:
         if (!value.IsEmpty()) {
             m_isolate = isolate;
             m_value.reset(value->clone());
+            m_value->setOwner(isolate);
             isolate->registerTracedGlobal(this);
             m_hasSlot.store(true, std::memory_order_release);
         }
@@ -3998,6 +4011,7 @@ protected:
         if (!other.IsEmpty()) {
             m_isolate = other.m_isolate;
             m_value.reset(other.m_value->clone());
+            m_value->setOwner(other.m_value->owner());
             m_isolate.value()->registerTracedGlobal(this);
             m_hasSlot.store(true, std::memory_order_release);
         }
@@ -4031,6 +4045,7 @@ protected:
 
     Optional<Isolate*> m_isolate;
     friend class Isolate;
+    friend class Object;
     std::unique_ptr<Data> m_value;
     Optional<Finalizer*> m_finalizer;
     friend class EmbedderHeapTracer;

@@ -10437,6 +10437,48 @@ TEST_F(V8CompatSafety, ObjectTemplateFlagsAffectJavaScriptInstances)
     EXPECT_TRUE(eval("!Reflect.setPrototypeOf(host, null) && Reflect.setPrototypeOf(host, Object.getPrototypeOf(host))")->BooleanValue(isolate()));
 }
 
+TEST_F(V8CompatSafety, ExplicitReceiverAndSilentAssignmentFailure)
+{
+    auto base = eval("({ x: 1, get a(){return this.x}, set a(v){this.x = v}, set b(v){throw v} })").As<v8::Object>();
+    auto child = eval("({x: 42})").As<v8::Object>();
+    EXPECT_EQ(text(base->Get(context, str("a"), child).ToLocalChecked()), "42");
+    EXPECT_EQ(text(base->Get(context, str("a"), {}).ToLocalChecked()), "1");
+    EXPECT_TRUE(base->Set(context, str("a"), str("ok"), child).FromJust());
+    EXPECT_EQ(text(child->Get(context, str("x")).ToLocalChecked()), "ok");
+    EXPECT_EQ(text(base->Get(context, str("x")).ToLocalChecked()), "1");
+    auto frozen = eval("Object.freeze({x: 9})").As<v8::Object>();
+    EXPECT_TRUE(frozen->Set(context, str("x"), str("ignored")).FromJust());
+    EXPECT_TRUE(base->Set(context, str("x"), str("ignored"), frozen).FromJust());
+    EXPECT_EQ(text(frozen->Get(context, str("x")).ToLocalChecked()), "9");
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(base->Set(context, str("b"), str("boom"), child).IsNothing());
+    ASSERT_TRUE(caught.HasCaught());
+    EXPECT_EQ(text(caught.Exception()), "boom");
+}
+
+TEST_F(V8CompatSafety, ObjectQueriesBorrowPersistentAndTracedSlots)
+{
+    auto type = v8::ObjectTemplate::New(isolate());
+    type->SetInternalFieldCount(2);
+    auto object = type->NewInstance(context).ToLocalChecked();
+    int data = 42;
+    object->SetAlignedPointerInInternalField(1, &data);
+    v8::Global<v8::Object> strong(isolate(), object);
+    v8::TracedReference<v8::Object> traced(isolate(), object);
+    auto copy = traced;
+    int before = v8::HandleScope::NumberOfHandles(isolate());
+    EXPECT_EQ(v8::Object::GetIsolate(traced), isolate());
+    EXPECT_EQ(v8::Object::GetIsolate(copy), isolate());
+    EXPECT_EQ(v8::Object::InternalFieldCount(strong), 2);
+    EXPECT_EQ(v8::Object::InternalFieldCount(traced), 2);
+    EXPECT_EQ(v8::Object::GetAlignedPointerFromInternalField(strong, 1), &data);
+    EXPECT_EQ(v8::Object::GetAlignedPointerFromInternalField(copy, 1), &data);
+    EXPECT_EQ(v8::HandleScope::NumberOfHandles(isolate()), before);
+    EXPECT_EQ(v8::Object::GetCreationContext(isolate(), strong).ToLocalChecked(), context);
+    EXPECT_EQ(v8::Object::GetCreationContext(strong).ToLocalChecked(), context);
+    EXPECT_EQ(v8::Object::CreationContext(strong), context);
+}
+
 TEST_F(V8CompatSafety, ObjectOperationsPreservePropertyKindsAndReceivers)
 {
     auto root = eval("({get answer(){return this.n}, get constructor(){throw 1}})").As<v8::Object>();

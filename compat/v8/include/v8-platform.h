@@ -265,6 +265,7 @@ public:
     virtual ~JobTask() = default;
     virtual void Run(JobDelegate* delegate) = 0;
     virtual size_t GetMaxConcurrency(size_t workerCount) const = 0;
+    virtual size_t GetMaxConcurrency() const { return GetMaxConcurrency(0); }
 };
 
 class JobHandle {
@@ -380,6 +381,22 @@ public:
         PostDelayedTaskOnWorkerThreadImpl(TaskPriority::kUserVisible, std::move(task), delay, SourceLocation::Current());
     }
 #endif
+    void CallOnWorkerThread(std::unique_ptr<Task> task, const SourceLocation& location)
+    {
+        PostTaskOnWorkerThreadImpl(TaskPriority::kUserVisible, std::move(task), location);
+    }
+    void CallBlockingTaskOnWorkerThread(std::unique_ptr<Task> task, const SourceLocation& location)
+    {
+        PostTaskOnWorkerThreadImpl(TaskPriority::kUserBlocking, std::move(task), location);
+    }
+    void CallLowPriorityTaskOnWorkerThread(std::unique_ptr<Task> task, const SourceLocation& location)
+    {
+        PostTaskOnWorkerThreadImpl(TaskPriority::kBestEffort, std::move(task), location);
+    }
+    void CallDelayedOnWorkerThread(std::unique_ptr<Task> task, double delay, const SourceLocation& location)
+    {
+        PostDelayedTaskOnWorkerThreadImpl(TaskPriority::kUserVisible, std::move(task), delay, location);
+    }
     void PostTaskOnWorkerThread(TaskPriority priority, std::unique_ptr<Task> task,
                                 const SourceLocation& location = SourceLocation::Current())
     {

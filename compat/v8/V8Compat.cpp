@@ -1819,14 +1819,16 @@ Maybe<bool> Object::Delete(Local<Context> context, uint32_t index)
 
 MaybeLocal<Value> Object::Get(Local<Context> context, Local<Value> key)
 {
+    return Get(context, key, {});
+}
+
+MaybeLocal<Value> Object::Get(Local<Context> context, Local<Value> key, MaybeLocal<Object> receiver)
+{
     ApiCallScope callScope(context);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
-        context->escargotContext(),
-        [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object,
-           Escargot::ValueRef* name) -> Escargot::ValueRef* {
-            return object->get(state, name);
-        },
-        escargotValue()->asObject(), key->escargotValue());
+        context->escargotContext(), Escargot::V8Operations::getProperty,
+        escargotValue()->asObject(), key->escargotValue(),
+        receiver.FromMaybe(Local<Object>(this))->escargotValue()->asObject());
     if (!result.isSuccessful()) {
         context->GetIsolate()->setException(result);
         return {};
@@ -1994,19 +1996,24 @@ Maybe<PropertyAttribute> Object::GetPropertyAttributes(Local<Context> context, L
 
 Maybe<bool> Object::Set(Local<Context> context, Local<Value> key, Local<Value> value)
 {
+    return Set(context, key, value, {});
+}
+
+Maybe<bool> Object::Set(Local<Context> context, Local<Value> key, Local<Value> value, MaybeLocal<Object> receiver)
+{
     ApiCallScope callScope(context, ApiCallScope::kNotifyHooks);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
-        [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object,
-           Escargot::ValueRef* name, Escargot::ValueRef* newValue) -> Escargot::ValueRef* {
-            return Escargot::ValueRef::create(object->set(state, name, newValue));
-        },
-        escargotValue()->asObject(), key->escargotValue(), value->escargotValue());
+        Escargot::V8Operations::setProperty,
+        escargotValue()->asObject(), key->escargotValue(), value->escargotValue(),
+        receiver.FromMaybe(Local<Object>(this))->escargotValue()->asObject());
     if (!result.isSuccessful()) {
         context->GetIsolate()->setException(result);
         return {};
     }
-    return result.result->asBoolean();
+    // Non-strict assignment succeeds at the API boundary even if a
+    // descriptor or proxy rejects the write without throwing.
+    return Just(true);
 }
 
 Maybe<bool> Object::Set(Local<Context> context, uint32_t index, Local<Value> value)
@@ -2638,7 +2645,7 @@ void Template::Set(Local<Name> name, Local<Data> value, PropertyAttribute attrib
 
 void Template::SetAccessorProperty(Local<Name> name, Local<FunctionTemplate> getter,
                                    Local<FunctionTemplate> setter,
-                                   PropertyAttribute attributes)
+                                   PropertyAttribute attributes, AccessControl)
 {
     escargotTemplate()->setAccessorProperty(
         name->escargotValue(),
@@ -6562,6 +6569,12 @@ MaybeLocal<Script> Script::CompileSource(Local<Context> context, Escargot::Scrip
     }
     detail::attachScriptOrigin(parsed.script.value(), origin);
     return isolate->makeLocal<Script>(parsed.script.value());
+}
+
+MaybeLocal<Value> Script::Run(Local<Context> context, Local<Data>)
+{
+    // The script's origin owns the import options, including on re-entry.
+    return Run(context);
 }
 
 MaybeLocal<Value> Script::Run(Local<Context> context)

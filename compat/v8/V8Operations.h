@@ -175,6 +175,8 @@ public:
     static bool hasFlag(ObjectRef* object, TemplateFlag flag);
     static StringRef* constructorName(ExecutionStateRef* state, ObjectRef* object);
     static StringRef* objectToString(ExecutionStateRef* state, ObjectRef* object);
+    static ValueRef* getProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* key, ObjectRef* receiver);
+    static ValueRef* setProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* key, ValueRef* value, ObjectRef* receiver);
     static bool defineProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* key, int attributes,
                                OptionalRef<ValueRef> value, OptionalRef<ValueRef> get, OptionalRef<ValueRef> set);
     enum class PropertySearch { Own,

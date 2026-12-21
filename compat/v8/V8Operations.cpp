@@ -1491,6 +1491,22 @@ StringRef* V8Operations::objectToString(ExecutionStateRef* state, ObjectRef* obj
     return toRef(Object::call(exec, intrinsic, toImpl(object), 0, nullptr).asString());
 }
 
+ValueRef* V8Operations::getProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* key, ObjectRef* receiver)
+{
+    auto& exec = *toImpl(state);
+    ObjectPropertyName name(exec, toImpl(key));
+    auto* target = toImpl(receiver);
+    return toRef(toImpl(object)->get(exec, name, target).value(exec, target));
+}
+
+ValueRef* V8Operations::setProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* key, ValueRef* value, ObjectRef* receiver)
+{
+    auto& exec = *toImpl(state);
+    ObjectPropertyName name(exec, toImpl(key));
+    toImpl(object)->set(exec, name, toImpl(value), toImpl(receiver));
+    return ValueRef::createUndefined();
+}
+
 bool V8Operations::defineProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* key, int attributes,
                                   OptionalRef<ValueRef> value, OptionalRef<ValueRef> get, OptionalRef<ValueRef> set)
 {
