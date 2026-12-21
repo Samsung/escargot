@@ -99,6 +99,10 @@ class ObjectTemplate;
 class Message;
 class Exception;
 class EmbedderHeapTracer;
+namespace metrics {
+class Recorder;
+struct LongTaskStats;
+} // namespace metrics
 class TracedGlobalBase;
 class EmbedderRootsHandler;
 class Platform;
@@ -2477,6 +2481,7 @@ public:
     uint64_t GetHashSeed();
     HeapProfiler* GetHeapProfiler();
     void GetHeapStatistics(HeapStatistics* statistics) const;
+    void SetMetricsRecorder(const std::shared_ptr<metrics::Recorder>& recorder);
     void AddNearHeapLimitCallback(NearHeapLimitCallback callback, void* data);
     void RemoveNearHeapLimitCallback(NearHeapLimitCallback callback, size_t heapLimit);
     void AutomaticallyRestoreInitialHeapLimit(double threshold = 0.5);
@@ -2671,6 +2676,8 @@ private:
     void initializeVM(Optional<Escargot::VMInstanceRef*> vm);
     ~Isolate();
     void track(Data* value);
+    friend class metrics::Recorder;
+    friend struct metrics::LongTaskStats;
     template <typename T>
     friend class Global;
     friend class Object;

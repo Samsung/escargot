@@ -10,12 +10,49 @@
 #define ESCARGOT_V8_STATISTICS_H
 
 #include "v8.h"
+#include "v8-metrics.h"
 #include "V8Activity.h"
 #include <array>
 #include <map>
 
 namespace v8 {
 namespace detail {
+
+struct CollectionMetrics {
+    using Id = metrics::Recorder::ContextId;
+    struct Cycle {
+        Id context;
+        Isolate::Priority priority;
+        int reason;
+        int64_t start;
+        int64_t marked;
+        int64_t reclaim;
+        int64_t end;
+        int64_t objectsBefore;
+        int64_t objectsAfter;
+        int64_t capacityBefore;
+        int64_t capacityAfter;
+    };
+
+    // Collector listeners run under the allocation lock. Defer allocation
+    // and host calls until the outer API call returns to the embedder.
+    struct Delivery {
+        std::shared_ptr<metrics::Recorder> recorder;
+        std::array<Cycle, 64> pending;
+        size_t count = 0;
+    };
+
+    void begin(int reason, Isolate::Priority priority, Id context);
+    void marked();
+    void reclaim();
+    void end();
+    void dispatch();
+    void dispose();
+
+    std::unique_ptr<Delivery> delivery;
+    int64_t atomicMicros = 0;
+    Optional<Cycle> current;
+};
 
 struct RuntimeStats {
     using Kind = Escargot::V8Activity::Kind;
@@ -32,6 +69,7 @@ struct RuntimeStats {
     void setLookup(CounterLookupCallback callback);
     void setFactory(CreateHistogramCallback callback);
     void afterGC();
+    int64_t longTaskExecute = 0;
     void dump();
 
     PointerField<std::remove_pointer_t<AddHistogramSampleCallback>> addSample;

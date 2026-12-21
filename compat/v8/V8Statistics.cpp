@@ -10,6 +10,7 @@
 #include "V8Operations.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cstdio>
 
@@ -20,6 +21,7 @@ namespace {
 std::atomic<bool> logTimers{ false };
 std::atomic<bool> runtimeCalls{ false };
 std::atomic<bool> verboseGC{ false };
+std::atomic<bool> slowHistograms{ false };
 
 struct Dispatch {
     explicit Dispatch(bool& active)
@@ -32,6 +34,103 @@ struct Dispatch {
 };
 } // namespace
 
+static int64_t clockMicros()
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void CollectionMetrics::begin(int reason, Isolate::Priority priority, Id context)
+{
+    // MARK_START can be repeated after an abandoned incremental slice.
+    auto& cycle = current.emplace();
+    cycle.start = clockMicros();
+    if (delivery) {
+        cycle.reason = reason;
+        cycle.priority = priority;
+        cycle.context = context;
+        cycle.objectsBefore = Escargot::Memory::allocatedHeapSize();
+        cycle.capacityBefore = Escargot::Memory::heapSize();
+    }
+}
+
+void CollectionMetrics::marked()
+{
+    if (current && delivery)
+        current->marked = clockMicros();
+}
+
+void CollectionMetrics::reclaim()
+{
+    if (current && delivery)
+        current->reclaim = clockMicros();
+}
+
+void CollectionMetrics::end()
+{
+    if (!current)
+        return;
+    auto& cycle = current.value();
+    cycle.end = clockMicros();
+    atomicMicros += cycle.end - cycle.start;
+    if (delivery) {
+        cycle.objectsAfter = Escargot::Memory::allocatedHeapSize();
+        cycle.capacityAfter = Escargot::Memory::heapSize();
+        // Bound the queue during a long, uninterrupted guest call. Preserve
+        // the most recent sample and account for all pauses in LongTaskStats.
+        if (delivery->count < delivery->pending.size())
+            ++delivery->count;
+        delivery->pending[delivery->count - 1] = cycle;
+    }
+    current.reset();
+}
+
+static metrics::GarbageCollectionSizes collectionSizes(int64_t before, int64_t after)
+{
+    return { before, after, std::max<int64_t>(0, before - after) };
+}
+
+void CollectionMetrics::dispatch()
+{
+    if (!delivery || !delivery->count)
+        return;
+    auto recorder = delivery->recorder;
+    // A host may collect again or replace the recorder from a callback.
+    auto first = delivery->pending.begin();
+    std::vector<Cycle> events(first, first + delivery->count);
+    delivery->count = 0;
+    for (const auto& cycle : events) {
+        if (!delivery || delivery->recorder != recorder)
+            break;
+        metrics::GarbageCollectionFullCycle event;
+        event.reason = cycle.reason;
+        event.priority = cycle.priority;
+        event.objects = collectionSizes(cycle.objectsBefore, cycle.objectsAfter);
+        event.memory = collectionSizes(cycle.capacityBefore, cycle.capacityAfter);
+        auto& phases = event.total;
+        phases.total_wall_clock_duration_in_us = cycle.end - cycle.start;
+        if (cycle.marked >= cycle.start)
+            phases.mark_wall_clock_duration_in_us = cycle.marked - cycle.start;
+        if (cycle.reclaim >= cycle.start)
+            phases.sweep_wall_clock_duration_in_us = cycle.end - cycle.reclaim;
+        event.main_thread = event.main_thread_atomic = phases;
+        if (cycle.objectsBefore)
+            event.collection_rate_in_percent = static_cast<double>(event.objects.bytes_freed) / cycle.objectsBefore;
+        if (phases.total_wall_clock_duration_in_us) {
+            event.efficiency_in_bytes_per_us = static_cast<double>(event.objects.bytes_freed) / phases.total_wall_clock_duration_in_us;
+            event.main_thread_efficiency_in_bytes_per_us = event.efficiency_in_bytes_per_us;
+        }
+        recorder->AddMainThreadEvent(event, cycle.context);
+    }
+}
+
+void CollectionMetrics::dispose()
+{
+    if (delivery) {
+        auto old = std::move(delivery);
+        old->recorder->NotifyIsolateDisposal();
+    }
+}
+
 bool RuntimeStats::setFlag(const std::string& flag)
 {
     if (flag.compare(0, 2, "--") != 0)
@@ -43,6 +142,8 @@ bool RuntimeStats::setFlag(const std::string& flag)
         logTimers = enable;
     else if (option == "runtime-call-stats" || option == "rcs")
         runtimeCalls = enable;
+    else if (option == "slow-histograms")
+        slowHistograms = enable;
     else if (option == "trace-gc-verbose")
         verboseGC = enable;
     else
@@ -55,6 +156,7 @@ void RuntimeStats::resetFlags()
     logTimers = false;
     runtimeCalls = false;
     verboseGC = false;
+    slowHistograms = false;
 }
 
 bool RuntimeStats::enabled()
@@ -133,7 +235,7 @@ bool RuntimeStats::activity(void* data, Kind kind, bool start, int64_t micros)
         return false;
     if (start && !runtimeCalls && !(logTimers && stats.logger.unwrap())
         && !(kind == Kind::Script && stats.m_lookup.unwrap())
-        && !(kind != Kind::Execute && stats.m_create.unwrap()))
+        && !((kind != Kind::Execute || slowHistograms) && stats.m_create.unwrap()))
         return false;
     Dispatch guard(stats.m_dispatching);
     stats.record(kind, start, micros);
@@ -182,6 +284,14 @@ void RuntimeStats::record(Kind kind, bool start, int64_t micros)
             event("V8.CompileCode", false);
         break;
     case Kind::Execute:
+        if (slowHistograms) {
+            if (start)
+                prepare("V8.ExecuteMicroSeconds", 0, 1000000);
+            else if (m_histograms.count("V8.ExecuteMicroSeconds")) {
+                longTaskExecute += micros;
+                sample("V8.ExecuteMicroSeconds", micros);
+            }
+        }
         event(start ? "V8.Execute" : "V8.ExecuteMicroSeconds", start);
         event(start ? "V8.ExecuteMicroSeconds" : "V8.Execute", start);
         break;

@@ -9,6 +9,7 @@
 #include "V8CompatInternal.h"
 #include "V8Statistics.h"
 #include "v8-profiler.h"
+#include "v8-metrics.h"
 #include "internal/PlatformLifecycle.h"
 #include "internal/JobQueueRef.h"
 #include <libplatform/libplatform.h>
@@ -585,6 +586,15 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         // An incremental mark can be abandoned and restarted. Finish the old
         // embedder session before dropping its visited set.
         markEnd(data);
+        if (self->collecting || (g_currentIsolate && g_currentIsolate.value()->m_impl.get() == self)) {
+            auto id = metrics::Recorder::ContextId::Empty();
+            if (self->metrics.delivery && self->currentContext)
+                id = metrics::Recorder::GetContextId(Local<Context>(self->currentContext.value()));
+            // V8's low-memory and testing GC reasons. Automatic collections
+            // do not expose a corresponding V8 reason.
+            int reason = self->collecting ? (self->traceFlags == EmbedderHeapTracer::kReduceMemory ? 14 : 21) : -1;
+            self->metrics.begin(reason, self->priority.load(), id);
+        }
         for (auto& wrapper : self->wrappers) {
             wrapper.reported = false;
         }
@@ -593,7 +603,18 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     static void collectionFinished(void* data)
     {
         ++static_cast<Impl*>(data)->gcEpoch;
+        static_cast<Impl*>(data)->metrics.marked();
         markEnd(data);
+    }
+
+    static void reclaimStart(void* data)
+    {
+        static_cast<Impl*>(data)->metrics.reclaim();
+    }
+
+    static void reclaimEnd(void* data)
+    {
+        static_cast<Impl*>(data)->metrics.end();
     }
 
     static void markEnd(void* data)
@@ -696,6 +717,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
 
         Escargot::PersistentRefHolder<Escargot::ContextRef> owner;
         bool allowCodeGeneration = true;
+        metrics::Recorder::ContextId recorderId;
         bool hasPromiseHooks = false;
         Optional<Context::AbortScriptExecutionCallback> abortScript;
         Optional<MicrotaskQueue*> queue;
@@ -898,6 +920,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         return heapBudget + std::min(youngBudget, SIZE_MAX - heapBudget);
     }
     bool measurementPosted = false;
+    detail::CollectionMetrics metrics;
     std::unique_ptr<detail::RuntimeStats> stats;
     bool trackHeapObjects = g_trackHeapObjects.load(std::memory_order_relaxed);
     std::vector<detail::HeapClass> objectStats;
@@ -3500,6 +3523,8 @@ void Isolate::initializeVM(Optional<Escargot::VMInstanceRef*> vm)
     Escargot::Memory::addGCMarkingListener(m_impl.get());
     Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_START, Impl::markStart, m_impl.get());
     Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_END, Impl::collectionFinished, m_impl.get());
+    Escargot::Memory::addGCEventListener(Escargot::Memory::RECLAIM_START, Impl::reclaimStart, m_impl.get());
+    Escargot::Memory::addGCEventListener(Escargot::Memory::RECLAIM_END, Impl::reclaimEnd, m_impl.get());
     if (detail::RuntimeStats::enabled())
         runtimeStats();
 }
@@ -3538,6 +3563,8 @@ void Isolate::Deinitialize()
     Escargot::Memory::removeGCMarkingListener(m_impl.get());
     Escargot::Memory::removeGCEventListener(Escargot::Memory::MARK_START, Impl::markStart, m_impl.get());
     Escargot::Memory::removeGCEventListener(Escargot::Memory::MARK_END, Impl::collectionFinished, m_impl.get());
+    Escargot::Memory::removeGCEventListener(Escargot::Memory::RECLAIM_START, Impl::reclaimStart, m_impl.get());
+    Escargot::Memory::removeGCEventListener(Escargot::Memory::RECLAIM_END, Impl::reclaimEnd, m_impl.get());
     // Conservative stack roots can keep wrappers alive past the last explicit
     // collection. Their native finalizers must run while this isolate still
     // exists, rather than during an unrelated isolate's later collection.
@@ -3549,6 +3576,7 @@ void Isolate::Deinitialize()
     m_impl->wrappers.clear();
     drainWeakSecondPasses();
     m_impl->heapProfiler.reset();
+    m_impl->metrics.dispose();
     m_impl->messageListeners.clear();
     m_impl->exceptionInfo = {};
     m_impl->handles.clear();
@@ -4095,6 +4123,70 @@ void Isolate::SetAllowAtomicsWait(bool allow) { Escargot::V8Operations::setAllow
 void Isolate::AtomicsWaitWakeHandle::Wake()
 {
     Escargot::V8Operations::wakeWaiter(m_item);
+}
+
+void Isolate::SetMetricsRecorder(const std::shared_ptr<metrics::Recorder>& recorder)
+{
+    auto& delivery = m_impl->metrics.delivery;
+    if (delivery && delivery->recorder == recorder)
+        return;
+    if (recorder) {
+        auto replacement = std::make_unique<detail::CollectionMetrics::Delivery>();
+        replacement->recorder = recorder;
+        delivery = std::move(replacement);
+    } else {
+        delivery.reset();
+    }
+}
+
+metrics::Recorder::ContextId metrics::Recorder::GetContextId(Local<Context> context)
+{
+    if (context.IsEmpty())
+        return {};
+    auto& settings = context->GetIsolate()->m_impl->contextSettings;
+    auto entry = settings.find(context->escargotContext());
+    if (entry == settings.end() || !entry->second.owner.get())
+        return {};
+    auto& id = entry->second.recorderId;
+    if (id.IsEmpty()) {
+        static std::atomic<uintptr_t> nextId{ 1 };
+        do {
+            id = ContextId(nextId.fetch_add(1, std::memory_order_relaxed));
+        } while (id.IsEmpty());
+    }
+    return id;
+}
+
+MaybeLocal<Context> metrics::Recorder::GetContext(Isolate* isolate, ContextId id)
+{
+    if (id.IsEmpty())
+        return {};
+    for (auto& entry : isolate->m_impl->contextSettings) {
+        if (entry.second.recorderId == id) {
+            if (auto* context = entry.second.owner.get())
+                return isolate->makeLocal<Context>(isolate, context);
+            break;
+        }
+    }
+    return {};
+}
+
+void metrics::LongTaskStats::Reset(Isolate* isolate)
+{
+    auto& impl = *isolate->m_impl;
+    impl.metrics.atomicMicros = 0;
+    if (impl.stats)
+        impl.stats->longTaskExecute = 0;
+}
+
+metrics::LongTaskStats metrics::LongTaskStats::Get(Isolate* isolate)
+{
+    auto& impl = *isolate->m_impl;
+    LongTaskStats stats;
+    stats.gc_full_atomic_wall_clock_duration_us = impl.metrics.atomicMicros;
+    if (impl.stats)
+        stats.v8_execute_us = impl.stats->longTaskExecute;
+    return stats;
 }
 
 detail::RuntimeStats& Isolate::runtimeStats()
@@ -5141,6 +5233,7 @@ void Isolate::drainWeakSecondPasses()
         if (m_impl->stats)
             m_impl->stats->afterGC();
     }
+    m_impl->metrics.dispatch();
     if (!m_impl->measurements.empty())
         scheduleMeasurements();
     while (!m_impl->weakSecondPasses.empty()) {

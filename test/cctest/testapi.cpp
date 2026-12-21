@@ -29,6 +29,7 @@ using namespace Escargot;
 #endif
 
 #if defined(ESCARGOT_TEST_V8_COMPAT)
+#include "v8-metrics.h"
 #include "v8-profiler.h"
 #include "v8.h"
 #include "libplatform/libplatform.h"
@@ -11148,6 +11149,71 @@ TEST_F(V8CompatSafety, FunctionNamesAndReportedStack)
     EXPECT_TRUE(caught.StackTrace(context).IsEmpty());
     EXPECT_TRUE(caught.Exception()->IsObject());
     caught.Reset();
+}
+
+TEST(V8CompatLifecycle, MetricsReportCompletedCollectionsAndRespectContextLifetime)
+{
+    using Recorder = v8::metrics::Recorder;
+    using Stats = v8::metrics::LongTaskStats;
+    struct Sink final : Recorder {
+        explicit Sink(v8::Isolate* isolate)
+            : isolate(isolate)
+        {
+        }
+        void AddMainThreadEvent(const v8::metrics::GarbageCollectionFullCycle& event, ContextId id) override
+        {
+            if (event.reason != 14)
+                return;
+            EXPECT_EQ(expected, id);
+            EXPECT_FALSE(GetContext(isolate, id).IsEmpty());
+            EXPECT_EQ(event.priority, v8::Isolate::Priority::kUserVisible);
+            EXPECT_GE(event.total.total_wall_clock_duration_in_us, event.total.mark_wall_clock_duration_in_us);
+            EXPECT_GE(event.total.mark_wall_clock_duration_in_us, 0);
+            EXPECT_GE(event.total.sweep_wall_clock_duration_in_us, 0);
+            EXPECT_EQ(event.objects.bytes_freed, std::max<int64_t>(0, event.objects.bytes_before - event.objects.bytes_after));
+            EXPECT_GT(event.memory.bytes_before, 0);
+            EXPECT_GT(event.memory.bytes_after, 0);
+            EXPECT_EQ(event.total_cpp.total_wall_clock_duration_in_us, -1);
+            // The collector lock must be released before invoking the host.
+            v8::HandleScope handles(isolate);
+            EXPECT_FALSE(v8::Object::New(isolate).IsEmpty());
+            ++calls;
+        }
+        void NotifyIsolateDisposal() override { ++disposed; }
+        v8::Isolate* isolate;
+        ContextId expected;
+        int calls = 0;
+        int disposed = 0;
+    };
+    v8::Isolate::CreateParams params;
+    auto* isolate = v8::Isolate::New(params);
+    auto sink = std::make_shared<Sink>(isolate);
+    isolate->SetMetricsRecorder(sink);
+    {
+        v8::Isolate::Scope scope(isolate);
+        v8::HandleScope handles(isolate);
+        auto context = v8::Context::New(isolate);
+        v8::Context::Scope entered(context);
+        auto id = Recorder::GetContextId(context);
+        EXPECT_FALSE(id.IsEmpty());
+        EXPECT_EQ(id, Recorder::GetContextId(context));
+        EXPECT_NE(id, Recorder::GetContextId(v8::Context::New(isolate)));
+        EXPECT_EQ(Recorder::GetContext(isolate, id).ToLocalChecked(), context);
+        EXPECT_TRUE(Recorder::GetContext(isolate, Recorder::ContextId::Empty()).IsEmpty());
+        sink->expected = id;
+        isolate->SetPriority(v8::Isolate::Priority::kUserVisible);
+        Stats::Reset(isolate);
+        EXPECT_EQ(Stats::Get(isolate).gc_full_atomic_wall_clock_duration_us, 0);
+        isolate->LowMemoryNotification();
+        EXPECT_GT(sink->calls, 0);
+        EXPECT_GT(Stats::Get(isolate).gc_full_atomic_wall_clock_duration_us, 0);
+        Stats::Reset(isolate);
+        EXPECT_EQ(Stats::Get(isolate).gc_full_atomic_wall_clock_duration_us, 0);
+    }
+    EXPECT_EQ(sink->disposed, 0);
+    isolate->Dispose();
+    EXPECT_EQ(sink->disposed, 1);
+    EXPECT_EQ(sink.use_count(), 1);
 }
 
 TEST(V8CompatLifecycle, SplitInitializationPreservesDataAndReleasesResourcesBeforeFree)
