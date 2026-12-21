@@ -353,12 +353,14 @@ Location Module::SourceOffsetToLocation(int offset) const
     return scriptPosition(m_script.get(), offset);
 }
 
-int UnboundScript::GetLineNumber(int position) const { return scriptPosition(m_script.get(), position).GetLineNumber(); }
-int UnboundScript::GetColumnNumber(int position) const { return scriptPosition(m_script.get(), position).GetColumnNumber(); }
-Local<Value> UnboundScript::GetSourceURL() const { return sourceDirective(owner(), m_script.get(), "sourceURL"); }
+int UnboundScript::GetLineNumber(int position) const { return m_script.get() ? scriptPosition(m_script.get(), position).GetLineNumber() : -1; }
+int UnboundScript::GetColumnNumber(int position) const { return m_script.get() ? scriptPosition(m_script.get(), position).GetColumnNumber() : -1; }
+Local<Value> UnboundScript::GetSourceURL() const { return m_script.get() ? sourceDirective(owner(), m_script.get(), "sourceURL") : Local<Value>(); }
 
 Local<Value> UnboundScript::GetSourceMappingURL() const
 {
+    if (!m_script.get())
+        return {};
     return sourceMappingURL(owner(), m_script.get());
 }
 
@@ -374,13 +376,17 @@ Local<Value> UnboundModuleScript::GetSourceMappingURL() const
 
 Local<Value> Script::GetResourceName() const
 {
+    if (!m_script.get())
+        return {};
     return detail::scriptOrigin(owner(), m_script.get()).ResourceName();
 }
 
-int UnboundScript::GetId() const { return V8Operations::scriptInfo(m_script.get()).id; }
+int UnboundScript::GetId() const { return m_script.get() ? V8Operations::scriptInfo(m_script.get()).id : kNoScriptId; }
 
 Local<Value> UnboundScript::GetScriptName() const
 {
+    if (!m_script.get())
+        return {};
     return detail::scriptOrigin(owner(), m_script.get()).ResourceName();
 }
 
@@ -389,6 +395,19 @@ Local<Script> UnboundScript::BindToCurrentContext()
     auto context = owner()->GetCurrentContext();
     if (context.IsEmpty())
         return {};
+    if (auto* target = m_function.get()) {
+        if (!target->isString())
+            return owner()->makeLocal<Script>(m_script.get(), target);
+        if (!target->asString()->length() || !m_script.get())
+            return {};
+        auto origin = detail::scriptOrigin(owner(), m_script.get());
+        Local<Script> literal;
+        Local<Value> function;
+        if (!Script::Compile(context, owner()->wrapValue(target).As<String>(), &origin).ToLocal(&literal)
+            || !literal->Run(context).ToLocal(&function) || !function->IsFunction())
+            return {};
+        return owner()->makeLocal<Script>(m_script.get(), function->escargotValue());
+    }
     if (context->escargotContext() == m_script.get()->context() && !m_script.get()->isExecuted())
         return owner()->makeLocal<Script>(m_script.get());
     auto origin = detail::scriptOrigin(owner(), m_script.get());
@@ -507,6 +526,15 @@ bool Function::Experimental_IsNopFunction() const
                return V8Operations::isNopFunction(state, escargotValue());
            })
         .FromMaybe(false);
+}
+
+MaybeLocal<UnboundScript> Function::GetUnboundScript() const
+{
+    auto target = V8Operations::unboundFunctionTarget(escargotValue());
+    if (!target)
+        return {};
+    auto location = V8Operations::functionInfo(escargotValue());
+    return owner()->makeLocal<UnboundScript>(location.script, target.value());
 }
 
 int Function::ScriptId() const

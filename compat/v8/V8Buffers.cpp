@@ -108,11 +108,12 @@ std::unique_ptr<BackingStore> allocateStore(Isolate* isolate, AllocatorOwner all
         isolate->escargotVM()->collectGarbageForArrayBufferAllocation(size);
         Optional<void*> data;
         if (size) {
-            data = mode == BackingStoreInitializationMode::kZeroInitialized
-                ? allocator->Allocate(size)
-                : allocator->AllocateUninitialized(size);
+            if (auto* bytes = mode == BackingStoreInitializationMode::kZeroInitialized
+                    ? allocator->Allocate(size)
+                    : allocator->AllocateUninitialized(size))
+                data = bytes;
         }
-        if (!size || data.value_or(nullptr))
+        if (!size || data)
             return takeOwnership<Buffer>(isolate, std::move(allocator), data, size);
     }
     if (onFailure == BackingStoreOnFailureMode::kOutOfMemory)
@@ -275,17 +276,13 @@ std::shared_ptr<BackingStore> ArrayBuffer::GetBackingStore() const
     return NewBackingStore(nullptr, 0, BackingStore::EmptyDeleter, nullptr);
 }
 
-ArrayBuffer::Contents::DeleterCallback ArrayBuffer::Contents::Deleter() const
-{
-    return [](void*, size_t, void* owner) {
-        delete static_cast<std::shared_ptr<BackingStore>*>(owner);
-    };
-}
-
 ArrayBuffer::Contents ArrayBuffer::GetContents() const
 {
     Contents result;
     result.m_byteLength = ByteLength();
+    result.m_deleter = [](void*, size_t, void* owner) {
+        delete static_cast<std::shared_ptr<BackingStore>*>(owner);
+    };
     result.m_allocationLength = WasDetached() ? 0 : MaxByteLength();
     if (auto* bytes = Data())
         result.m_data = bytes;

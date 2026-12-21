@@ -7702,6 +7702,10 @@ TEST_F(V8Compat, ArrayBufferAllocationUsesProvidedAllocatorAndZerosMemory)
     auto buffer = v8::ArrayBuffer::New(isolate(), 64);
     ASSERT_FALSE(buffer.IsEmpty());
     EXPECT_GT(m_allocator->allocations, previous);
+    auto uninitialized = v8::ArrayBuffer::NewBackingStoreForNodeLTS(isolate(), 16);
+    ASSERT_TRUE(uninitialized);
+    EXPECT_EQ(uninitialized->ByteLength(), 16u);
+    EXPECT_FALSE(v8::ArrayBuffer::NewBackingStoreForNodeLTS(isolate(), SIZE_MAX));
     auto store = buffer->GetBackingStore();
     ASSERT_TRUE(store);
     EXPECT_FALSE(store->IsShared());
@@ -7823,6 +7827,15 @@ TEST_F(V8Compat, SharedArrayBuffersShareBackingStoreAcrossLocalScopes)
     }
     isolate()->LowMemoryNotification();
     auto first = v8::SharedArrayBuffer::New(isolate(), store);
+    v8::SharedArrayBuffer::Contents contents;
+    EXPECT_EQ(contents.Deleter(), nullptr);
+    contents = first->GetContents();
+    EXPECT_EQ(contents.AllocationBase(), first->Data());
+    EXPECT_EQ(contents.ByteLength(), 16u);
+    EXPECT_EQ(contents.AllocationLength(), 16u);
+    EXPECT_EQ(contents.AllocationMode(), v8::SharedArrayBuffer::Contents::Allocator::AllocationMode::kNormal);
+    EXPECT_NE(contents.Deleter(), nullptr);
+    EXPECT_EQ(contents.DeleterData(), nullptr);
     auto second = v8::SharedArrayBuffer::New(isolate(), store);
     EXPECT_EQ(first->ByteLength(), 16u);
     EXPECT_EQ(first->GetBackingStore()->Data(), second->GetBackingStore()->Data());
@@ -10439,9 +10452,13 @@ TEST_F(V8CompatSafety, ObjectOperationsPreservePropertyKindsAndReceivers)
     EXPECT_EQ(text(child->GetConstructorName()), "Object");
     EXPECT_EQ(text(child->ObjectProtoToString(context).ToLocalChecked()), "[object Object]");
     v8::PropertyDescriptor data(eval("12"), false);
+    auto* storage = data.get_private();
+    EXPECT_NE(storage, nullptr);
     data.set_configurable(true);
     EXPECT_TRUE(child->DefineProperty(context, key, data).FromJust());
     v8::PropertyDescriptor change;
+    EXPECT_EQ(data.get_private(), storage);
+    EXPECT_NE(change.get_private(), storage);
     change.set_enumerable(true);
     EXPECT_TRUE(child->DefineProperty(context, key, change).FromJust());
     EXPECT_EQ(child->GetRealNamedPropertyAttributes(context, key).FromJust(), v8::ReadOnly);
@@ -10723,6 +10740,27 @@ TEST_F(V8CompatSafety, UnboundScriptsKeepOriginWhenRebound)
             EXPECT_EQ(fn->Call(other, v8::Undefined(isolate()), 0, nullptr).ToLocalChecked()->Int32Value(other).FromJust(), n);
         }
     }
+}
+
+TEST_F(V8CompatSafety, FunctionScriptRebindsOnlyTheFunctionInTheTargetContext)
+{
+    auto source = str("globalThis.originalOnly = true; (function read() { return this.answer; })");
+    v8::ScriptOrigin origin(str("read.js"));
+    auto script = v8::Script::Compile(context, source, &origin).ToLocalChecked();
+    auto function = script->Run(context).ToLocalChecked().As<v8::Function>();
+    auto unbound = function->GetUnboundScript().ToLocalChecked();
+    EXPECT_EQ(unbound->GetId(), function->ScriptId());
+    EXPECT_EQ(text(unbound->GetScriptName()), "read.js");
+    EXPECT_TRUE(eval("(function(){}).bind(null)").As<v8::Function>()->GetUnboundScript().IsEmpty());
+    EXPECT_TRUE(eval("new Proxy(function(){}, {})").As<v8::Function>()->GetUnboundScript().IsEmpty());
+    auto other = v8::Context::New(isolate());
+    v8::Context::Scope enter(other);
+    other->Global()->Set(other, str("answer"), v8::Integer::New(isolate(), 42)).Check();
+    auto rebound = unbound->BindToCurrentContext();
+    ASSERT_FALSE(rebound.IsEmpty());
+    EXPECT_EQ(rebound->Run(other).ToLocalChecked()->Int32Value(other).FromJust(), 42);
+    EXPECT_EQ(rebound->GetUnboundScript()->GetId(), unbound->GetId());
+    EXPECT_FALSE(other->Global()->Has(other, str("originalOnly")).FromJust());
 }
 
 TEST_F(V8CompatSafety, CompiledFunctionsResolveExtensionsInScopeOrder)

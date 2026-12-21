@@ -131,6 +131,7 @@ public:
     static bool isFunctionParameter(StringRef* name);
     static FunctionObjectRef* compileFunction(ExecutionStateRef* state, StringRef* name, StringRef* body,
                                               size_t count, StringRef** arguments, size_t scopeCount, ObjectRef** scopes);
+    static OptionalRef<ValueRef> unboundFunctionTarget(ValueRef* function);
     static bool isNopFunction(ExecutionStateRef* state, ValueRef* function);
     static FunctionInfo functionInfo(ValueRef* function);
     enum class FunctionName { Name,

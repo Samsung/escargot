@@ -1815,6 +1815,29 @@ V8Operations::FunctionInfo V8Operations::functionInfo(ValueRef* function)
     return info;
 }
 
+OptionalRef<ValueRef> V8Operations::unboundFunctionTarget(ValueRef* function)
+{
+    auto* object = toImpl(function).asObject();
+    if (!object->isFunctionObject())
+        return nullptr;
+    if (object->isNativeFunctionObject())
+        return function;
+    if (!object->isScriptFunctionObject())
+        return nullptr;
+    auto* code = object->asScriptFunctionObject()->interpretedCodeBlock();
+    // Capture source, not the live lexical environment. A method or a
+    // class cannot be reconstructed without evaluating its enclosing code.
+    if (code->isClassConstructor() || code->isClassMethod() || code->isClassStaticMethod() || code->isObjectMethod())
+        return toRef(static_cast<String*>(String::emptyString()));
+    StringBuilder source;
+    if (code->isStrict())
+        source.appendString("'use strict';");
+    source.appendString("(");
+    source.appendString(code->src().toString());
+    source.appendString("\n)");
+    return toRef(source.finalize());
+}
+
 ValueRef* V8Operations::boundFunction(ValueRef* function)
 {
     auto value = toImpl(function);

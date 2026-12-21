@@ -1106,13 +1106,14 @@ public:
     };
     class Contents {
     public:
+        using Allocator = ArrayBuffer::Allocator;
         using DeleterCallback = BackingStore::DeleterCallback;
         void* Data() const { return m_data.value_or(nullptr); }
         size_t ByteLength() const { return m_byteLength; }
         void* AllocationBase() const { return Data(); }
         size_t AllocationLength() const { return m_allocationLength; }
         Allocator::AllocationMode AllocationMode() const { return Allocator::AllocationMode::kNormal; }
-        DeleterCallback Deleter() const;
+        DeleterCallback Deleter() const { return m_deleter.value_or(nullptr); }
         void* DeleterData() const { return m_owner.value_or(nullptr); }
 
     private:
@@ -1120,6 +1121,7 @@ public:
         Optional<void*> m_data;
         size_t m_byteLength = 0;
         size_t m_allocationLength = 0;
+        Optional<DeleterCallback> m_deleter;
         Optional<std::shared_ptr<BackingStore>*> m_owner;
     };
 
@@ -1138,6 +1140,11 @@ public:
         BackingStoreOnFailureMode onFailure = BackingStoreOnFailureMode::kOutOfMemory);
     static std::unique_ptr<BackingStore> NewBackingStore(void* data, size_t byteLength,
                                                          BackingStore::DeleterCallback deleter, void* deleterData);
+    static std::unique_ptr<BackingStore> NewBackingStoreForNodeLTS(Isolate* isolate, size_t byteLength)
+    {
+        return NewBackingStore(isolate, byteLength, BackingStoreInitializationMode::kUninitialized,
+                               BackingStoreOnFailureMode::kReturnNull);
+    }
     static std::unique_ptr<BackingStore> NewResizableBackingStore(size_t byteLength, size_t maxByteLength);
     size_t ByteLength() const;
     size_t MaxByteLength() const;
@@ -1419,6 +1426,7 @@ public:
     Local<Value> GetDebugName() const;
     Local<Value> GetDisplayName() const;
     Local<Value> GetBoundFunction() const;
+    MaybeLocal<UnboundScript> GetUnboundScript() const;
     bool Experimental_IsNopFunction() const;
     int ScriptId() const;
     ScriptOrigin GetScriptOrigin() const;
@@ -1473,40 +1481,47 @@ private:
 
 class PropertyDescriptor {
 public:
+    struct PrivateData {
+    private:
+        friend class PropertyDescriptor;
+        Local<Value> m_value, m_get, m_set;
+        Optional<bool> m_writable, m_enumerable, m_configurable;
+    };
+    PrivateData* get_private() const { return &m_data; }
+
     PropertyDescriptor() = default;
     explicit PropertyDescriptor(Local<Value> value)
-        : m_value(value)
     {
+        m_data.m_value = value;
     }
     PropertyDescriptor(Local<Value> value, bool writable)
-        : m_value(value)
-        , m_writable(writable)
+        : PropertyDescriptor(value)
     {
+        m_data.m_writable = writable;
     }
     PropertyDescriptor(Local<Value> get, Local<Value> set)
-        : m_get(get)
-        , m_set(set)
     {
+        m_data.m_get = get;
+        m_data.m_set = set;
     }
     PropertyDescriptor(Isolate* isolate, const Escargot::ObjectPropertyDescriptorRef& descriptor);
-    Local<Value> value() const { return m_value; }
-    Local<Value> get() const { return m_get; }
-    Local<Value> set() const { return m_set; }
-    bool has_value() const { return !m_value.IsEmpty(); }
-    bool has_get() const { return !m_get.IsEmpty(); }
-    bool has_set() const { return !m_set.IsEmpty(); }
-    bool has_writable() const { return m_writable.has_value(); }
-    bool writable() const { return m_writable.value_or(false); }
-    bool has_enumerable() const { return m_enumerable.has_value(); }
-    bool enumerable() const { return m_enumerable.value_or(false); }
-    bool has_configurable() const { return m_configurable.has_value(); }
-    bool configurable() const { return m_configurable.value_or(false); }
-    void set_enumerable(bool value) { m_enumerable = value; }
-    void set_configurable(bool value) { m_configurable = value; }
+    Local<Value> value() const { return m_data.m_value; }
+    Local<Value> get() const { return m_data.m_get; }
+    Local<Value> set() const { return m_data.m_set; }
+    bool has_value() const { return !m_data.m_value.IsEmpty(); }
+    bool has_get() const { return !m_data.m_get.IsEmpty(); }
+    bool has_set() const { return !m_data.m_set.IsEmpty(); }
+    bool has_writable() const { return m_data.m_writable.has_value(); }
+    bool writable() const { return m_data.m_writable.value_or(false); }
+    bool has_enumerable() const { return m_data.m_enumerable.has_value(); }
+    bool enumerable() const { return m_data.m_enumerable.value_or(false); }
+    bool has_configurable() const { return m_data.m_configurable.has_value(); }
+    bool configurable() const { return m_data.m_configurable.value_or(false); }
+    void set_enumerable(bool value) { m_data.m_enumerable = value; }
+    void set_configurable(bool value) { m_data.m_configurable = value; }
 
 private:
-    Local<Value> m_value, m_get, m_set;
-    Optional<bool> m_writable, m_enumerable, m_configurable;
+    mutable PrivateData m_data;
 };
 
 enum class PropertyHandlerFlags {
@@ -2918,8 +2933,13 @@ private:
 class Script : public Data {
 public:
     explicit Script(Escargot::ScriptRef* script);
+    Script(Escargot::OptionalRef<Escargot::ScriptRef> script, Escargot::ValueRef* function)
+        : m_script(script.get())
+        , m_function(function)
+    {
+    }
     Data* clone() const override;
-    const void* identity() const override { return m_script.get(); }
+    const void* identity() const override { return m_function.get() ? static_cast<const void*>(m_function.get()) : m_script.get(); }
     static MaybeLocal<Script> Compile(Local<Context> context, Local<String> source,
                                       const ScriptOrigin* origin = nullptr);
     // Escargot extension for embedders that already own UTF-8 source bytes.
@@ -2938,11 +2958,17 @@ public:
 
 private:
     mutable Escargot::PersistentRefHolder<Escargot::ScriptRef> m_script;
+    mutable Escargot::PersistentRefHolder<Escargot::ValueRef> m_function;
 };
 
 class UnboundScript : public Data {
 public:
     explicit UnboundScript(Escargot::ScriptRef* script);
+    UnboundScript(Escargot::OptionalRef<Escargot::ScriptRef> script, Escargot::ValueRef* function)
+        : m_script(script.get())
+        , m_function(function)
+    {
+    }
     Local<Script> BindToCurrentContext();
     int GetId() const;
     int GetLineNumber(int position) const;
@@ -2952,11 +2978,12 @@ public:
     Local<Value> GetSourceMappingURL() const;
     static constexpr int kNoScriptId = 0;
     Data* clone() const override;
-    const void* identity() const override { return m_script.get(); }
+    const void* identity() const override { return m_function.get() ? static_cast<const void*>(m_function.get()) : m_script.get(); }
     Escargot::StringRef* sourceCode() const;
 
 private:
     mutable Escargot::PersistentRefHolder<Escargot::ScriptRef> m_script;
+    mutable Escargot::PersistentRefHolder<Escargot::ValueRef> m_function;
 };
 
 class UnboundModuleScript : public Data {

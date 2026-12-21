@@ -2645,17 +2645,17 @@ PropertyDescriptor::PropertyDescriptor(Isolate* isolate,
                                        const Escargot::ObjectPropertyDescriptorRef& descriptor)
 {
     if (descriptor.hasValue())
-        m_value = isolate->wrapValue(descriptor.value());
+        m_data.m_value = isolate->wrapValue(descriptor.value());
     if (descriptor.hasGetter())
-        m_get = isolate->wrapValue(descriptor.getter());
+        m_data.m_get = isolate->wrapValue(descriptor.getter());
     if (descriptor.hasSetter())
-        m_set = isolate->wrapValue(descriptor.setter());
+        m_data.m_set = isolate->wrapValue(descriptor.setter());
     if (descriptor.hasWritable())
-        m_writable = descriptor.isWritable();
+        m_data.m_writable = descriptor.isWritable();
     if (descriptor.hasEnumerable())
-        m_enumerable = descriptor.isEnumerable();
+        m_data.m_enumerable = descriptor.isEnumerable();
     if (descriptor.hasConfigurable())
-        m_configurable = descriptor.isConfigurable();
+        m_data.m_configurable = descriptor.isConfigurable();
 }
 
 namespace {
@@ -6223,7 +6223,10 @@ Script::Script(Escargot::ScriptRef* script)
 {
 }
 
-Data* Script::clone() const { return new Script(m_script.get()); }
+Data* Script::clone() const
+{
+    return m_function.get() ? new Script(m_script.get(), m_function.get()) : new Script(m_script.get());
+}
 
 MaybeLocal<Script> Script::Compile(Local<Context> context, Local<String> source,
                                    const ScriptOrigin* origin)
@@ -6290,6 +6293,10 @@ MaybeLocal<Value> Script::Run(Local<Context> context)
 {
     if (context.IsEmpty() || context->GetIsolate() != owner())
         return {};
+    if (auto* function = m_function.get()) {
+        auto argument = Undefined(owner()).As<Value>();
+        return owner()->makeLocal<Function>(function)->Call(context, context->Global(), 1, &argument);
+    }
     if (m_script.get()->isExecuted()) {
         auto origin = detail::scriptOrigin(owner(), m_script.get());
         Local<Script> fresh;
@@ -6314,7 +6321,13 @@ MaybeLocal<Value> Script::Run(Local<Context> context)
 
 Local<UnboundScript> Script::GetUnboundScript()
 {
-    return Isolate::GetCurrent()->makeLocal<UnboundScript>(m_script.get());
+    if (auto* function = m_function.get()) {
+        auto target = Escargot::V8Operations::unboundFunctionTarget(function);
+        if (target)
+            return owner()->makeLocal<UnboundScript>(m_script.get(), target.value());
+        return {};
+    }
+    return owner()->makeLocal<UnboundScript>(m_script.get());
 }
 
 UnboundScript::UnboundScript(Escargot::ScriptRef* script)
@@ -6324,12 +6337,12 @@ UnboundScript::UnboundScript(Escargot::ScriptRef* script)
 
 Data* UnboundScript::clone() const
 {
-    return new UnboundScript(m_script.get());
+    return m_function.get() ? new UnboundScript(m_script.get(), m_function.get()) : new UnboundScript(m_script.get());
 }
 
 Escargot::StringRef* UnboundScript::sourceCode() const
 {
-    return m_script.get()->sourceCode();
+    return m_script.get() ? m_script.get()->sourceCode() : Escargot::StringRef::emptyString();
 }
 
 ScriptCompiler::CachedData::CachedData(const uint8_t* input, int size,
@@ -6446,7 +6459,7 @@ static ScriptCompiler::CachedData* cacheSource(Escargot::StringRef* text)
 
 ScriptCompiler::CachedData* ScriptCompiler::CreateCodeCache(Local<UnboundScript> script)
 {
-    return script.IsEmpty() ? nullptr : cacheSource(script->sourceCode());
+    return script.IsEmpty() || script->GetId() == UnboundScript::kNoScriptId ? nullptr : cacheSource(script->sourceCode());
 }
 
 ScriptCompiler::CachedData* ScriptCompiler::CreateCodeCache(Local<UnboundModuleScript> module)
