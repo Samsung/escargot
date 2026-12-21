@@ -336,6 +336,11 @@ ArrayObjectRef* V8Operations::collectionEntries(ExecutionStateRef* state, Object
     return toRef(new ArrayObject(*toImpl(state), entries.data(), entries.size()));
 }
 
+void V8Operations::setBacktrackLimit(RegExpObjectRef* regexp, uint32_t limit)
+{
+    toImpl(regexp)->setBacktrackLimit(limit);
+}
+
 ValueRef* V8Operations::regExpExec(ExecutionStateRef* state, RegExpObjectRef* regexp, StringRef* subject)
 {
     auto& exec = *toImpl(state);

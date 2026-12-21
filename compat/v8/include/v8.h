@@ -973,6 +973,7 @@ public:
     };
 
     static MaybeLocal<RegExp> New(Local<Context> context, Local<String> pattern, Flags flags);
+    static MaybeLocal<RegExp> NewWithBacktrackLimit(Local<Context> context, Local<String> pattern, Flags flags, uint32_t limit);
     Local<String> GetSource() const;
     Flags GetFlags() const;
     MaybeLocal<Object> Exec(Local<Context> context, Local<String> subject);

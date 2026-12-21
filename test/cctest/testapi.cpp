@@ -9391,6 +9391,18 @@ TEST_F(V8CompatSafety, ExternalStringsRetainAndDisposeTheirResourceOnce)
     EXPECT_EQ(disposed, 2);
 }
 
+TEST_F(V8CompatSafety, BacktrackLimitsArePerRegExpAndPerExecution)
+{
+    auto pattern = str("(a+)+$");
+    auto limited = v8::RegExp::NewWithBacktrackLimit(context, pattern, v8::RegExp::kGlobal, 3).ToLocalChecked();
+    auto regular = v8::RegExp::New(context, pattern, v8::RegExp::kGlobal).ToLocalChecked();
+    auto subject = str("aaaaaaaaaa!aaa");
+    EXPECT_TRUE(limited->Exec(context, subject).ToLocalChecked()->IsNull());
+    EXPECT_TRUE(regular->Exec(context, subject).ToLocalChecked()->IsArray());
+    expose("limited", limited);
+    EXPECT_TRUE(eval("!limited.test('\\uAC00aaaaaaaaaa!aaa') && limited.lastIndex === 0 && limited.test('aaa')")->IsTrue());
+}
+
 TEST_F(V8CompatSafety, StringWritesRespectCodeUnitsAndTermination)
 {
     const uint16_t units[] = { 'A', 0xd83e, 0xdd8a, 0xdc00, 'Z' };

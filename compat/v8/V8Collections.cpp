@@ -200,6 +200,16 @@ MaybeLocal<RegExp> RegExp::New(Local<Context> context, Local<String> pattern, Fl
     });
 }
 
+MaybeLocal<RegExp> RegExp::NewWithBacktrackLimit(Local<Context> context, Local<String> pattern,
+                                                 Flags flags, uint32_t limit)
+{
+    Local<RegExp> regexp;
+    if (!New(context, pattern, flags).ToLocal(&regexp))
+        return {};
+    V8Operations::setBacktrackLimit(regexp->escargotValue()->asRegExpObject(), limit);
+    return regexp;
+}
+
 Local<String> RegExp::GetSource() const
 {
     return owner()->makeLocal<String>(escargotValue()->asRegExpObject()->source());

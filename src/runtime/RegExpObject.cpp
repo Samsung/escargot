@@ -622,10 +622,20 @@ bool RegExpObject::match(ExecutionState& state, String* str, RegexMatchResult& m
         if (start > length) {
             break;
         }
-        if (LIKELY(strAccessData.has8BitContent))
-            result = JSC::Yarr::interpret(bytecodePatternSlot(), (const LChar*)strAccessData.bufferAs8Bit, length, start, outputBuf);
-        else
-            result = JSC::Yarr::interpret(bytecodePatternSlot(), (const UChar*)strAccessData.bufferAs16Bit, length, start, outputBuf);
+#if defined(ESCARGOT_V8_COMPAT)
+        if (UNLIKELY(m_backtrackLimit)) {
+            if (strAccessData.has8BitContent)
+                result = JSC::Yarr::interpret(bytecodePatternSlot(), (const LChar*)strAccessData.bufferAs8Bit, length, start, outputBuf, m_backtrackLimit);
+            else
+                result = JSC::Yarr::interpret(bytecodePatternSlot(), (const UChar*)strAccessData.bufferAs16Bit, length, start, outputBuf, m_backtrackLimit);
+        } else
+#endif
+        {
+            if (LIKELY(strAccessData.has8BitContent))
+                result = JSC::Yarr::interpret(bytecodePatternSlot(), (const LChar*)strAccessData.bufferAs8Bit, length, start, outputBuf);
+            else
+                result = JSC::Yarr::interpret(bytecodePatternSlot(), (const UChar*)strAccessData.bufferAs16Bit, length, start, outputBuf);
+        }
 
         if (result != JSC::Yarr::offsetNoMatch) {
             gotResult = true;

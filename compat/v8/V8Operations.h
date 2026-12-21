@@ -154,6 +154,7 @@ public:
     static ObjectRef* cloneObject(ExecutionStateRef* state, ObjectRef* source);
     static ArrayObjectRef* previewEntries(ExecutionStateRef* state, ObjectRef* collection, bool& isKeyValue);
     static ArrayObjectRef* collectionEntries(ExecutionStateRef* state, ObjectRef* collection);
+    static void setBacktrackLimit(RegExpObjectRef* regexp, uint32_t limit);
     static ValueRef* regExpExec(ExecutionStateRef* state, RegExpObjectRef* regexp, StringRef* subject);
     static uint32_t hash(ValueRef* value);
     static ValueRef* toPrimitive(ExecutionStateRef* state, ValueRef* value);

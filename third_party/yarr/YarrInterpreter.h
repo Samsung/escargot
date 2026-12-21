@@ -740,5 +740,9 @@ private:
 JS_EXPORT_PRIVATE std::unique_ptr<BytecodePattern> byteCompile(YarrPattern&, BumpPointerAllocator*, ErrorCode&);
 unsigned interpret(BytecodePattern*, const LChar* input, unsigned length, unsigned start, unsigned* output);
 unsigned interpret(BytecodePattern*, const UChar* input, unsigned length, unsigned start, unsigned* output);
+#if defined(ESCARGOT_V8_COMPAT)
+unsigned interpret(BytecodePattern*, const LChar* input, unsigned length, unsigned start, unsigned* output, unsigned backtrackLimit);
+unsigned interpret(BytecodePattern*, const UChar* input, unsigned length, unsigned start, unsigned* output, unsigned backtrackLimit);
+#endif
 
 } } // namespace JSC::Yarr
