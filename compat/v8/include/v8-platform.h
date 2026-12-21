@@ -9,6 +9,7 @@
 #ifndef ESCARGOT_V8_PLATFORM_COMPAT_H
 #define ESCARGOT_V8_PLATFORM_COMPAT_H
 
+#include "v8-source-location.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -34,23 +35,72 @@ public:
 class TaskRunner {
 public:
     virtual ~TaskRunner() = default;
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
     virtual void PostTask(std::unique_ptr<Task> task) = 0;
-    virtual void PostDelayedTask(std::unique_ptr<Task> task,
-                                 double delayInSeconds)
-        = 0;
+    virtual void PostDelayedTask(std::unique_ptr<Task> task, double delay) = 0;
     virtual void PostIdleTask(std::unique_ptr<IdleTask> task) = 0;
-    virtual bool IdleTasksEnabled() = 0;
+#else
+    virtual void PostTask(std::unique_ptr<Task> task) { PostTaskImpl(std::move(task), SourceLocation::Current()); }
+    virtual void PostDelayedTask(std::unique_ptr<Task> task, double delay)
+    {
+        PostDelayedTaskImpl(std::move(task), delay, SourceLocation::Current());
+    }
+    virtual void PostIdleTask(std::unique_ptr<IdleTask> task)
+    {
+        PostIdleTaskImpl(std::move(task), SourceLocation::Current());
+    }
+#endif
     virtual void PostNonNestableTask(std::unique_ptr<Task> task)
+    {
+        PostNonNestableTaskImpl(std::move(task), SourceLocation::Current());
+    }
+    virtual void PostNonNestableDelayedTask(std::unique_ptr<Task> task, double delay)
+    {
+        PostNonNestableDelayedTaskImpl(std::move(task), delay, SourceLocation::Current());
+    }
+    virtual bool IdleTasksEnabled() = 0;
+    virtual bool NonNestableTasksEnabled() const { return true; }
+    virtual bool NonNestableDelayedTasksEnabled() const { return true; }
+
+    void PostTask(std::unique_ptr<Task> task, const SourceLocation& location)
+    {
+        PostTaskImpl(std::move(task), location);
+    }
+    void PostDelayedTask(std::unique_ptr<Task> task, double delay, const SourceLocation& location)
+    {
+        PostDelayedTaskImpl(std::move(task), delay, location);
+    }
+    void PostIdleTask(std::unique_ptr<IdleTask> task, const SourceLocation& location)
+    {
+        PostIdleTaskImpl(std::move(task), location);
+    }
+    void PostNonNestableTask(std::unique_ptr<Task> task, const SourceLocation& location)
+    {
+        PostNonNestableTaskImpl(std::move(task), location);
+    }
+    void PostNonNestableDelayedTask(std::unique_ptr<Task> task, double delay, const SourceLocation& location)
+    {
+        PostNonNestableDelayedTaskImpl(std::move(task), delay, location);
+    }
+
+protected:
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+    virtual void PostTaskImpl(std::unique_ptr<Task> task, const SourceLocation&) { PostTask(std::move(task)); }
+    virtual void PostDelayedTaskImpl(std::unique_ptr<Task> task, double delay, const SourceLocation&) { PostDelayedTask(std::move(task), delay); }
+    virtual void PostIdleTaskImpl(std::unique_ptr<IdleTask> task, const SourceLocation&) { PostIdleTask(std::move(task)); }
+#else
+    virtual void PostTaskImpl(std::unique_ptr<Task>, const SourceLocation&) = 0;
+    virtual void PostDelayedTaskImpl(std::unique_ptr<Task>, double, const SourceLocation&) = 0;
+    virtual void PostIdleTaskImpl(std::unique_ptr<IdleTask>, const SourceLocation&) = 0;
+#endif
+    virtual void PostNonNestableTaskImpl(std::unique_ptr<Task> task, const SourceLocation&)
     {
         PostTask(std::move(task));
     }
-    virtual void PostNonNestableDelayedTask(std::unique_ptr<Task> task,
-                                            double delayInSeconds)
+    virtual void PostNonNestableDelayedTaskImpl(std::unique_ptr<Task> task, double delay, const SourceLocation&)
     {
-        PostDelayedTask(std::move(task), delayInSeconds);
+        PostDelayedTask(std::move(task), delay);
     }
-    virtual bool NonNestableTasksEnabled() const { return true; }
-    virtual bool NonNestableDelayedTasksEnabled() const { return true; }
 };
 
 class PageAllocator {
@@ -66,6 +116,8 @@ class JobDelegate {
 public:
     virtual ~JobDelegate() = default;
     virtual bool ShouldYield() = 0;
+    virtual bool IsJoiningThread() const { return false; }
+    virtual void NotifyConcurrencyIncrease() {}
     virtual uint8_t GetTaskId() = 0;
 };
 
@@ -84,6 +136,11 @@ public:
     virtual void Cancel() = 0;
     virtual bool IsActive() = 0;
     virtual bool IsValid() = 0;
+    virtual void CancelAndDetach() { Cancel(); }
+    virtual bool IsCompleted() { return !IsActive(); }
+    virtual bool IsRunning() { return IsValid(); }
+    virtual bool UpdatePriorityEnabled() const { return false; }
+    virtual void UpdatePriority(TaskPriority) {}
 };
 
 class ConvertableToTraceFormat {
@@ -128,22 +185,91 @@ public:
 class Platform {
 public:
     virtual ~Platform() = default;
-    virtual PageAllocator* GetPageAllocator() = 0;
+    virtual PageAllocator* GetPageAllocator() { return nullptr; }
     virtual void OnCriticalMemoryPressure() {}
     virtual bool OnCriticalMemoryPressure(size_t) { return false; }
     virtual int NumberOfWorkerThreads() = 0;
-    virtual std::shared_ptr<TaskRunner> GetForegroundTaskRunner(Isolate* isolate) = 0;
-    virtual std::unique_ptr<JobHandle> PostJob(TaskPriority priority,
-                                               std::unique_ptr<JobTask> task)
-        = 0;
+    virtual std::shared_ptr<TaskRunner> GetForegroundTaskRunner(Isolate* isolate)
+    {
+        return GetForegroundTaskRunner(isolate, TaskPriority::kUserBlocking);
+    }
+    virtual std::shared_ptr<TaskRunner> GetForegroundTaskRunner(Isolate*, TaskPriority) { return {}; }
+
+    virtual std::unique_ptr<JobHandle> PostJob(TaskPriority priority, std::unique_ptr<JobTask> task)
+    {
+        return PostJob(priority, std::move(task), SourceLocation::Current());
+    }
+    std::unique_ptr<JobHandle> PostJob(TaskPriority priority, std::unique_ptr<JobTask> task, const SourceLocation& location)
+    {
+        auto job = CreateJob(priority, std::move(task), location);
+        job->NotifyConcurrencyIncrease();
+        return job;
+    }
+    std::unique_ptr<JobHandle> CreateJob(TaskPriority priority, std::unique_ptr<JobTask> task,
+                                         const SourceLocation& location = SourceLocation::Current())
+    {
+        return CreateJobImpl(priority, std::move(task), location);
+    }
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
     virtual void CallOnWorkerThread(std::unique_ptr<Task> task) = 0;
-    virtual void CallDelayedOnWorkerThread(std::unique_ptr<Task> task,
-                                           double delayInSeconds)
-        = 0;
+#else
+    virtual void CallOnWorkerThread(std::unique_ptr<Task> task)
+    {
+        PostTaskOnWorkerThreadImpl(TaskPriority::kUserVisible, std::move(task), SourceLocation::Current());
+    }
+#endif
+    virtual void CallBlockingTaskOnWorkerThread(std::unique_ptr<Task> task)
+    {
+        PostTaskOnWorkerThreadImpl(TaskPriority::kUserBlocking, std::move(task), SourceLocation::Current());
+    }
+    virtual void CallLowPriorityTaskOnWorkerThread(std::unique_ptr<Task> task)
+    {
+        PostTaskOnWorkerThreadImpl(TaskPriority::kBestEffort, std::move(task), SourceLocation::Current());
+    }
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+    virtual void CallDelayedOnWorkerThread(std::unique_ptr<Task> task, double delay) = 0;
+#else
+    virtual void CallDelayedOnWorkerThread(std::unique_ptr<Task> task, double delay)
+    {
+        PostDelayedTaskOnWorkerThreadImpl(TaskPriority::kUserVisible, std::move(task), delay, SourceLocation::Current());
+    }
+#endif
+    void PostTaskOnWorkerThread(TaskPriority priority, std::unique_ptr<Task> task,
+                                const SourceLocation& location = SourceLocation::Current())
+    {
+        PostTaskOnWorkerThreadImpl(priority, std::move(task), location);
+    }
+    void PostDelayedTaskOnWorkerThread(TaskPriority priority, std::unique_ptr<Task> task, double delay,
+                                       const SourceLocation& location = SourceLocation::Current())
+    {
+        PostDelayedTaskOnWorkerThreadImpl(priority, std::move(task), delay, location);
+    }
+
     virtual bool IdleTasksEnabled(Isolate* isolate) = 0;
     virtual double MonotonicallyIncreasingTime() = 0;
     virtual double CurrentClockTimeMillis() = 0;
+    virtual int64_t CurrentClockTimeMilliseconds() { return static_cast<int64_t>(CurrentClockTimeMillis()); }
+    virtual double CurrentClockTimeMillisecondsHighResolution() { return CurrentClockTimeMillis(); }
     virtual TracingController* GetTracingController() = 0;
+    using StackTracePrinter = void (*)();
+    virtual StackTracePrinter GetStackTracePrinter() { return nullptr; }
+    virtual void DumpWithoutCrashing() {}
+
+protected:
+    virtual std::unique_ptr<JobHandle> CreateJobImpl(TaskPriority priority, std::unique_ptr<JobTask> task, const SourceLocation& location);
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+    virtual void PostTaskOnWorkerThreadImpl(TaskPriority, std::unique_ptr<Task> task, const SourceLocation&)
+    {
+        CallOnWorkerThread(std::move(task));
+    }
+    virtual void PostDelayedTaskOnWorkerThreadImpl(TaskPriority, std::unique_ptr<Task> task, double delay, const SourceLocation&)
+    {
+        CallDelayedOnWorkerThread(std::move(task), delay);
+    }
+#else
+    virtual void PostTaskOnWorkerThreadImpl(TaskPriority, std::unique_ptr<Task>, const SourceLocation&) = 0;
+    virtual void PostDelayedTaskOnWorkerThreadImpl(TaskPriority, std::unique_ptr<Task>, double, const SourceLocation&) = 0;
+#endif
 };
 
 } // namespace v8

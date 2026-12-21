@@ -3223,7 +3223,8 @@ Escargot::VMInstanceRef* Isolate::escargotVM() const
 
 std::thread::id Isolate::ownerThread() const
 {
-    return m_impl->ownerThread;
+    // Hosts can register a runner between Allocate() and Initialize().
+    return m_impl ? m_impl->ownerThread : std::this_thread::get_id();
 }
 
 Local<Context> Isolate::GetCurrentContext() const

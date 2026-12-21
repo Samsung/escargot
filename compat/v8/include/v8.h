@@ -10,6 +10,7 @@
 #define ESCARGOT_V8_COMPAT_H
 
 #include <EscargotPublic.h>
+#include "v8-source-location.h"
 
 #include <array>
 #include <atomic>
@@ -31,9 +32,6 @@ class V8ShapeRef;
 }
 
 namespace v8 {
-
-template <typename T>
-using Optional = std::optional<T>;
 
 class Isolate;
 class CppHeap;

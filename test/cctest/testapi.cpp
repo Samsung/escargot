@@ -11783,6 +11783,69 @@ TEST_F(V8CompatSafety, PlatformRunsIdleWorkerAndJobTasks)
     platform.reset();
 }
 
+TEST_F(V8CompatSafety, JoiningAndDetachingJobsRespectCallbackLifetime)
+{
+    auto platform = v8::platform::NewDefaultPlatform(1);
+    class Single final : public v8::JobTask {
+    public:
+        explicit Single(std::atomic<bool>& ran)
+            : m_ran(ran)
+        {
+        }
+        void Run(v8::JobDelegate* delegate) override
+        {
+            EXPECT_TRUE(delegate->IsJoiningThread());
+            EXPECT_EQ(delegate->GetTaskId(), 0);
+            m_ran = true;
+            delegate->NotifyConcurrencyIncrease();
+        }
+        size_t GetMaxConcurrency(size_t) const override { return m_ran ? 0 : 1; }
+
+    private:
+        std::atomic<bool>& m_ran;
+    };
+    std::atomic<bool> ran{ false };
+    auto lazy = platform->CreateJob(v8::TaskPriority::kUserVisible, std::make_unique<Single>(ran));
+    EXPECT_TRUE(lazy->IsActive());
+    EXPECT_FALSE(ran);
+    lazy->Join();
+    EXPECT_FALSE(lazy->IsValid());
+    EXPECT_TRUE(ran);
+
+    struct Barrier {
+        std::promise<void> started;
+        std::promise<void> resume;
+        std::promise<bool> finished;
+    };
+    class Blocking final : public v8::JobTask {
+    public:
+        explicit Blocking(std::shared_ptr<Barrier> barrier)
+            : m_barrier(std::move(barrier))
+        {
+        }
+        void Run(v8::JobDelegate* delegate) override
+        {
+            m_barrier->started.set_value();
+            m_barrier->resume.get_future().wait_for(std::chrono::seconds(3));
+            m_barrier->finished.set_value(delegate->ShouldYield());
+        }
+        size_t GetMaxConcurrency(size_t) const override { return 1; }
+
+    private:
+        std::shared_ptr<Barrier> m_barrier;
+    };
+    auto barrier = std::make_shared<Barrier>();
+    auto detached = platform->PostJob(v8::TaskPriority::kBestEffort, std::make_unique<Blocking>(barrier));
+    ASSERT_EQ(barrier->started.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    detached->CancelAndDetach();
+    EXPECT_FALSE(detached->IsValid());
+    detached.reset();
+    barrier->resume.set_value();
+    auto finished = barrier->finished.get_future();
+    ASSERT_EQ(finished.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    EXPECT_TRUE(finished.get());
+}
+
 TEST_F(V8CompatSafety, DictionaryInstancesPreserveAbsentKeysAndShapes)
 {
     v8::Global<v8::DictionaryTemplate> saved;

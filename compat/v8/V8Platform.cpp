@@ -29,14 +29,14 @@ using Clock = std::chrono::steady_clock;
 
 class TaskQueue {
 public:
-    void post(std::unique_ptr<Task> task, double delay, bool nonNestable = false)
+    void post(std::unique_ptr<Task> task, double delay, bool nonNestable = false, TaskPriority priority = TaskPriority::kUserVisible)
     {
         if (!std::isfinite(delay) || delay < 0)
             delay = 0;
         auto due = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::min(delay, 1e9)));
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_stopped) {
-            m_tasks.push_back({ due, std::move(task), nonNestable });
+            m_tasks.push_back({ due, std::move(task), nonNestable, priority });
             m_changed.notify_all();
         }
     }
@@ -46,14 +46,16 @@ public:
         for (;;) {
             if (m_stopped)
                 return {};
+            auto now = Clock::now();
             auto next = m_tasks.end();
             for (auto it = m_tasks.begin(); it != m_tasks.end(); ++it) {
                 if (nested && it->nonNestable)
                     continue;
-                if (next == m_tasks.end() || it->due < next->due)
+                if (next == m_tasks.end() || (it->due < next->due && (next->due > now || it->priority == next->priority))
+                    || (it->due <= now && next->due <= now && it->priority > next->priority))
                     next = it;
             }
-            if (next != m_tasks.end() && next->due <= Clock::now()) {
+            if (next != m_tasks.end() && next->due <= now) {
                 auto task = std::move(next->task);
                 m_tasks.erase(next);
                 return task;
@@ -84,6 +86,7 @@ private:
         Clock::time_point due;
         std::unique_ptr<Task> task;
         bool nonNestable;
+        TaskPriority priority;
     };
     std::mutex m_mutex;
     std::condition_variable m_changed;
@@ -98,20 +101,25 @@ public:
         , m_idle(idle)
     {
     }
-    void PostTask(std::unique_ptr<Task> task) override { m_queue.post(std::move(task), 0); }
-    void PostDelayedTask(std::unique_ptr<Task> task, double delay) override
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+    void PostTask(std::unique_ptr<Task> task) override { PostTaskImpl(std::move(task), {}); }
+    void PostDelayedTask(std::unique_ptr<Task> task, double delay) override { PostDelayedTaskImpl(std::move(task), delay, {}); }
+    void PostIdleTask(std::unique_ptr<IdleTask> task) override { PostIdleTaskImpl(std::move(task), {}); }
+#endif
+    void PostTaskImpl(std::unique_ptr<Task> task, const SourceLocation&) override { m_queue.post(std::move(task), 0); }
+    void PostDelayedTaskImpl(std::unique_ptr<Task> task, double delay, const SourceLocation&) override
     {
         m_queue.post(std::move(task), delay);
     }
-    void PostNonNestableTask(std::unique_ptr<Task> task) override
+    void PostNonNestableTaskImpl(std::unique_ptr<Task> task, const SourceLocation&) override
     {
         m_queue.post(std::move(task), 0, true);
     }
-    void PostNonNestableDelayedTask(std::unique_ptr<Task> task, double delay) override
+    void PostNonNestableDelayedTaskImpl(std::unique_ptr<Task> task, double delay, const SourceLocation&) override
     {
         m_queue.post(std::move(task), delay, true);
     }
-    void PostIdleTask(std::unique_ptr<IdleTask> task) override
+    void PostIdleTaskImpl(std::unique_ptr<IdleTask> task, const SourceLocation&) override
     {
         std::lock_guard<std::mutex> lock(m_idleMutex);
         if (m_idle && !m_stopped)
@@ -200,81 +208,207 @@ private:
     uint8_t m_disabled = 0;
 };
 
+// A queued task holds only a weak reference. Once it starts, the worker
+// owns the job until Run returns, even after CancelAndDetach drops the handle.
+class JobState final : public std::enable_shared_from_this<JobState> {
+    class Worker final : public Task {
+    public:
+        Worker(std::weak_ptr<JobState> job, size_t generation)
+            : m_job(std::move(job))
+            , m_generation(generation)
+        {
+        }
+
+        void Run() override
+        {
+            if (auto job = m_job.lock())
+                job->run(false, m_generation);
+        }
+
+    private:
+        std::weak_ptr<JobState> m_job;
+        size_t m_generation;
+    };
+
+    class Delegate final : public JobDelegate {
+    public:
+        Delegate(JobState& job, uint8_t id, bool joining)
+            : m_job(job)
+            , m_id(id)
+            , m_joining(joining)
+        {
+        }
+        bool ShouldYield() override { return m_job.m_cancelled; }
+        uint8_t GetTaskId() override { return m_id; }
+        bool IsJoiningThread() const override { return m_joining; }
+        void NotifyConcurrencyIncrease() override { m_job.schedule(); }
+
+    private:
+        JobState& m_job;
+        uint8_t m_id;
+        bool m_joining;
+    };
+
+public:
+    JobState(Platform* platform, TaskPriority priority, std::unique_ptr<JobTask> task, size_t workers)
+        : m_platform(platform)
+        , m_priority(priority)
+        , m_task(std::move(task))
+        , m_slots(std::min(workers, size_t(255)) + 1, false)
+    {
+    }
+
+    bool active()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return !m_cancelled && (m_active || m_task->GetMaxConcurrency(0) != 0);
+    }
+
+    void schedule(Optional<TaskPriority> requested = {})
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        if (m_cancelled)
+            return;
+        if (requested && m_priority != requested.value()) {
+            // The platform owns queued tasks. Invalidate just those that
+            // have not started yet and re-post them with the new priority.
+            m_priority = requested.value();
+            ++m_generation;
+            m_pending = 0;
+        }
+        size_t limit = std::min(m_slots.size() - 1 + size_t(m_joining), m_task->GetMaxConcurrency(m_active));
+        m_changed.notify_all();
+        if (limit <= m_active + m_pending)
+            return;
+        size_t count = limit - m_active - m_pending;
+        m_pending += count;
+        size_t generation = m_generation;
+        TaskPriority priority = m_priority;
+        lock.unlock();
+        for (size_t i = 0; i < count; ++i)
+            m_platform->PostTaskOnWorkerThread(priority, std::make_unique<Worker>(weak_from_this(), generation));
+    }
+
+    void join()
+    {
+        run(true, 0);
+    }
+
+    void cancel(bool wait)
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_cancelled = true;
+        m_changed.notify_all();
+        if (wait)
+            m_changed.wait(lock, [this] { return !m_active; });
+    }
+
+private:
+    void run(bool joining, size_t generation)
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        if (joining) {
+            m_joining = true;
+        } else {
+            if (generation != m_generation)
+                return;
+            --m_pending;
+        }
+        bool first = true;
+        while (!m_cancelled) {
+            if (m_active >= m_task->GetMaxConcurrency(m_active)) {
+                if (!joining)
+                    return;
+                if (m_active == 0) {
+                    m_cancelled = true;
+                    return;
+                }
+                m_changed.wait(lock);
+                continue;
+            }
+            size_t index = std::find(m_slots.begin(), m_slots.end(), false) - m_slots.begin();
+            if (index == m_slots.size()) {
+                if (!joining)
+                    return;
+                m_changed.wait(lock);
+                continue;
+            }
+            m_slots[index] = true;
+            ++m_active;
+            lock.unlock();
+            if (joining && first)
+                schedule(TaskPriority::kUserBlocking);
+            first = false;
+            Delegate delegate(*this, static_cast<uint8_t>(index), joining);
+            m_task->Run(&delegate);
+            lock.lock();
+            m_slots[index] = false;
+            --m_active;
+            m_changed.notify_all();
+        }
+    }
+
+    Platform* m_platform;
+    TaskPriority m_priority;
+    std::unique_ptr<JobTask> m_task;
+    std::vector<bool> m_slots;
+    std::mutex m_mutex;
+    std::condition_variable m_changed;
+    std::atomic<bool> m_cancelled{ false };
+    size_t m_active = 0;
+    size_t m_pending = 0;
+    size_t m_generation = 0;
+    bool m_joining = false;
+};
+
 class DefaultJobHandle final : public JobHandle {
 public:
-    DefaultJobHandle(std::unique_ptr<JobTask> task, size_t workerCount)
-        : m_task(std::move(task))
-        , m_workers(std::clamp(workerCount, size_t(1), size_t(8)))
-        , m_running(m_workers.size(), false)
+    DefaultJobHandle(Platform* platform, TaskPriority priority, std::unique_ptr<JobTask> task, size_t workerCount)
+        : m_job(std::make_shared<JobState>(platform, priority, std::move(task), workerCount))
     {
-        NotifyConcurrencyIncrease();
     }
     ~DefaultJobHandle() override { Cancel(); }
     void NotifyConcurrencyIncrease() override
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_joining || m_cancelled)
-            return;
-        size_t desired = std::min(m_workers.size(), m_task->GetMaxConcurrency(m_active));
-        for (size_t i = 0; m_active < desired && i < m_workers.size(); ++i) {
-            if (m_running[i])
-                continue;
-            if (m_workers[i].joinable())
-                m_workers[i].join();
-            m_running[i] = true;
-            ++m_active;
-            m_workers[i] = std::thread([this, i] {
-                Delegate delegate(this, static_cast<uint8_t>(i));
-                while (!m_cancelled && m_task->GetMaxConcurrency(0) != 0)
-                    m_task->Run(&delegate);
-                std::lock_guard<std::mutex> lock(m_mutex);
-                m_running[i] = false;
-                --m_active;
-            });
-        }
+        if (auto job = std::atomic_load(&m_job))
+            job->schedule();
     }
     void Join() override
     {
-        NotifyConcurrencyIncrease();
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_joining = true;
+        if (auto job = std::atomic_load(&m_job)) {
+            job->join();
+            release();
         }
-        for (auto& worker : m_workers)
-            if (worker.joinable())
-                worker.join();
-        m_valid = false;
     }
     void Cancel() override
     {
-        m_cancelled = true;
-        Join();
+        if (auto job = release())
+            job->cancel(true);
     }
-    bool IsActive() override { return m_active != 0; }
-    bool IsValid() override { return m_valid; }
+    void CancelAndDetach() override
+    {
+        if (auto job = release())
+            job->cancel(false);
+    }
+    bool IsActive() override
+    {
+        auto job = std::atomic_load(&m_job);
+        return job && job->active();
+    }
+    bool IsValid() override { return !!std::atomic_load(&m_job); }
+    bool UpdatePriorityEnabled() const override { return true; }
+    void UpdatePriority(TaskPriority priority) override
+    {
+        if (auto job = std::atomic_load(&m_job))
+            job->schedule(priority);
+    }
 
 private:
-    class Delegate final : public JobDelegate {
-    public:
-        Delegate(DefaultJobHandle* owner, uint8_t id)
-            : m_owner(owner)
-            , m_id(id)
-        {
-        }
-        bool ShouldYield() override { return m_owner->m_cancelled; }
-        uint8_t GetTaskId() override { return m_id; }
-
-    private:
-        DefaultJobHandle* m_owner;
-        uint8_t m_id;
-    };
-    std::unique_ptr<JobTask> m_task;
-    std::vector<std::thread> m_workers;
-    std::vector<bool> m_running;
-    std::mutex m_mutex;
-    std::atomic<size_t> m_active{ 0 };
-    std::atomic<bool> m_cancelled{ false }, m_valid{ true };
-    bool m_joining = false;
+    std::shared_ptr<JobState> release()
+    {
+        return std::atomic_exchange(&m_job, std::shared_ptr<JobState>());
+    }
+    std::shared_ptr<JobState> m_job;
 };
 
 class DefaultPlatform;
@@ -323,7 +457,7 @@ public:
             result = std::make_shared<DefaultTaskRunner>(isolate->ownerThread(), m_idle);
         return result;
     }
-    std::shared_ptr<TaskRunner> GetForegroundTaskRunner(Isolate* isolate) override
+    std::shared_ptr<TaskRunner> GetForegroundTaskRunner(Isolate* isolate, TaskPriority) override
     {
         return runner(isolate);
     }
@@ -340,19 +474,17 @@ public:
         }
         removed->shutdown();
     }
-    std::unique_ptr<JobHandle> PostJob(TaskPriority,
-                                       std::unique_ptr<JobTask> task) override
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+    void CallOnWorkerThread(std::unique_ptr<Task> task) override { m_workerQueue.post(std::move(task), 0); }
+    void CallDelayedOnWorkerThread(std::unique_ptr<Task> task, double delay) override { m_workerQueue.post(std::move(task), delay); }
+#endif
+    void PostTaskOnWorkerThreadImpl(TaskPriority priority, std::unique_ptr<Task> task, const SourceLocation&) override
     {
-        return std::unique_ptr<JobHandle>(new DefaultJobHandle(std::move(task), m_workerCount));
+        m_workerQueue.post(std::move(task), 0, false, priority);
     }
-    void CallOnWorkerThread(std::unique_ptr<Task> task) override
+    void PostDelayedTaskOnWorkerThreadImpl(TaskPriority priority, std::unique_ptr<Task> task, double delay, const SourceLocation&) override
     {
-        m_workerQueue.post(std::move(task), 0);
-    }
-    void CallDelayedOnWorkerThread(std::unique_ptr<Task> task,
-                                   double delay) override
-    {
-        m_workerQueue.post(std::move(task), delay);
+        m_workerQueue.post(std::move(task), delay, false, priority);
     }
     bool IdleTasksEnabled(Isolate*) override { return m_idle; }
     double MonotonicallyIncreasingTime() override
@@ -395,9 +527,14 @@ std::unique_ptr<Platform> NewDefaultPlatform(
 }
 
 std::unique_ptr<JobHandle> NewDefaultJobHandle(
-    Platform*, TaskPriority, std::unique_ptr<JobTask> task, size_t workerCount)
+    Platform* platform, TaskPriority priority, std::unique_ptr<JobTask> task, size_t workerCount)
 {
-    return std::unique_ptr<JobHandle>(new DefaultJobHandle(std::move(task), workerCount));
+    auto job = std::make_unique<DefaultJobHandle>(platform, priority, std::move(task), workerCount);
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+    // Cobalt's V8 8.8 PostJob delegates directly to this factory.
+    job->NotifyConcurrencyIncrease();
+#endif
+    return job;
 }
 
 bool PumpMessageLoop(Platform* platform, Isolate* isolate, MessageLoopBehavior behavior)
@@ -623,4 +760,10 @@ void TracingController::RemoveTraceStateObserver(TraceStateObserver* observer)
 } // namespace tracing
 
 } // namespace platform
+
+std::unique_ptr<JobHandle> Platform::CreateJobImpl(TaskPriority priority, std::unique_ptr<JobTask> task, const SourceLocation&)
+{
+    return std::make_unique<platform::DefaultJobHandle>(this, priority, std::move(task), std::max(NumberOfWorkerThreads(), 0));
+}
+
 } // namespace v8
