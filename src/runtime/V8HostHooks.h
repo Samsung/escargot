@@ -32,6 +32,7 @@ public:
     };
     static std::mt19937& randomEngine(ExecutionState& state);
     static Context* createShadowRealm(ExecutionState& state);
+    static Optional<String*> boundScriptSource(Object* function);
     static bool isWrapperError(ExecutionState& state, Object* object);
     static std::function<void()> asyncWaitCompletion(ExecutionState& state);
 #if defined(ENABLE_THREADING)

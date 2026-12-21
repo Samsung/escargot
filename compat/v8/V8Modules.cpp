@@ -50,6 +50,10 @@ public:
         , m_script(script)
     {
     }
+    Optional<detail::StoredField*> storeField() const override
+    {
+        return detail::StoredField::create([script = m_script.get(), storage = values()] { return new ModuleRequestArray(script, storage); });
+    }
     Data* clone() const override { return new ModuleRequestArray(m_script.get(), values()); }
     int Length() const override { return static_cast<int>(m_script.get()->moduleRequestsLength()); }
     Local<Data> Get(Local<Context>, int index) const override

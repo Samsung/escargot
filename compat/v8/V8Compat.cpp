@@ -321,7 +321,7 @@ Escargot::Evaluator::EvaluatorResult executeWithCaller(Local<Context> context, F
 }
 
 Local<Value> makeError(Local<String> message, Isolate* isolate,
-                       Escargot::ErrorObjectRef::Code code)
+                       Escargot::ErrorObjectRef::Code code, Local<Value> options = {})
 {
     if (isolate == nullptr) {
         isolate = Isolate::GetCurrent();
@@ -334,7 +334,10 @@ Local<Value> makeError(Local<String> message, Isolate* isolate,
         return {};
     }
     auto result = executeWithCaller(context, [&](Escargot::ExecutionStateRef* state) {
-        return Escargot::ErrorObjectRef::create(state, code, message->escargotValue()->asString());
+        auto* error = Escargot::ErrorObjectRef::create(state, code, message->escargotValue()->asString());
+        if (!options.IsEmpty())
+            Escargot::V8Operations::setErrorCause(state, error, options->escargotValue());
+        return error;
     });
     if (!result.isSuccessful()) {
         isolate->setException(result);
@@ -372,7 +375,10 @@ Escargot::ObjectTemplateRef* ensureInstanceTemplate(Escargot::FunctionTemplateRe
 
 struct InternalSlot {
     Optional<void*> pointer;
-    bool isValue = false;
+    enum Kind { Pointer,
+                Value,
+                Data };
+    Kind kind = Pointer;
 };
 
 struct ObjectFieldsData {
@@ -713,8 +719,8 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
                 continue;
             }
             auto* fields = static_cast<ObjectFieldsData*>(object->extraData());
-            if (fields->count < 2 || fields->slots()[0].isValue
-                || fields->slots()[1].isValue || !fields->slots()[0].pointer.has_value()) {
+            if (fields->count < 2 || fields->slots()[0].kind != InternalSlot::Pointer
+                || fields->slots()[1].kind != InternalSlot::Pointer || !fields->slots()[0].pointer.has_value()) {
                 continue;
             }
             wrapper.reported = true;
@@ -2119,7 +2125,7 @@ WeakCallbackFields weakCallbackFields(Escargot::ObjectRef* object)
         auto* fields = static_cast<ObjectFieldsData*>(data);
         for (int i = 0; i < kEmbedderFieldsInWeakCallback && i < fields->count; ++i) {
             const auto& slot = fields->slots()[i];
-            if (!slot.isValue && slot.pointer.has_value()) {
+            if (slot.kind == InternalSlot::Pointer && slot.pointer.has_value()) {
                 result[i] = slot.pointer;
             }
         }
@@ -2185,7 +2191,7 @@ void Object::SetAlignedPointerInInternalField(int index, void* value)
     }
     auto fields = ensureObjectFields(object);
     if (fields.has_value()) {
-        fields.value()->slots()[index] = { value == nullptr ? Optional<void*>() : Optional<void*>(value), false };
+        fields.value()->slots()[index] = { value == nullptr ? Optional<void*>() : Optional<void*>(value), InternalSlot::Pointer };
     }
 }
 
@@ -2200,24 +2206,32 @@ void* Object::GetAlignedPointerFromInternalField(int index) const
         return nullptr;
     }
     InternalSlot& slot = static_cast<ObjectFieldsData*>(data)->slots()[index];
-    return slot.isValue ? nullptr : slot.pointer.value_or(nullptr);
+    return slot.kind == InternalSlot::Pointer ? slot.pointer.value_or(nullptr) : nullptr;
 }
 
-void Object::SetInternalField(int index, Local<Value> value)
+void Object::SetInternalField(int index, Local<detail::InternalFieldType> value)
 {
     auto* object = escargotValue()->asObject();
     if (index < 0 || index >= internalFieldCount(object)) {
         return;
     }
     auto fields = ensureObjectFields(object);
-    if (fields.has_value()) {
-        fields.value()->slots()[index] = {
-            value.IsEmpty() ? Escargot::ValueRef::createUndefined() : value->escargotValue(), true
-        };
+    if (!fields)
+        return;
+    auto native = value.IsEmpty() ? Optional<Escargot::ValueRef*>(Escargot::ValueRef::createUndefined()) : value->nativeValue();
+    if (native) {
+        fields.value()->slots()[index] = { native.value(), InternalSlot::Value };
+        return;
+    }
+    auto stored = value->storeField();
+    if (stored) {
+        fields.value()->slots()[index] = { stored.value(), InternalSlot::Data };
+    } else {
+        detail::Failure::api("v8::Object::SetInternalField", "Unsupported internal field data");
     }
 }
 
-Local<Value> Object::GetInternalField(int index) const
+Local<detail::InternalFieldType> Object::GetInternalField(int index) const
 {
     auto* object = escargotValue()->asObject();
     if (index < 0 || index >= internalFieldCount(object)) {
@@ -2228,9 +2242,15 @@ Local<Value> Object::GetInternalField(int index) const
         return Undefined(Isolate::GetCurrent());
     }
     InternalSlot& slot = static_cast<ObjectFieldsData*>(data)->slots()[index];
-    return slot.isValue && slot.pointer.has_value()
-        ? Isolate::GetCurrent()->wrapValue(static_cast<Escargot::ValueRef*>(slot.pointer.value()))
-        : Undefined(Isolate::GetCurrent());
+    if (slot.pointer) {
+        if (slot.kind == InternalSlot::Value)
+            return owner()->wrapValue(static_cast<Escargot::ValueRef*>(slot.pointer.value()));
+#if !defined(ESCARGOT_V8_COMPAT_COBALT)
+        if (slot.kind == InternalSlot::Data)
+            return owner()->adoptLocal(static_cast<detail::StoredField*>(slot.pointer.value())->load());
+#endif
+    }
+    return Undefined(owner());
 }
 
 Array::Array(Escargot::ArrayObjectRef* value)
@@ -4090,7 +4110,7 @@ void Isolate::collectObjectStatistics()
     // collector is quiescent, before running any embedder callbacks.
     std::vector<Escargot::ValueRef*> roots;
     visitHeapRoots([&](Data* handle, Optional<std::string_view>) {
-        if (handle->IsValue() && !static_cast<Value*>(handle)->isWeakReference()) {
+        if (handle->IsValue() && !handle->isWeakReference()) {
             if (auto value = handle->nativeValue())
                 roots.push_back(value.value());
         }
@@ -6741,6 +6761,25 @@ Script::Script(Escargot::ScriptRef* script)
 {
 }
 
+Optional<Value*> Script::valueView()
+{
+    auto* function = m_function.get();
+    if (function)
+        return owner()->makeLocal<Function>(function).get();
+    auto view = Escargot::V8Operations::scriptFunction(m_script.get(), true);
+    if (!view)
+        return {};
+    return owner()->makeLocal<Function>(view.value()).get();
+}
+
+const void* Script::identity() const
+{
+    if (auto* function = m_function.get())
+        return function;
+    auto view = Escargot::V8Operations::scriptFunction(m_script.get(), false);
+    return view ? static_cast<const void*>(view.value()) : m_script.get();
+}
+
 Data* Script::clone() const
 {
     return m_function.get() ? new Script(m_script.get(), m_function.get()) : new Script(m_script.get());
@@ -6821,6 +6860,10 @@ MaybeLocal<Value> Script::Run(Local<Context> context)
         auto argument = Undefined(owner()).As<Value>();
         return owner()->makeLocal<Function>(function)->Call(context, context->Global(), 1, &argument);
     }
+    // A bound script keeps its creation realm, including after its initial
+    // bytecode has been discarded and the source must be compiled again.
+    if (m_script.get()->context() != context->escargotContext())
+        context = owner()->makeLocal<Context>(owner(), m_script.get()->context());
     if (m_script.get()->isExecuted()) {
         auto origin = detail::scriptOrigin(owner(), m_script.get());
         Local<Script> fresh;
@@ -7167,9 +7210,9 @@ Local<StackTrace> StackTrace::CurrentStackTrace(Isolate* isolate, int frameLimit
     return isolate->makeLocal<StackTrace>(captureFrames(std::move(frames)));
 }
 
-Local<StackFrame> StackTrace::GetFrame(Isolate* isolate, int index) const
+Local<StackFrame> StackTrace::GetFrame(Isolate* isolate, uint32_t index) const
 {
-    if (index < 0 || static_cast<size_t>(index) >= m_trace->frames.size()) {
+    if (index >= m_trace->frames.size()) {
         return {};
     }
     return isolate->makeLocal<StackFrame>(m_trace->frames[index]);
@@ -7483,9 +7526,19 @@ Local<StackTrace> Exception::GetStackTrace(Local<Value> exception)
     return {};
 }
 
+Local<Value> Exception::Error(Local<String> message, Local<Value> options)
+{
+    return makeError(message, Isolate::GetCurrent(), Escargot::ErrorObjectRef::None, options);
+}
+
 Local<Value> Exception::Error(Local<String> message, Isolate* isolate)
 {
     return makeError(message, isolate, Escargot::ErrorObjectRef::None);
+}
+
+Local<Value> Exception::TypeError(Local<String> message, Local<Value> options)
+{
+    return makeError(message, Isolate::GetCurrent(), Escargot::ErrorObjectRef::TypeError, options);
 }
 
 Local<Value> Exception::TypeError(Local<String> message, Isolate* isolate)
@@ -7493,14 +7546,29 @@ Local<Value> Exception::TypeError(Local<String> message, Isolate* isolate)
     return makeError(message, isolate, Escargot::ErrorObjectRef::TypeError);
 }
 
+Local<Value> Exception::RangeError(Local<String> message, Local<Value> options)
+{
+    return makeError(message, Isolate::GetCurrent(), Escargot::ErrorObjectRef::RangeError, options);
+}
+
 Local<Value> Exception::RangeError(Local<String> message, Isolate* isolate)
 {
     return makeError(message, isolate, Escargot::ErrorObjectRef::RangeError);
 }
 
+Local<Value> Exception::ReferenceError(Local<String> message, Local<Value> options)
+{
+    return makeError(message, Isolate::GetCurrent(), Escargot::ErrorObjectRef::ReferenceError, options);
+}
+
 Local<Value> Exception::ReferenceError(Local<String> message, Isolate* isolate)
 {
     return makeError(message, isolate, Escargot::ErrorObjectRef::ReferenceError);
+}
+
+Local<Value> Exception::SyntaxError(Local<String> message, Local<Value> options)
+{
+    return makeError(message, Isolate::GetCurrent(), Escargot::ErrorObjectRef::SyntaxError, options);
 }
 
 Local<Value> Exception::SyntaxError(Local<String> message, Isolate* isolate)
@@ -7609,16 +7677,16 @@ void V8::SetFlagsFromCommandLine(int* argc, char** argv, bool removeFlags)
 void V8::SetFlagsFromString(const char* flags)
 {
     if (flags)
-        SetFlagsFromString(flags, static_cast<int>(std::strlen(flags)));
+        SetFlagsFromString(flags, std::strlen(flags));
 }
 
-void V8::SetFlagsFromString(const char* flags, int length)
+void V8::SetFlagsFromString(const char* flags, size_t length)
 {
-    if (!flags || length <= 0)
+    if (!flags || !length)
         return;
     // Cobalt passes --optimize_for_size and can supply several flags in
     // one call. V8 accepts both underscores and hyphens in flag names.
-    std::string options(flags, static_cast<size_t>(length));
+    std::string options(flags, length);
     constexpr const char* whitespace = " \t\r\n";
     std::lock_guard<std::mutex> lock(g_platformMutex);
     size_t begin = 0;

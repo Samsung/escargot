@@ -7839,6 +7839,11 @@ TEST_F(V8Compat, SharedArrayBuffersShareBackingStoreAcrossLocalScopes)
     EXPECT_NE(contents.Deleter(), nullptr);
     EXPECT_EQ(contents.DeleterData(), nullptr);
     auto second = v8::SharedArrayBuffer::New(isolate(), store);
+    auto borrowed = v8::SharedArrayBuffer::New(isolate(), contents);
+    ASSERT_FALSE(borrowed.IsEmpty());
+    EXPECT_TRUE(borrowed->IsExternal());
+    EXPECT_EQ(borrowed->Data(), first->Data());
+    EXPECT_EQ(borrowed->ByteLength(), first->ByteLength());
     EXPECT_EQ(first->ByteLength(), 16u);
     EXPECT_EQ(first->GetBackingStore()->Data(), second->GetBackingStore()->Data());
     EXPECT_TRUE(second->GetBackingStore()->IsShared());
@@ -8723,7 +8728,7 @@ TEST_F(V8Compat, ObjectTemplateAttributesAndIndependentInternalFields)
     auto second = objectTemplate->NewInstance(context).ToLocalChecked();
     EXPECT_EQ(first->InternalFieldCount(), 2);
     EXPECT_EQ(second->InternalFieldCount(), 2);
-    EXPECT_TRUE(first->GetInternalField(0)->IsUndefined());
+    EXPECT_TRUE(first->GetInternalField(0).As<v8::Value>()->IsUndefined());
     first->SetAlignedPointerInInternalField(1, nullptr);
     EXPECT_EQ(first->GetAlignedPointerFromInternalField(1), nullptr);
     alignas(8) int nativeData = 9;
@@ -8731,7 +8736,7 @@ TEST_F(V8Compat, ObjectTemplateAttributesAndIndependentInternalFields)
     first->SetAlignedPointerInInternalField(1, &nativeData);
     EXPECT_TRUE(first->GetInternalField(0) == second);
     EXPECT_EQ(first->GetAlignedPointerFromInternalField(1), &nativeData);
-    EXPECT_TRUE(second->GetInternalField(0)->IsUndefined());
+    EXPECT_TRUE(second->GetInternalField(0).As<v8::Value>()->IsUndefined());
     second->SetAlignedPointerInInternalField(1, nullptr);
     EXPECT_EQ(second->GetAlignedPointerFromInternalField(1), nullptr);
     expose("object", first);
@@ -9191,7 +9196,7 @@ TEST_F(V8Compat, FunctionTemplateOriginSurvivesFieldsContextsAndCollection)
     auto object = saved.Get(isolate());
     EXPECT_TRUE(constructor->HasInstance(object));
     EXPECT_EQ(object->InternalFieldCount(), 1);
-    EXPECT_EQ(object->GetInternalField(0)->Int32Value(context).FromJust(), 42);
+    EXPECT_EQ(object->GetInternalField(0).As<v8::Value>()->Int32Value(context).FromJust(), 42);
 }
 
 TEST_F(V8Compat, PromiseResolverCanSettleWhileAdoptionIsPending)
@@ -10061,7 +10066,7 @@ TEST_F(V8CompatSafety, CallableObjectsUseTheObjectAsReceiverAndNewTarget)
     shape->SetInternalFieldCount(1);
     shape->SetCallAsFunctionHandler([](const v8::FunctionCallbackInfo<v8::Value>& args) {
         EXPECT_EQ(args.This()->InternalFieldCount(), 1);
-        EXPECT_TRUE(args.This()->GetInternalField(0)->StrictEquals(args.Data()));
+        EXPECT_TRUE(args.This()->GetInternalField(0).As<v8::Value>()->StrictEquals(args.Data()));
         if (args.IsConstructCall())
             EXPECT_TRUE(args.NewTarget()->StrictEquals(args.This()));
         else
@@ -11010,6 +11015,18 @@ TEST_F(V8CompatSafety, NumericArrayCopiesNeverCoerceObjectsOrWritePartialResults
     EXPECT_EQ(result[0], -1);
     EXPECT_EQ(result[1], 2);
     EXPECT_EQ(result[2], 0);
+}
+
+TEST_F(V8CompatSafety, WideCallbackResultsUseNumberSemantics)
+{
+    auto callback = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        if (!info.Length())
+            info.GetReturnValue().Set(static_cast<int64_t>(-9007199254740993LL));
+        else
+            info.GetReturnValue().Set(static_cast<uint64_t>(UINT64_MAX));
+    };
+    expose("wide", v8::Function::New(context, callback).ToLocalChecked());
+    EXPECT_TRUE(eval("wide() === -9007199254740992 && wide(true) === 18446744073709551616")->IsTrue());
 }
 
 TEST_F(V8CompatSafety, NativeFunctionsRespectConstructorBehaviorAndTemplateHandlers)
@@ -13369,6 +13386,53 @@ TEST_F(V8CompatSafety, HostOptionsFollowTheExecutingScript)
     EXPECT_EQ(text(eval("getOptions()")), "from script");
     EXPECT_TRUE(eval("read()")->IsUndefined());
 }
+
+TEST_F(V8CompatSafety, ErrorOptionsInstallNonEnumerableInheritedCauses)
+{
+    auto options = eval("Object.create({ get cause() { return 42; } })");
+    expose("failure", v8::Exception::TypeError(str("failure"), options));
+    EXPECT_TRUE(eval("failure instanceof TypeError && failure.cause === 42 && !Object.keys(failure).includes('cause')")->IsTrue());
+    expose("empty", v8::Exception::Error(str("failure"), eval("({ cause: undefined })")));
+    EXPECT_TRUE(eval("Object.hasOwn(empty, 'cause') && empty.cause === undefined")->IsTrue());
+}
+
+#if !defined(ESCARGOT_V8_COMPAT_COBALT)
+TEST_F(V8CompatSafety, InternalFieldsRetainModuleRequestsAndBoundScriptsAcrossScopes)
+{
+    auto shape = v8::ObjectTemplate::New(isolate());
+    shape->SetInternalFieldCount(3);
+    auto object = shape->NewInstance(context).ToLocalChecked();
+    {
+        v8::HandleScope handles(isolate());
+        auto other = v8::Context::New(isolate());
+        v8::Context::Scope scope(other);
+        v8::ScriptOrigin origin(str("main.mjs"), 0, 0, false, -1, {}, false, false, true);
+        v8::ScriptCompiler::Source source(str("import x from 'dep'; export default x"), origin);
+        auto module = v8::ScriptCompiler::CompileModule(isolate(), &source).ToLocalChecked();
+        object->SetInternalField(0, module);
+        object->SetInternalField(1, module->GetModuleRequests());
+        other->Global()->Set(other, str("count"), v8::Integer::New(isolate(), 5)).Check();
+        auto script = v8::Script::Compile(other, str("++count")).ToLocalChecked();
+        object->SetInternalField(2, script);
+        EXPECT_TRUE(object->GetInternalField(0) == module);
+    }
+    isolate()->LowMemoryNotification();
+    EXPECT_TRUE(object->GetInternalField(0)->IsModule());
+    auto requests = object->GetInternalField(1).As<v8::FixedArray>();
+    ASSERT_EQ(requests->Length(), 1);
+    EXPECT_EQ(text(requests->Get(context, 0).As<v8::ModuleRequest>()->GetSpecifier()), "dep");
+    auto data = object->GetInternalField(2);
+    ASSERT_TRUE(data->IsValue());
+    auto fn = data.As<v8::Function>();
+    EXPECT_TRUE(fn == data);
+    EXPECT_EQ(text(fn->FunctionProtoToString(context).ToLocalChecked()), "++count");
+    EXPECT_EQ(text(fn->Call(context, context->Global(), 0, nullptr).ToLocalChecked()), "6");
+    EXPECT_EQ(text(data.As<v8::Script>()->Run(context).ToLocalChecked()), "7");
+    int token = 0;
+    object->SetAlignedPointerInInternalField(0, &token);
+    EXPECT_EQ(object->GetAlignedPointerFromInternalField(isolate(), 0), &token);
+}
+#endif
 
 TEST_F(V8CompatSafety, ErrorSettingsReadDataWithoutCallingAccessors)
 {

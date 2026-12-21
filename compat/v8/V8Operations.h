@@ -59,6 +59,7 @@ public:
         OptionalRef<ValueRef> sourceMap;
         OptionalRef<ValueVectorRef> hostOptions;
     };
+    static OptionalRef<ValueRef> scriptFunction(ScriptRef* script, bool create);
     static ScriptInfo scriptInfo(ScriptRef* script);
     static void setScriptInfo(ScriptRef* script, const ScriptInfo& info);
     struct CompileOptions {
@@ -284,6 +285,7 @@ public:
     static std::string defaultLocale(VMInstanceRef* vm);
     static void refreshLocale(VMInstanceRef* vm);
     static void clearCaches(VMInstanceRef* vm);
+    static void setErrorCause(ExecutionStateRef* state, ErrorObjectRef* error, ValueRef* options);
     static int stackTraceId(ErrorObjectRef* error);
     static GCManagedVector<Evaluator::StackTraceData> errorFrames(ContextRef* context, ErrorObjectRef* error, size_t limit);
     static void useV8SourcePositions(ContextRef* context);

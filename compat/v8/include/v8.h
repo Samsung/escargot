@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -163,6 +164,8 @@ private:
 };
 } // namespace internal
 
+class Data;
+
 template <typename T>
 class Local {
 public:
@@ -189,9 +192,14 @@ public:
     {
         // Some JS values have two independent API views, such as numeric
         // handles in the signed/unsigned overlap and callable proxies.
-        if constexpr ((std::is_same_v<U, Int32> || std::is_same_v<U, Uint32>
-                       || std::is_same_v<U, Function> || std::is_same_v<U, Proxy>)
-                      && !std::is_same_v<T, U>) {
+        if constexpr ((std::is_same_v<T, Data> || std::is_same_v<T, Script>) && std::is_base_of_v<Value, U>) {
+            if (IsEmpty())
+                return {};
+            auto view = get()->valueView();
+            return view ? Local<Value>(view.value()).template As<U>() : Local<U>();
+        } else if constexpr ((std::is_same_v<U, Int32> || std::is_same_v<U, Uint32>
+                              || std::is_same_v<U, Function> || std::is_same_v<U, Proxy>)
+                             && !std::is_same_v<T, U>) {
             return IsEmpty() ? Local<U>() : Local<U>(U::Cast(static_cast<Value*>(get())));
         } else {
             return Local<U>(static_cast<U*>(get()));
@@ -238,6 +246,10 @@ class LocalVector : public std::vector<Local<T>> {
 public:
     explicit LocalVector(Isolate*, size_t size = 0)
         : std::vector<Local<T>>(size)
+    {
+    }
+    explicit LocalVector(Isolate*, std::initializer_list<Local<T>> values)
+        : std::vector<Local<T>>(values)
     {
     }
 };
@@ -372,10 +384,42 @@ Maybe<T> Just(const T& value)
     return Maybe<T>(value);
 }
 
+namespace detail {
+// Storing a cloned API wrapper would create an independent persistent
+// root. Keep the native references in scanned memory owned by the JS
+// object and reconstruct a handle only when a field is read.
+struct StoredField {
+    virtual Data* load() const = 0;
+
+    template <typename Factory>
+    static StoredField* create(Factory factory)
+    {
+        static_assert(std::is_trivially_destructible_v<Factory>);
+        struct Entry final : StoredField {
+            explicit Entry(Factory factory)
+                : factory(factory)
+            {
+            }
+            Data* load() const override { return factory(); }
+            Factory factory;
+        };
+        return new (Escargot::Memory::gcMalloc(sizeof(Entry))) Entry(factory);
+    }
+};
+
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+using InternalFieldType = Value;
+#else
+using InternalFieldType = Data;
+#endif
+} // namespace detail
+
 class Data {
 public:
     virtual ~Data() = default;
     virtual bool IsValue() const { return false; }
+    virtual Optional<Value*> valueView() { return {}; }
+    virtual bool isWeakReference() const { return false; }
     virtual bool IsContext() const { return false; }
     virtual bool IsFixedArray() const { return false; }
     virtual bool IsModule() const { return false; }
@@ -384,6 +428,7 @@ public:
     virtual bool IsObjectTemplate() const { return false; }
     virtual bool IsPrivate() const { return false; }
     virtual Data* clone() const = 0;
+    virtual Optional<detail::StoredField*> storeField() const { return {}; }
     virtual const void* identity() const = 0;
     virtual Optional<Escargot::ValueRef*> nativeValue() const { return {}; }
     virtual void setWeakReference() {}
@@ -412,7 +457,8 @@ private:
 
 class Value : public Data {
 public:
-    static Value* Cast(v8::Data* value) { return static_cast<Value*>(value); }
+    static Value* Cast(v8::Data* value) { return value->valueView().value_or(nullptr); }
+    Optional<Value*> valueView() override { return this; }
     bool IsValue() const override { return true; }
     explicit Value(Escargot::ValueRef* value);
     Escargot::ValueRef* escargotValue() const { return m_value.get(); }
@@ -423,7 +469,7 @@ public:
     }
     void setWeakReference() override { m_value.setWeak(); }
     void clearWeakReference() override { m_value.clearWeak(); }
-    bool isWeakReference() const { return m_value.isWeak(); }
+    bool isWeakReference() const override { return m_value.isWeak(); }
     Data* clone() const override;
     const void* identity() const override { return escargotValue(); }
 
@@ -709,6 +755,10 @@ public:
     static Local<Private> ForApi(Isolate* isolate, Local<String> name);
     Local<Value> Name() const;
     bool IsPrivate() const override { return true; }
+    Optional<detail::StoredField*> storeField() const override
+    {
+        return detail::StoredField::create([ref = m_key.get()] { return new Private(ref); });
+    }
     Data* clone() const override { return new Private(m_key.get()); }
     const void* identity() const override { return m_key.get(); }
 
@@ -954,8 +1004,9 @@ public:
     Maybe<bool> SetPrototype(Local<Context> context, Local<Value> prototype);
     void SetAlignedPointerInInternalField(int index, void* value);
     void* GetAlignedPointerFromInternalField(int index) const;
-    void SetInternalField(int index, Local<Value> value);
-    Local<Value> GetInternalField(int index) const;
+    void* GetAlignedPointerFromInternalField(Isolate*, int index) const { return GetAlignedPointerFromInternalField(index); }
+    void SetInternalField(int index, Local<detail::InternalFieldType> value);
+    Local<detail::InternalFieldType> GetInternalField(int index) const;
 };
 
 class BooleanObject : public Object {
@@ -1212,6 +1263,11 @@ public:
     static MaybeLocal<SharedArrayBuffer> MaybeNew(Isolate* isolate, size_t byteLength,
                                                   BackingStoreInitializationMode mode = BackingStoreInitializationMode::kZeroInitialized);
     static Local<SharedArrayBuffer> New(Isolate* isolate, std::shared_ptr<BackingStore> backingStore);
+    static Local<SharedArrayBuffer> New(Isolate* isolate, const Contents& contents,
+                                        ArrayBufferCreationMode mode = ArrayBufferCreationMode::kExternalized)
+    {
+        return New(isolate, contents.Data(), contents.ByteLength(), mode);
+    }
     static Local<SharedArrayBuffer> New(Isolate* isolate, void* data, size_t byteLength,
                                         ArrayBufferCreationMode mode = ArrayBufferCreationMode::kExternalized);
     static std::unique_ptr<BackingStore> NewBackingStore(
@@ -1379,9 +1435,15 @@ public:
     void SetTrue() const { Set(true); }
     void SetFalse() const { Set(false); }
     void Set(bool value) const;
+    void Set(int16_t value) const { Set(static_cast<int32_t>(value)); }
     void Set(int32_t value) const;
+    void Set(int64_t value) const { Set(static_cast<double>(value)); }
+    void Set(uint16_t value) const { Set(static_cast<uint32_t>(value)); }
     void Set(uint32_t value) const;
+    void Set(uint64_t value) const { Set(static_cast<double>(value)); }
     void Set(double value) const;
+    template <typename U>
+    void Set(U*) const = delete;
     Local<Value> Get() const;
 
 private:
@@ -1799,6 +1861,10 @@ public:
     static DictionaryTemplate* Cast(Data* data) { return static_cast<DictionaryTemplate*>(data); }
     static Local<DictionaryTemplate> New(Isolate* isolate, MemorySpan<const std::string_view> names);
     Local<Object> NewInstance(Local<Context> context, MemorySpan<MaybeLocal<Value>> values);
+    Optional<detail::StoredField*> storeField() const override
+    {
+        return detail::StoredField::create([ref = m_names.get()] { return new DictionaryTemplate(ref); });
+    }
     Data* clone() const override { return new DictionaryTemplate(m_names.get()); }
     const void* identity() const override { return m_names.get(); }
 
@@ -1815,6 +1881,10 @@ public:
     static ObjectTemplate* Cast(v8::Data* value) { return static_cast<ObjectTemplate*>(value); }
     bool IsObjectTemplate() const override { return true; }
     explicit ObjectTemplate(Escargot::ObjectTemplateRef* value);
+    Optional<detail::StoredField*> storeField() const override
+    {
+        return detail::StoredField::create([ref = escargotObjectTemplate()] { return new ObjectTemplate(ref); });
+    }
     Data* clone() const override;
     const void* identity() const override { return escargotTemplate(); }
     static Local<ObjectTemplate> New(Isolate* isolate, Local<FunctionTemplate> constructor = {});
@@ -1922,6 +1992,10 @@ public:
     static FunctionTemplate* Cast(v8::Data* value) { return static_cast<FunctionTemplate*>(value); }
     bool IsFunctionTemplate() const override { return true; }
     explicit FunctionTemplate(Escargot::FunctionTemplateRef* value);
+    Optional<detail::StoredField*> storeField() const override
+    {
+        return detail::StoredField::create([ref = escargotFunctionTemplate()] { return new FunctionTemplate(ref); });
+    }
     Data* clone() const override;
     const void* identity() const override { return escargotTemplate(); }
     static Local<FunctionTemplate> New(Isolate* isolate,
@@ -1975,6 +2049,10 @@ public:
     {
     }
     static Local<Signature> New(Isolate* isolate, Local<FunctionTemplate> receiver = {});
+    Optional<detail::StoredField*> storeField() const override
+    {
+        return detail::StoredField::create([receiver = internal::Optional<Escargot::FunctionTemplateRef*>(m_receiver.get())] { return new Signature(receiver.unwrap()); });
+    }
     Data* clone() const override { return new Signature(m_receiver.get()); }
     const void* identity() const override { return m_receiver.get(); }
     Escargot::FunctionTemplateRef* receiver() const { return m_receiver.get(); }
@@ -2429,7 +2507,7 @@ public:
     static Local<StackTrace> CurrentStackTrace(Isolate* isolate, int frameLimit, StackTraceOptions options = kDetailed);
     static Local<String> CurrentScriptNameOrSourceURL(Isolate* isolate);
     int GetFrameCount() const { return static_cast<int>(m_trace->frames.size()); }
-    Local<StackFrame> GetFrame(Isolate* isolate, int index) const;
+    Local<StackFrame> GetFrame(Isolate* isolate, uint32_t index) const;
 
 private:
     StackTrace::Capture m_trace;
@@ -2923,6 +3001,10 @@ public:
     static Context* Cast(v8::Data* value) { return static_cast<Context*>(value); }
     bool IsContext() const override { return true; }
     explicit Context(Isolate* isolate, Escargot::ContextRef* context);
+    Optional<detail::StoredField*> storeField() const override
+    {
+        return detail::StoredField::create([isolate = m_isolate, ref = escargotContext()] { return new Context(isolate, ref); });
+    }
     Data* clone() const override;
     const void* identity() const override { return escargotContext(); }
     static Local<Context> New(Isolate* isolate, ExtensionConfiguration* extensions = nullptr,
@@ -2997,6 +3079,10 @@ public:
     {
     }
     bool IsFixedArray() const override { return true; }
+    Optional<detail::StoredField*> storeField() const override
+    {
+        return detail::StoredField::create([ref = values()] { return new FixedArray(ref); });
+    }
     Data* clone() const override { return new FixedArray(m_values.get()); }
     const void* identity() const override { return m_values.get(); }
     virtual int Length() const { return static_cast<int>(m_values.get()->size()); }
@@ -3011,6 +3097,10 @@ class PrimitiveArray : public FixedArray {
 public:
     using FixedArray::FixedArray;
     static PrimitiveArray* Cast(v8::Data* value) { return static_cast<PrimitiveArray*>(value); }
+    Optional<detail::StoredField*> storeField() const override
+    {
+        return detail::StoredField::create([ref = values()] { return new PrimitiveArray(ref); });
+    }
     Data* clone() const override { return new PrimitiveArray(values()); }
     static Local<PrimitiveArray> New(Isolate* isolate, int length);
     void Set(Isolate* isolate, int index, Local<Primitive> item);
@@ -3080,6 +3170,10 @@ public:
         : m_script(script.get())
     {
     }
+    Optional<detail::StoredField*> storeField() const override
+    {
+        return detail::StoredField::create([script = Escargot::OptionalRef<Escargot::ScriptRef>(m_script.get())] { return new CompileHintsCollector(script); });
+    }
     Data* clone() const override
     {
         return new CompileHintsCollector(m_script.get());
@@ -3094,13 +3188,19 @@ private:
 class Script : public Data {
 public:
     explicit Script(Escargot::ScriptRef* script);
+    bool IsValue() const override { return true; }
+    Optional<Value*> valueView() override;
     Script(Escargot::OptionalRef<Escargot::ScriptRef> script, Escargot::ValueRef* function)
         : m_script(script.get())
         , m_function(function)
     {
     }
+    Optional<detail::StoredField*> storeField() const override
+    {
+        return detail::StoredField::create([script = Escargot::OptionalRef<Escargot::ScriptRef>(m_script.get()), function = internal::Optional<Escargot::ValueRef*>(m_function.get())] { return new Script(script, function.unwrap()); });
+    }
     Data* clone() const override;
-    const void* identity() const override { return m_function.get() ? static_cast<const void*>(m_function.get()) : m_script.get(); }
+    const void* identity() const override;
     static MaybeLocal<Script> Compile(Local<Context> context, Local<String> source,
                                       const ScriptOrigin* origin = nullptr);
     // Escargot extension for embedders that already own UTF-8 source bytes.
@@ -3143,6 +3243,10 @@ public:
     Local<Value> GetSourceURL() const;
     Local<Value> GetSourceMappingURL() const;
     static constexpr int kNoScriptId = 0;
+    Optional<detail::StoredField*> storeField() const override
+    {
+        return detail::StoredField::create([script = Escargot::OptionalRef<Escargot::ScriptRef>(m_script.get()), function = internal::Optional<Escargot::ValueRef*>(m_function.get())] { return new UnboundScript(script, function.unwrap()); });
+    }
     Data* clone() const override;
     const void* identity() const override { return m_function.get() ? static_cast<const void*>(m_function.get()) : m_script.get(); }
     Escargot::StringRef* sourceCode() const;
@@ -3157,6 +3261,10 @@ public:
     explicit UnboundModuleScript(Escargot::ScriptRef* script)
         : m_script(script)
     {
+    }
+    Optional<detail::StoredField*> storeField() const override
+    {
+        return detail::StoredField::create([ref = m_script.get()] { return new UnboundModuleScript(ref); });
     }
     Data* clone() const override { return new UnboundModuleScript(m_script.get()); }
     const void* identity() const override { return m_script.get(); }
@@ -3180,6 +3288,10 @@ public:
     {
     }
     bool IsModuleRequest() const override { return true; }
+    Optional<detail::StoredField*> storeField() const override
+    {
+        return detail::StoredField::create([script = m_script.get(), index = m_index] { return new ModuleRequest(script, index); });
+    }
     Data* clone() const override { return new ModuleRequest(m_script.get(), m_index); }
     const void* identity() const override;
     Local<String> GetSpecifier() const;
@@ -3211,6 +3323,10 @@ public:
 
     static Module* Cast(Data* value) { return static_cast<Module*>(value); }
     bool IsModule() const override { return true; }
+    Optional<detail::StoredField*> storeField() const override
+    {
+        return detail::StoredField::create([ref = m_script.get()] { return new Module(ref); });
+    }
     Data* clone() const override { return new Module(m_script.get()); }
     const void* identity() const override { return m_script.get(); }
     Status GetStatus() const;
@@ -3262,6 +3378,10 @@ public:
     Local<Value> GetResourceName() const;
     Local<Data> GetHostDefinedOptions() const;
     Local<PrimitiveArray> HostDefinedOptions() const { return GetHostDefinedOptions().As<PrimitiveArray>(); }
+    Optional<detail::StoredField*> storeField() const override
+    {
+        return detail::StoredField::create([ref = m_script.get()] { return new ScriptOrModule(ref); });
+    }
     Data* clone() const override { return new ScriptOrModule(m_script.get()); }
     const void* identity() const override { return m_script.get(); }
 
@@ -4359,14 +4479,19 @@ public:
     static Maybe<bool> CaptureStackTrace(Local<Context> context, Local<Object> object);
     static Local<Value> Error(Local<String> message) { return Error(message, Isolate::GetCurrent()); }
     static Local<Value> Error(Local<String> message, Isolate* isolate);
+    static Local<Value> Error(Local<String> message, Local<Value> options);
     static Local<Value> TypeError(Local<String> message) { return TypeError(message, Isolate::GetCurrent()); }
     static Local<Value> TypeError(Local<String> message, Isolate* isolate);
+    static Local<Value> TypeError(Local<String> message, Local<Value> options);
     static Local<Value> RangeError(Local<String> message) { return RangeError(message, Isolate::GetCurrent()); }
     static Local<Value> RangeError(Local<String> message, Isolate* isolate);
+    static Local<Value> RangeError(Local<String> message, Local<Value> options);
     static Local<Value> ReferenceError(Local<String> message) { return ReferenceError(message, Isolate::GetCurrent()); }
     static Local<Value> ReferenceError(Local<String> message, Isolate* isolate);
+    static Local<Value> ReferenceError(Local<String> message, Local<Value> options);
     static Local<Value> SyntaxError(Local<String> message) { return SyntaxError(message, Isolate::GetCurrent()); }
     static Local<Value> SyntaxError(Local<String> message, Isolate* isolate);
+    static Local<Value> SyntaxError(Local<String> message, Local<Value> options);
     static Local<Value> URIError(Local<String> message) { return URIError(message, Isolate::GetCurrent()); }
     static Local<Value> URIError(Local<String> message, Isolate* isolate);
 };
@@ -4480,7 +4605,7 @@ public:
     static void ShutdownPlatform();
     static void DisposePlatform() { ShutdownPlatform(); }
     static void SetFlagsFromString(const char* flags);
-    static void SetFlagsFromString(const char* flags, int length);
+    static void SetFlagsFromString(const char* flags, size_t length);
     static bool Initialize();
     static bool Dispose();
     static const char* GetVersion();

@@ -93,7 +93,7 @@ public:
             if (!value || !value.value()->isPointerValue())
                 return;
             if (retainer) {
-                global(value.value(), retainer.value(), static_cast<Value*>(handle)->isWeakReference());
+                global(value.value(), retainer.value(), handle->isWeakReference());
             } else {
                 m_current = kLocalHandleRoot;
                 edge(HeapGraphEdge::kInternal, intern(std::to_string(++m_localCount)), value.value());

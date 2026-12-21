@@ -544,6 +544,11 @@ int V8Operations::nextStackTraceId()
     return next.fetch_add(1, std::memory_order_relaxed);
 }
 
+void V8Operations::setErrorCause(ExecutionStateRef* state, ErrorObjectRef* error, ValueRef* options)
+{
+    installErrorCause(*toImpl(state), toImpl(error), toImpl(options));
+}
+
 int V8Operations::stackTraceId(ErrorObjectRef* error)
 {
     auto trace = toImpl(error)->stackTraceData();
@@ -1738,10 +1743,60 @@ struct V8Compilation : public gc {
 
 struct V8ScriptMetadata : public gc {
     Optional<V8Compilation*> compilation;
+    Optional<NativeFunctionObject*> callable;
     V8Operations::ScriptInfo info;
     Optional<V8Operations::SyntheticModuleData*> synthetic;
     Optional<V8Operations::ImportMetaInitializer> initializeImportMeta;
 };
+
+static Value callBoundScript(ExecutionState& state, Value, size_t, Value*, Optional<Object*>)
+{
+    auto* script = static_cast<Script*>(state.resolveCallee()->extraData());
+    if (!script->isExecuted())
+        return script->execute(state);
+
+    // Normal top-level execution discards bytecode. Recreate it from
+    // the bound source while keeping the same origin and compile hints.
+    auto* fresh = script->context()->scriptParser().initializeScript(script->source(), script->srcName(), false).scriptThrowsExceptionIfParseError(state);
+    V8Operations::setScriptInfo(toRef(fresh), V8Operations::scriptInfo(toRef(script)));
+    V8Operations::inheritCompileHints(toRef(fresh), toRef(script));
+    return fresh->execute(state);
+}
+
+static Optional<Script*> boundScript(Object* function)
+{
+    if (function->isNativeFunctionObject() && function->asNativeFunctionObject()->nativeCodeBlock()->nativeFunction() == callBoundScript)
+        return static_cast<Script*>(function->extraData());
+    return {};
+}
+
+Optional<String*> V8HostHooks::boundScriptSource(Object* function)
+{
+    auto script = boundScript(function);
+    if (script)
+        return script.value()->sourceCode();
+    return {};
+}
+
+OptionalRef<ValueRef> V8Operations::scriptFunction(ScriptRef* script, bool create)
+{
+    auto* native = toImpl(script);
+    if (!native->m_embedderMetadata) {
+        if (!create)
+            return {};
+        setScriptInfo(script, {});
+    }
+    auto& cached = native->m_embedderMetadata->callable;
+    if (!cached && create) {
+        ExecutionState state(native->context());
+        auto* fn = new NativeFunctionObject(state, NativeFunctionInfo(AtomicString(), callBoundScript, 0));
+        fn->setExtraData(native);
+        cached = fn;
+    }
+    if (!cached)
+        return {};
+    return toRef(static_cast<Object*>(cached.value()));
+}
 
 bool Script::hasEmbedderOrigin() const
 {
@@ -2125,6 +2180,13 @@ V8Operations::FunctionInfo V8Operations::functionInfo(ValueRef* function)
 {
     FunctionInfo info;
     auto value = toImpl(function);
+    if (value.isObject()) {
+        if (auto script = boundScript(value.asObject())) {
+            info.script = toRef(script.value());
+            info.position = info.line = info.column = 0;
+            return info;
+        }
+    }
     if (value.isObject() && value.asObject()->isScriptFunctionObject()) {
         auto* block = value.asObject()->asScriptFunctionObject()->interpretedCodeBlock();
         auto start = parameterStart(block);

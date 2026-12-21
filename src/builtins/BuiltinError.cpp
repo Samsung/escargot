@@ -33,7 +33,7 @@
 
 namespace Escargot {
 
-static void installErrorCause(ExecutionState& state, Object* obj, const Value& options)
+void installErrorCause(ExecutionState& state, Object* obj, const Value& options)
 {
     const AtomicString& causeString = state.context()->staticStrings().cause;
     // 1. If Type(options) is Object and ? HasProperty(options, "cause") is true, then

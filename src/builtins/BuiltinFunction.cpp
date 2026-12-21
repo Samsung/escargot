@@ -22,6 +22,9 @@
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
 #include "runtime/NativeFunctionObject.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8HostHooks.h"
+#endif
 #include "runtime/BoundFunctionObject.h"
 #include "runtime/ScriptFunctionObject.h"
 #include "runtime/ScriptClassConstructorFunctionObject.h"
@@ -89,6 +92,10 @@ Value FunctionObject::functionToString(ExecutionState& state, Value thisValue)
                     builder.appendString(src.subrange(0, length).toString(), &state);
                 } else {
                     ASSERT(fn->isNativeFunctionObject());
+#if defined(ESCARGOT_V8_COMPAT)
+                    if (auto source = V8HostHooks::boundScriptSource(fn))
+                        return source.value();
+#endif
                     builder.appendString("function ");
                     builder.appendString(fn->codeBlock()->functionName().string());
                     builder.appendString("() { [native code] }");
