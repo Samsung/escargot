@@ -2641,13 +2641,40 @@ struct PropertyHandlerData {
         return invokePropertyCallback<T>(isolate, state, self, receiver, data, kind, name, callback, write);
     }
 
+    template <typename LegacyResult, typename CurrentResult = LegacyResult, typename Slot, typename Call>
+    Escargot::OptionalRef<Escargot::ValueRef> intercept(
+        Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
+        Escargot::ValueRef* receiver, ExceptionContext kind, Escargot::ValueRef* name,
+        const Slot& slot, Call call, bool write = false)
+    {
+        if (auto callback = slot.current.unwrap()) {
+            Intercepted handled = Intercepted::kNo;
+            auto result = invoke<CurrentResult>(state, self, receiver, kind, name, [&](const auto& info) { handled = call(callback, info); }, write);
+            if (handled == Intercepted::kNo)
+                return {};
+            if (result.hasValue())
+                return result;
+            if constexpr (std::is_void<CurrentResult>::value || std::is_same<CurrentResult, Boolean>::value)
+                return Escargot::ValueRef::create(true);
+            return Escargot::ValueRef::createUndefined();
+        }
+        auto result = invoke<LegacyResult>(state, self, receiver, kind, name, [&](const auto& info) { call(slot.legacy.unwrap(), info); }, write);
+        // Legacy setters and definers use any returned value, including
+        // false and undefined, to signal success.
+        if constexpr (std::is_void<CurrentResult>::value) {
+            if (result.hasValue())
+                return Escargot::ValueRef::create(true);
+        }
+        return result;
+    }
+
     static Escargot::OptionalRef<Escargot::ValueRef> getter(
         Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
         Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name)
     {
         auto* handler = static_cast<PropertyHandlerData*>(data);
-        return handler->template invoke<Value>(state, self, receiver, indexed ? ExceptionContext::kIndexedGetter : ExceptionContext::kNamedGetter, name, [&](const auto& info) {
-            handler->configuration.getter(handler->key(state, name), info);
+        return handler->template intercept<Value>(state, self, receiver, indexed ? ExceptionContext::kIndexedGetter : ExceptionContext::kNamedGetter, name, handler->configuration.getter, [&](auto callback, const auto& info) {
+            return callback(handler->key(state, name), info);
         });
     }
     static Escargot::OptionalRef<Escargot::ValueRef> setter(
@@ -2655,19 +2682,15 @@ struct PropertyHandlerData {
         Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name, Escargot::ValueRef* value)
     {
         auto* handler = static_cast<PropertyHandlerData*>(data);
-        auto result = handler->template invoke<Value>(state, self, receiver, indexed ? ExceptionContext::kIndexedSetter : ExceptionContext::kNamedSetter, name, [&](const auto& info) { handler->configuration.setter(handler->key(state, name), handler->isolate->wrapValue(value), info); }, true);
-        // Any returned value means the assignment was intercepted, including
-        // false/undefined. Native handlers use a boolean success result.
-        return result.hasValue() ? Escargot::OptionalRef<Escargot::ValueRef>(Escargot::ValueRef::create(true))
-                                 : Escargot::OptionalRef<Escargot::ValueRef>();
+        return handler->template intercept<Value, void>(state, self, receiver, indexed ? ExceptionContext::kIndexedSetter : ExceptionContext::kNamedSetter, name, handler->configuration.setter, [&](auto callback, const auto& info) { return callback(handler->key(state, name), handler->isolate->wrapValue(value), info); }, true);
     }
     static Escargot::ObjectTemplatePropertyAttribute query(
         Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
         Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name)
     {
         auto* handler = static_cast<PropertyHandlerData*>(data);
-        auto result = handler->template invoke<Integer>(state, self, receiver, indexed ? ExceptionContext::kIndexedQuery : ExceptionContext::kNamedQuery, name, [&](const auto& info) {
-            handler->configuration.query(handler->key(state, name), info);
+        auto result = handler->template intercept<Integer>(state, self, receiver, indexed ? ExceptionContext::kIndexedQuery : ExceptionContext::kNamedQuery, name, handler->configuration.query, [&](auto callback, const auto& info) {
+            return callback(handler->key(state, name), info);
         });
         using Attribute = Escargot::ObjectTemplatePropertyAttribute;
         if (!result.hasValue())
@@ -2687,7 +2710,7 @@ struct PropertyHandlerData {
         Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name)
     {
         auto* handler = static_cast<PropertyHandlerData*>(data);
-        return handler->template invoke<Boolean>(state, self, receiver, indexed ? ExceptionContext::kIndexedDeleter : ExceptionContext::kNamedDeleter, name, [&](const auto& info) { handler->configuration.deleter(handler->key(state, name), info); }, true);
+        return handler->template intercept<Boolean>(state, self, receiver, indexed ? ExceptionContext::kIndexedDeleter : ExceptionContext::kNamedDeleter, name, handler->configuration.deleter, [&](auto callback, const auto& info) { return callback(handler->key(state, name), info); }, true);
     }
     static Escargot::ValueVectorRef* enumerator(
         Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
@@ -2712,19 +2735,17 @@ struct PropertyHandlerData {
         const Escargot::ObjectPropertyDescriptorRef& descriptor)
     {
         auto* handler = static_cast<PropertyHandlerData*>(data);
-        auto result = handler->template invoke<Value>(state, self, receiver, indexed ? ExceptionContext::kIndexedDefiner : ExceptionContext::kNamedDefiner, name, [&](const auto& info) {
+        return handler->template intercept<Value, void>(state, self, receiver, indexed ? ExceptionContext::kIndexedDefiner : ExceptionContext::kNamedDefiner, name, handler->configuration.definer, [&](auto callback, const auto& info) {
             PropertyDescriptor desc(handler->isolate, descriptor);
-            handler->configuration.definer(handler->key(state, name), desc, info); }, true);
-        return result.hasValue() ? Escargot::OptionalRef<Escargot::ValueRef>(Escargot::ValueRef::create(true))
-                                 : Escargot::OptionalRef<Escargot::ValueRef>();
+            return callback(handler->key(state, name), desc, info); }, true);
     }
     static Escargot::OptionalRef<Escargot::ValueRef> descriptor(
         Escargot::ExecutionStateRef* state, Escargot::ObjectRef* self,
         Escargot::ValueRef* receiver, void* data, Escargot::ValueRef* name)
     {
         auto* handler = static_cast<PropertyHandlerData*>(data);
-        return handler->template invoke<Value>(state, self, receiver, indexed ? ExceptionContext::kIndexedDescriptor : ExceptionContext::kNamedDescriptor, name, [&](const auto& info) {
-            handler->configuration.descriptor(handler->key(state, name), info);
+        return handler->template intercept<Value>(state, self, receiver, indexed ? ExceptionContext::kIndexedDescriptor : ExceptionContext::kNamedDescriptor, name, handler->configuration.descriptor, [&](auto callback, const auto& info) {
+            return callback(handler->key(state, name), info);
         });
     }
     Escargot::ObjectTemplatePropertyHandlerConfiguration nativeConfiguration()
@@ -2897,14 +2918,14 @@ void ObjectTemplate::SetHandler(const NamedPropertyHandlerConfiguration& configu
 {
     using Handler = PropertyHandlerData<Local<Name>>;
     auto* handler = new (Escargot::Memory::gcMalloc(sizeof(Handler))) Handler(Isolate::GetCurrent(), configuration);
-    escargotObjectTemplate()->setNamedPropertyHandler(handler->nativeConfiguration());
+    Escargot::V8Operations::setInterceptor(escargotObjectTemplate(), handler->nativeConfiguration(), false);
 }
 
 void ObjectTemplate::SetHandler(const IndexedPropertyHandlerConfiguration& configuration)
 {
     using Handler = PropertyHandlerData<uint32_t>;
     auto* handler = new (Escargot::Memory::gcMalloc(sizeof(Handler))) Handler(Isolate::GetCurrent(), configuration);
-    escargotObjectTemplate()->setIndexedPropertyHandler(handler->nativeConfiguration());
+    Escargot::V8Operations::setInterceptor(escargotObjectTemplate(), handler->nativeConfiguration(), true);
 }
 
 ObjectTemplate::ObjectTemplate(Escargot::ObjectTemplateRef* value)

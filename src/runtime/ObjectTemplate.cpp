@@ -37,6 +37,7 @@ namespace Escargot {
 
 class ObjectTemplatePropertyHandlerData : public gc {
     friend class ObjectWithPropertyHandler;
+    friend class ObjectTemplate;
 
 public:
     explicit ObjectTemplatePropertyHandlerData(const ObjectTemplatePropertyHandlerConfiguration& data)
@@ -78,6 +79,9 @@ private:
     void* m_data;
     bool m_nonMasking;
     bool m_onlyInterceptStrings;
+#if defined(ESCARGOT_V8_COMPAT)
+    bool m_interceptor = false;
+#endif
 };
 
 class ObjectWithPropertyHandler : public DerivedObject {
@@ -139,6 +143,13 @@ public:
     virtual ObjectGetResult getOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override
     {
         auto propertyHandler = propertyHandlerFor(state, P);
+#if defined(ESCARGOT_V8_COMPAT)
+        // Structural operations such as deletion and enumeration must only
+        // see actual storage. Interceptors have dedicated get/has/descriptor
+        // operations, each with a different callback protocol.
+        if (propertyHandler && propertyHandler->m_interceptor)
+            return Object::getOwnProperty(state, P);
+#endif
         if (propertyHandler && propertyHandler->m_getter) {
             auto ret = propertyHandler->m_getter(toRef(&state), toRef(this), toRef(this), propertyHandler->m_data,
                                                  toRef(P.toPlainValue()));
@@ -160,6 +171,14 @@ public:
     virtual Value getOwnPropertyDescriptor(ExecutionState& state, const ObjectPropertyName& P) override
     {
         auto propertyHandler = propertyHandlerFor(state, P);
+#if defined(ESCARGOT_V8_COMPAT)
+        if (propertyHandler && propertyHandler->m_interceptor) {
+            ObjectPropertyDescriptor descriptor;
+            if (interceptorDescriptor(state, P, propertyHandler.value(), descriptor))
+                return ObjectPropertyDescriptor::fromObjectPropertyDescriptor(state, descriptor);
+            return Object::getOwnProperty(state, P).fromPropertyDescriptor(state, this);
+        }
+#endif
         if (propertyHandler && propertyHandler->m_descriptor) {
             auto ret = propertyHandler->m_descriptor(toRef(&state), toRef(this), toRef(this), propertyHandler->m_data,
                                                      toRef(P.toPlainValue()));
@@ -175,12 +194,23 @@ public:
     {
         auto propertyHandler = propertyHandlerFor(state, P);
         if (propertyHandler) {
+#if defined(ESCARGOT_V8_COMPAT)
+            ObjectPropertyDescriptor current;
+            bool intercepted = propertyHandler->m_interceptor && interceptorDescriptor(state, P, propertyHandler.value(), current);
+#endif
             if (propertyHandler->m_definer) {
                 auto ret = propertyHandler->m_definer(toRef(&state), toRef(this), toRef(this), propertyHandler->m_data, toRef(P.toPlainValue()), ObjectPropertyDescriptorRef((void*)&desc));
                 if (ret.hasValue()) {
                     return ret.value()->toBoolean(toRef(&state));
                 }
-            } else if (propertyHandler->m_setter && desc.isValuePresent() && desc.isWritable() && desc.isEnumerable() && desc.isConfigurable()) {
+            }
+            bool useSetter = !propertyHandler->m_definer && desc.isWritable() && desc.isEnumerable() && desc.isConfigurable();
+#if defined(ESCARGOT_V8_COMPAT)
+            if (intercepted)
+                return defineIntercepted(state, P, propertyHandler.value(), current, desc);
+            useSetter |= propertyHandler->m_interceptor;
+#endif
+            if (useSetter && propertyHandler->m_setter && desc.isValuePresent()) {
                 auto ret = propertyHandler->m_setter(toRef(&state), toRef(this), toRef(this), propertyHandler->m_data, toRef(P.toPlainValue()), toRef(desc.value()));
                 if (ret.hasValue()) {
                     return ret.value()->toBoolean(toRef(&state));
@@ -194,6 +224,10 @@ public:
     virtual bool hasOwnProperty(ExecutionState& state, const ObjectPropertyName& P) override
     {
         auto propertyHandler = propertyHandlerFor(state, P);
+#if defined(ESCARGOT_V8_COMPAT)
+        if (propertyHandler && propertyHandler->m_interceptor)
+            return Object::getOwnProperty(state, P).hasValue() || interceptorHasOwn(state, P, propertyHandler.value());
+#endif
         if (propertyHandler && propertyHandler->m_query) {
             auto attr = propertyHandler->m_query(toRef(&state), toRef(this), toRef(this), propertyHandler->m_data,
                                                  toRef(P.toPlainValue()));
@@ -208,6 +242,25 @@ public:
     virtual ObjectHasPropertyResult hasProperty(ExecutionState& state, const ObjectPropertyName& P) override
     {
         auto propertyHandler = propertyHandlerFor(state, P);
+#if defined(ESCARGOT_V8_COMPAT)
+        if (propertyHandler && propertyHandler->m_interceptor) {
+            if (interceptorHasOwn(state, P, propertyHandler.value())) {
+                // Existence queries must not fetch the value. Array methods
+                // which need it can still perform a separate [[Get]] later.
+                return ObjectHasPropertyResult([](ExecutionState& state, const ObjectPropertyName& key, void* data) -> Value {
+                    auto* object = static_cast<ObjectWithPropertyHandler*>(data);
+                    return object->get(state, key, object).value(state, object);
+                },
+                                               this);
+            }
+            Optional<Object*> parent = getPrototypeObject(state);
+            if (parent) {
+                CHECK_STACK_OVERFLOW(state);
+                return parent->hasProperty(state, P);
+            }
+            return {};
+        }
+#endif
         if (propertyHandler) {
             if (propertyHandler->m_query) {
                 auto attr = propertyHandler->m_query(toRef(&state), toRef(this), toRef(this), propertyHandler->m_data,
@@ -327,6 +380,31 @@ public:
             }
         }
 
+#if defined(ESCARGOT_V8_COMPAT)
+        if (propertyHandler && propertyHandler->m_interceptor) {
+            if (receiver.isObject() && receiver.asObject() == this && !Object::getOwnProperty(state, P).hasValue()) {
+                ObjectPropertyDescriptor desc;
+                if (interceptorDescriptor(state, P, propertyHandler.value(), desc)) {
+                    if (desc.isAccessorDescriptor()) {
+                        if (!desc.hasJSSetter() || desc.getterSetter().setter().isUndefined())
+                            return false;
+                        Value argv[] = { v };
+                        Object::call(state, desc.getterSetter().setter(), receiver, 1, argv);
+                        return true;
+                    }
+                    if (!desc.isWritable())
+                        return false;
+                    desc.setValue(v);
+                    return defineOwnProperty(state, P, desc);
+                }
+                // Recheck the receiver after a declined lookup. A host
+                // callback can have installed an own property in the meantime.
+                if (interceptorDescriptor(state, P, propertyHandler.value(), desc) && (desc.isAccessorDescriptor() || !desc.isWritable()))
+                    return false;
+            }
+            return ordinarySet<true>(state, P, v, receiver);
+        }
+#endif
         return Object::set(state, P, v, receiver);
     }
 
@@ -341,6 +419,97 @@ public:
     }
 
 private:
+#if defined(ESCARGOT_V8_COMPAT)
+    bool interceptorDescriptor(ExecutionState& state, const ObjectPropertyName& P, ObjectTemplatePropertyHandlerData* handler, ObjectPropertyDescriptor& descriptor)
+    {
+        auto* key = toRef(P.toPlainValue());
+        using Attribute = ObjectTemplatePropertyAttribute;
+        if (handler->m_descriptor) {
+            auto result = handler->m_descriptor(toRef(&state), toRef(this), toRef(this), handler->m_data, key);
+            if (result.hasValue()) {
+                auto value = toImpl(result.value());
+                if (!value.isObject())
+                    return false;
+                descriptor = ObjectPropertyDescriptor(state, value.asObject());
+                return true;
+            }
+        } else {
+            auto attributes = Attribute::PropertyAttributeNotExist;
+            if (handler->m_query)
+                attributes = handler->m_query(toRef(&state), toRef(this), toRef(this), handler->m_data, key);
+            else if (handler->m_getter && handler->m_getter(toRef(&state), toRef(this), toRef(this), handler->m_data, key).hasValue())
+                attributes = Attribute::PropertyAttributeExist | Attribute::PropertyAttributeWritable | Attribute::PropertyAttributeConfigurable;
+            if (attributes & Attribute::PropertyAttributeExist) {
+                OptionalRef<ValueRef> result;
+                if (handler->m_getter)
+                    result = handler->m_getter(toRef(&state), toRef(this), toRef(this), handler->m_data, key);
+                Value value = result.hasValue() ? toImpl(result.value()) : Object::get(state, P, this).value(state, this);
+                descriptor = ObjectPropertyDescriptor(value);
+                descriptor.setWritable(attributes & Attribute::PropertyAttributeWritable);
+                descriptor.setEnumerable(attributes & Attribute::PropertyAttributeEnumerable);
+                descriptor.setConfigurable(attributes & Attribute::PropertyAttributeConfigurable);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool defineIntercepted(ExecutionState& state, const ObjectPropertyName& P, ObjectTemplatePropertyHandlerData* handler, ObjectPropertyDescriptor& current, const ObjectPropertyDescriptor& desc)
+    {
+        // A declined definer sees the original request. Apply the omitted
+        // fields from the virtual property only when falling back to storage.
+        ObjectPropertyDescriptor::completePropertyDescriptor(current);
+        auto previous = current.isDataDescriptor()
+            ? ObjectGetResult(current.value(), current.isWritable(), current.isEnumerable(), current.isConfigurable())
+            : ObjectGetResult(new JSGetterSetter(current.getterSetter()), current.isEnumerable(), current.isConfigurable());
+        if (!Object::isCompatiblePropertyDescriptor(state, true, desc, previous))
+            return false;
+        ObjectPropertyDescriptor merged(desc);
+        if (!merged.isEnumerablePresent())
+            merged.setEnumerable(current.isEnumerable());
+        if (!merged.isConfigurablePresent())
+            merged.setConfigurable(current.isConfigurable());
+        bool unchanged = current.isEnumerable() == merged.isEnumerable() && current.isConfigurable() == merged.isConfigurable();
+        if (current.isDataDescriptor() && !desc.isAccessorDescriptor()) {
+            if (!merged.isWritablePresent())
+                merged.setWritable(current.isWritable());
+            if (!merged.isValuePresent())
+                merged.setValue(current.value());
+            if (unchanged && current.isWritable() == merged.isWritable() && current.value().equalsToByTheSameValueAlgorithm(state, merged.value()))
+                return true;
+        } else if (!current.isDataDescriptor() && !desc.isDataDescriptor()) {
+            auto get = desc.isAccessorDescriptor() && desc.hasJSGetter() ? desc.getterSetter().getter() : current.getterSetter().getter();
+            auto set = desc.isAccessorDescriptor() && desc.hasJSSetter() ? desc.getterSetter().setter() : current.getterSetter().setter();
+            if (unchanged && current.getterSetter().getter() == get && current.getterSetter().setter() == set)
+                return true;
+            merged = ObjectPropertyDescriptor(JSGetterSetter(get, set), merged.property());
+        }
+        ObjectPropertyDescriptor::completePropertyDescriptor(merged);
+        if (handler->m_setter && merged.isValuePresent()) {
+            auto result = handler->m_setter(toRef(&state), toRef(this), toRef(this), handler->m_data, toRef(P.toPlainValue()), toRef(merged.value()));
+            if (result.hasValue())
+                return result.value()->toBoolean(toRef(&state));
+        }
+        return DerivedObject::defineOwnProperty(state, P, merged);
+    }
+
+    bool interceptorHasOwn(ExecutionState& state, const ObjectPropertyName& name, ObjectTemplatePropertyHandlerData* handler)
+    {
+        if (handler->m_query) {
+            auto attr = handler->m_query(toRef(&state), toRef(this), toRef(this), handler->m_data, toRef(name.toPlainValue()));
+            if (attr & ObjectTemplatePropertyAttribute::PropertyAttributeExist)
+                return true;
+        } else if (handler->m_getter) {
+            auto value = handler->m_getter(toRef(&state), toRef(this), toRef(this), handler->m_data, toRef(name.toPlainValue()));
+            if (value.hasValue())
+                return true;
+        }
+        // A declined query goes straight to ordinary storage. Virtual
+        // dispatch through Object::hasOwnProperty would run the getter again.
+        return Object::getOwnProperty(state, name).hasValue();
+    }
+#endif
+
     Optional<ObjectTemplatePropertyHandlerData*> propertyHandlerFor(ExecutionState& state, const ObjectPropertyName& name) const
     {
         Optional<ObjectTemplatePropertyHandlerData*> handler = name.isIndexString()
@@ -563,6 +732,18 @@ bool ObjectTemplate::installTo(Context* ctx, Object* target)
 
     return result.error.isEmpty();
 }
+
+#if defined(ESCARGOT_V8_COMPAT)
+void ObjectTemplate::setInterceptor(const ObjectTemplatePropertyHandlerConfiguration& data, bool indexed)
+{
+    auto* handler = new ObjectTemplatePropertyHandlerData(data);
+    handler->m_interceptor = true;
+    if (indexed)
+        m_indexedPropertyHandler = handler;
+    else
+        m_namedPropertyHandler = handler;
+}
+#endif
 
 void ObjectTemplate::setNamedPropertyHandler(const ObjectTemplatePropertyHandlerConfiguration& data)
 {

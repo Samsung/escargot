@@ -1465,6 +1465,11 @@ public:
     }
 
 protected:
+    // A declined setter must not receive the same store again via
+    // [[DefineOwnProperty]] on the receiver.
+    template <bool bypassInterceptor>
+    bool ordinarySet(ExecutionState& state, const ObjectPropertyName& name, const Value& value, const Value& receiver);
+
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
     static inline void fillCompressedGCDescriptor(GC_word* desc)
     {

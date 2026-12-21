@@ -65,6 +65,7 @@ public:
     void markAsUndetectable() { m_undetectable = true; }
     void setCallHandler(ObjectTemplateCallHandler* handler) { m_callHandler = handler; }
     void setAccessCheck(ObjectTemplateAccess* check) { m_access = check; }
+    void setInterceptor(const ObjectTemplatePropertyHandlerConfiguration& data, bool indexed);
     Optional<ObjectTemplateAccess*> accessCheck() { return m_access; }
     Object* instantiateRemote(ExecutionState& state);
     void setImmutablePrototype() { m_immutablePrototype = true; }

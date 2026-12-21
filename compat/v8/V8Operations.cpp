@@ -1106,6 +1106,11 @@ ObjectTemplateRef* V8Operations::newObjectTemplate(FunctionTemplateRef* construc
     return toRef(new ObjectTemplate(toImpl(constructor)));
 }
 
+void V8Operations::setInterceptor(ObjectTemplateRef* target, const ObjectTemplatePropertyHandlerConfiguration& data, bool indexed)
+{
+    toImpl(target)->setInterceptor(data, indexed);
+}
+
 void V8Operations::setObjectCallHandler(ObjectTemplateRef* target, ObjectCall callback, void* data)
 {
     toImpl(target)->setCallHandler(new V8ObjectCallHandler(callback, data));

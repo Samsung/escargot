@@ -11645,6 +11645,65 @@ static v8::Local<v8::Value> evalNested(v8::Local<v8::Context> target, const char
     return v8::Script::Compile(target, text).ToLocalChecked()->Run(target).ToLocalChecked();
 }
 
+TEST_F(V8CompatSafety, InterceptorsDistinguishAbsenceFromUndefinedAndFailure)
+{
+    auto shape = v8::ObjectTemplate::New(isolate());
+    auto getter = [](v8::Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Value>& info) {
+        if (name->StrictEquals(v8::String::NewFromUtf8Literal(info.GetIsolate(), "masked")))
+            return v8::Intercepted::kYes;
+        return v8::Intercepted::kNo;
+    };
+    auto query = [](v8::Local<v8::Name>, const v8::PropertyCallbackInfo<v8::Integer>&) {
+        return v8::Intercepted::kNo;
+    };
+    auto setter = [](uint32_t index, v8::Local<v8::Value>, const v8::PropertyCallbackInfo<void>& info) {
+        if (index > 1)
+            return v8::Intercepted::kNo;
+        if (index == 1)
+            info.GetReturnValue().SetFalse();
+        return v8::Intercepted::kYes;
+    };
+    shape->SetHandler(v8::NamedPropertyHandlerConfiguration(getter, nullptr, query));
+    shape->SetHandler(v8::IndexedPropertyHandlerConfiguration(nullptr, setter));
+    context->Global()->Set(context, str("intercepted"), shape->NewInstance(context).ToLocalChecked()).Check();
+    EXPECT_TRUE(eval("!('masked' in intercepted) && !Object.hasOwn(intercepted, 'masked')")->IsTrue());
+    EXPECT_TRUE(eval("Object.setPrototypeOf(intercepted,{masked:1, next:2});"
+                     "intercepted.masked === undefined && intercepted.next === 2")
+                    ->IsTrue());
+    EXPECT_TRUE(eval("Reflect.set(intercepted,0,9) && intercepted[0] === undefined")->IsTrue());
+    EXPECT_TRUE(eval("!Reflect.set(intercepted,1,9) && intercepted[1] === undefined")->IsTrue());
+    EXPECT_TRUE(eval("Reflect.set(intercepted,2,9) && intercepted[2] === 9")->IsTrue());
+}
+
+TEST_F(V8CompatSafety, DeclinedInterceptorsPreserveOrdinaryAndVirtualAttributes)
+{
+    static std::string calls;
+    auto shape = v8::ObjectTemplate::New(isolate());
+    auto query = [](v8::Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Integer>& info) {
+        calls += 'q';
+        if (name->StrictEquals(v8::String::NewFromUtf8Literal(info.GetIsolate(), "plain")))
+            return v8::Intercepted::kNo;
+        info.GetReturnValue().Set(int32_t(v8::ReadOnly));
+        return v8::Intercepted::kYes;
+    };
+    auto setter = [](v8::Local<v8::Name>, v8::Local<v8::Value>, const v8::PropertyCallbackInfo<void>&) {
+        calls += 's';
+        return v8::Intercepted::kNo;
+    };
+    shape->SetHandler(v8::NamedPropertyHandlerConfiguration(nullptr, setter, query));
+    context->Global()->Set(context, str("target"), shape->NewInstance(context).ToLocalChecked()).Check();
+    calls.clear();
+    EXPECT_TRUE(eval("Reflect.set(target,'plain',7) && target.plain === 7")->IsTrue());
+    EXPECT_EQ("sqq", calls);
+    calls.clear();
+    EXPECT_TRUE(eval("Reflect.set(target,'plain',8) && target.plain === 8")->IsTrue());
+    EXPECT_EQ("s", calls);
+    EXPECT_TRUE(eval("!Reflect.set(target,'virtual',8) && Reflect.defineProperty(target,'virtual',{value:4}) && "
+                     "Object.keys(target).join(',') === 'plain,virtual' && Object.getOwnPropertyDescriptor(target,'virtual').value === 4 && "
+                     "Reflect.deleteProperty(target,'virtual') && target.virtual === undefined")
+                    ->IsTrue());
+}
+
 TEST_F(V8CompatSafety, ExceptionPropagationPreservesOriginalAndIdentifiesCallback)
 {
     auto base = v8::FunctionTemplate::New(isolate());

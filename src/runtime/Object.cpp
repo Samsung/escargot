@@ -1427,6 +1427,17 @@ ObjectGetResult Object::get(ExecutionState& state, const ObjectPropertyName& pro
 // https://www.ecma-international.org/ecma-262/6.0/#sec-ordinary-object-internal-methods-and-internal-slots-set-p-v-receiver
 bool Object::set(ExecutionState& state, const ObjectPropertyName& propertyName, const Value& v, const Value& receiver)
 {
+    return ordinarySet<false>(state, propertyName, v, receiver);
+}
+
+template <bool bypassInterceptor>
+bool Object::ordinarySet(ExecutionState& state, const ObjectPropertyName& propertyName, const Value& v, const Value& receiver)
+{
+    auto define = [&](Object* target, const ObjectPropertyDescriptor& descriptor) {
+        if (bypassInterceptor && target == this)
+            return static_cast<DerivedObject*>(target)->DerivedObject::defineOwnProperty(state, propertyName, descriptor);
+        return target->defineOwnProperty(state, propertyName, descriptor);
+    };
     Object* current = this;
     ObjectGetResult ownDesc;
     bool hasValue;
@@ -1444,7 +1455,10 @@ bool Object::set(ExecutionState& state, const ObjectPropertyName& propertyName, 
         Object* parentObject = parent.asObject();
         // Preserve exotic [[Set]] behavior and the original receiver. Ordinary
         // prototype hops do not need another native call frame.
-        if (UNLIKELY(!parentObject->hasVTag(g_objectTag) && !parentObject->hasVTag(g_prototypeObjectTag))) {
+        if (UNLIKELY(!parentObject->hasVTag(g_objectTag) && !parentObject->hasVTag(g_prototypeObjectTag))
+            // The built-in Object.prototype only overrides [[SetPrototypeOf]].
+            // Re-entering [[Set]] here would run a declined interceptor twice.
+            && !(bypassInterceptor && parentObject == state.context()->globalObject()->objectPrototype())) {
             CHECK_STACK_OVERFLOW(state);
             return parentObject->set(state, propertyName, v, receiver);
         }
@@ -1478,7 +1492,7 @@ bool Object::set(ExecutionState& state, const ObjectPropertyName& propertyName, 
             existingDesc = ownDesc;
             ObjectPropertyDescriptor propertyDesc(v);
             // 5.e.iv. Return Receiver.[[DefineOwnProperty]](P, valueDesc).
-            return receiverObj->defineOwnProperty(state, propertyName, propertyDesc);
+            return define(receiverObj, propertyDesc);
         }
 
         existingDesc = receiverObj->getOwnProperty(state, propertyName);
@@ -1496,11 +1510,11 @@ bool Object::set(ExecutionState& state, const ObjectPropertyName& propertyName, 
             // 5.e.iii. Let valueDesc be the PropertyDescriptor{[[Value]]: V}.
             ObjectPropertyDescriptor propertyDesc(v);
             // 5.e.iv. Return Receiver.[[DefineOwnProperty]](P, valueDesc).
-            return receiverObj->defineOwnProperty(state, propertyName, propertyDesc);
+            return define(receiverObj, propertyDesc);
         }
         // 5.f. Else Receiver does not currently have a property P,
         // 5.f.i Return CreateDataProperty(Receiver, P, V).
-        return receiverObj->defineOwnProperty(state, propertyName, ObjectPropertyDescriptor(v, ObjectPropertyDescriptor::AllPresent));
+        return define(receiverObj, ObjectPropertyDescriptor(v, ObjectPropertyDescriptor::AllPresent));
     }
     // 6. Assert: IsAccessorDescriptor(ownDesc) is true.
     ASSERT(!ownDesc.isDataProperty());
@@ -1515,6 +1529,10 @@ bool Object::set(ExecutionState& state, const ObjectPropertyName& propertyName, 
     Object::call(state, setter, receiver, 1, argv);
     return true;
 }
+
+#if defined(ESCARGOT_V8_COMPAT)
+template bool Object::ordinarySet<true>(ExecutionState&, const ObjectPropertyName&, const Value&, const Value&);
+#endif
 
 static Object* internalFastToObjectForGetMethodGetV(ExecutionState& state, const Value& O)
 {

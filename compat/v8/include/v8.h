@@ -1516,6 +1516,29 @@ enum class PropertyHandlerFlags {
     kHasNoSideEffect = 8,
 };
 
+enum class Intercepted : uint8_t { kNo,
+                                   kYes };
+
+namespace detail {
+// The legacy ABI encodes interception by setting a return value. Current
+// callbacks return an explicit decision and use a void return slot for
+// setters and definers. Keep both function pointer types intact.
+template <typename Legacy, typename Current>
+struct Interceptor {
+    Interceptor(Legacy callback)
+        : legacy(callback)
+    {
+    }
+    Interceptor(Current callback)
+        : current(callback)
+    {
+    }
+    explicit operator bool() const { return current.unwrap() || legacy.unwrap(); }
+    internal::Optional<Legacy> legacy;
+    internal::Optional<Current> current;
+};
+} // namespace detail
+
 template <typename Key>
 struct PropertyHandlerConfiguration {
     using Getter = void (*)(Key, const PropertyCallbackInfo<Value>&);
@@ -1525,6 +1548,12 @@ struct PropertyHandlerConfiguration {
     using Enumerator = void (*)(const PropertyCallbackInfo<Array>&);
     using Definer = void (*)(Key, const PropertyDescriptor&, const PropertyCallbackInfo<Value>&);
     using Descriptor = Getter;
+    using GetterV2 = Intercepted (*)(Key, const PropertyCallbackInfo<Value>&);
+    using SetterV2 = Intercepted (*)(Key, Local<Value>, const PropertyCallbackInfo<void>&);
+    using QueryV2 = Intercepted (*)(Key, const PropertyCallbackInfo<Integer>&);
+    using DeleterV2 = Intercepted (*)(Key, const PropertyCallbackInfo<Boolean>&);
+    using DefinerV2 = Intercepted (*)(Key, const PropertyDescriptor&, const PropertyCallbackInfo<void>&);
+    using DescriptorV2 = GetterV2;
     PropertyHandlerConfiguration(Getter getter = nullptr, Setter setter = nullptr,
                                  Query query = nullptr, Deleter deleter = nullptr,
                                  Enumerator enumerator = nullptr, Local<Value> data = {},
@@ -1555,18 +1584,64 @@ struct PropertyHandlerConfiguration {
         , flags(flags)
     {
     }
-    Getter getter;
-    Setter setter;
-    Query query;
-    Deleter deleter;
+    template <typename = void>
+    PropertyHandlerConfiguration(GetterV2 getter, SetterV2 setter = nullptr,
+                                 QueryV2 query = nullptr, DeleterV2 deleter = nullptr,
+                                 Enumerator enumerator = nullptr, Local<Value> data = {},
+                                 PropertyHandlerFlags flags = PropertyHandlerFlags::kNone)
+        : PropertyHandlerConfiguration(getter, setter, query, deleter, enumerator,
+                                       nullptr, nullptr, data, flags)
+    {
+    }
+    template <typename = void>
+    PropertyHandlerConfiguration(GetterV2 getter, SetterV2 setter, DescriptorV2 descriptor,
+                                 DeleterV2 deleter, Enumerator enumerator, DefinerV2 definer,
+                                 Local<Value> data = {}, PropertyHandlerFlags flags = PropertyHandlerFlags::kNone)
+        : PropertyHandlerConfiguration(getter, setter, nullptr, deleter, enumerator,
+                                       definer, descriptor, data, flags)
+    {
+    }
+    template <typename = void>
+    PropertyHandlerConfiguration(GetterV2 getter, SetterV2 setter, QueryV2 query,
+                                 DeleterV2 deleter, Enumerator enumerator, DefinerV2 definer,
+                                 DescriptorV2 descriptor, Local<Value> data = {},
+                                 PropertyHandlerFlags flags = PropertyHandlerFlags::kNone)
+        : getter(getter)
+        , setter(setter)
+        , query(query)
+        , deleter(deleter)
+        , enumerator(enumerator)
+        , definer(definer)
+        , descriptor(descriptor)
+        , data(data)
+        , flags(flags)
+    {
+    }
+    detail::Interceptor<Getter, GetterV2> getter;
+    detail::Interceptor<Setter, SetterV2> setter;
+    detail::Interceptor<Query, QueryV2> query;
+    detail::Interceptor<Deleter, DeleterV2> deleter;
     Enumerator enumerator;
-    Definer definer;
-    Descriptor descriptor;
+    detail::Interceptor<Definer, DefinerV2> definer;
+    detail::Interceptor<Descriptor, DescriptorV2> descriptor;
     Local<Value> data;
     PropertyHandlerFlags flags;
 };
 using NamedPropertyHandlerConfiguration = PropertyHandlerConfiguration<Local<Name>>;
 using IndexedPropertyHandlerConfiguration = PropertyHandlerConfiguration<uint32_t>;
+using NamedPropertyGetterCallback = NamedPropertyHandlerConfiguration::GetterV2;
+using IndexedPropertyGetterCallbackV2 = IndexedPropertyHandlerConfiguration::GetterV2;
+using NamedPropertySetterCallback = NamedPropertyHandlerConfiguration::SetterV2;
+using IndexedPropertySetterCallbackV2 = IndexedPropertyHandlerConfiguration::SetterV2;
+using NamedPropertyQueryCallback = NamedPropertyHandlerConfiguration::QueryV2;
+using IndexedPropertyQueryCallbackV2 = IndexedPropertyHandlerConfiguration::QueryV2;
+using NamedPropertyDeleterCallback = NamedPropertyHandlerConfiguration::DeleterV2;
+using IndexedPropertyDeleterCallbackV2 = IndexedPropertyHandlerConfiguration::DeleterV2;
+using NamedPropertyDefinerCallback = NamedPropertyHandlerConfiguration::DefinerV2;
+using IndexedPropertyDefinerCallbackV2 = IndexedPropertyHandlerConfiguration::DefinerV2;
+using NamedPropertyDescriptorCallback = NamedPropertyHandlerConfiguration::DescriptorV2;
+using IndexedPropertyDescriptorCallbackV2 = IndexedPropertyHandlerConfiguration::DescriptorV2;
+using NamedPropertyEnumeratorCallback = NamedPropertyHandlerConfiguration::Enumerator;
 using IndexedPropertyGetterCallback = IndexedPropertyHandlerConfiguration::Getter;
 using IndexedPropertySetterCallback = IndexedPropertyHandlerConfiguration::Setter;
 using IndexedPropertyQueryCallback = IndexedPropertyHandlerConfiguration::Query;

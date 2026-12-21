@@ -160,6 +160,7 @@ public:
                               IndexedInterceptor };
     static ObjectTemplateRef* newObjectTemplate(FunctionTemplateRef* constructor);
     using ObjectCall = ValueRef* (*)(ExecutionStateRef*, ObjectRef*, size_t, ValueRef**, bool, void*);
+    static void setInterceptor(ObjectTemplateRef* target, const ObjectTemplatePropertyHandlerConfiguration& data, bool indexed);
     static void setObjectCallHandler(ObjectTemplateRef* target, ObjectCall callback, void* data);
     using LookupPrivate = OptionalRef<ValueRef> (*)(ExecutionStateRef*, ObjectRef*, SymbolRef*);
     static void setGetterCache(FunctionTemplateRef* target, SymbolRef* key, LookupPrivate lookup);
