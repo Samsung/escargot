@@ -6691,6 +6691,32 @@ TEST(Evaluator, HostFinalizesImportMeta)
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII("hostImportMetaResult"), StringRef::createFromASCII("verify.js"), false), "true");
 }
 
+TEST(Evaluator, ScriptHostDefinedData)
+{
+    auto context = ContextRef::create(g_instance.get());
+    auto result = Evaluator::execute(context.get(), [](ExecutionStateRef* state) -> ValueRef* {
+        EXPECT_FALSE(state->resolveOuterScript());
+        auto* context = state->context();
+        auto name = StringRef::createFromASCII("activeScriptData");
+        FunctionObjectRef::NativeFunctionInfo info(AtomicStringRef::create(context, name), [](ExecutionStateRef* state, ValueRef*, size_t, ValueRef**, bool) -> ValueRef* {
+                auto script = state->resolveOuterScript();
+                return script && script->hostDefinedData()
+                    ? static_cast<ValueRef*>(script->hostDefinedData())
+                    : ValueRef::createUndefined(); }, 0, true, false);
+        context->globalObject()->defineDataProperty(state, name, FunctionObjectRef::create(state, info), true, true, true);
+        auto* source = StringRef::createFromASCII("(function() { return activeScriptData().sentinel; })()");
+        auto script = context->scriptParser()->initializeScript(source, StringRef::emptyString()).script.value();
+        EXPECT_EQ(script->hostDefinedData(), nullptr);
+        auto data = ObjectRef::create(state);
+        data->defineDataProperty(state, StringRef::createFromASCII("sentinel"), ValueRef::create(42), true, true, true);
+        script->setHostDefinedData(data);
+        Memory::gc();
+        return script->execute(state);
+    });
+    ASSERT_TRUE(result.isSuccessful());
+    EXPECT_EQ(result.result->asInt32(), 42);
+}
+
 TEST(Evaluator, MathPowNegativeSubnormalBase)
 {
     const char source[] = R"JS(

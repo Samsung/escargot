@@ -735,6 +735,7 @@ public:
     OptionalRef<FunctionObjectRef> resolveCallee(); // resolve nearest callee if exists
     GCManagedVector<FunctionObjectRef*> resolveCallstack(); // resolve list of callee
     GlobalObjectRef* resolveCallerLexicalGlobalObject(); // resolve caller's lexical global object
+    OptionalRef<ScriptRef> resolveOuterScript();
 
     // only enabled when `ENABLE_EXTENDED_API` macro is set (default: disabled)
     bool onTry();
@@ -2421,6 +2422,9 @@ public:
     StringRef* src();
     StringRef* sourceCode();
     ScriptSourceRef* source();
+    // GC traces this pointer for the lifetime of the script.
+    void setHostDefinedData(void* data);
+    void* hostDefinedData();
     ContextRef* context();
     ValueRef* execute(ExecutionStateRef* state);
 

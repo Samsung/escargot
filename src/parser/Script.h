@@ -183,6 +183,7 @@ public:
         , m_source(source)
         , m_topCodeBlock(nullptr)
         , m_moduleData(moduleData)
+        , m_hostDefinedData(nullptr)
         , m_originSourceLineOffset(originLineOffset)
     {
         // srcName should have valid string (empty string for no name)
@@ -206,6 +207,16 @@ public:
     String* sourceCode()
     {
         return m_source->string();
+    }
+
+    void setHostDefinedData(void* data)
+    {
+        m_hostDefinedData = data;
+    }
+
+    void* hostDefinedData()
+    {
+        return m_hostDefinedData;
     }
 
     InterpretedCodeBlock* topCodeBlock()
@@ -335,6 +346,7 @@ private:
     ScriptSource* m_source;
     InterpretedCodeBlock* m_topCodeBlock;
     ModuleData* m_moduleData;
+    void* m_hostDefinedData;
 
     // original source code's start line offset
     // default value is zero, but it has other value for source codes manipulated by `createFunctionScript`
