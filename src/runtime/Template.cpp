@@ -203,7 +203,7 @@ void Template::constructObjectPropertyValues(Context* ctx, const BasePropertyVal
     }
 }
 
-void Template::postProcessing(Object* instantiatedObject)
+void Template::postProcessing(Context* ctx, Object* instantiatedObject)
 {
     if (m_instanceExtraData) {
         instantiatedObject->setExtraData(m_instanceExtraData);
@@ -212,6 +212,10 @@ void Template::postProcessing(Object* instantiatedObject)
     if (!m_cachedObjectStructure.m_inlineCacheable) {
         instantiatedObject->markAsNonInlineCachable();
     }
+#if defined(ESCARGOT_V8_COMPAT)
+    if (m_initializer)
+        m_initializer->initialize(ctx, instantiatedObject);
+#endif
 }
 } // namespace Escargot
 

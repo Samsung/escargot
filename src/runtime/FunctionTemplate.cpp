@@ -41,6 +41,10 @@ void* FunctionTemplate::operator new(size_t size)
         GC_set_bit(objBitmap, GC_WORD_OFFSET(FunctionTemplate, m_prototypeTemplate));
         GC_set_bit(objBitmap, GC_WORD_OFFSET(FunctionTemplate, m_instanceTemplate));
         GC_set_bit(objBitmap, GC_WORD_OFFSET(FunctionTemplate, m_parent));
+#if defined(ESCARGOT_V8_COMPAT)
+        GC_set_bit(objBitmap, GC_WORD_OFFSET(FunctionTemplate, m_prototypeProvider));
+        GC_set_bit(objBitmap, GC_WORD_OFFSET(FunctionTemplate, m_getterCache));
+#endif
         descr = GC_make_descriptor(objBitmap, GC_WORD_LEN(FunctionTemplate));
         typeInited = true;
     }
@@ -53,6 +57,10 @@ public:
         : ExtendedNativeFunctionObjectImpl<1>(context, structure, std::move(values), info)
     {
     }
+
+#if defined(ESCARGOT_V8_COMPAT)
+    Value callAsGetter(ExecutionState& state, const Value& receiver) override;
+#endif
 
     virtual Value construct(ExecutionState& state, const size_t argc, Value* argv, Object* newTarget) override
     {
@@ -88,6 +96,20 @@ public:
     NativeFunctionPointer m_nativeFunction;
     FunctionTemplateRef::NativeFunctionPointer m_publicCallback;
 };
+
+#if defined(ESCARGOT_V8_COMPAT)
+Value FunctionTemplateNativeFunctionObject::callAsGetter(ExecutionState& state, const Value& receiver)
+{
+    auto* data = internalSlotAsPointer<CallTemplateFunctionData>(FunctionTemplate::CallTemplateFunctionDataIndex);
+    auto cache = data->m_functionTemplate->m_getterCache;
+    if (cache && receiver.isObject()) {
+        auto result = cache->lookup(toRef(&state), toRef(receiver.asObject()), cache->key);
+        if (result)
+            return toImpl(result.value());
+    }
+    return call(state, receiver, 0, nullptr);
+}
+#endif
 
 FunctionTemplate::FunctionTemplate(AtomicString name, size_t argumentCount, bool isStrict, bool isConstructor,
                                    FunctionTemplateRef::NativeFunctionPointer fn)
@@ -199,20 +221,27 @@ Object* FunctionTemplate::instantiate(Context* ctx, bool addToContextCache)
     }
 
     ObjectPropertyValueVector objectPropertyValues;
-    Object* functionPrototype = nullptr;
+    Optional<Object*> ownPrototype;
     if (isConstructor()) {
         // [length, name, prototype]
-        if (!m_useIntrinsicErrorPrototype
-            && !prototypeTemplate()->has(ctx->staticStrings().constructor.string())) {
-            prototypeTemplate()->set(ctx->staticStrings().constructor.string(), Value(), true, false, true);
-        }
-
         BasePropertyValue baseValues[3];
         baseValues[0] = Value(m_argumentCount);
         baseValues[1] = m_name.string();
-        baseValues[2] = functionPrototype = m_useIntrinsicErrorPrototype
-            ? ctx->globalObject()->errorPrototype()
-            : prototypeTemplate()->instantiate(ctx);
+        if (m_useIntrinsicErrorPrototype) {
+            baseValues[2] = ctx->globalObject()->errorPrototype();
+#if defined(ESCARGOT_V8_COMPAT)
+        } else if (m_prototypeProvider) {
+            ExecutionState state(ctx);
+            auto* provider = m_prototypeProvider->instantiate(ctx)->asFunctionObject();
+            baseValues[2] = provider->getFunctionPrototype(state);
+#endif
+        } else {
+            if (!prototypeTemplate()->has(ctx->staticStrings().constructor.string())) {
+                prototypeTemplate()->set(ctx->staticStrings().constructor.string(), Value(), true, false, true);
+            }
+            ownPrototype = prototypeTemplate()->instantiate(ctx);
+            baseValues[2] = ownPrototype.value();
+        }
         constructObjectPropertyValues(ctx, baseValues, 3, objectPropertyValues);
     } else {
         // [length, name]
@@ -230,7 +259,8 @@ Object* FunctionTemplate::instantiate(Context* ctx, bool addToContextCache)
                                                                                             m_cachedObjectStructure.m_objectStructure, std::move(objectPropertyValues), NativeFunctionInfo(m_name, m_nativeFunctionData->m_nativeFunction, m_argumentCount, flags));
     result->setInternalSlotAsPointer(FunctionTemplate::BuiltinFunctionSlot::CallTemplateFunctionDataIndex, m_nativeFunctionData);
 
-    if (isConstructor() && !m_useIntrinsicErrorPrototype) {
+    if (ownPrototype) {
+        auto* functionPrototype = ownPrototype.value();
         // set `constructor` property in prototype object
         auto idx = prototypeTemplate()->cachedObjectStructure()->findProperty(ctx->staticStrings().constructor).first;
         functionPrototype->uncheckedSetOwnDataProperty(idx, result);
@@ -258,7 +288,7 @@ Object* FunctionTemplate::instantiate(Context* ctx, bool addToContextCache)
     if (addToContextCache) {
         instantiatedFunctionObjects.pushBack(std::make_pair(this, result));
     }
-    postProcessing(result);
+    postProcessing(ctx, result);
     return result;
 }
 } // namespace Escargot

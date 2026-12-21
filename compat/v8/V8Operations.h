@@ -94,11 +94,31 @@ public:
     static StringRef* isoString(ExecutionStateRef* state, DateObjectRef* date);
     static void cacheLazyProperty(ExecutionStateRef* state, ObjectRef* object, ValueRef* name,
                                   ObjectRef::NativeDataAccessorPropertyData* expected, ValueRef* value);
+    enum class Intrinsic { ArrayProto_entries,
+                           ArrayProto_forEach,
+                           ArrayProto_keys,
+                           ArrayProto_values,
+                           ArrayPrototype,
+                           AsyncIteratorPrototype,
+                           ErrorPrototype,
+                           IteratorPrototype,
+                           MapIteratorPrototype,
+                           ObjProto_valueOf,
+                           SetIteratorPrototype };
+    static TemplateRef* intrinsicTemplate(Intrinsic value);
+    using InstallPrivate = void (*)(ExecutionStateRef* state, ObjectRef* receiver, SymbolRef* key, ValueRef* value);
+    static void setPrivate(TemplateRef* target, SymbolRef* key, OptionalRef<ValueRef> value, OptionalRef<TemplateRef> nested, InstallPrivate install);
+
     enum class TemplateFlag { ImmutablePrototype,
                               Undetectable,
                               CodeLike,
                               NamedInterceptor,
                               IndexedInterceptor };
+    using ObjectCall = ValueRef* (*)(ExecutionStateRef*, ObjectRef*, size_t, ValueRef**, bool, void*);
+    static void setObjectCallHandler(ObjectTemplateRef* target, ObjectCall callback, void* data);
+    using LookupPrivate = OptionalRef<ValueRef> (*)(ExecutionStateRef*, ObjectRef*, SymbolRef*);
+    static void setGetterCache(FunctionTemplateRef* target, SymbolRef* key, LookupPrivate lookup);
+    static void setPrototypeProvider(FunctionTemplateRef* target, FunctionTemplateRef* provider);
     static void setTemplateFlag(ObjectTemplateRef* object, TemplateFlag flag);
     static bool hasTemplateFlag(ObjectTemplateRef* object, TemplateFlag flag);
     static bool hasFlag(ObjectRef* object, TemplateFlag flag);

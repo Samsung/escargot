@@ -123,6 +123,16 @@ protected:
     Optional<ObjectTemplate*> m_prototypeTemplate;
     Optional<ObjectTemplate*> m_instanceTemplate;
     Optional<FunctionTemplate*> m_parent;
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+    friend class FunctionTemplateNativeFunctionObject;
+    struct GetterCache : public gc {
+        SymbolRef* key;
+        OptionalRef<ValueRef> (*lookup)(ExecutionStateRef*, ObjectRef*, SymbolRef*);
+    };
+    Optional<GetterCache*> m_getterCache;
+    Optional<FunctionTemplate*> m_prototypeProvider;
+#endif
 };
 } // namespace Escargot
 

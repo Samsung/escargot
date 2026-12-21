@@ -84,6 +84,11 @@ public:
         return m_instanceExtraData;
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    struct InstanceInitializer : public gc {
+        virtual void initialize(Context* context, Object* receiver) = 0;
+    };
+#endif
     virtual Object* instantiate(Context* ctx) = 0;
     bool didInstantiate() const
     {
@@ -127,7 +132,7 @@ protected:
     void addNativeDataAccessorProperties(Template* other);
     CachedObjectStructure constructObjectStructure(Context* ctx, ObjectStructureItem* baseItems, size_t baseItemCount);
     void constructObjectPropertyValues(Context* ctx, const BasePropertyValue* baseItems, size_t baseItemCount, ObjectPropertyValueVector& objectPropertyValues);
-    void postProcessing(Object* instantiatedObject);
+    void postProcessing(Context* ctx, Object* instantiatedObject);
 
     Template()
         : m_instanceExtraData(nullptr)
@@ -141,6 +146,9 @@ protected:
     {
         GC_set_bit(desc, GC_WORD_OFFSET(Template, m_properties));
         GC_set_bit(desc, GC_WORD_OFFSET(Template, m_instanceExtraData));
+#if defined(ESCARGOT_V8_COMPAT)
+        GC_set_bit(desc, GC_WORD_OFFSET(Template, m_initializer));
+#endif
         GC_set_bit(desc, GC_WORD_OFFSET(Template, m_cachedObjectStructure.m_objectStructure));
     }
 
@@ -287,6 +295,10 @@ protected:
 
     // internally, property name is stored as ObjectStructurePropertyName because it only requires the size of `size_t` (4 or 8 bytes) which is memory-efficient
     Vector<std::pair<ObjectStructurePropertyName, TemplatePropertyData>, GCUtil::gc_malloc_allocator<std::pair<ObjectStructurePropertyName, TemplatePropertyData>>> m_properties;
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+    Optional<InstanceInitializer*> m_initializer;
+#endif
     void* m_instanceExtraData;
     CachedObjectStructure m_cachedObjectStructure;
 };

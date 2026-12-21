@@ -149,7 +149,11 @@ static Value callGetter(ExecutionState& state, JSGetterSetter* accessor, const V
         if (getter.isObject()) {
             auto* function = getter.asObject();
             if (function->isCallable()) {
+#if defined(ESCARGOT_V8_COMPAT)
+                return function->callAsGetter(state, receiver);
+#else
                 return function->call(state, receiver, 0, nullptr);
+#endif
             }
         }
     }

@@ -9621,6 +9621,87 @@ TEST_F(V8CompatSafety, TemplateDataBeforeTheFirstContext)
     EXPECT_EQ(script->Run(ctx).ToLocalChecked()->Int32Value(ctx).FromJust(), 42);
 }
 
+TEST_F(V8CompatSafety, TemplatePropertiesResolveInEachCreationContext)
+{
+    auto hidden = v8::Private::New(isolate(), str("hidden"));
+    auto child = v8::ObjectTemplate::New(isolate());
+    child->Set(isolate(), "id", v8::Integer::New(isolate(), 4));
+    auto shape = v8::ObjectTemplate::New(isolate());
+    shape->SetPrivate(hidden, child);
+    shape->SetIntrinsicDataProperty(str("each"), v8::kArrayProto_forEach,
+                                    static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontEnum));
+    for (auto target : { context, v8::Context::New(isolate()) }) {
+        v8::Context::Scope scope(target);
+        auto original = run("const each = Array.prototype.forEach; Array.prototype.forEach = null; each", target).ToLocalChecked();
+        auto first = shape->NewInstance(target).ToLocalChecked();
+        auto second = shape->NewInstance(target).ToLocalChecked();
+        EXPECT_TRUE(first->Get(target, str("each")).ToLocalChecked()->StrictEquals(original));
+        auto value = first->GetPrivate(target, hidden).ToLocalChecked();
+        ASSERT_TRUE(value->IsObject());
+        EXPECT_FALSE(second->GetPrivate(target, hidden).ToLocalChecked()->StrictEquals(value));
+        EXPECT_EQ(value.As<v8::Object>()->Get(target, str("id")).ToLocalChecked()->Int32Value(target).FromJust(), 4);
+        target->Global()->Set(target, str("item"), first).Check();
+        EXPECT_TRUE(run("Reflect.ownKeys(item).length === 1 && !Object.keys(item).length && !Reflect.set(item, 'each', 0)", target).ToLocalChecked()->IsTrue());
+    }
+}
+
+TEST_F(V8CompatSafety, SharedPrototypePreservesTemplateIdentity)
+{
+    auto provider = v8::FunctionTemplate::New(isolate());
+    provider->PrototypeTemplate()->Set(isolate(), "answer", v8::Integer::New(isolate(), 42));
+    auto consumer = v8::FunctionTemplate::New(isolate());
+    consumer->SetPrototypeProviderTemplate(provider);
+    expose("Consumer", consumer->GetFunction(context).ToLocalChecked());
+    expose("Provider", provider->GetFunction(context).ToLocalChecked());
+    auto item = eval("var value = new Consumer(); value");
+    EXPECT_TRUE(consumer->HasInstance(item));
+    EXPECT_FALSE(provider->HasInstance(item));
+    EXPECT_TRUE(eval("value.answer === 42 && value.constructor === Provider && value instanceof Provider && new Provider() instanceof Consumer")->IsTrue());
+}
+
+TEST_F(V8CompatSafety, GetterCacheUsesPrivateSlotOnlyOnPropertyReads)
+{
+    auto key = v8::Private::New(isolate());
+    auto getter = v8::FunctionTemplate::NewWithCache(isolate(), [](const v8::FunctionCallbackInfo<v8::Value>& info) { info.GetReturnValue().Set(42); }, key);
+    auto shape = v8::ObjectTemplate::New(isolate());
+    shape->SetAccessorProperty(str("result"), getter);
+    auto item = shape->NewInstance(context).ToLocalChecked();
+    item->SetPrivate(context, key, v8::Integer::New(isolate(), 7)).Check();
+    expose("item", item);
+    EXPECT_TRUE(eval("item.result === 7 && Object.create(item).result === 42")->IsTrue());
+    auto fn = getter->GetFunction(context).ToLocalChecked();
+    EXPECT_EQ(fn->Call(context, item, 0, nullptr).ToLocalChecked()->Int32Value(context).FromJust(), 42);
+    item->SetPrivate(context, key, v8::Undefined(isolate())).Check();
+    EXPECT_TRUE(item->Get(context, str("result")).ToLocalChecked()->IsUndefined());
+}
+
+TEST_F(V8CompatSafety, CallableObjectsUseTheObjectAsReceiverAndNewTarget)
+{
+    auto shape = v8::ObjectTemplate::New(isolate());
+    shape->SetInternalFieldCount(1);
+    shape->SetCallAsFunctionHandler([](const v8::FunctionCallbackInfo<v8::Value>& args) {
+        EXPECT_EQ(args.This()->InternalFieldCount(), 1);
+        EXPECT_TRUE(args.This()->GetInternalField(0)->StrictEquals(args.Data()));
+        if (args.IsConstructCall())
+            EXPECT_TRUE(args.NewTarget()->StrictEquals(args.This()));
+        else
+            EXPECT_TRUE(args.NewTarget()->IsUndefined());
+        if (args.Length())
+            args.GetReturnValue().Set(args[0]);
+        else
+            args.GetIsolate()->ThrowException(args.Data());
+    },
+                                    str("failure"));
+    auto item = shape->NewInstance(context).ToLocalChecked();
+    item->SetInternalField(0, str("failure"));
+    expose("item", item);
+    EXPECT_TRUE(item->IsFunction());
+    EXPECT_TRUE(item->IsConstructor());
+    EXPECT_TRUE(eval("typeof item === 'function' && !(item instanceof Function) && Object.prototype.toString.call(item) === '[object Object]'")->IsTrue());
+    EXPECT_TRUE(eval("Reflect.apply(item, {}, [3]) === 3 && new item(7) === 7")->IsTrue());
+    EXPECT_TRUE(eval("try { item() } catch (e) { e === 'failure' }")->IsTrue());
+}
+
 TEST_F(V8CompatSafety, JsonUsesIntrinsicsAndPreservesErrors)
 {
     eval("JSON.parse = JSON.stringify = () => { throw 'replaced' }");

@@ -334,10 +334,8 @@ Optional<ObjectFieldsData*> ensureObjectFields(Escargot::ObjectRef* object)
 Escargot::ValueRef* runFunctionCallback(Escargot::ExecutionStateRef* state,
                                         Escargot::ValueRef* thisValue, size_t argc,
                                         Escargot::ValueRef** argv,
-                                        Escargot::OptionalRef<Escargot::ObjectRef> newTarget)
+                                        Escargot::OptionalRef<Escargot::ObjectRef> newTarget, CallbackData* callbackData)
 {
-    Escargot::FunctionObjectRef* callee = state->resolveCallee().value();
-    CallbackData* callbackData = static_cast<CallbackData*>(callee->extraData());
     Isolate* isolate = callbackData->isolate;
     HandleScope scope(isolate);
     Local<Context> context = isolate->GetCurrentContext();
@@ -377,8 +375,7 @@ Escargot::ValueRef* runFunctionCallback(Escargot::ExecutionStateRef* state,
         state->throwException(exception.value());
         return Escargot::ValueRef::createUndefined();
     }
-    Escargot::ValueRef* result = info.result().value_or(Escargot::ValueRef::createUndefined());
-    return newTarget.hasValue() && !result->isObject() ? thisValue : result;
+    return info.result().value_or(Escargot::ValueRef::createUndefined());
 }
 
 Escargot::ValueRef* runFunctionTemplateCallback(
@@ -386,14 +383,15 @@ Escargot::ValueRef* runFunctionTemplateCallback(
     size_t argc, Escargot::ValueRef** argv,
     Escargot::OptionalRef<Escargot::ObjectRef> newTarget)
 {
+    auto* callbackData = static_cast<CallbackData*>(state->resolveCallee()->extraData());
     if (newTarget.hasValue() && thisValue->asObject()->extraData() == nullptr) {
-        auto* callbackData = static_cast<CallbackData*>(state->resolveCallee()->extraData());
         if (callbackData->functionTemplate.has_value()) {
             auto* instanceTemplate = ensureInstanceTemplate(callbackData->functionTemplate.value());
             thisValue->asObject()->setExtraData(instanceTemplate->instanceExtraData());
         }
     }
-    return runFunctionCallback(state, thisValue, argc, argv, newTarget);
+    auto* result = runFunctionCallback(state, thisValue, argc, argv, newTarget, callbackData);
+    return newTarget.hasValue() && !result->isObject() ? thisValue : result;
 }
 
 } // namespace
@@ -2572,8 +2570,20 @@ Local<ObjectTemplate> ObjectTemplate::New(Isolate* isolate)
 
 MaybeLocal<Object> ObjectTemplate::NewInstance(Local<Context> context)
 {
-    return context->GetIsolate()->makeLocal<Object>(
-        escargotObjectTemplate()->instantiate(context->escargotContext()));
+    return context->GetIsolate()->wrapValue(
+                                    escargotObjectTemplate()->instantiate(context->escargotContext()))
+        .As<Object>();
+}
+
+void ObjectTemplate::SetCallAsFunctionHandler(FunctionCallback callback, Local<Value> data)
+{
+    if (!callback)
+        return;
+    Escargot::V8Operations::setObjectCallHandler(escargotObjectTemplate(), [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* receiver, size_t argc, Escargot::ValueRef** argv, bool construct, void* payload) {
+            Escargot::OptionalRef<Escargot::ObjectRef> target;
+            if (construct)
+                target = receiver;
+            return runFunctionCallback(state, receiver, argc, argv, target, static_cast<CallbackData*>(payload)); }, makeCallbackData(owner(), callback, data));
 }
 
 void ObjectTemplate::SetInternalFieldCount(int count)
@@ -2639,6 +2649,23 @@ Local<FunctionTemplate> FunctionTemplate::New(Isolate* isolate,
     return isolate->makeLocal<FunctionTemplate>(reference);
 }
 
+Local<FunctionTemplate> FunctionTemplate::NewWithCache(Isolate* isolate, FunctionCallback callback,
+                                                       Local<Private> cacheProperty, Local<Value> data,
+                                                       Local<Signature> signature, int length, SideEffectType effects)
+{
+    if (cacheProperty.IsEmpty() || cacheProperty->owner() != isolate)
+        return {};
+    auto result = New(isolate, callback, data, signature, length, ConstructorBehavior::kAllow, effects);
+    Escargot::V8Operations::setGetterCache(result->escargotFunctionTemplate(), cacheProperty->m_key.get(),
+                                           [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* receiver, Escargot::SymbolRef* name) -> Escargot::OptionalRef<Escargot::ValueRef> {
+                                               auto slots = Isolate::GetCurrent()->privateProperties(state, receiver, false);
+                                               if (!slots.hasValue() || !slots.value()->has(state, name))
+                                                   return {};
+                                               return slots.value()->get(state, name);
+                                           });
+    return result;
+}
+
 void FunctionTemplate::SetCallHandler(FunctionCallback callback, Local<Value> data, SideEffectType)
 {
     auto* record = static_cast<CallbackData*>(escargotFunctionTemplate()->instanceExtraData());
@@ -2676,6 +2703,13 @@ void FunctionTemplate::Inherit(Local<FunctionTemplate> parent)
     escargotFunctionTemplate()->inherit(parent->escargotFunctionTemplate());
 }
 
+void FunctionTemplate::SetPrototypeProviderTemplate(Local<FunctionTemplate> provider)
+{
+    if (!provider.IsEmpty() && provider->owner() == owner()) {
+        Escargot::V8Operations::setPrototypeProvider(escargotFunctionTemplate(), provider->escargotFunctionTemplate());
+    }
+}
+
 void FunctionTemplate::SetLength(int length)
 {
     if (length >= 0) {
@@ -2693,14 +2727,57 @@ void FunctionTemplate::ReadOnlyPrototype()
     escargotFunctionTemplate()->readOnlyPrototype();
 }
 
-void FunctionTemplate::SetIntrinsicDataProperty(Local<Name> name,
-                                                Intrinsic intrinsic)
+void Template::SetIntrinsicDataProperty(Local<Name> name, Intrinsic intrinsic,
+                                        PropertyAttribute attributes)
 {
-    if (intrinsic == kErrorPrototype && !name.IsEmpty()
-        && name->escargotValue()->isString()
-        && name->escargotValue()->asString()->toStdUTF8String() == "prototype") {
-        escargotFunctionTemplate()->useIntrinsicErrorPrototype();
+    if (name.IsEmpty())
+        return;
+    auto* key = name->escargotValue();
+    if (IsFunctionTemplate() && intrinsic == kErrorPrototype && key->isString()
+        && key->asString()->toStdUTF8String() == "prototype") {
+        static_cast<FunctionTemplate*>(this)->escargotFunctionTemplate()->useIntrinsicErrorPrototype();
+        return;
     }
+    using Native = Escargot::V8Operations::Intrinsic;
+    static constexpr Native intrinsics[] = {
+        Native::ArrayProto_entries,
+        Native::ArrayProto_forEach,
+        Native::ArrayProto_keys,
+        Native::ArrayProto_values,
+        Native::ArrayPrototype,
+        Native::AsyncIteratorPrototype,
+        Native::ErrorPrototype,
+        Native::IteratorPrototype,
+        Native::MapIteratorPrototype,
+        Native::ObjProto_valueOf,
+        Native::SetIteratorPrototype
+    };
+    if (static_cast<size_t>(intrinsic) >= std::size(intrinsics))
+        return;
+    auto* entry = Escargot::V8Operations::intrinsicTemplate(intrinsics[intrinsic]);
+    escargotTemplate()->set(key, entry, !(attributes & ReadOnly), !(attributes & DontEnum),
+                            !(attributes & DontDelete));
+}
+
+void Template::SetPrivate(Local<Private> key, Local<Data> value, PropertyAttribute)
+{
+    if (key.IsEmpty() || value.IsEmpty() || key->owner() != owner() || value->owner() != owner())
+        return;
+    Escargot::OptionalRef<Escargot::ValueRef> plain;
+    Escargot::OptionalRef<Escargot::TemplateRef> nested;
+    if (value->IsValue())
+        plain = value.As<Value>()->escargotValue();
+    else if (value->IsFunctionTemplate() || value->IsObjectTemplate())
+        nested = value.As<Template>()->escargotTemplate();
+    else
+        return;
+    Escargot::V8Operations::setPrivate(escargotTemplate(), key->m_key.get(), plain, nested,
+                                       [](Escargot::ExecutionStateRef* state, Escargot::ObjectRef* target,
+                                          Escargot::SymbolRef* name, Escargot::ValueRef* property) {
+                                           auto slots = Isolate::GetCurrent()->privateProperties(state, target, true);
+                                           if (slots.hasValue())
+                                               slots.value()->set(state, name, property);
+                                       });
 }
 
 bool FunctionTemplate::HasInstance(Local<Value> value)

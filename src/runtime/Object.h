@@ -1304,6 +1304,13 @@ public:
     // the default implementations below simply throw the "not callable" / "not a constructor"
     // TypeError, so an uncallable Object needs no check at the call site
     virtual Value call(ExecutionState& state, const Value& thisValue, const size_t argc, Value* argv);
+#if defined(ESCARGOT_V8_COMPAT)
+    virtual bool isCallableTemplateObject() const { return false; }
+    virtual Value callAsGetter(ExecutionState& state, const Value& receiver)
+    {
+        return call(state, receiver, 0, nullptr);
+    }
+#endif
     virtual Value construct(ExecutionState& state, const size_t argc, Value* argv, Object* newTarget);
     virtual void callConstructor(ExecutionState& state, Object* receiver, const size_t argc, Value* argv, Object* newTarget);
 

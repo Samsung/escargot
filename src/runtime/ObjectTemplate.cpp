@@ -81,13 +81,37 @@ class ObjectWithPropertyHandler : public DerivedObject {
 public:
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
-    ObjectWithPropertyHandler(ObjectStructure* structure, ObjectPropertyValueVector&& values, Object* proto, ObjectTemplatePropertyHandlerData* namedData, ObjectTemplatePropertyHandlerData* indexedData)
+    ObjectWithPropertyHandler(ObjectStructure* structure, ObjectPropertyValueVector&& values, Object* proto, ObjectTemplate* source)
         : DerivedObject(structure, std::move(values), proto)
-        , m_namedPropertyHandler(namedData)
-        , m_indexedPropertyHandler(indexedData)
+        , m_namedPropertyHandler(source->m_namedPropertyHandler)
+        , m_indexedPropertyHandler(source->m_indexedPropertyHandler)
+#if defined(ESCARGOT_V8_COMPAT)
+        , m_callHandler(source->m_callHandler)
+#endif
     {
-        ASSERT(namedData || indexedData);
     }
+
+#if defined(ESCARGOT_V8_COMPAT)
+    bool isCallableTemplateObject() const override { return m_callHandler.hasValue(); }
+    bool isCallable() const override { return m_callHandler.hasValue(); }
+    bool isConstructor() const override { return m_callHandler.hasValue(); }
+
+    Value call(ExecutionState& state, const Value& receiver, size_t argc, Value* argv) override
+    {
+        auto handler = m_callHandler.get();
+        if (handler)
+            return handler->invoke(state, this, argc, argv, false);
+        return Object::call(state, receiver, argc, argv);
+    }
+
+    Value construct(ExecutionState& state, size_t argc, Value* argv, Object* newTarget) override
+    {
+        auto handler = m_callHandler.get();
+        if (handler)
+            return handler->invoke(state, this, argc, argv, true);
+        return Object::construct(state, argc, argv, newTarget);
+    }
+#endif
 
     virtual bool hasIndexedPropertyOutsideStructure() const override
     {
@@ -326,6 +350,9 @@ private:
     ObjectTemplatePropertyHandlerData* m_namedPropertyHandler;
     ObjectTemplatePropertyHandlerData* m_indexedPropertyHandler;
 #endif
+#if defined(ESCARGOT_V8_COMPAT)
+    CompressibleHeapPointer<ObjectTemplateCallHandler> m_callHandler;
+#endif
 };
 
 void* ObjectWithPropertyHandler::operator new(size_t size)
@@ -336,6 +363,9 @@ void* ObjectWithPropertyHandler::operator new(size_t size)
         fillCompressedGCDescriptor(bitmap);
         GC_set_bit(bitmap, offsetof(ObjectWithPropertyHandler, m_namedPropertyHandler) / 4);
         GC_set_bit(bitmap, offsetof(ObjectWithPropertyHandler, m_indexedPropertyHandler) / 4);
+#if defined(ESCARGOT_V8_COMPAT)
+        GC_set_bit(bitmap, offsetof(ObjectWithPropertyHandler, m_callHandler) / 4);
+#endif
         Heap::initializeCompressedType(Heap::CompressedType::ObjectWithPropertyHandler, size, bitmap, sizeof(ObjectWithPropertyHandler) / 4);
     }
     return Heap::mallocCompressed(Heap::CompressedType::ObjectWithPropertyHandler, size);
@@ -354,6 +384,9 @@ void* ObjectTemplate::operator new(size_t size)
         GC_set_bit(objBitmap, GC_WORD_OFFSET(ObjectTemplate, m_constructor));
         GC_set_bit(objBitmap, GC_WORD_OFFSET(ObjectTemplate, m_namedPropertyHandler));
         GC_set_bit(objBitmap, GC_WORD_OFFSET(ObjectTemplate, m_indexedPropertyHandler));
+#if defined(ESCARGOT_V8_COMPAT)
+        GC_set_bit(objBitmap, GC_WORD_OFFSET(ObjectTemplate, m_callHandler));
+#endif
         descr = GC_make_descriptor(objBitmap, GC_WORD_LEN(ObjectTemplate));
         typeInited = true;
     }
@@ -389,8 +422,12 @@ Object* ObjectTemplate::instantiate(Context* ctx)
         proto = ctx->globalObject()->objectPrototype();
     }
 
-    if (m_namedPropertyHandler || m_indexedPropertyHandler) {
-        result = new ObjectWithPropertyHandler(m_cachedObjectStructure.m_objectStructure, std::move(objectPropertyValues), proto, m_namedPropertyHandler, m_indexedPropertyHandler);
+    bool needsHandler = m_namedPropertyHandler || m_indexedPropertyHandler;
+#if defined(ESCARGOT_V8_COMPAT)
+    needsHandler |= m_callHandler.hasValue();
+#endif
+    if (needsHandler) {
+        result = new ObjectWithPropertyHandler(m_cachedObjectStructure.m_objectStructure, std::move(objectPropertyValues), proto, this);
     } else {
         result = new Object(m_cachedObjectStructure.m_objectStructure, std::move(objectPropertyValues), proto);
     }
@@ -405,12 +442,16 @@ Object* ObjectTemplate::instantiate(Context* ctx)
         metadata->m_hasIndexedInterceptor = m_indexedPropertyHandler != nullptr;
     }
 #endif
-    postProcessing(result);
+    postProcessing(ctx, result);
     return result;
 }
 
 bool ObjectTemplate::installTo(Context* ctx, Object* target)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    if (m_initializer)
+        m_initializer->initialize(ctx, target);
+#endif
     if (!m_properties.size()) {
         return true;
     }

@@ -2688,7 +2688,10 @@ void GlobalObject::installArray(ExecutionState& state)
     m_array->defineBuiltinFunction(state, state.context()->staticStrings().of, builtinArrayOf, 0);
 
     m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().concat, builtinArrayConcat, 1);
-    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().forEach, builtinArrayForEach, 1);
+#if defined(ESCARGOT_V8_COMPAT)
+    m_arrayPrototypeForEach =
+#endif
+        m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().forEach, builtinArrayForEach, 1);
     m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().indexOf, builtinArrayIndexOf, 1);
     m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().lastIndexOf, builtinArrayLastIndexOf, 1);
     m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().join, builtinArrayJoin, 1);
@@ -2715,7 +2718,10 @@ void GlobalObject::installArray(ExecutionState& state)
     m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().some, builtinArraySome, 1);
     m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().toLocaleString, builtinArrayToLocaleString, 0);
     m_arrayPrototype->defineBuiltinFunction(state, AtomicString::fromLiteral(state, "unshift"), builtinArrayUnshift, 1);
-    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().keys, builtinArrayKeys, 0);
+#if defined(ESCARGOT_V8_COMPAT)
+    m_arrayPrototypeKeys =
+#endif
+        m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().keys, builtinArrayKeys, 0);
     m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().find, builtinArrayFind, 1);
     m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().findIndex, builtinArrayFindIndex, 1);
     m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().copyWithin, builtinArrayCopyWithin, 2);
@@ -2755,7 +2761,10 @@ void GlobalObject::installArray(ExecutionState& state)
                                               ObjectPropertyDescriptor(values,
                                                                        (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
-    m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().entries, builtinArrayEntries, 0);
+#if defined(ESCARGOT_V8_COMPAT)
+    m_arrayPrototypeEntries =
+#endif
+        m_arrayPrototype->defineBuiltinFunction(state, state.context()->staticStrings().entries, builtinArrayEntries, 0);
 
     m_arrayPrototype->directDefineOwnProperty(state, ObjectPropertyName(state.context()->vmInstance()->globalSymbols().unscopables),
                                               ObjectPropertyDescriptor(blackList, ObjectPropertyDescriptor::ConfigurablePresent));

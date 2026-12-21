@@ -30,6 +30,13 @@ class FunctionTemplate;
 class ObjectTemplatePropertyHandlerData;
 struct ObjectTemplatePropertyHandlerConfiguration;
 
+#if defined(ESCARGOT_V8_COMPAT)
+class ObjectTemplateCallHandler : public gc {
+public:
+    virtual Value invoke(ExecutionState& state, Object* receiver, size_t argc, Value* argv, bool construct) = 0;
+};
+#endif
+
 class ObjectTemplate : public Template {
 public:
     ObjectTemplate(Optional<FunctionTemplate*> constructor = nullptr);
@@ -55,6 +62,7 @@ public:
 
 #if defined(ESCARGOT_V8_COMPAT)
     void markAsUndetectable() { m_undetectable = true; }
+    void setCallHandler(ObjectTemplateCallHandler* handler) { m_callHandler = handler; }
     void setImmutablePrototype() { m_immutablePrototype = true; }
     void setCodeLike() { m_codeLike = true; }
     bool isImmutablePrototype() const { return m_immutablePrototype; }
@@ -67,10 +75,12 @@ public:
     void removeIndexedPropertyHandler();
 
 private:
+    friend class ObjectWithPropertyHandler;
     Optional<FunctionTemplate*> m_constructor;
     ObjectTemplatePropertyHandlerData* m_namedPropertyHandler;
     ObjectTemplatePropertyHandlerData* m_indexedPropertyHandler;
 #if defined(ESCARGOT_V8_COMPAT)
+    Optional<ObjectTemplateCallHandler*> m_callHandler;
     bool m_undetectable = false;
     bool m_immutablePrototype = false;
     bool m_codeLike = false;

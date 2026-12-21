@@ -615,6 +615,8 @@ public:
 
 private:
     friend class Object;
+    friend class Template;
+    friend class FunctionTemplate;
     mutable Escargot::PersistentRefHolder<Escargot::SymbolRef> m_key;
 };
 
@@ -1482,16 +1484,28 @@ struct PropertyHandlerConfiguration {
 using NamedPropertyHandlerConfiguration = PropertyHandlerConfiguration<Local<Name>>;
 using IndexedPropertyHandlerConfiguration = PropertyHandlerConfiguration<uint32_t>;
 
-enum Intrinsic { kErrorPrototype };
+enum Intrinsic { kArrayProto_entries,
+                 kArrayProto_forEach,
+                 kArrayProto_keys,
+                 kArrayProto_values,
+                 kArrayPrototype,
+                 kAsyncIteratorPrototype,
+                 kErrorPrototype,
+                 kIteratorPrototype,
+                 kMapIteratorPrototype,
+                 kObjProto_valueOf,
+                 kSetIteratorPrototype };
 
 class Template : public Data {
 public:
     Escargot::TemplateRef* escargotTemplate() const { return m_template.get(); }
     template <typename T>
-    void Set(Isolate* isolate, const char* name, Local<T> value)
+    void Set(Isolate* isolate, const char* name, Local<T> value, PropertyAttribute attributes = None)
     {
-        Set(String::NewFromUtf8(isolate, name, NewStringType::kInternalized).ToLocalChecked(), value);
+        Set(String::NewFromUtf8(isolate, name, NewStringType::kInternalized).ToLocalChecked(), value, attributes);
     }
+    void SetPrivate(Local<Private> name, Local<Data> value, PropertyAttribute attributes = None);
+    void SetIntrinsicDataProperty(Local<Name> name, Intrinsic intrinsic, PropertyAttribute attributes = None);
     void Set(Local<Name> name, Local<Data> value, PropertyAttribute attributes = None);
     void SetNativeDataProperty(Local<Name> name, AccessorNameGetterCallback getter,
                                AccessorNameSetterCallback setter = nullptr, Local<Value> data = {},
@@ -1538,6 +1552,7 @@ public:
                      AccessControl settings = DEFAULT, PropertyAttribute attributes = None);
     void SetHandler(const NamedPropertyHandlerConfiguration& configuration);
     void SetHandler(const IndexedPropertyHandlerConfiguration& configuration);
+    void SetCallAsFunctionHandler(FunctionCallback callback, Local<Value> data = {});
     void SetInternalFieldCount(int count);
     int InternalFieldCount() const;
     Escargot::ObjectTemplateRef* escargotObjectTemplate() const;
@@ -1557,6 +1572,10 @@ public:
                                        int length = 0,
                                        ConstructorBehavior behavior = ConstructorBehavior::kAllow,
                                        SideEffectType effects = SideEffectType::kHasSideEffect);
+    static Local<FunctionTemplate> NewWithCache(Isolate* isolate, FunctionCallback callback,
+                                                Local<Private> cacheProperty, Local<Value> data = {},
+                                                Local<Signature> signature = {}, int length = 0,
+                                                SideEffectType effects = SideEffectType::kHasSideEffect);
     void SetCallHandler(FunctionCallback callback, Local<Value> data = {},
                         SideEffectType effects = SideEffectType::kHasSideEffect);
     MaybeLocal<Function> GetFunction(Local<Context> context);
@@ -1566,8 +1585,8 @@ public:
     void SetLength(int length);
     void ReadOnlyPrototype();
     void Inherit(Local<FunctionTemplate> parent);
+    void SetPrototypeProviderTemplate(Local<FunctionTemplate> provider);
     void RemovePrototype();
-    void SetIntrinsicDataProperty(Local<Name> name, Intrinsic intrinsic);
     bool HasInstance(Local<Value> value);
     Escargot::FunctionTemplateRef* escargotFunctionTemplate() const;
 };
@@ -1932,6 +1951,8 @@ private:
     void registerExternalString(Escargot::StringRef* string, String::ExternalStringResourceBase* resource);
     Optional<String::ExternalStringResourceBase*> externalResource(Escargot::StringRef* string);
     static void finalizeExternalString(void* target, void* data);
+    friend class Template;
+    friend class FunctionTemplate;
     friend class Private;
     Escargot::SymbolRef* apiSymbol(Local<String> name, bool isPrivate);
     Escargot::OptionalRef<Escargot::MapObjectRef> privateProperties(Escargot::ExecutionStateRef* state,

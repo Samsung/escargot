@@ -25,6 +25,7 @@
 #include "runtime/ArrayObject.h"
 #include "runtime/ArrayBufferObject.h"
 #include "runtime/ObjectTemplate.h"
+#include "runtime/FunctionTemplate.h"
 #include "runtime/KeyedCollectionHashIndex.h"
 #include "runtime/MapObject.h"
 #include "runtime/SetObject.h"
@@ -435,6 +436,151 @@ size_t V8Operations::viewOffset(ArrayBufferViewRef* view)
 {
     auto* native = toImpl(view);
     return native->buffer()->isDetachedBuffer() ? 0 : native->originalByteOffset();
+}
+
+// Intrinsic properties share the ordinary template property layout, but
+// resolve their values in the realm that is instantiating the template.
+class V8IntrinsicTemplate final : public Template {
+public:
+    using Intrinsic = V8Operations::Intrinsic;
+    explicit V8IntrinsicTemplate(Intrinsic value)
+        : m_intrinsic(value)
+    {
+    }
+
+    Object* instantiate(Context* ctx) override
+    {
+        auto* global = ctx->globalObject();
+        switch (m_intrinsic) {
+        case Intrinsic::ArrayProto_entries:
+            return global->arrayPrototypeEntries();
+        case Intrinsic::ArrayProto_forEach:
+            return global->arrayPrototypeForEach();
+        case Intrinsic::ArrayProto_keys:
+            return global->arrayPrototypeKeys();
+        case Intrinsic::ArrayProto_values:
+            return global->arrayPrototypeValues();
+        case Intrinsic::ArrayPrototype:
+            return global->arrayPrototype();
+        case Intrinsic::AsyncIteratorPrototype:
+            return global->asyncIteratorPrototype();
+        case Intrinsic::ErrorPrototype:
+            return global->errorPrototype();
+        case Intrinsic::IteratorPrototype:
+            return global->iteratorPrototype();
+        case Intrinsic::MapIteratorPrototype:
+            return global->mapIteratorPrototype();
+        case Intrinsic::ObjProto_valueOf:
+            return global->objectPrototypeValueOf();
+        case Intrinsic::SetIteratorPrototype:
+            return global->setIteratorPrototype();
+        }
+        RELEASE_ASSERT_NOT_REACHED();
+    }
+
+private:
+    Intrinsic m_intrinsic;
+};
+
+TemplateRef* V8Operations::intrinsicTemplate(Intrinsic value)
+{
+    return toRef(static_cast<Template*>(new V8IntrinsicTemplate(value)));
+}
+
+class V8PrivateProperties final : public Template::InstanceInitializer {
+public:
+    struct Property {
+        Symbol* key;
+        Value value;
+        Optional<Template*> nested;
+    };
+
+    explicit V8PrivateProperties(V8Operations::InstallPrivate callback)
+        : m_install(callback)
+    {
+    }
+
+    void put(Property property)
+    {
+        for (auto& current : m_properties) {
+            if (current.key == property.key) {
+                current = property;
+                return;
+            }
+        }
+        m_properties.pushBack(property);
+    }
+
+    void initialize(Context* context, Object* receiver) override
+    {
+        ExecutionState state(context);
+        for (auto& property : m_properties) {
+            Value value = property.nested ? Value(property.nested->instantiate(context)) : property.value;
+            m_install(toRef(&state), toRef(receiver), toRef(property.key), toRef(value));
+        }
+    }
+
+private:
+    V8Operations::InstallPrivate m_install;
+    Vector<Property, GCUtil::gc_malloc_allocator<Property>> m_properties;
+};
+
+void V8Operations::setPrivate(TemplateRef* target, SymbolRef* key, OptionalRef<ValueRef> value,
+                              OptionalRef<TemplateRef> nested, InstallPrivate install)
+{
+    auto& initializer = toImpl(target)->m_initializer;
+    if (!initializer)
+        initializer = new V8PrivateProperties(install);
+    auto* slots = static_cast<V8PrivateProperties*>(initializer.value());
+    slots->put({ toImpl(key), value ? toImpl(value.value()) : Value(),
+                 nested ? Optional<Template*>(toImpl(nested.value())) : Optional<Template*>() });
+}
+
+class V8ObjectCallHandler final : public ObjectTemplateCallHandler {
+public:
+    V8ObjectCallHandler(V8Operations::ObjectCall callback, void* data)
+        : m_callback(callback)
+        , m_data(data)
+    {
+    }
+
+    Value invoke(ExecutionState& state, Object* receiver, size_t argc, Value* argv, bool construct) override
+    {
+        auto** args = ALLOCA(sizeof(ValueRef*) * argc, ValueRef*);
+        for (size_t i = 0; i < argc; ++i)
+            args[i] = toRef(argv[i]);
+        return toImpl(m_callback(toRef(&state), toRef(receiver), argc, args, construct, m_data));
+    }
+
+private:
+    V8Operations::ObjectCall m_callback;
+    void* m_data;
+};
+
+void V8Operations::setObjectCallHandler(ObjectTemplateRef* target, ObjectCall callback, void* data)
+{
+    toImpl(target)->setCallHandler(new V8ObjectCallHandler(callback, data));
+}
+
+void V8Operations::setGetterCache(FunctionTemplateRef* target, SymbolRef* key, LookupPrivate lookup)
+{
+    auto* cache = new FunctionTemplate::GetterCache();
+    cache->key = key;
+    cache->lookup = lookup;
+    toImpl(target)->m_getterCache = cache;
+}
+
+void V8Operations::setPrototypeProvider(FunctionTemplateRef* target, FunctionTemplateRef* provider)
+{
+    auto* function = toImpl(target);
+    auto* source = toImpl(provider);
+    if (function->m_prototypeTemplate || function->parent() || !source->isConstructor())
+        return;
+    for (Optional<FunctionTemplate*> cursor(source); cursor; cursor = cursor->m_prototypeProvider) {
+        if (cursor.value() == function)
+            return;
+    }
+    function->m_prototypeProvider = source;
 }
 
 void V8Operations::setTemplateFlag(ObjectTemplateRef* object, TemplateFlag flag)

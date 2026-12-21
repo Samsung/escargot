@@ -137,6 +137,10 @@ static Value builtinObjectToString(ExecutionState& state, Value thisValue, size_
     } else if (thisObject->isArgumentsObject()) {
         return strings->lazyObjectArgumentsToString().string();
     } else if (thisObject->isCallable()) {
+#if defined(ESCARGOT_V8_COMPAT)
+        if (thisObject->isCallableTemplateObject())
+            return strings->lazyObjectObjectToString().string();
+#endif
         return strings->lazyObjectFunctionToString().string();
     } else if (thisObject->isErrorObject()) {
         return strings->lazyObjectErrorToString().string();
@@ -880,8 +884,12 @@ void GlobalObject::installObject(ExecutionState& state)
                                                ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings.toString, builtinObjectToString, 0, NativeFunctionInfo::Strict)),
                                                                         (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
+    auto* valueOf = new NativeFunctionObject(state, NativeFunctionInfo(strings.valueOf, builtinObjectValueOf, 0, NativeFunctionInfo::Strict));
+#if defined(ESCARGOT_V8_COMPAT)
+    m_objectPrototypeValueOf = valueOf;
+#endif
     m_objectPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings.valueOf),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings.valueOf, builtinObjectValueOf, 0, NativeFunctionInfo::Strict)),
+                                               ObjectPropertyDescriptor(valueOf,
                                                                         (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
     // ES2017 Object.values
