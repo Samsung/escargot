@@ -6704,7 +6704,11 @@ TEST(Evaluator, ScriptHostDefinedData)
                     ? static_cast<ValueRef*>(script->hostDefinedData())
                     : ValueRef::createUndefined(); }, 0, true, false);
         context->globalObject()->defineDataProperty(state, name, FunctionObjectRef::create(state, info), true, true, true);
-        auto* source = StringRef::createFromASCII("(function() { return activeScriptData().sentinel; })()");
+        auto* source = StringRef::createFromASCII(R"JS(
+            (function() { return activeScriptData().sentinel; })()
+                + Function("return activeScriptData().sentinel")()
+                + (0, eval)("activeScriptData().sentinel")
+        )JS");
         auto script = context->scriptParser()->initializeScript(source, StringRef::emptyString()).script.value();
         EXPECT_EQ(script->hostDefinedData(), nullptr);
         auto data = ObjectRef::create(state);
@@ -6714,7 +6718,7 @@ TEST(Evaluator, ScriptHostDefinedData)
         return script->execute(state);
     });
     ASSERT_TRUE(result.isSuccessful());
-    EXPECT_EQ(result.result->asInt32(), 42);
+    EXPECT_EQ(result.result->asInt32(), 126);
 }
 
 TEST(Evaluator, MathPowNegativeSubnormalBase)
