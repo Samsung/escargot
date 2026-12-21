@@ -142,28 +142,6 @@ using BasicTracedReference = TracedGlobal<T, true>;
 template <typename T>
 using TracedReference = BasicTracedReference<T>;
 
-namespace internal {
-// Node-API passes Locals through a single pointer-sized slot and copies the
-// slot as bytes. A separate engagement flag would change that representation.
-template <typename T>
-class Optional;
-
-template <typename T>
-class Optional<T*> {
-public:
-    constexpr Optional() = default;
-    constexpr explicit Optional(T* ptr)
-        : m_ptr(ptr)
-    {
-    }
-    constexpr T* unwrap() const { return m_ptr; }
-    T** receive() { return &m_ptr; }
-
-private:
-    T* m_ptr = nullptr;
-};
-} // namespace internal
-
 class Data;
 
 template <typename T>

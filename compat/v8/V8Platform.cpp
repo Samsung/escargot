@@ -188,33 +188,6 @@ private:
     std::vector<std::unique_ptr<IdleTask>> m_idleTasks;
 };
 
-class DefaultTracingController final : public TracingController {
-public:
-    const uint8_t* GetCategoryGroupEnabled(const char*) override { return &m_disabled; }
-    uint64_t AddTraceEvent(char, const uint8_t*, const char*, const char*,
-                           uint64_t, uint64_t, int32_t, const char**,
-                           const uint8_t*, const uint64_t*,
-                           std::unique_ptr<ConvertableToTraceFormat>*,
-                           unsigned int) override
-    {
-        return 0;
-    }
-    uint64_t AddTraceEventWithTimestamp(
-        char, const uint8_t*, const char*, const char*, uint64_t, uint64_t,
-        int32_t, const char**, const uint8_t*, const uint64_t*,
-        std::unique_ptr<ConvertableToTraceFormat>*, unsigned int,
-        int64_t) override
-    {
-        return 0;
-    }
-    void UpdateTraceEventDuration(const uint8_t*, const char*, uint64_t) override {}
-    void AddTraceStateObserver(TraceStateObserver*) override {}
-    void RemoveTraceStateObserver(TraceStateObserver*) override {}
-
-private:
-    uint8_t m_disabled = 0;
-};
-
 // A queued task holds only a weak reference. Once it starts, the worker
 // owns the job until Run returns, even after CancelAndDetach drops the handle.
 class JobState final : public std::enable_shared_from_this<JobState> {
@@ -641,19 +614,26 @@ std::unordered_map<Platform*, DefaultPlatform*> g_platforms;
 class DefaultPlatform final : public Platform {
 public:
     DefaultPlatform(int workerCount, bool idle,
-                    std::unique_ptr<TracingController> tracingController)
-        : m_workerCount(std::clamp(workerCount, 1, 8))
+                    std::unique_ptr<TracingController> tracingController,
+                    PriorityMode priorityMode = PriorityMode::kDontApply)
+        : m_workerCount(workerCount)
         , m_tracingController(std::move(tracingController))
         , m_idle(idle)
     {
         if (!m_tracingController) {
-            m_tracingController.reset(new DefaultTracingController());
+            m_tracingController.reset(new tracing::TracingController());
         }
-        for (int i = 0; i < m_workerCount; ++i) {
-            m_workers.emplace_back([this] {
-                while (auto task = m_workerQueue.take(true))
-                    task->Run();
-            });
+        // With distinct pools a blocked best-effort task cannot starve
+        // user-blocking work, even on a one-worker platform.
+        int groups = priorityMode == PriorityMode::kApply ? 3 : 1;
+        for (int group = 0; m_workerCount && group < groups; ++group) {
+            auto& queue = m_workerQueues.emplace_back(std::make_unique<TaskQueue>());
+            for (int i = 0; i < m_workerCount; ++i) {
+                m_workers.emplace_back([tasks = queue.get()] {
+                    while (auto task = tasks->take(true))
+                        task->Run();
+                });
+            }
         }
         std::lock_guard<std::mutex> lock(g_platformsMutex);
         g_platforms[this] = this;
@@ -664,7 +644,8 @@ public:
             std::lock_guard<std::mutex> lock(g_platformsMutex);
             g_platforms.erase(this);
         }
-        m_workerQueue.shutdown();
+        for (auto& queue : m_workerQueues)
+            queue->shutdown();
         for (auto& worker : m_workers)
             worker.join();
         for (auto& entry : m_runners)
@@ -700,16 +681,16 @@ public:
         removed->shutdown();
     }
 #if defined(ESCARGOT_V8_COMPAT_COBALT)
-    void CallOnWorkerThread(std::unique_ptr<Task> task) override { m_workerQueue.post(std::move(task), 0); }
-    void CallDelayedOnWorkerThread(std::unique_ptr<Task> task, double delay) override { m_workerQueue.post(std::move(task), delay); }
+    void CallOnWorkerThread(std::unique_ptr<Task> task) override { postWorkerTask(TaskPriority::kUserVisible, std::move(task), 0); }
+    void CallDelayedOnWorkerThread(std::unique_ptr<Task> task, double delay) override { postWorkerTask(TaskPriority::kUserVisible, std::move(task), delay); }
 #endif
     void PostTaskOnWorkerThreadImpl(TaskPriority priority, std::unique_ptr<Task> task, const SourceLocation&) override
     {
-        m_workerQueue.post(std::move(task), 0, false, priority);
+        postWorkerTask(priority, std::move(task), 0);
     }
     void PostDelayedTaskOnWorkerThreadImpl(TaskPriority priority, std::unique_ptr<Task> task, double delay, const SourceLocation&) override
     {
-        m_workerQueue.post(std::move(task), delay, false, priority);
+        postWorkerTask(priority, std::move(task), delay);
     }
     bool IdleTasksEnabled(Isolate*) override { return m_idle; }
     double MonotonicallyIncreasingTime() override
@@ -733,10 +714,17 @@ private:
 #if defined(__linux__)
     LinuxPageAllocator m_pageAllocator;
 #endif
+    void postWorkerTask(TaskPriority priority, std::unique_ptr<Task> task, double delay)
+    {
+        if (m_workerQueues.empty())
+            return;
+        size_t index = m_workerQueues.size() == 1 ? 0 : static_cast<size_t>(priority);
+        m_workerQueues[index]->post(std::move(task), delay, false, priority);
+    }
     int m_workerCount;
     std::unique_ptr<TracingController> m_tracingController;
     bool m_idle;
-    TaskQueue m_workerQueue;
+    std::vector<std::unique_ptr<TaskQueue>> m_workerQueues;
     std::vector<std::thread> m_workers;
     std::mutex m_runnersMutex;
     std::unordered_map<Isolate*, std::shared_ptr<DefaultTaskRunner>> m_runners;
@@ -746,12 +734,18 @@ private:
 
 std::unique_ptr<Platform> NewDefaultPlatform(
     int threadPoolSize, IdleTaskSupport idleTaskSupport, InProcessStackDumping,
+    std::unique_ptr<TracingController> tracingController, PriorityMode priorityMode)
+{
+    return std::make_unique<DefaultPlatform>(std::clamp(threadPoolSize, 1, 8),
+                                             idleTaskSupport == IdleTaskSupport::kEnabled,
+                                             std::move(tracingController), priorityMode);
+}
+
+std::unique_ptr<Platform> NewSingleThreadedDefaultPlatform(
+    IdleTaskSupport idleTaskSupport, InProcessStackDumping,
     std::unique_ptr<TracingController> tracingController)
 {
-    return std::unique_ptr<Platform>(
-        new DefaultPlatform(threadPoolSize == 0 ? 1 : threadPoolSize,
-                            idleTaskSupport == IdleTaskSupport::kEnabled,
-                            std::move(tracingController)));
+    return std::make_unique<DefaultPlatform>(0, idleTaskSupport == IdleTaskSupport::kEnabled, std::move(tracingController));
 }
 
 std::unique_ptr<JobHandle> NewDefaultJobHandle(
@@ -803,189 +797,6 @@ void NotifyIsolateShutdown(Platform* platform, Isolate* isolate)
     if (owner.has_value())
         owner.value()->shutdownIsolate(isolate);
 }
-
-namespace tracing {
-namespace {
-
-void writeEscaped(std::ostream& stream, const std::string& value)
-{
-    for (unsigned char character : value) {
-        switch (character) {
-        case '"':
-            stream << "\\\"";
-            break;
-        case '\\':
-            stream << "\\\\";
-            break;
-        case '\n':
-            stream << "\\n";
-            break;
-        case '\r':
-            stream << "\\r";
-            break;
-        case '\t':
-            stream << "\\t";
-            break;
-        default:
-            stream << static_cast<char>(character);
-            break;
-        }
-    }
-}
-
-class JSONTraceWriter final : public TraceWriter {
-public:
-    explicit JSONTraceWriter(std::ostream& stream)
-        : m_stream(stream)
-    {
-    }
-    void AppendTraceEvent(TraceObject* event) override
-    {
-        m_stream << "{\"name\":\"";
-        writeEscaped(m_stream, event->name);
-        m_stream << "\",\"cat\":\"";
-        writeEscaped(m_stream, event->category);
-        m_stream << "\",\"ph\":\"" << event->phase << "\",\"id\":"
-                 << event->id << ",\"ts\":" << event->timestamp << '}';
-    }
-    void Flush() override { m_stream.flush(); }
-
-private:
-    std::ostream& m_stream;
-};
-
-} // namespace
-
-TraceWriter* TraceWriter::CreateJSONTraceWriter(std::ostream& stream)
-{
-    return new JSONTraceWriter(stream);
-}
-
-TraceBuffer* TraceBuffer::CreateTraceBufferRingBuffer(size_t,
-                                                      TraceWriter* writer)
-{
-    return new TraceBuffer(writer);
-}
-
-TraceBuffer::TraceBuffer(TraceWriter* writer)
-    : m_writer(writer)
-{
-}
-
-void TraceBuffer::Add(TraceObject* event)
-{
-    if (m_writer) {
-        m_writer->AppendTraceEvent(event);
-    }
-}
-
-void TraceBuffer::Flush()
-{
-    if (m_writer) {
-        m_writer->Flush();
-    }
-}
-
-TraceConfig* TraceConfig::CreateDefaultTraceConfig()
-{
-    return new TraceConfig();
-}
-
-void TraceConfig::AddIncludedCategory(const char* category)
-{
-    if (category != nullptr) {
-        m_categories.emplace_back(category);
-    }
-}
-
-void TracingController::Initialize(TraceBuffer* buffer)
-{
-    m_buffer.reset(buffer);
-}
-
-void TracingController::StartTracing(TraceConfig* config)
-{
-    m_config.reset(config);
-    m_enabled = 1;
-    for (TraceStateObserver* observer : m_observers) {
-        observer->OnTraceEnabled();
-    }
-}
-
-void TracingController::StopTracing()
-{
-    m_enabled = 0;
-    if (m_buffer) {
-        m_buffer->Flush();
-    }
-    for (TraceStateObserver* observer : m_observers) {
-        observer->OnTraceDisabled();
-    }
-}
-
-const uint8_t* TracingController::GetCategoryGroupEnabled(const char* name)
-{
-    if (!m_config || name == nullptr
-        || (std::find(m_config->categories().begin(),
-                      m_config->categories().end(), name)
-            == m_config->categories().end())) {
-        static const uint8_t disabled = 0;
-        return &disabled;
-    }
-    return &m_enabled;
-}
-
-uint64_t TracingController::AddTraceEvent(
-    char phase, const uint8_t* enabled, const char* name, const char* scope,
-    uint64_t id, uint64_t bindId, int32_t numArgs, const char** argNames,
-    const uint8_t* argTypes, const uint64_t* argValues,
-    std::unique_ptr<ConvertableToTraceFormat>* argConvertables,
-    unsigned int flags)
-{
-    int64_t timestamp = std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch())
-                            .count();
-    return AddTraceEventWithTimestamp(
-        phase, enabled, name, scope, id, bindId, numArgs, argNames,
-        argTypes, argValues, argConvertables, flags, timestamp);
-}
-
-uint64_t TracingController::AddTraceEventWithTimestamp(
-    char phase, const uint8_t* enabled, const char* name, const char* scope,
-    uint64_t id, uint64_t, int32_t, const char**, const uint8_t*,
-    const uint64_t*, std::unique_ptr<ConvertableToTraceFormat>*,
-    unsigned int, int64_t timestamp)
-{
-    if (enabled == nullptr || *enabled == 0 || !m_buffer) {
-        return 0;
-    }
-    TraceObject event;
-    event.phase = phase;
-    event.name = name == nullptr ? "" : name;
-    event.category = scope == nullptr ? "" : scope;
-    event.id = id;
-    event.timestamp = timestamp;
-    m_buffer->Add(&event);
-    return m_nextHandle++;
-}
-
-void TracingController::UpdateTraceEventDuration(const uint8_t*,
-                                                 const char*, uint64_t)
-{
-}
-
-void TracingController::AddTraceStateObserver(TraceStateObserver* observer)
-{
-    m_observers.push_back(observer);
-}
-
-void TracingController::RemoveTraceStateObserver(TraceStateObserver* observer)
-{
-    m_observers.erase(std::remove(m_observers.begin(), m_observers.end(), observer),
-                      m_observers.end());
-}
-
-} // namespace tracing
 
 } // namespace platform
 

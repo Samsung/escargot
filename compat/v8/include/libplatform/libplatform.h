@@ -19,6 +19,9 @@ enum class IdleTaskSupport { kDisabled,
 enum class InProcessStackDumping { kDisabled,
                                    kEnabled };
 
+enum class PriorityMode : bool { kDontApply,
+                                 kApply };
+
 enum class MessageLoopBehavior { kDoNotWait,
                                  kWaitForWork };
 bool PumpMessageLoop(Platform* platform, Isolate* isolate,
@@ -28,6 +31,12 @@ void NotifyIsolateShutdown(Platform* platform, Isolate* isolate);
 
 std::unique_ptr<Platform> NewDefaultPlatform(
     int threadPoolSize = 0,
+    IdleTaskSupport idleTaskSupport = IdleTaskSupport::kDisabled,
+    InProcessStackDumping stackDumping = InProcessStackDumping::kDisabled,
+    std::unique_ptr<TracingController> tracingController = nullptr,
+    PriorityMode priorityMode = PriorityMode::kDontApply);
+
+std::unique_ptr<Platform> NewSingleThreadedDefaultPlatform(
     IdleTaskSupport idleTaskSupport = IdleTaskSupport::kDisabled,
     InProcessStackDumping stackDumping = InProcessStackDumping::kDisabled,
     std::unique_ptr<TracingController> tracingController = nullptr);

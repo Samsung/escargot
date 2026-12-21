@@ -34,9 +34,11 @@ using namespace Escargot;
 #include "v8-profiler.h"
 #include "v8.h"
 #include "libplatform/libplatform.h"
+#include "libplatform/v8-tracing.h"
 #include <atomic>
 #include <cstring>
 #include <future>
+#include <sstream>
 #include <optional>
 #endif
 
@@ -13283,6 +13285,93 @@ public:
 private:
     std::function<void()> m_run;
 };
+
+TEST_F(V8CompatSafety, TracingRetainsCopiedArgumentsAndUpdatesCompletedEvents)
+{
+    namespace tracing = v8::platform::tracing;
+    struct Controller final : tracing::TracingController {
+        int64_t CurrentTimestampMicroseconds() override { return clock; }
+        int64_t CurrentCpuTimestampMicroseconds() override { return clock / 2; }
+        int64_t clock = 12;
+    };
+    std::ostringstream json;
+    {
+        Controller controller;
+        auto* group = controller.GetCategoryGroupEnabled("host,v8");
+        EXPECT_EQ(0, *group);
+        auto* writer = tracing::TraceWriter::CreateJSONTraceWriter(json);
+        EXPECT_EQ("{\"traceEvents\":[", json.str());
+        auto* buffer = tracing::TraceBuffer::CreateTraceBufferRingBuffer(1, writer);
+        controller.Initialize(buffer);
+        controller.StartTracing(tracing::TraceConfig::CreateDefaultTraceConfig());
+        EXPECT_NE(0, *group);
+        EXPECT_EQ(0, *controller.GetCategoryGroupEnabled("host"));
+        char name[] = "decode";
+        char message[] = "line\n";
+        const char* keys[] = { "label", "n" };
+        uint8_t types[] = { 6, 3 };
+        uint64_t args[] = { reinterpret_cast<uintptr_t>(message), static_cast<uint64_t>(-4) };
+        auto id = controller.AddTraceEvent('X', group, name, "scope", 42, 0, 2, keys, types, args, nullptr, 3);
+        name[0] = message[0] = 'X';
+        controller.clock = 42;
+        controller.UpdateTraceEventDuration(group, name, id);
+        controller.StopTracing();
+        EXPECT_EQ(0, *group);
+        controller.StopTracing();
+    }
+    expose("trace", v8::JSON::Parse(context, str(json.str().c_str())).ToLocalChecked());
+    EXPECT_EQ("true", text(eval(R"(
+        trace.traceEvents.length === 1 && trace.traceEvents.every(e =>
+            e.name === 'decode' && e.cat === 'host,v8' && e.dur === 30 &&
+            e.tdur === 15 && e.id === '0x2a' && e.scope === 'scope' &&
+            e.args.label === 'line\n' && e.args.n === -4)
+    )")));
+}
+
+TEST_F(V8CompatSafety, TraceRingRejectsHandlesForOverwrittenChunks)
+{
+    namespace tracing = v8::platform::tracing;
+    struct Writer final : tracing::TraceWriter {
+        void AppendTraceEvent(tracing::TraceObject* event) override { ids.push_back(event->id()); }
+        void Flush() override { ++flushes; }
+        std::vector<uint64_t> ids;
+        int flushes = 0;
+    };
+    auto* writer = new Writer;
+    std::unique_ptr<tracing::TraceBuffer> ring(tracing::TraceBuffer::CreateTraceBufferRingBuffer(2, writer));
+    uint64_t first = 0;
+    uint64_t last = 0;
+    for (uint64_t i = 0; i < 130; ++i) {
+        auto* event = ring->AddTraceEvent(&last);
+        ASSERT_NE(nullptr, event);
+        EXPECT_EQ(nullptr, event->name());
+        event->Initialize('i', nullptr, "slot", nullptr, i, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, i, 0);
+        if (i == 0)
+            first = last;
+    }
+    EXPECT_EQ(nullptr, ring->GetEventByHandle(first));
+    ASSERT_NE(nullptr, ring->GetEventByHandle(last));
+    EXPECT_EQ(129u, ring->GetEventByHandle(last)->id());
+    EXPECT_TRUE(ring->Flush());
+    EXPECT_TRUE(ring->Flush());
+    EXPECT_EQ(2, writer->flushes);
+    ASSERT_EQ(66u, writer->ids.size());
+    EXPECT_EQ(64u, writer->ids.front());
+    EXPECT_EQ(129u, writer->ids.back());
+}
+
+TEST_F(V8CompatSafety, SingleThreadedPlatformPumpsOnlyForegroundWork)
+{
+    auto platform = v8::platform::NewSingleThreadedDefaultPlatform(v8::platform::IdleTaskSupport::kEnabled);
+    EXPECT_EQ(0, platform->NumberOfWorkerThreads());
+    EXPECT_TRUE(platform->IdleTasksEnabled(isolate()));
+    int calls = 0;
+    platform->GetForegroundTaskRunner(isolate())->PostTask(std::make_unique<V8LambdaTask>([&] { ++calls; }));
+    EXPECT_EQ(0, calls);
+    EXPECT_TRUE(v8::platform::PumpMessageLoop(platform.get(), isolate()));
+    EXPECT_EQ(1, calls);
+    v8::platform::NotifyIsolateShutdown(platform.get(), isolate());
+}
 
 TEST_F(V8CompatSafety, ForegroundTasksRespectThreadAndNesting)
 {
