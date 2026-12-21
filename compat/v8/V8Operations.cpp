@@ -301,6 +301,45 @@ static Value dataProperty(ExecutionState& state, Object* object, const ObjectPro
     return Value();
 }
 
+void V8Operations::clearCaches(VMInstanceRef* vm)
+{
+    // Keep the global symbol registry and code cache alive across JS calls.
+    auto* instance = toImpl(vm);
+    instance->m_regexpCache->clear();
+    instance->m_jsonStructureCache = nullptr;
+}
+
+std::string V8Operations::defaultLocale(VMInstanceRef* vm)
+{
+#if defined(ENABLE_ICU) && defined(ENABLE_INTL)
+    auto locale = toImpl(vm)->locale();
+    std::replace(locale.begin(), locale.end(), '_', '-');
+    return locale;
+#else
+    return {};
+#endif
+}
+
+void V8Operations::refreshLocale(VMInstanceRef* vm)
+{
+#if defined(ENABLE_ICU)
+    toImpl(vm)->setLocale(nullptr);
+#endif
+}
+
+int V8Operations::stackTraceLimit(ExecutionStateRef* state)
+{
+    auto& exec = *toImpl(state);
+    auto* error = exec.context()->globalObject()->error();
+    Value limit = dataProperty(exec, error, ObjectPropertyName(exec, String::fromASCII("stackTraceLimit")));
+    if (!limit.isNumber())
+        return 10;
+    double number = limit.asNumber();
+    if (!(number > 0))
+        return 0;
+    return number >= INT_MAX ? INT_MAX : static_cast<int>(number);
+}
+
 static String* errorDetail(ExecutionState& state, Object* object)
 {
     auto& names = state.context()->staticStrings();

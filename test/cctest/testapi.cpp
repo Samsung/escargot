@@ -11770,6 +11770,44 @@ TEST_F(V8CompatSafety, CallableProxyPreservesReceiverAndExceptions)
     EXPECT_TRUE(caught.HasCaught());
 }
 
+TEST_F(V8CompatSafety, HostOptionsFollowTheExecutingScript)
+{
+    EXPECT_TRUE(isolate()->GetCurrentHostDefinedOptions().IsEmpty());
+    auto read = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+                    auto* isolate = info.GetIsolate();
+                    auto options = isolate->GetCurrentHostDefinedOptions().ToLocalChecked().As<v8::PrimitiveArray>();
+                    if (options->Length())
+                        info.GetReturnValue().Set(options->Get(isolate, 0));
+                }).ToLocalChecked();
+    expose("read", read);
+    auto options = v8::PrimitiveArray::New(isolate(), 1);
+    options->Set(isolate(), 0, str("from script"));
+    v8::ScriptOrigin origin(str("options.js"), 0, 0, false, 0, {}, false, false, false, options);
+    v8::ScriptCompiler::Source source(str("function getOptions(){ return read() }"), origin);
+    v8::ScriptCompiler::Compile(context, &source).ToLocalChecked()->Run(context).ToLocalChecked();
+    EXPECT_EQ(text(eval("getOptions()")), "from script");
+    EXPECT_TRUE(eval("read()")->IsUndefined());
+}
+
+TEST_F(V8CompatSafety, ErrorSettingsReadDataWithoutCallingAccessors)
+{
+    EXPECT_EQ(isolate()->GetStackTraceLimit(), 10);
+    eval("Error.stackTraceLimit = 3.5");
+    EXPECT_EQ(isolate()->GetStackTraceLimit(), 3);
+    eval("Error.stackTraceLimit = -1");
+    EXPECT_EQ(isolate()->GetStackTraceLimit(), 0);
+    eval("var calls = 0; Object.defineProperty(Error, 'stackTraceLimit', { get() { ++calls; } })");
+    EXPECT_EQ(isolate()->GetStackTraceLimit(), 10);
+    EXPECT_EQ(eval("calls")->Int32Value(context).FromJust(), 0);
+    auto symbol = eval("Symbol.for('cached')");
+    isolate()->ClearCachesForTesting();
+    EXPECT_TRUE(symbol->StrictEquals(eval("Symbol.for('cached')")));
+    v8::TryCatch caught(isolate());
+    isolate()->ThrowError("error");
+    ASSERT_TRUE(caught.HasCaught());
+    EXPECT_EQ(text(caught.Exception()), "Error: error");
+}
+
 TEST_F(V8CompatSafety, ThrownObjectIsFormattedOnlyWhenReporting)
 {
     expose("throwNative", v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {

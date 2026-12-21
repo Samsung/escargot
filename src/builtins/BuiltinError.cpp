@@ -281,6 +281,12 @@ void GlobalObject::installError(ExecutionState& state)
 {
     m_error = new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().Error, builtinErrorConstructor, 1), NativeFunctionObject::__ForBuiltinConstructor__);
     m_error->setGlobalIntrinsicObject(state);
+#if defined(ESCARGOT_V8_COMPAT)
+    if (state.context()->vmInstance()->v8Data()) {
+        m_error->directDefineOwnProperty(state, ObjectPropertyName(state, String::fromASCII("stackTraceLimit")),
+                                         ObjectPropertyDescriptor(Value(10), ObjectPropertyDescriptor::AllPresent));
+    }
+#endif
 
     m_error->directDefineOwnProperty(state, ObjectPropertyName(state.context()->staticStrings().isError),
                                      ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(state.context()->staticStrings().isError, builtinErrorIsError, 1, NativeFunctionInfo::Strict)),

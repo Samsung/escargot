@@ -2087,6 +2087,11 @@ public:
     Local<Context> GetEnteredContext() const { return GetEnteredOrMicrotaskContext(); }
     Local<Context> GetEnteredOrMicrotaskContext() const;
     Local<Context> GetIncumbentContext();
+    MaybeLocal<Data> GetCurrentHostDefinedOptions();
+    int GetStackTraceLimit();
+    std::string GetDefaultLocale();
+    void LocaleConfigurationChangeNotification();
+    void ClearCachesForTesting();
     static int GetNumberOfDataSlots();
     void SetData(uint32_t slot, void* data);
     void* GetData(uint32_t slot) const;
@@ -2161,6 +2166,12 @@ public:
     void SetMicrotasksPolicy(MicrotasksPolicy policy);
     MicrotasksPolicy GetMicrotasksPolicy() const;
     Local<Value> ThrowException(Local<Value> exception);
+    Local<Value> ThrowError(Local<String> message);
+    template <size_t N>
+    Local<Value> ThrowError(const char (&message)[N])
+    {
+        return ThrowError(String::NewFromUtf8Literal(this, message));
+    }
     void SetCaptureStackTraceForUncaughtExceptions(bool capture, int frameLimit = 10,
                                                    StackTrace::StackTraceOptions options = StackTrace::kOverview);
     void SetEmbedderHeapTracer(EmbedderHeapTracer* tracer);
@@ -3655,6 +3666,7 @@ public:
     static void InitializePlatform(Platform* platform);
     static void SetFlagsFromCommandLine(int* argc, char** argv, bool removeFlags);
     static void ShutdownPlatform();
+    static void DisposePlatform() { ShutdownPlatform(); }
     static void SetFlagsFromString(const char* flags);
     static void SetFlagsFromString(const char* flags, int length);
     static bool Initialize();

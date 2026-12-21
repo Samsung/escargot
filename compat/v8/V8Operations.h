@@ -211,6 +211,10 @@ public:
     static void requestInterrupt(VMInstanceRef* vm);
     static void preserveErrorStack(VMInstanceRef* vm, bool preserve);
     static int nextStackTraceId();
+    static int stackTraceLimit(ExecutionStateRef* state);
+    static std::string defaultLocale(VMInstanceRef* vm);
+    static void refreshLocale(VMInstanceRef* vm);
+    static void clearCaches(VMInstanceRef* vm);
     static int stackTraceId(ErrorObjectRef* error);
     static GCManagedVector<Evaluator::StackTraceData> errorFrames(ContextRef* context, ErrorObjectRef* error, size_t limit);
     static void useV8SourcePositions(ContextRef* context);

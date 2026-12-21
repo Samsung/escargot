@@ -564,23 +564,7 @@ VMInstance::VMInstance(const char* locale, const char* timezone, const char* bas
         m_timezoneID = "";
     }
 
-    if (locale) {
-        m_locale = locale;
-    } else if (getenv("LOCALE") && strlen(getenv("LOCALE"))) {
-        m_locale = getenv("LOCALE");
-    } else {
-#if defined(ENABLE_RUNTIME_ICU_BINDER)
-        m_locale = RuntimeICUBinder::ICU::findSystemLocale(false);
-        m_localeNeedsICU = m_locale.empty();
-#else
-        m_locale = uloc_getDefault();
-#endif
-    }
-
-    // remove posix postfix(A_POSIX -> A)
-    if (m_locale.find("_POSIX") == m_locale.length() - 6) {
-        m_locale = m_locale.substr(0, m_locale.length() - 6);
-    }
+    setLocale(locale);
 #endif
 
     // add gc event callback
@@ -694,6 +678,30 @@ VMInstance::VMInstance(const char* locale, const char* timezone, const char* bas
 }
 
 #if defined(ENABLE_ICU)
+
+void VMInstance::setLocale(Optional<const char*> locale)
+{
+#if defined(ENABLE_RUNTIME_ICU_BINDER)
+    m_localeNeedsICU = false;
+#endif
+    if (locale) {
+        m_locale = locale.value();
+    } else if (getenv("LOCALE") && strlen(getenv("LOCALE"))) {
+        m_locale = getenv("LOCALE");
+    } else {
+#if defined(ENABLE_RUNTIME_ICU_BINDER)
+        m_locale = RuntimeICUBinder::ICU::findSystemLocale(false);
+        m_localeNeedsICU = m_locale.empty();
+#else
+        m_locale = uloc_getDefault();
+#endif
+    }
+
+    // remove posix postfix(A_POSIX -> A)
+    if (m_locale.size() >= 6 && m_locale.find("_POSIX") == m_locale.length() - 6) {
+        m_locale = m_locale.substr(0, m_locale.length() - 6);
+    }
+}
 
 #if defined(ENABLE_RUNTIME_ICU_BINDER)
 void VMInstance::ensureLocale()

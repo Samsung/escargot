@@ -3188,6 +3188,54 @@ Local<Context> Isolate::GetIncumbentContext()
     return backup ? backup.value()->m_context : GetEnteredOrMicrotaskContext();
 }
 
+MaybeLocal<Data> Isolate::GetCurrentHostDefinedOptions()
+{
+    if (!g_callbackState || g_callbackState.value()->context()->vmInstance() != escargotVM())
+        return {};
+    auto frames = g_callbackState.value()->computeStackTrace(Escargot::Evaluator::StackTraceSource::Deferred);
+    for (size_t i = 0; i < frames.size(); ++i) {
+        auto& frame = frames[i];
+        if (frame.script.hasValue()) {
+            auto options = Escargot::V8Operations::scriptInfo(frame.script.value()).hostOptions;
+            if (options.hasValue())
+                return makeLocal<PrimitiveArray>(options.value());
+            return PrimitiveArray::New(this, 0);
+        }
+    }
+    return {};
+}
+
+Local<Value> Isolate::ThrowError(Local<String> message)
+{
+    return ThrowException(Exception::Error(message));
+}
+
+void Isolate::ClearCachesForTesting()
+{
+    Escargot::V8Operations::clearCaches(escargotVM());
+}
+
+int Isolate::GetStackTraceLimit()
+{
+    auto context = GetCurrentContext();
+    if (context.IsEmpty())
+        return 10;
+    auto result = Escargot::Evaluator::executeWithDeferredSource(context->escargotContext(), [](Escargot::ExecutionStateRef* state) {
+        return Escargot::ValueRef::create(Escargot::V8Operations::stackTraceLimit(state));
+    });
+    return result.isSuccessful() ? result.result->asInt32() : 10;
+}
+
+std::string Isolate::GetDefaultLocale()
+{
+    return Escargot::V8Operations::defaultLocale(escargotVM());
+}
+
+void Isolate::LocaleConfigurationChangeNotification()
+{
+    Escargot::V8Operations::refreshLocale(escargotVM());
+}
+
 Context::BackupIncumbentScope::BackupIncumbentScope(Local<Context> context)
     : m_context(context)
     , m_previous(context->GetIsolate()->m_impl->incumbent)

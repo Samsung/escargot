@@ -90,6 +90,9 @@ typedef Vector<GlobalSymbolRegistryItem, GCUtil::gc_malloc_allocator<GlobalSymbo
 class VMInstance : public gc {
     friend class Context;
     friend class VMInstanceRef;
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+#endif
     friend class ScriptParser;
     friend class SandBox;
     friend class String;
@@ -699,6 +702,7 @@ private:
 // date object data
 #ifdef ENABLE_ICU
     std::string m_locale;
+    void setLocale(Optional<const char*> locale);
 #if defined(ENABLE_RUNTIME_ICU_BINDER)
     bool m_localeNeedsICU{ false };
     void ensureLocale();
