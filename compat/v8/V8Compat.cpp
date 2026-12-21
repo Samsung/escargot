@@ -894,13 +894,19 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::unique_ptr<detail::RuntimeStats> stats;
     bool trackHeapObjects = g_trackHeapObjects.load(std::memory_order_relaxed);
     std::vector<detail::HeapClass> objectStats;
-    size_t globalSlots = 0;
+    // Global moves transfer the index, while the owned clone stays put.
+    // Keep labels sparse so ordinary handles need only a pointer-sized slot.
+    std::vector<internal::Optional<Data*>> globals;
+    std::vector<uint32_t> freeGlobals;
+    std::unordered_map<Data*, std::string> retainerLabels;
     size_t peakHandleStorage = 0;
     size_t measureHandleStorage()
     {
         // The native allocation statistic covers isolate and handle table
         // storage. These tables only shrink at an explicit low-memory GC.
         size_t current = sizeof(Isolate) + sizeof(Impl) + handles.capacity() * sizeof(handles[0])
+            + globals.capacity() * sizeof(globals[0])
+            + freeGlobals.capacity() * sizeof(freeGlobals[0])
             + tracedGlobals.capacity() * sizeof(tracedGlobals[0])
             + wrappers.capacity() * sizeof(wrappers[0])
             + enteredContexts.capacity() * sizeof(enteredContexts[0]);
@@ -3759,19 +3765,32 @@ HeapProfiler* Isolate::GetHeapProfiler()
     return m_impl->heapProfiler.get();
 }
 
-void Isolate::visitHeapRoots(const std::function<void(Data*)>& visitor)
+void Isolate::visitHeapRoots(const HeapRootVisitor& visitor)
 {
     if (m_impl->currentContext)
-        visitor(m_impl->currentContext.value());
+        visitor(m_impl->currentContext.value(), {});
     for (const auto& scope : m_impl->enteredContexts) {
         if (scope.retained)
-            visitor(scope.retained.get());
+            visitor(scope.retained.get(), {});
     }
-    for (const auto& handle : m_impl->handles)
-        visitor(handle.get());
-    for (auto* handle : m_impl->tracedGlobals) {
+    auto& handles = m_impl->handles;
+    for (size_t i = 0, count = handles.size(); i < count && i < handles.size(); ++i)
+        visitor(handles[i].get(), {});
+    auto& traced = m_impl->tracedGlobals;
+    for (size_t i = 0, count = traced.size(); i < count && i < traced.size(); ++i) {
+        auto* handle = traced[i];
         if (!handle->m_weakened && handle->m_value)
-            visitor(handle->m_value.get());
+            visitor(handle->m_value.get(), {});
+    }
+    // Snapshot building may allocate and run finalizers. Do not keep a
+    // vector iterator across a visit that could remove a weak handle.
+    auto& slots = m_impl->globals;
+    auto& labels = m_impl->retainerLabels;
+    for (size_t i = 0, count = slots.size(); i < count && i < slots.size(); ++i) {
+        if (auto* handle = slots[i].unwrap()) {
+            auto it = labels.find(handle);
+            visitor(handle, it == labels.end() ? std::string_view{} : std::string_view(it->second));
+        }
     }
 }
 
@@ -3891,7 +3910,7 @@ void Isolate::collectObjectStatistics()
     // GC listeners only update the epoch. Allocate and traverse once the
     // collector is quiescent, before running any embedder callbacks.
     std::vector<Escargot::ValueRef*> roots;
-    visitHeapRoots([&](Data* handle) {
+    visitHeapRoots([&](Data* handle, Optional<std::string_view>) {
         if (handle->IsValue() && !static_cast<Value*>(handle)->isWeakReference()) {
             if (auto value = handle->nativeValue())
                 roots.push_back(value.value());
@@ -3939,7 +3958,8 @@ void Isolate::GetHeapStatistics(HeapStatistics* statistics) const
     statistics->m_available = statistics->m_heapSizeLimit == SIZE_MAX ? available
                                                                       : statistics->m_heapSizeLimit - std::min(statistics->m_heapSizeLimit, statistics->m_usedHeapSize);
     statistics->m_externalMemory = Escargot::V8Operations::externalMemory(escargotVM());
-    statistics->m_globalHandleBytes = m_impl->globalSlots * sizeof(void*);
+    statistics->m_globalHandleBytes = (m_impl->globals.size() - m_impl->freeGlobals.size()) * sizeof(void*);
+    statistics->m_globalHandleCapacity = m_impl->globals.capacity() * sizeof(m_impl->globals[0]);
     statistics->m_nativeBytes = m_impl->measureHandleStorage();
     statistics->m_peakNativeBytes = m_impl->peakHandleStorage;
     for (auto& entry : m_impl->contextSettings) {
@@ -3977,8 +3997,49 @@ bool Isolate::GetHeapSpaceStatistics(HeapSpaceStatistics* statistics, size_t ind
     return true;
 }
 
-void Isolate::registerGlobal() { ++m_impl->globalSlots; }
-void Isolate::unregisterGlobal() { --m_impl->globalSlots; }
+uint32_t Isolate::registerGlobal(Data* handle)
+{
+    auto& slots = m_impl->globals;
+    auto& free = m_impl->freeGlobals;
+    if (!free.empty()) {
+        uint32_t index = free.back();
+        free.pop_back();
+        slots[index] = internal::Optional<Data*>(handle);
+        return index;
+    }
+    if (slots.size() >= UINT32_MAX)
+        detail::Failure::fatal(__FILE__, __LINE__, "Global handle table exhausted");
+    slots.emplace_back(handle);
+    return static_cast<uint32_t>(slots.size() - 1);
+}
+
+void Isolate::unregisterGlobal(uint32_t slot)
+{
+    auto& slots = m_impl->globals;
+    auto& free = m_impl->freeGlobals;
+    if (!m_impl->retainerLabels.empty())
+        m_impl->retainerLabels.erase(slots[slot].unwrap());
+    if (slot == slots.size() - 1) {
+        slots.pop_back();
+    } else {
+        slots[slot] = {};
+        free.push_back(slot);
+    }
+    if (slots.size() == free.size()) {
+        slots.clear();
+        free.clear();
+    }
+}
+
+void Isolate::annotateGlobal(Data* handle, const char* label)
+{
+    if (label && *label)
+        m_impl->retainerLabels[handle] = label;
+    else
+        m_impl->retainerLabels.erase(handle);
+}
+
+
 void Isolate::recordPhantomReset() { ++m_impl->phantomResets; }
 size_t Isolate::NumberOfPhantomHandleResetsSinceLastCall() { return std::exchange(m_impl->phantomResets, 0); }
 void Isolate::ClearKeptObjects() { Escargot::V8Operations::clearKeptObjects(escargotVM()); }
@@ -4444,6 +4505,8 @@ void Isolate::LowMemoryNotification()
     // outlives its objects. Release unused capacity on explicit pressure.
     m_impl->measureHandleStorage();
     m_impl->handles.shrink_to_fit();
+    m_impl->globals.shrink_to_fit();
+    m_impl->freeGlobals.shrink_to_fit();
     m_impl->tracedGlobals.shrink_to_fit();
     if (m_impl->wrappers.empty()) {
         std::vector<Impl::Wrapper>().swap(m_impl->wrappers);

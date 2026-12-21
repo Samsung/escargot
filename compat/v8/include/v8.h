@@ -1974,7 +1974,7 @@ public:
     size_t total_heap_size_executable() const { return 0; } // No executable code in this heap.
     size_t total_physical_size() const { return m_totalHeapSize; }
     size_t total_available_size() const { return m_available; }
-    size_t total_global_handles_size() const { return m_globalHandleBytes; }
+    size_t total_global_handles_size() const { return m_globalHandleCapacity; }
     size_t used_global_handles_size() const { return m_globalHandleBytes; }
     size_t external_memory() const { return m_externalMemory; }
     size_t malloced_memory() const { return m_nativeBytes; }
@@ -1990,6 +1990,7 @@ private:
     size_t m_heapSizeLimit = 0;
     size_t m_available = 0;
     size_t m_globalHandleBytes = 0;
+    size_t m_globalHandleCapacity = 0;
     size_t m_externalMemory = 0;
     size_t m_nativeBytes = 0;
     size_t m_peakNativeBytes = 0;
@@ -2662,8 +2663,9 @@ private:
     Escargot::OptionalRef<Escargot::MapObjectRef> privateProperties(Escargot::ExecutionStateRef* state,
                                                                     Escargot::ValueRef* receiver, bool create);
     void setClassId(Value* handle, uint16_t id);
-    void registerGlobal();
-    void unregisterGlobal();
+    uint32_t registerGlobal(Data* handle);
+    void unregisterGlobal(uint32_t slot);
+    void annotateGlobal(Data* handle, const char* label);
     void recordPhantomReset();
     void handleMemoryPressure();
     void updateMemoryPolicy();
@@ -2683,7 +2685,8 @@ private:
     friend class Script;
     friend class EmbedderHeapTracer;
     friend class HeapProfiler;
-    void visitHeapRoots(const std::function<void(Data*)>& visitor);
+    using HeapRootVisitor = std::function<void(Data*, Optional<std::string_view>)>;
+    void visitHeapRoots(const HeapRootVisitor& visitor);
     void scheduleMeasurements();
     void completeMeasurements();
     friend struct detail::Failure;
@@ -3507,6 +3510,11 @@ public:
 
     bool IsEmpty() const { return m_value.IsEmpty(); }
     bool Empty() const { return IsEmpty(); }
+    void AnnotateStrongRetainer(const char* label)
+    {
+        if (!m_value.IsEmpty() && !IsWeak())
+            m_value->owner()->annotateGlobal(m_value.get(), label);
+    }
     bool IsWeak() const { return m_finalizer.has_value(); }
     uint16_t WrapperClassId() const { return m_classId; }
     void SetWrapperClassId(uint16_t id)
@@ -3525,7 +3533,7 @@ public:
                 SetWrapperClassId(0);
         }
         if (!m_value.IsEmpty())
-            m_value->owner()->unregisterGlobal();
+            m_value->owner()->unregisterGlobal(m_slot);
         delete m_value.get();
         m_value.Clear();
     }
@@ -3536,10 +3544,11 @@ public:
         if (!value.IsEmpty()) {
             replacement = Local<T>(static_cast<T*>(value->clone()));
             replacement->setOwner(isolate);
-            isolate->registerGlobal();
         }
         Reset();
         m_value = replacement;
+        if (!m_value.IsEmpty())
+            m_slot = isolate->registerGlobal(m_value.get());
     }
     template <typename S>
     void Reset(Isolate* isolate, const Global<S>& source)
@@ -3683,6 +3692,7 @@ private:
     }
     void moveFrom(Global& other)
     {
+        m_slot = std::exchange(other.m_slot, 0);
         m_classId = std::exchange(other.m_classId, 0);
         m_value = std::exchange(other.m_value, Local<T>());
         m_finalizer = other.m_finalizer;
@@ -3699,6 +3709,7 @@ private:
     // The Global owns this clone independently of any HandleScope.
     Local<T> m_value;
     uint16_t m_classId = 0;
+    uint32_t m_slot = 0;
     Optional<Finalizer*> m_finalizer;
 };
 

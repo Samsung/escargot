@@ -20,6 +20,11 @@ namespace v8 {
 using Ops = Escargot::V8Operations;
 using NativeValue = Escargot::ValueRef;
 
+// Synthetic roots precede JavaScript objects in every snapshot.
+static constexpr uint32_t kGlobalHandleRoot = 1;
+static constexpr uint32_t kLocalHandleRoot = 2;
+static constexpr uint32_t kFirstObject = 3;
+
 struct HeapProfiler::IdTable {
     struct Entry {
         Entry(NativeValue* value, SnapshotObjectId id)
@@ -33,7 +38,7 @@ struct HeapProfiler::IdTable {
     };
 
     std::unordered_map<NativeValue*, Entry> objects;
-    SnapshotObjectId next = 2;
+    SnapshotObjectId next = kFirstObject + 1;
 
     SnapshotObjectId assign(NativeValue* value)
     {
@@ -66,18 +71,34 @@ public:
         , m_pending(Escargot::ValueVectorRef::create())
     {
         m_snapshot.m_nodes.push_back(HeapGraphNode(snapshot, HeapGraphNode::kSynthetic, 1, intern(""), 0));
+        for (const char* group : { "(Global handles)", "(Handle scope)" }) {
+            auto index = static_cast<uint32_t>(m_snapshot.m_nodes.size());
+            m_snapshot.m_nodes.push_back(HeapGraphNode(snapshot, HeapGraphNode::kSynthetic, index + 1, intern(group), 0));
+            m_snapshot.m_nodes[0].m_edges.push_back(HeapGraphEdge(snapshot, HeapGraphEdge::kElement, 0, index, index));
+        }
     }
 
-    void root(Data* handle)
+    void root(Data* handle, Optional<std::string_view> retainer)
     {
         if (handle->IsContext()) {
             auto* ctx = static_cast<Context*>(handle)->escargotContext();
-            if (m_contexts.insert(ctx).second)
+            if (m_contexts.insert(ctx).second) {
+                ++m_localCount;
                 Ops::visitContextRoots(ctx, *this);
-        } else if (handle->IsValue() && !static_cast<Value*>(handle)->isWeakReference()) {
+            }
+            if (retainer)
+                global(ctx->globalObject(), retainer.value(), false);
+        } else if (handle->IsValue()) {
             auto value = handle->nativeValue();
-            if (value && value.value()->isPointerValue() && !m_nodes.count(value.value()))
-                internal("handle", value.value());
+            if (!value || !value.value()->isPointerValue())
+                return;
+            if (retainer) {
+                global(value.value(), retainer.value(), static_cast<Value*>(handle)->isWeakReference());
+            } else {
+                m_current = kLocalHandleRoot;
+                edge(HeapGraphEdge::kInternal, intern(std::to_string(++m_localCount)), value.value());
+                m_current = 0;
+            }
         }
     }
 
@@ -86,13 +107,48 @@ public:
         for (size_t i = 0; i < m_pending.get()->size(); ++i) {
             auto* value = m_pending.get()->at(i);
             if (value->isObject()) {
-                m_current = static_cast<uint32_t>(i + 1);
+                m_current = static_cast<uint32_t>(i + kFirstObject);
                 Ops::visitObjectEdges(value->asObject(), *this);
+            }
+        }
+        // A weak handle alone must never make an object reachable.
+        for (auto& weak : m_weak) {
+            auto target = m_nodes.find(weak.value.get());
+            if (target != m_nodes.end()) {
+                m_snapshot.m_nodes[kGlobalHandleRoot].m_edges.push_back(
+                    HeapGraphEdge(&m_snapshot, HeapGraphEdge::kWeak, kGlobalHandleRoot, target->second, weak.name));
             }
         }
     }
 
 private:
+    struct WeakEdge {
+        Escargot::PersistentRefHolder<NativeValue> value;
+        uint32_t name;
+    };
+    std::vector<WeakEdge> m_weak;
+    size_t m_localCount = 0;
+    size_t m_globalCount = 0;
+
+    void global(NativeValue* value, std::string_view label, bool weak)
+    {
+        auto name = std::to_string(++m_globalCount);
+        if (weak) {
+            WeakEdge pending{ value, intern(name) };
+            pending.value.setWeak();
+            m_weak.push_back(std::move(pending));
+            return;
+        }
+        if (!label.empty()) {
+            name += " / ";
+            name += label;
+        }
+        // Even aliases retain independent edges and annotations.
+        m_current = kGlobalHandleRoot;
+        edge(HeapGraphEdge::kInternal, intern(name), value);
+        m_current = 0;
+    }
+
     uint32_t intern(const std::string& name)
     {
         auto entry = m_names.try_emplace(name, static_cast<uint32_t>(m_names.size()));
@@ -182,7 +238,7 @@ const HeapSnapshot* HeapProfiler::TakeHeapSnapshot()
     }
     std::unique_ptr<HeapSnapshot> snapshot(new HeapSnapshot(this));
     HeapSnapshotBuilder builder(snapshot.get());
-    m_isolate->visitHeapRoots([&](Data* handle) { builder.root(handle); });
+    m_isolate->visitHeapRoots([&](Data* handle, Optional<std::string_view> label) { builder.root(handle, label); });
     builder.visit();
     m_snapshots.push_back(std::move(snapshot));
     return m_snapshots.back().get();

@@ -11732,6 +11732,70 @@ TEST_F(V8CompatSafety, CallbackDataFollowsFunctionAndTemplateLifetime)
     EXPECT_EQ(text(keptFunction.Get(isolate())->Call(context, context->Global(), 0, nullptr).ToLocalChecked()), "function");
 }
 
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+inspectGlobalRetainers(v8::Isolate* isolate, v8::Global<v8::Value>& weak)
+{
+    v8::Global<v8::Object> owner;
+    auto text = [isolate](v8::Local<v8::Value> value) {
+        v8::String::Utf8Value name(isolate, value);
+        return std::string(*name, name.length());
+    };
+    {
+        v8::HandleScope scope(isolate);
+        auto target = v8::Object::New(isolate);
+        v8::Global<v8::Object> temporary(isolate, target);
+        temporary.AnnotateStrongRetainer("native owner");
+        owner = std::move(temporary);
+        weak.Reset(isolate, target);
+        weak.SetWeak();
+    }
+    auto* profiler = isolate->GetHeapProfiler();
+    auto report = [&](const char* label) {
+        auto* snapshot = profiler->TakeHeapSnapshot();
+        v8::HandleScope scope(isolate);
+        auto id = profiler->GetObjectId(owner.Get(isolate));
+        auto* node = snapshot->GetNodeById(id);
+        ASSERT_NE(node, nullptr);
+        int strongCount = 0;
+        int weakCount = 0;
+        for (int i = 0; i < snapshot->GetNodesCount(); ++i) {
+            auto* root = snapshot->GetNode(i);
+            if (root->GetType() != v8::HeapGraphNode::kSynthetic || text(root->GetName()) != "(Global handles)")
+                continue;
+            for (int j = 0; j < root->GetChildrenCount(); ++j) {
+                auto* edge = root->GetChild(j);
+                if (edge->GetToNode() != node)
+                    continue;
+                if (edge->GetType() == v8::HeapGraphEdge::kWeak) {
+                    ++weakCount;
+                } else {
+                    ++strongCount;
+                    EXPECT_NE(text(edge->GetName()).find(label), std::string::npos);
+                }
+            }
+        }
+        EXPECT_EQ(strongCount, 1);
+        EXPECT_EQ(weakCount, 1);
+        profiler->DeleteAllHeapSnapshots();
+    };
+    report("native owner");
+    owner.AnnotateStrongRetainer("new owner");
+    report("new owner");
+    owner.Reset();
+}
+
+TEST_F(V8CompatSafety, HeapSnapshotsDistinguishGlobalRetainersFromWeakHandles)
+{
+    v8::Global<v8::Value> weak;
+    // End the frame that inspected the object before testing weak reachability.
+    inspectGlobalRetainers(isolate(), weak);
+    collectV8WeakObjects(isolate());
+    EXPECT_TRUE(weak.IsEmpty());
+}
+
 TEST_F(V8CompatSafety, HeapSnapshotsKeepEdgesWithoutInvokingUserCode)
 {
     auto* profiler = isolate()->GetHeapProfiler();
