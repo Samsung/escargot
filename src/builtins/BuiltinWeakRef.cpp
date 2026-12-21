@@ -41,6 +41,9 @@ static Value builtinWeakRefConstructor(ExecutionState& state, Value thisValue, s
         return constructorRealm->globalObject()->weakRefPrototype();
     });
     WeakRefObject* weakRef = new WeakRefObject(state, proto, argv[0].asPointerValue());
+#if defined(ESCARGOT_V8_COMPAT)
+    state.context()->vmInstance()->keepDuringJob(argv[0].asPointerValue());
+#endif
 
     return weakRef;
 }
@@ -53,7 +56,12 @@ static Value builtinWeakRefDeRef(ExecutionState& state, Value thisValue, size_t 
     }
     // Let weakRef be the this value.
     WeakRefObject* weakRef = thisValue.asObject()->asWeakRefObject();
-    return weakRef->targetAsValue();
+    Value target = weakRef->targetAsValue();
+#if defined(ESCARGOT_V8_COMPAT)
+    if (!target.isUndefined())
+        state.context()->vmInstance()->keepDuringJob(target.asPointerValue());
+#endif
+    return target;
 }
 
 void GlobalObject::initializeWeakRef(ExecutionState& state)

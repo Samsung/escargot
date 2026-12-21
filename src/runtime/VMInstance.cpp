@@ -205,6 +205,7 @@ void* VMInstance::operator new(size_t size)
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_jobQueue));
 #if defined(ESCARGOT_V8_COMPAT)
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_continuationData));
+        GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_v8Data));
 #endif
         GC_set_bit(desc, GC_WORD_OFFSET(VMInstance, m_controlFlowRecordPool.m_head));
 #if defined(ENABLE_INTL)

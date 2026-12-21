@@ -108,6 +108,7 @@ MaybeLocal<Module> ScriptCompiler::CompileModule(Isolate* isolate, Source* sourc
     }
     auto* script = parsed.script.value();
     detail::attachScriptOrigin(script, &source->origin());
+    isolate->noteExternalSource(source->source_string());
     V8Operations::setImportMetaInitializer(script, Isolate::initializeImportMeta);
     return isolate->makeLocal<Module>(script);
 }

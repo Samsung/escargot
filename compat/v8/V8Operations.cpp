@@ -55,14 +55,115 @@ bool V8Operations::isAsyncFunction(ValueRef* value)
         && v.asPointerValue()->asScriptFunctionObject()->interpretedCodeBlock()->isAsync();
 }
 
+struct V8VMData : public gc {
+    struct WeakBuffer {
+        Optional<ArrayBufferObject*> target;
+        void* operator new(size_t size) { return GC_MALLOC_ATOMIC(size); }
+    };
+    Vector<WeakBuffer*, GCUtil::gc_malloc_allocator<WeakBuffer*>> buffers;
+    GC_word bufferEpoch = 0;
+    bool allowAtomicsWait = true;
+    HashSet<PointerValue*, std::hash<PointerValue*>, std::equal_to<PointerValue*>, GCUtil::gc_malloc_allocator<PointerValue*>> keptObjects;
+
+    // Compact only after a collection. The collector clears the stable
+    // slots without keeping the buffers or their backing stores alive.
+    void pruneBuffers()
+    {
+        if (bufferEpoch == GC_get_gc_no())
+            return;
+        bufferEpoch = GC_get_gc_no();
+        size_t count = 0;
+        for (auto* slot : buffers) {
+            if (slot->target)
+                buffers[count++] = slot;
+        }
+        if (count != buffers.size()) {
+            buffers.resize(count);
+            if (count < buffers.capacity() / 4)
+                buffers.shrinkToFit();
+        }
+    }
+};
+
+void VMInstance::trackArrayBuffer(ArrayBufferObject* buffer)
+{
+    if (!m_v8Data)
+        return;
+    auto* data = m_v8Data.value();
+    data->pruneBuffers();
+    auto* slot = new V8VMData::WeakBuffer{ buffer };
+    GC_GENERAL_REGISTER_DISAPPEARING_LINK_SAFE(reinterpret_cast<void**>(&slot->target), buffer);
+    data->buffers.pushBack(slot);
+}
+
+size_t V8Operations::externalMemory(VMInstanceRef* vm)
+{
+    auto data = toImpl(vm)->v8Data();
+    if (!data)
+        return 0;
+    data->pruneBuffers();
+    size_t size = 0;
+    for (auto* slot : data->buffers) {
+        if (slot->target) {
+            auto bytes = slot->target.value()->byteLength();
+            if (bytes > SIZE_MAX - size)
+                return SIZE_MAX;
+            size += bytes;
+        }
+    }
+    return size;
+}
+
+size_t V8Operations::bytecodeMemory(VMInstanceRef* vm)
+{
+    return toImpl(vm)->compiledByteCodeMemorySize();
+}
+
+void V8Operations::heapUsage(size_t& capacity, size_t& available)
+{
+    GC_word bytes, freeBytes;
+    GC_get_heap_usage_safe(&bytes, &freeBytes, nullptr, nullptr, nullptr);
+    capacity = bytes;
+    available = freeBytes;
+}
+
+void VMInstance::keepDuringJob(PointerValue* value)
+{
+    if (m_v8Data)
+        m_v8Data->keptObjects.insert(value);
+}
+
+void V8Operations::clearKeptObjects(VMInstanceRef* vm)
+{
+    auto data = toImpl(vm)->v8Data();
+    if (data && !data->keptObjects.empty()) {
+        // Drop the table itself: cleared buckets may still contain words
+        // recognized as roots by the conservative collector.
+        decltype(data->keptObjects)().swap(data->keptObjects);
+    }
+}
+
+bool VMInstance::allowAtomicsWait() const
+{
+    return !m_v8Data || m_v8Data->allowAtomicsWait;
+}
+
+void V8Operations::setAllowAtomicsWait(VMInstanceRef* vm, bool allow)
+{
+    if (auto data = toImpl(vm)->v8Data())
+        data->allowAtomicsWait = allow;
+}
+
 void V8Operations::installInterruptHandler(VMInstanceRef* vm, InterruptHandler handler, void* data)
 {
     toImpl(vm)->installInterruptHandler(handler, data);
+    toImpl(vm)->setV8Data(new V8VMData);
 }
 
 void V8Operations::removeInterruptHandler(VMInstanceRef* vm)
 {
     toImpl(vm)->removeInterruptHandler();
+    toImpl(vm)->setV8Data(nullptr);
 }
 
 void V8Operations::requestInterrupt(VMInstanceRef* vm)

@@ -93,6 +93,9 @@ ArrayBufferObject::ArrayBufferObject(ExecutionState& state)
 ArrayBufferObject::ArrayBufferObject(ExecutionState& state, Object* proto)
     : ArrayBuffer(state, proto)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    state.context()->vmInstance()->trackArrayBuffer(this);
+#endif
 }
 
 ArrayBufferObject::ArrayBufferObject(ExecutionState& state, BackingStore* backingStore)

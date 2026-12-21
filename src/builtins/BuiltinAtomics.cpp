@@ -393,6 +393,11 @@ static Value doWait(ExecutionState& state, bool isAsync, const Value& typedArray
     if (!isAsync) {
         // Let B be AgentCanSuspend().
         // If B is false, throw a TypeError exception.
+#if defined(ESCARGOT_V8_COMPAT)
+        if (!state.context()->vmInstance()->allowAtomicsWait()) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Cannot suspend this thread");
+        }
+#endif
         if (!Global::platform()->canBlockExecution(state.context())) {
             ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Cannot suspend this thread");
         }

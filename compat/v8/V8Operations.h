@@ -198,6 +198,11 @@ public:
     static StringRef* functionToString(ExecutionStateRef* state, ValueRef* function);
     static bool isAsyncFunction(ValueRef* value);
     using InterruptHandler = bool (*)(void*);
+    static void heapUsage(size_t& capacity, size_t& available);
+    static size_t externalMemory(VMInstanceRef* vm);
+    static size_t bytecodeMemory(VMInstanceRef* vm);
+    static void setAllowAtomicsWait(VMInstanceRef* vm, bool allow);
+    static void clearKeptObjects(VMInstanceRef* vm);
     static void installInterruptHandler(VMInstanceRef* vm, InterruptHandler handler, void* data);
     static void removeInterruptHandler(VMInstanceRef* vm);
     static void requestInterrupt(VMInstanceRef* vm);

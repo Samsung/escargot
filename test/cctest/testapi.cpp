@@ -8024,6 +8024,10 @@ TEST_F(V8Compat, WeakPhantomHandleAutomaticallyResets)
     createV8PhantomObject(isolate(), &weak);
     EXPECT_TRUE(weak.IsWeak());
     collectV8WeakObjects(isolate());
+#if defined(ESCARGOT_TEST_V8_COMPAT)
+    EXPECT_EQ(isolate()->NumberOfPhantomHandleResetsSinceLastCall(), 1u);
+    EXPECT_EQ(isolate()->NumberOfPhantomHandleResetsSinceLastCall(), 0u);
+#endif
     EXPECT_TRUE(weak.IsEmpty());
     EXPECT_FALSE(weak.IsWeak());
 }
@@ -11194,8 +11198,81 @@ TEST_F(V8CompatSafety, HeapStatisticsReportCurrentCapacity)
     EXPECT_EQ(statistics.total_heap_size(), Escargot::Memory::heapSize());
     EXPECT_EQ(statistics.used_heap_size(), Escargot::Memory::allocatedHeapSize());
     EXPECT_LE(statistics.used_heap_size(), statistics.total_heap_size());
+    EXPECT_LE(statistics.used_heap_size(), statistics.total_physical_size());
+    EXPECT_LE(statistics.malloced_memory(), statistics.peak_malloced_memory());
+    EXPECT_GT(statistics.malloced_memory(), 0u);
     EXPECT_LT(statistics.total_heap_size(), Escargot::Memory::totalSize());
 }
+
+TEST_F(V8CompatSafety, CodeStatisticsTrackInterpreterAllocations)
+{
+    v8::HeapCodeStatistics stats;
+    EXPECT_TRUE(isolate()->GetHeapCodeAndMetadataStatistics(&stats));
+    EXPECT_EQ(stats.code_and_metadata_size(), 0u);
+    eval("function f(x) { return x+42 } f(1)");
+    EXPECT_TRUE(isolate()->GetHeapCodeAndMetadataStatistics(&stats));
+    EXPECT_GT(stats.bytecode_and_metadata_size(), 0u);
+    EXPECT_EQ(stats.external_script_source_size(), 0u);
+}
+
+TEST_F(V8CompatSafety, HeapSpacesAndLiveEmbedderResources)
+{
+    auto read = [&]() {
+        v8::HeapStatistics stats;
+        isolate()->GetHeapStatistics(&stats);
+        return stats;
+    };
+    v8::HeapSpaceStatistics space;
+    EXPECT_TRUE(isolate()->GetHeapSpaceStatistics(&space, 0));
+    EXPECT_FALSE(isolate()->GetHeapSpaceStatistics(&space, isolate()->NumberOfHeapSpaces()));
+    EXPECT_EQ(space.space_used_size() + space.space_available_size(), space.space_size());
+
+    auto before = read();
+    auto other = v8::Context::New(isolate());
+    v8::Global<v8::Context> handle(isolate(), other);
+    auto active = read();
+    EXPECT_EQ(active.number_of_native_contexts(), before.number_of_native_contexts() + 1);
+    EXPECT_GT(active.used_global_handles_size(), before.used_global_handles_size());
+    other->DetachGlobal();
+    handle.Reset();
+    auto detached = read();
+    EXPECT_EQ(detached.number_of_detached_contexts(), before.number_of_detached_contexts() + 1);
+    EXPECT_EQ(detached.used_global_handles_size(), before.used_global_handles_size());
+
+    auto buffer = v8::ArrayBuffer::New(isolate(), 4096);
+    EXPECT_EQ(read().external_memory(), before.external_memory() + 4096);
+    buffer->Detach({}).Check();
+    EXPECT_EQ(read().external_memory(), before.external_memory());
+    isolate()->AdjustAmountOfExternalAllocatedMemory(4096);
+    EXPECT_EQ(read().external_memory(), before.external_memory());
+    isolate()->AdjustAmountOfExternalAllocatedMemory(-4096);
+}
+
+TEST_F(V8CompatSafety, KeepWeakTargetsUntilAnExplicitCheckpoint)
+{
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    {
+        v8::HandleScope scope(isolate());
+        eval("var ref = new WeakRef({})");
+    }
+    collectV8WeakObjects(isolate());
+    EXPECT_TRUE(eval("typeof ref.deref() === 'object'")->IsTrue());
+    isolate()->PerformMicrotaskCheckpoint();
+    collectV8WeakObjects(isolate());
+    EXPECT_TRUE(eval("ref.deref() === undefined")->IsTrue());
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kAuto);
+}
+
+#if defined(ENABLE_THREADING)
+TEST_F(V8CompatSafety, AtomicsWaitCanBeDisabledForAnIsolate)
+{
+    auto wait = [&]() { return text(eval("try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 0) } catch (e) { e.name }")); };
+    isolate()->SetAllowAtomicsWait(false);
+    EXPECT_EQ(wait(), "TypeError");
+    isolate()->SetAllowAtomicsWait(true);
+    EXPECT_EQ(wait(), "timed-out");
+}
+#endif
 
 TEST_F(V8CompatSafety, BrowserAsyncResolverCopiesTracedHandles)
 {

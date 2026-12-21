@@ -1749,13 +1749,64 @@ public:
     size_t total_heap_size() const { return m_totalHeapSize; }
     size_t used_heap_size() const { return m_usedHeapSize; }
     size_t heap_size_limit() const { return m_heapSizeLimit; }
+    size_t total_heap_size_executable() const { return 0; } // No executable code in this heap.
+    size_t total_physical_size() const { return m_totalHeapSize; }
+    size_t total_available_size() const { return m_totalHeapSize - m_usedHeapSize; }
+    size_t total_global_handles_size() const { return m_globalHandleBytes; }
+    size_t used_global_handles_size() const { return m_globalHandleBytes; }
+    size_t external_memory() const { return m_externalMemory; }
+    size_t malloced_memory() const { return m_nativeBytes; }
+    size_t peak_malloced_memory() const { return m_peakNativeBytes; }
+    size_t does_zap_garbage() const { return 0; }
+    size_t number_of_native_contexts() const { return m_contexts; }
+    size_t number_of_detached_contexts() const { return m_detached; }
 
 private:
     friend class Isolate;
     size_t m_totalHeapSize = 0;
     size_t m_usedHeapSize = 0;
     size_t m_heapSizeLimit = 0;
+    size_t m_globalHandleBytes = 0;
+    size_t m_externalMemory = 0;
+    size_t m_nativeBytes = 0;
+    size_t m_peakNativeBytes = 0;
+    size_t m_contexts = 0;
+    size_t m_detached = 0;
 };
+
+class HeapCodeStatistics {
+public:
+    size_t bytecode_and_metadata_size() const { return m_bytecode; }
+    size_t external_script_source_size() const { return m_externalSource; }
+    // This interpreter neither generates native code nor uses a V8 CPU profiler.
+    size_t code_and_metadata_size() const { return 0; }
+    size_t cpu_profiler_metadata_size() const { return 0; }
+
+private:
+    friend class Isolate;
+    size_t m_bytecode = 0;
+    size_t m_externalSource = 0;
+};
+
+class HeapSpaceStatistics {
+public:
+    const char* space_name() const { return "bdwgc"; }
+    size_t space_size() const { return m_capacity; }
+    size_t space_used_size() const { return m_capacity - m_available; }
+    size_t space_available_size() const { return m_available; }
+    size_t physical_space_size() const { return m_capacity; }
+
+private:
+    friend class Isolate;
+    size_t m_capacity = 0;
+    size_t m_available = 0;
+};
+
+enum class MemoryPressureLevel { kNone,
+                                 kModerate,
+                                 kCritical };
+enum class ContextDependants { kNoDependants,
+                               kSomeDependants };
 
 struct ModifyCodeGenerationFromStringsResult {
     bool codegen_allowed;
@@ -1988,6 +2039,11 @@ public:
     using ModifyCodeGenerationFromStringsCallback = ModifyCodeGenerationFromStringsCallback2;
     using AllowWasmCodeGenerationCallback = v8::AllowWasmCodeGenerationCallback;
     struct CreateParams {
+        CreateParams()
+            : allow_atomics_wait(true)
+        {
+        }
+        bool allow_atomics_wait;
         detail::PointerField<ArrayBuffer::Allocator> array_buffer_allocator;
         std::shared_ptr<ArrayBuffer::Allocator> array_buffer_allocator_shared;
     };
@@ -2036,6 +2092,16 @@ public:
     void SetContinuationPreservedEmbedderData(Local<Value> data);
     HeapProfiler* GetHeapProfiler();
     void GetHeapStatistics(HeapStatistics* statistics) const;
+    size_t NumberOfHeapSpaces() const { return 1; }
+    bool GetHeapSpaceStatistics(HeapSpaceStatistics* statistics, size_t index) const;
+    bool GetHeapCodeAndMetadataStatistics(HeapCodeStatistics* statistics) const;
+    size_t NumberOfPhantomHandleResetsSinceLastCall();
+    void MemoryPressureNotification(MemoryPressureLevel level);
+    int ContextDisposedNotification(bool dependentContext = true);
+    void ContextDisposedNotification(ContextDependants dependants);
+    void ClearKeptObjects();
+    void SetAllowAtomicsWait(bool allow);
+    void RunMicrotasks() { PerformMicrotaskCheckpoint(); }
     void AddGCPrologueCallback(GCCallback callback);
     void AddGCEpilogueCallback(GCCallback callback);
     void RemoveGCPrologueCallback(GCCallback callback);
@@ -2151,6 +2217,8 @@ private:
     friend class MicrotaskQueue;
     void updatePromiseHooks();
     void registerExternalString(Escargot::StringRef* string, String::ExternalStringResourceBase* resource);
+    friend class ScriptCompiler;
+    void noteExternalSource(Local<String> source);
     Optional<String::ExternalStringResourceBase*> externalResource(Escargot::StringRef* string);
     static void finalizeExternalString(void* target, void* data);
     friend class Template;
@@ -2161,6 +2229,10 @@ private:
     Escargot::OptionalRef<Escargot::MapObjectRef> privateProperties(Escargot::ExecutionStateRef* state,
                                                                     Escargot::ValueRef* receiver, bool create);
     void setClassId(Value* handle, uint16_t id);
+    void registerGlobal();
+    void unregisterGlobal();
+    void recordPhantomReset();
+    void handleMemoryPressure();
     void visitHandles(PersistentHandleVisitor* visitor, bool weakOnly);
     size_t handleCount() const;
     std::shared_ptr<ArrayBuffer::Allocator> arrayBufferAllocator() const;
@@ -2863,6 +2935,8 @@ public:
             if (m_classId)
                 SetWrapperClassId(0);
         }
+        if (!m_value.IsEmpty())
+            m_value->owner()->unregisterGlobal();
         delete m_value.get();
         m_value.Clear();
     }
@@ -2873,6 +2947,7 @@ public:
         if (!value.IsEmpty()) {
             replacement = Local<T>(static_cast<T*>(value->clone()));
             replacement->setOwner(isolate);
+            isolate->registerGlobal();
         }
         Reset();
         m_value = replacement;
@@ -3012,6 +3087,7 @@ private:
                 std::abort();
             }
         } else {
+            record->isolate->recordPhantomReset();
             record->owner->Reset();
         }
         delete record;

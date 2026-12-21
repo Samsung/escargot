@@ -38,6 +38,7 @@ class CodeBlock;
 class JobQueue;
 #if defined(ESCARGOT_V8_COMPAT)
 struct V8ContinuationData;
+struct V8VMData;
 #endif
 class Job;
 class FinalizationRegistryCleanupJob;
@@ -340,6 +341,11 @@ public:
     void setPreserveErrorStack(bool preserve) { m_preserveErrorStack = preserve; }
     Optional<V8ContinuationData*> continuationData() const { return m_continuationData; }
     void setContinuationData(Optional<V8ContinuationData*> data) { m_continuationData = data; }
+    Optional<V8VMData*> v8Data() const { return m_v8Data; }
+    void setV8Data(Optional<V8VMData*> data) { m_v8Data = data; }
+    void trackArrayBuffer(ArrayBufferObject* buffer);
+    void keepDuringJob(PointerValue* value);
+    bool allowAtomicsWait() const;
 #endif
     void enqueueJob(Job* job);
     // called from a GC finalizer: allocation-free; see JobQueue::enqueueJobFromFinalizer
@@ -714,6 +720,7 @@ private:
     Optional<void*> m_interruptData;
     bool m_preserveErrorStack = false;
     Optional<V8ContinuationData*> m_continuationData;
+    Optional<V8VMData*> m_v8Data;
 #endif
 
     ControlFlowRecordPool m_controlFlowRecordPool;

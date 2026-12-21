@@ -499,6 +499,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         auto* self = static_cast<Impl*>(data);
         self->wrappersNeedPrune = true;
         self->contextsNeedPrune = true;
+        self->disposedContexts = 0;
         if (self->tracing) {
             EmbedderHeapTracer::TraceSummary summary;
             self->embedderHeapTracer.value()->TraceEpilogue(&summary);
@@ -613,6 +614,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     struct ExternalString {
         Optional<Isolate*> owner;
         String::ExternalStringResourceBase* resource;
+        size_t sourceBytes = 0;
     };
     // GC finalizers remove entries. The index does not root the strings.
     std::unordered_map<Escargot::StringRef*, ExternalString*> externalStrings;
@@ -629,6 +631,22 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::vector<GCCallback> gcPrologueCallbacks;
     std::vector<GCCallback> gcEpilogueCallbacks;
     int64_t externalAllocatedMemory = 0;
+    size_t globalSlots = 0;
+    size_t peakHandleStorage = 0;
+    size_t measureHandleStorage()
+    {
+        // The native allocation statistic covers isolate and handle table
+        // storage. These tables only shrink at an explicit low-memory GC.
+        size_t current = sizeof(Impl) + handles.capacity() * sizeof(handles[0])
+            + tracedGlobals.capacity() * sizeof(tracedGlobals[0])
+            + wrappers.capacity() * sizeof(wrappers[0])
+            + enteredContexts.capacity() * sizeof(enteredContexts[0]);
+        peakHandleStorage = std::max(current, peakHandleStorage);
+        return current;
+    }
+    size_t phantomResets = 0;
+    int disposedContexts = 0;
+    std::atomic<MemoryPressureLevel> pressure{ MemoryPressureLevel::kNone };
     uintptr_t requestedStackLimit = 0;
     std::unordered_map<Escargot::ContextRef*, ContextSettings> contextSettings;
     Optional<ModifyCodeGenerationFromStringsCallback> modifyCodeGeneration;
@@ -685,6 +703,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
             tasks.swap(impl.interrupts);
         }
         // Embedders may request more interrupts or termination from a callback.
+        isolate->handleMemoryPressure();
         for (const auto& task : tasks)
             task.callback(isolate, task.data.value_or(nullptr));
         auto requested = Execution::Requested;
@@ -3089,6 +3108,7 @@ Isolate* Isolate::New(const CreateParams& params)
     }
     ++g_threadIsolateCount;
     auto* isolate = new Isolate();
+    isolate->SetAllowAtomicsWait(params.allow_atomics_wait);
     if (optimizeForSize) {
         auto* vm = isolate->escargotVM();
         vm->setConfig(vm->config() | static_cast<size_t>(Escargot::VMInstanceRef::ConfigFlag::OptimizeForSize));
@@ -3220,9 +3240,93 @@ void Isolate::visitHeapRoots(const std::function<void(Data*)>& visitor)
 
 void Isolate::GetHeapStatistics(HeapStatistics* statistics) const
 {
-    statistics->m_totalHeapSize = Escargot::Memory::heapSize();
-    statistics->m_usedHeapSize = Escargot::Memory::allocatedHeapSize();
+    *statistics = {};
+    size_t available = 0;
+    Escargot::V8Operations::heapUsage(statistics->m_totalHeapSize, available);
+    statistics->m_usedHeapSize = statistics->m_totalHeapSize - available;
     statistics->m_heapSizeLimit = std::numeric_limits<size_t>::max();
+    statistics->m_externalMemory = Escargot::V8Operations::externalMemory(escargotVM());
+    statistics->m_globalHandleBytes = m_impl->globalSlots * sizeof(void*);
+    statistics->m_nativeBytes = m_impl->measureHandleStorage();
+    statistics->m_peakNativeBytes = m_impl->peakHandleStorage;
+    for (auto& entry : m_impl->contextSettings) {
+        if (auto* context = entry.second.owner.get()) {
+            ++statistics->m_contexts;
+            if (!Escargot::V8Operations::isGlobalAttached(context))
+                ++statistics->m_detached;
+        }
+    }
+}
+
+void Isolate::noteExternalSource(Local<String> source)
+{
+    auto it = m_impl->externalStrings.find(source->escargotValue()->asString());
+    if (it != m_impl->externalStrings.end())
+        it->second->sourceBytes = static_cast<size_t>(source->Length()) * (source->IsExternalOneByte() ? 1 : 2);
+}
+
+bool Isolate::GetHeapCodeAndMetadataStatistics(HeapCodeStatistics* statistics) const
+{
+    if (!statistics)
+        return false;
+    statistics->m_bytecode = Escargot::V8Operations::bytecodeMemory(escargotVM());
+    statistics->m_externalSource = 0;
+    for (auto& entry : m_impl->externalStrings)
+        statistics->m_externalSource += entry.second->sourceBytes;
+    return true;
+}
+
+bool Isolate::GetHeapSpaceStatistics(HeapSpaceStatistics* statistics, size_t index) const
+{
+    if (!statistics || index >= NumberOfHeapSpaces())
+        return false;
+    Escargot::V8Operations::heapUsage(statistics->m_capacity, statistics->m_available);
+    return true;
+}
+
+void Isolate::registerGlobal() { ++m_impl->globalSlots; }
+void Isolate::unregisterGlobal() { --m_impl->globalSlots; }
+void Isolate::recordPhantomReset() { ++m_impl->phantomResets; }
+size_t Isolate::NumberOfPhantomHandleResetsSinceLastCall() { return std::exchange(m_impl->phantomResets, 0); }
+void Isolate::ClearKeptObjects() { Escargot::V8Operations::clearKeptObjects(escargotVM()); }
+void Isolate::SetAllowAtomicsWait(bool allow) { Escargot::V8Operations::setAllowAtomicsWait(escargotVM(), allow); }
+
+void Isolate::MemoryPressureNotification(MemoryPressureLevel level)
+{
+    // Only the owner may enter the collector. An off-thread notification
+    // wakes running JavaScript through the same path as RequestInterrupt.
+    m_impl->pressure.store(level);
+    if (ownerThread() != std::this_thread::get_id()) {
+        if (level != MemoryPressureLevel::kNone)
+            Escargot::V8Operations::requestInterrupt(escargotVM());
+        return;
+    }
+    handleMemoryPressure();
+}
+
+void Isolate::handleMemoryPressure()
+{
+    auto level = m_impl->pressure.exchange(MemoryPressureLevel::kNone);
+    if (level == MemoryPressureLevel::kCritical)
+        LowMemoryNotification();
+    else if (level == MemoryPressureLevel::kModerate)
+        escargotVM()->enterIdleMode();
+}
+
+int Isolate::ContextDisposedNotification(bool dependentContext)
+{
+    if (!dependentContext) {
+        m_impl->contextsNeedPrune = true;
+        drainWeakSecondPasses();
+    }
+    if (m_impl->disposedContexts < INT_MAX)
+        ++m_impl->disposedContexts;
+    return m_impl->disposedContexts;
+}
+
+void Isolate::ContextDisposedNotification(ContextDependants dependants)
+{
+    ContextDisposedNotification(dependants == ContextDependants::kSomeDependants);
 }
 
 void Isolate::RequestGarbageCollectionForTesting(GarbageCollectionType)
@@ -3243,6 +3347,7 @@ void Isolate::LowMemoryNotification()
     drainWeakSecondPasses();
     // A large, short-lived HandleScope can set a high-water mark that
     // outlives its objects. Release unused capacity on explicit pressure.
+    m_impl->measureHandleStorage();
     m_impl->handles.shrink_to_fit();
     m_impl->tracedGlobals.shrink_to_fit();
     if (m_impl->wrappers.empty()) {
@@ -3327,6 +3432,7 @@ void Isolate::registerContext(Escargot::ContextRef* context)
     if (m_impl->contextSettings.erase(context) && m_impl->promiseHooksRegistered)
         updatePromiseHooks();
     context->setSecurityPolicyCheckCallback(&Isolate::securityPolicyCheck);
+    m_impl->contextSettings.try_emplace(context, context);
 }
 
 Escargot::OptionalRef<Escargot::ValueRef> Isolate::securityPolicyCheck(
@@ -3912,6 +4018,7 @@ void MicrotaskQueue::PerformCheckpoint(Isolate* isolate)
         for (auto callback : legacy)
             callback(isolate);
     }
+    isolate->ClearKeptObjects();
 }
 
 bool MicrotaskQueue::IsRunningMicrotasks() const { return m_impl->running; }
@@ -4778,7 +4885,10 @@ MaybeLocal<Script> Script::Compile(Local<Context> context, Local<String> source,
                   context->GetIsolate()->escargotVM(),
                   static_cast<const char16_t*>(buffer.buffer), buffer.length);
     }
-    return CompileSource(context, Escargot::ScriptSourceRef::createFromString(sourceString), origin);
+    auto result = CompileSource(context, Escargot::ScriptSourceRef::createFromString(sourceString), origin);
+    if (!result.IsEmpty() && sourceString == source->escargotValue()->asString())
+        context->GetIsolate()->noteExternalSource(source);
+    return result;
 }
 
 MaybeLocal<Script> Script::CompileUtf8(Local<Context> context, const char* source,
