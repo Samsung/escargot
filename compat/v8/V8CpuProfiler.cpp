@@ -45,9 +45,11 @@ struct CodeListeners {
     {
     }
 
+    void notifyJit(const Escargot::V8Operations::CodeInfo& info, uint64_t id, bool replay);
+
     void notify(uint64_t replay = 0)
     {
-        if (handlers.empty() || (delivering && !replay))
+        if ((!jit && handlers.empty()) || (delivering && !replay))
             return;
         Escargot::OptionalRef<Escargot::ContextRef> context;
         if (replay) {
@@ -60,6 +62,10 @@ struct CodeListeners {
         using Ops = Escargot::V8Operations;
         Ops::visitCode(isolate->escargotVM(), context, [&](const Ops::CodeInfo& info) {
             HandleScope handles(isolate);
+            if (jit && jitId <= last && (!replay || replay == jitId))
+                notifyJit(info, jitId, replay != 0);
+            if (handlers.empty() || (replay && !handlers.count(replay)))
+                return;
             CodeEvent event;
             event.m_type = info.kind == Ops::CodeInfo::Function ? kFunctionType
                 : info.kind == Ops::CodeInfo::Eval              ? kEvalType
@@ -86,6 +92,8 @@ struct CodeListeners {
 
     Isolate* isolate;
     std::map<uint64_t, CodeEventHandler*> handlers;
+    Optional<JitCodeEventHandler> jit;
+    uint64_t jitId = 0;
     uint64_t nextId = 0;
     bool delivering = false;
 };
@@ -392,7 +400,7 @@ void CodeEventHandler::Enable()
     auto listeners = m_listeners.lock();
     if (!listeners || m_id)
         return;
-    if (listeners->handlers.empty())
+    if (listeners->handlers.empty() && !listeners->jit)
         Escargot::V8Operations::setCodeEventsEnabled(listeners->isolate->escargotVM(), true);
     m_id = ++listeners->nextId;
     listeners->handlers.emplace(m_id, this);
@@ -405,8 +413,69 @@ void CodeEventHandler::Disable()
     if (!listeners || !m_id)
         return;
     listeners->handlers.erase(std::exchange(m_id, 0));
-    if (listeners->handlers.empty())
+    if (listeners->handlers.empty() && !listeners->jit)
         Escargot::V8Operations::setCodeEventsEnabled(listeners->isolate->escargotVM(), false);
+}
+
+void Isolate::SetJitCodeEventHandler(JitCodeEventOptions options, JitCodeEventHandler handler)
+{
+    auto& listeners = codeListeners();
+    if (!listeners) {
+        if (!handler)
+            return;
+        listeners = std::make_shared<detail::CodeListeners>(this);
+    }
+    listeners->jit = handler ? Optional<JitCodeEventHandler>(handler) : std::nullopt;
+    listeners->jitId = handler ? ++listeners->nextId : 0;
+    Escargot::V8Operations::setCodeEventsEnabled(escargotVM(), handler || !listeners->handlers.empty());
+    if (handler && (options & kJitCodeEventEnumExisting))
+        listeners->notify(listeners->jitId);
+}
+
+void detail::CodeListeners::notifyJit(const Escargot::V8Operations::CodeInfo& info, uint64_t id, bool replay)
+{
+    using Ops = Escargot::V8Operations;
+    auto callback = jit.value();
+    JitCodeEvent event{};
+    event.code_type = JitCodeEvent::BYTE_CODE;
+    event.code_start = reinterpret_cast<void*>(info.address);
+    event.code_len = info.size;
+    event.isolate = isolate;
+    // Only a bytecode listener needs the instruction-to-source map. Do
+    // not build one for regular CodeEventHandler notifications or replay.
+    if (!replay) {
+        auto positions = Ops::byteCodePositions(info.byteCode);
+        if (!positions.empty()) {
+            event.type = JitCodeEvent::CODE_START_LINE_INFO_RECORDING;
+            callback(&event);
+            for (const auto& position : positions) {
+                if (id != jitId)
+                    return;
+                event.type = JitCodeEvent::CODE_ADD_LINE_POS_INFO;
+                event.line_info = { position.first, position.second, JitCodeEvent::POSITION };
+                callback(&event);
+            }
+            if (id != jitId)
+                return;
+            event.type = JitCodeEvent::CODE_END_LINE_INFO_RECORDING;
+            callback(&event);
+            event.user_data = nullptr;
+        }
+    }
+    if (id != jitId)
+        return;
+    std::string name = info.kind == Ops::CodeInfo::Function ? "JS:~"
+        : info.kind == Ops::CodeInfo::Eval                  ? "Eval:~"
+                                                            : "Script:~";
+    if (replay && info.kind != Ops::CodeInfo::Function) {
+        name += " " + info.name;
+    } else {
+        name += info.name + " " + info.script + ":" + std::to_string(info.line) + ":" + std::to_string(info.column);
+    }
+    event.type = JitCodeEvent::CODE_ADDED;
+    event.script = isolate->makeLocal<UnboundScript>(info.source);
+    event.name = { name.data(), name.size() };
+    callback(&event);
 }
 
 void Isolate::dispatchCodeEvents()

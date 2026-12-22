@@ -12879,6 +12879,66 @@ TEST_F(V8CompatSafety, HeapSnapshotsLinkLiveAllocationsToTheirCallPaths)
     profiler->DeleteAllHeapSnapshots();
 }
 
+TEST_F(V8CompatSafety, BytecodeEventsReportCodeAndPositionsToTheActiveHandler)
+{
+    using Event = v8::JitCodeEvent;
+    struct Log {
+        std::vector<std::string> names;
+        int starts = 0;
+        int ends = 0;
+        int positions = 0;
+        bool disable = false;
+    } log;
+    auto callback = [](const Event* event) {
+        auto* isolate = event->isolate;
+        v8::Optional<Log*> current = static_cast<Log*>(isolate->GetData(1));
+        ASSERT_NE(nullptr, current.value_or(nullptr));
+        auto& log = *current.value();
+        EXPECT_EQ(Event::BYTE_CODE, event->code_type);
+        EXPECT_NE(nullptr, event->code_start);
+        EXPECT_GT(event->code_len, 0u);
+        if (event->type == Event::CODE_START_LINE_INFO_RECORDING) {
+            ++log.starts;
+            const_cast<Event*>(event)->user_data = &log;
+        } else if (event->type == Event::CODE_ADD_LINE_POS_INFO) {
+            EXPECT_EQ(&log, static_cast<void*>(event->user_data));
+            EXPECT_LT(event->line_info.offset, event->code_len);
+            ++log.positions;
+        } else if (event->type == Event::CODE_END_LINE_INFO_RECORDING) {
+            EXPECT_EQ(&log, static_cast<void*>(event->user_data));
+            ++log.ends;
+        } else {
+            ASSERT_EQ(Event::CODE_ADDED, event->type);
+            std::string name(event->name.str, event->name.len);
+            if (name.find("bytecode.js") == std::string::npos)
+                return;
+            ASSERT_FALSE(event->script.IsEmpty());
+            v8::String::Utf8Value file(isolate, event->script->GetScriptName());
+            EXPECT_STREQ("bytecode.js", *file);
+            log.names.push_back(name);
+            if (log.disable)
+                isolate->SetJitCodeEventHandler(v8::kJitCodeEventDefault, nullptr);
+        }
+    };
+    isolate()->SetData(1, &log);
+    isolate()->SetJitCodeEventHandler(v8::kJitCodeEventDefault, callback);
+    v8::ScriptOrigin origin(str("bytecode.js"), 2, 3);
+    auto script = v8::Script::Compile(context, str("function increment(n){return n+1} increment(41)"), &origin).ToLocalChecked();
+    EXPECT_EQ("42", text(script->Run(context).ToLocalChecked()));
+    EXPECT_EQ((std::vector<std::string>{ "Script:~ bytecode.js:3:4", "JS:~increment bytecode.js:3:22" }), log.names);
+    EXPECT_GT(log.positions, 0);
+    EXPECT_GT(log.starts, 0);
+    EXPECT_EQ(log.starts, log.ends);
+    log.names.clear();
+    log.disable = true;
+    isolate()->SetJitCodeEventHandler(v8::kJitCodeEventEnumExisting, callback);
+    EXPECT_EQ((std::vector<std::string>{ "Script:~ bytecode.js" }), log.names);
+    EXPECT_FALSE(v8::Script::Compile(context, str("1+1"), &origin).IsEmpty());
+    EXPECT_EQ(1u, log.names.size());
+    isolate()->SetJitCodeEventHandler(v8::kJitCodeEventDefault, nullptr);
+    isolate()->SetData(1, nullptr);
+}
+
 TEST_F(V8CompatSafety, CodeEventsReportScriptAndLazyBytecodeToLiveHandlers)
 {
     struct Listener final : v8::CodeEventHandler {

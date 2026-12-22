@@ -64,6 +64,7 @@
 
 #include <simdutf.h>
 #include <atomic>
+#include <tuple>
 
 namespace Escargot {
 
@@ -3380,6 +3381,22 @@ void V8Operations::setCodeEventsEnabled(VMInstanceRef* vm, bool enabled)
     }
 }
 
+std::vector<std::pair<size_t, size_t>> V8Operations::byteCodePositions(ByteCodeBlock* block)
+{
+    auto* code = block->codeBlock();
+    auto metadata = code->script()->m_embedderMetadata;
+    size_t prefix = metadata ? metadata->info.functionBodyOffset : 0;
+    ByteCodeLOCData data;
+    block->fillLOCData(code->context(), &data);
+    std::vector<std::pair<size_t, size_t>> positions;
+    for (const auto& location : data) {
+        if (location.first < block->currentCodeSize() && location.second != SIZE_MAX && location.second >= prefix)
+            positions.emplace_back(location.first, location.second - prefix);
+    }
+    std::sort(positions.begin(), positions.end());
+    return positions;
+}
+
 void V8Operations::visitCode(VMInstanceRef* vm, OptionalRef<ContextRef> replayContext, const std::function<void(const CodeInfo&)>& visit)
 {
     auto* instance = toImpl(vm);
@@ -3404,6 +3421,16 @@ void V8Operations::visitCode(VMInstanceRef* vm, OptionalRef<ContextRef> replayCo
         GC_disable();
         blocks.assign(live.data(), live.data() + live.size());
         GC_enable();
+        // A heap walk has no source order. Group each program with its
+        // functions and report the outer code before nested declarations.
+        auto order = [](ByteCodeBlock* block) {
+            auto* code = block->codeBlock();
+            auto metadata = code->script()->m_embedderMetadata;
+            return std::make_tuple(metadata ? metadata->info.id : -1, code->isKindOfFunction(), code->functionStart().index);
+        };
+        std::sort(blocks.begin(), blocks.end(), [&](ByteCodeBlock* a, ByteCodeBlock* b) {
+            return order(a) < order(b);
+        });
     } else {
         blocks = std::move(data->pendingCode);
     }
@@ -3415,6 +3442,8 @@ void V8Operations::visitCode(VMInstanceRef* vm, OptionalRef<ContextRef> replayCo
         auto* code = block->codeBlock();
         auto* script = code->script();
         CodeInfo event;
+        event.source = toRef(script);
+        event.byteCode = block;
         event.address = reinterpret_cast<uintptr_t>(block->m_code.data());
         event.size = block->currentCodeSize();
         auto origin = script->m_embedderMetadata ? script->m_embedderMetadata->info : ScriptInfo();

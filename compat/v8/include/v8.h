@@ -2440,6 +2440,57 @@ private:
 };
 } // namespace detail
 
+struct JitCodeEvent {
+    enum EventType {
+        CODE_ADDED,
+        CODE_MOVED,
+        CODE_REMOVED,
+        CODE_ADD_LINE_POS_INFO,
+        CODE_START_LINE_INFO_RECORDING,
+        CODE_END_LINE_INFO_RECORDING
+    };
+    enum PositionType { POSITION,
+                        STATEMENT_POSITION };
+    enum CodeType { BYTE_CODE,
+                    JIT_CODE,
+                    WASM_CODE };
+    struct name_t {
+        const char* str;
+        size_t len;
+    };
+    struct line_info_t {
+        size_t offset;
+        size_t pos;
+        PositionType position_type;
+    };
+    struct wasm_source_info_t {
+        const char* filename;
+        size_t filename_size;
+        const line_info_t* line_number_table;
+        size_t line_number_table_size;
+    };
+    EventType type;
+    CodeType code_type;
+    void* code_start;
+    size_t code_len;
+    Local<UnboundScript> script;
+    detail::PointerField<void> user_data;
+    detail::PointerField<wasm_source_info_t> wasm_source_info;
+    union {
+        name_t name;
+        line_info_t line_info;
+        void* new_code_start;
+    };
+    Isolate* isolate;
+};
+
+enum JitCodeEventOptions {
+    kJitCodeEventDefault = 0,
+    kJitCodeEventEnumExisting = 1,
+    kLastJitCodeEventOption = kJitCodeEventEnumExisting
+};
+using JitCodeEventHandler = void (*)(const JitCodeEvent*);
+
 struct OOMDetails {
     bool is_heap_oom = false;
     detail::PointerField<const char> detail;
@@ -2677,6 +2728,7 @@ public:
         }
         bool allow_atomics_wait;
         ResourceConstraints constraints;
+        detail::PointerField<std::remove_pointer_t<JitCodeEventHandler>> code_event_handler;
         detail::PointerField<std::remove_pointer_t<FatalErrorCallback>> fatal_error_callback;
         detail::PointerField<std::remove_pointer_t<OOMErrorCallback>> oom_error_callback;
         detail::PointerField<std::remove_pointer_t<CounterLookupCallback>> counter_lookup_callback;
@@ -2779,6 +2831,7 @@ public:
     bool IdleNotificationDeadline(double deadlineInSeconds);
     bool IsDead();
     void SetFatalErrorHandler(FatalErrorCallback callback);
+    void SetJitCodeEventHandler(JitCodeEventOptions options, JitCodeEventHandler handler);
     void SetOOMErrorHandler(OOMErrorCallback callback);
     void SetAddCrashKeyCallback(AddCrashKeyCallback callback);
     void SetAbortOnUncaughtExceptionCallback(AbortOnUncaughtExceptionCallback callback);

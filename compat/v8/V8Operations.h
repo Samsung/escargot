@@ -73,6 +73,8 @@ public:
                     Function,
                     Eval };
         Kind kind;
+        ScriptRef* source;
+        ByteCodeBlock* byteCode;
         uintptr_t address;
         size_t size;
         std::string name;
@@ -81,6 +83,7 @@ public:
         int column;
     };
     static void setCodeEventsEnabled(VMInstanceRef* vm, bool enabled);
+    static std::vector<std::pair<size_t, size_t>> byteCodePositions(ByteCodeBlock* block);
     static void visitCode(VMInstanceRef* vm, OptionalRef<ContextRef> replayContext, const std::function<void(const CodeInfo&)>& visit);
     static std::string numberText(double value);
     static V8ShapeRef* captureShape(ValueRef* value);

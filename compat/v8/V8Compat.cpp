@@ -3932,6 +3932,8 @@ void Isolate::Initialize(Isolate* isolate, const CreateParams& params)
     }
     ++g_threadIsolateCount;
     isolate->initializeVM({});
+    if (auto callback = params.code_event_handler.unwrap())
+        isolate->SetJitCodeEventHandler(kJitCodeEventDefault, callback);
     isolate->SetFatalErrorHandler(params.fatal_error_callback.unwrap());
     isolate->SetOOMErrorHandler(params.oom_error_callback.unwrap());
     isolate->SetAllowAtomicsWait(params.allow_atomics_wait);
