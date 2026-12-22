@@ -514,23 +514,23 @@ Object::Object(ExecutionState& state)
 {
     ASSERT(!!m_prototype);
     m_values.resizeWithUninitializedValues(0, ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER);
+#if defined(ESCARGOT_V8_COMPAT)
+    state.context()->vmInstance()->sampleObjectAllocation(state, this);
+#endif
 }
 
 // https://www.ecma-international.org/ecma-262/10.0/#sec-objectcreate
 Object::Object(ExecutionState& state, Object* proto)
-    : m_structure(state.context()->defaultStructureForObject())
-    , m_prototype(proto)
+    : Object(state, proto, ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER)
 {
-    // proto has been marked as a prototype object
-    ASSERT(!!proto);
-    ASSERT(proto->isEverSetAsPrototypeObject());
-    // create a new ordinary object
-    m_values.resizeWithUninitializedValues(0, ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER);
 }
 
 Object::Object(ExecutionState& state, Object::PrototypeIsNullTag)
     : Object(state.context()->defaultStructureForObject(), PrototypeIsNull)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    state.context()->vmInstance()->sampleObjectAllocation(state, this);
+#endif
 }
 
 Object::Object(ObjectStructure* structure, Object::PrototypeIsNullTag)
@@ -544,6 +544,9 @@ Object::Object(ObjectStructure* structure, Object::PrototypeIsNullTag)
 Object::Object(ExecutionState& state, Object* proto, size_t defaultSpace)
     : Object(state.context()->defaultStructureForObject(), proto, defaultSpace)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    state.context()->vmInstance()->sampleObjectAllocation(state, this);
+#endif
 }
 
 Object::Object(ObjectStructure* structure, Object* proto, size_t defaultSpace)
@@ -567,7 +570,11 @@ Object::Object(ObjectStructure* structure, ObjectPropertyValueVector&& values, O
 
 Object* Object::createWithStructure(ExecutionState& state, ObjectStructure* structure, ObjectPropertyValueVector&& values)
 {
-    return new Object(structure, std::move(values), state.context()->globalObject()->objectPrototype());
+    auto* object = new Object(structure, std::move(values), state.context()->globalObject()->objectPrototype());
+#if defined(ESCARGOT_V8_COMPAT)
+    state.context()->vmInstance()->sampleObjectAllocation(state, object);
+#endif
+    return object;
 }
 
 Object::Object(ExecutionState& state, size_t propertyCount,

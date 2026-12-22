@@ -388,6 +388,34 @@ private:
     std::vector<std::pair<int64_t, SnapshotObjectId>> m_samples;
 };
 
+class AllocationProfile {
+public:
+    struct Allocation {
+        size_t size;
+        unsigned count;
+    };
+    struct Node {
+        Local<String> name;
+        Local<String> script_name;
+        int script_id;
+        int start_position;
+        int line_number;
+        int column_number;
+        uint32_t node_id;
+        std::vector<Node*> children;
+        std::vector<Allocation> allocations;
+    };
+    struct Sample {
+        uint32_t node_id;
+        size_t size;
+        unsigned count;
+        uint64_t sample_id;
+    };
+    virtual Node* GetRootNode() = 0;
+    virtual const std::vector<Sample>& GetSamples() = 0;
+    virtual ~AllocationProfile() = default;
+};
+
 class HeapProfiler {
 public:
     ~HeapProfiler();
@@ -403,6 +431,16 @@ public:
     void StartTrackingHeapObjects(bool trackAllocations = false);
     SnapshotObjectId GetHeapStats(OutputStream* stream, int64_t* timestampUs = nullptr);
     void StopTrackingHeapObjects();
+    enum SamplingFlags {
+        kSamplingNoFlags = 0,
+        kSamplingForceGC = 1 << 0,
+        kSamplingIncludeObjectsCollectedByMajorGC = 1 << 1,
+        kSamplingIncludeObjectsCollectedByMinorGC = 1 << 2,
+    };
+    bool StartSamplingHeapProfiler(uint64_t sampleInterval = 512 * 1024, int stackDepth = 16,
+                                   SamplingFlags flags = kSamplingNoFlags);
+    void StopSamplingHeapProfiler();
+    AllocationProfile* GetAllocationProfile();
     int GetSnapshotCount() { return static_cast<int>(m_snapshots.size()); }
     const HeapSnapshot* GetHeapSnapshot(int index);
     class ObjectNameResolver {
@@ -442,9 +480,11 @@ private:
     friend class HeapGraphEdge;
     explicit HeapProfiler(Isolate* isolate);
     struct IdTable;
+    struct Sampler;
     class ReachableObjects;
     Isolate* m_isolate;
     std::unique_ptr<IdTable> m_ids;
+    std::shared_ptr<Sampler> m_sampler;
     Optional<HeapSnapshotBuilder*> m_builder;
     std::vector<std::unique_ptr<HeapSnapshot>> m_snapshots;
 };

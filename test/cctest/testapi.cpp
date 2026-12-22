@@ -38,6 +38,7 @@ using namespace Escargot;
 #include <atomic>
 #include <cstring>
 #include <future>
+#include <set>
 #include <sstream>
 #include <optional>
 #endif
@@ -12469,6 +12470,116 @@ TEST_F(V8CompatSafety, HeapSnapshotsDistinguishGlobalRetainersFromWeakHandles)
     inspectGlobalRetainers(isolate(), weak);
     collectV8WeakObjects(isolate());
     EXPECT_TRUE(weak.IsEmpty());
+}
+
+TEST_F(V8CompatSafety, SamplingHeapProfilerPreservesAllocationSitesAndIds)
+{
+    using Profile = v8::AllocationProfile;
+    auto* profiler = isolate()->GetHeapProfiler();
+    EXPECT_EQ(nullptr, profiler->GetAllocationProfile());
+    auto source = str("function caller(){return createItems()}\n"
+                      "function createItems(){let a=[]; for(let n=0;n<100;n++)a.push({n:n});return a}\n"
+                      "globalThis.items=caller();");
+    v8::ScriptOrigin origin(str("profile.js"));
+    auto script = v8::Script::Compile(context, source, &origin).ToLocalChecked();
+    ASSERT_TRUE(profiler->StartSamplingHeapProfiler(1, 2));
+    EXPECT_FALSE(profiler->StartSamplingHeapProfiler(1, 1));
+    ASSERT_FALSE(script->Run(context).IsEmpty());
+    std::unique_ptr<Profile> first(profiler->GetAllocationProfile());
+    ASSERT_TRUE(first);
+    auto child = [&](Profile::Node* parent, const char* name) -> v8::Optional<Profile::Node*> {
+        for (auto* node : parent->children) {
+            if (text(node->name) == name)
+                return node;
+        }
+        return std::nullopt;
+    };
+    EXPECT_EQ("(root)", text(first->GetRootNode()->name));
+    auto caller = child(first->GetRootNode(), "caller");
+    ASSERT_TRUE(caller);
+    auto site = child(caller.value(), "createItems");
+    ASSERT_TRUE(site);
+    EXPECT_EQ("profile.js", text(site.value()->script_name));
+    EXPECT_EQ(60, site.value()->start_position);
+    EXPECT_EQ(2, site.value()->line_number);
+    EXPECT_EQ(21, site.value()->column_number);
+    EXPECT_GT(site.value()->script_id, 0);
+    auto id = site.value()->node_id;
+    auto ids = [id](Profile& profile) {
+        std::set<uint64_t> result;
+        for (const auto& sample : profile.GetSamples()) {
+            if (sample.node_id != id)
+                continue;
+            EXPECT_GT(sample.size, 0u);
+            EXPECT_EQ(1u, sample.count);
+            EXPECT_TRUE(result.insert(sample.sample_id).second);
+        }
+        return result;
+    };
+    auto before = ids(*first);
+    EXPECT_GE(before.size(), 100u);
+    size_t hits = 0;
+    for (const auto& alloc : site.value()->allocations)
+        hits += alloc.count;
+    EXPECT_EQ(before.size(), hits);
+    eval("globalThis.more = caller()");
+    std::unique_ptr<Profile> second(profiler->GetAllocationProfile());
+    ASSERT_TRUE(second);
+    auto after = ids(*second);
+    EXPECT_GT(after.size(), before.size());
+    EXPECT_TRUE(std::includes(after.begin(), after.end(), before.begin(), before.end()));
+    profiler->StopSamplingHeapProfiler();
+    EXPECT_EQ(nullptr, profiler->GetAllocationProfile());
+    EXPECT_EQ(before, ids(*first));
+
+    ASSERT_TRUE(profiler->StartSamplingHeapProfiler(1, 0));
+    eval("globalThis.large = new Array(16384)");
+    std::unique_ptr<Profile> arrays(profiler->GetAllocationProfile());
+    ASSERT_TRUE(arrays);
+    auto js = child(arrays->GetRootNode(), "(JS)");
+    ASSERT_TRUE(js);
+    EXPECT_TRUE(js.value()->children.empty());
+    const auto& samples = arrays->GetSamples();
+    EXPECT_TRUE(std::any_of(samples.begin(), samples.end(), [&](const Profile::Sample& sample) {
+        return sample.node_id == js.value()->node_id && sample.size >= 16384 * sizeof(uint32_t);
+    }));
+    profiler->StopSamplingHeapProfiler();
+}
+
+TEST_F(V8CompatSafety, SamplingHeapProfilerTracksCollectionWithoutRootingObjects)
+{
+    using Profiler = v8::HeapProfiler;
+    using Profile = v8::AllocationProfile;
+    auto* profiler = isolate()->GetHeapProfiler();
+    auto siteCount = [&](Profile& profile) {
+        for (auto* node : profile.GetRootNode()->children) {
+            if (text(node->name) == "makeObject") {
+                EXPECT_TRUE(node->children.empty());
+                return std::count_if(profile.GetSamples().begin(), profile.GetSamples().end(),
+                                     [node](const Profile::Sample& sample) { return sample.node_id == node->node_id; });
+            }
+        }
+        return std::ptrdiff_t{ 0 };
+    };
+    eval("function makeObject(i) { return { i }; }");
+    for (bool includeDead : { false, true }) {
+        auto flags = includeDead ? Profiler::kSamplingIncludeObjectsCollectedByMajorGC : Profiler::kSamplingForceGC;
+        ASSERT_TRUE(profiler->StartSamplingHeapProfiler(1, 1, flags));
+        eval("globalThis.kept = Array.from({ length: 128 }, (_, i) => makeObject(i)); void 0");
+        std::unique_ptr<Profile> first(profiler->GetAllocationProfile());
+        ASSERT_TRUE(first);
+        auto total = siteCount(*first);
+        EXPECT_GE(total, 128);
+        eval("delete globalThis.kept");
+        collectV8WeakObjects(isolate());
+        std::unique_ptr<Profile> second(profiler->GetAllocationProfile());
+        ASSERT_TRUE(second);
+        if (includeDead)
+            EXPECT_EQ(total, siteCount(*second));
+        else
+            EXPECT_LT(siteCount(*second), total / 4);
+        profiler->StopSamplingHeapProfiler();
+    }
 }
 
 struct ProfileTestStream final : v8::OutputStream {

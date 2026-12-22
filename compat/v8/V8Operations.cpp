@@ -706,6 +706,7 @@ void V8Operations::installInterruptHandler(VMInstanceRef* vm, InterruptHandler h
 void V8Operations::removeInterruptHandler(VMInstanceRef* vm)
 {
     toImpl(vm)->removeInterruptHandler();
+    toImpl(vm)->m_allocationSampler.reset();
     toImpl(vm)->setV8Data(nullptr);
 }
 
@@ -3277,6 +3278,56 @@ bool V8Operations::matchesShape(V8ShapeRef* shape, ValueRef* value)
     return candidate.kind != V8ShapeRef::Unknown && candidate.kind == shape->kind
         && candidate.structure.unwrap() == shape->structure.unwrap()
         && candidate.prototype.unwrap() == shape->prototype.unwrap();
+}
+
+void V8Operations::setAllocationSampler(VMInstanceRef* vm, OptionalRef<V8AllocationSampler> sampler)
+{
+    toImpl(vm)->m_allocationSampler = sampler.get();
+}
+
+void VMInstance::sampleObjectAllocationSlow(ExecutionState& state, Object* object)
+{
+    // An object can be a stack temporary. Only collector allocations may be
+    // the target of a sampled weak reference. No JS properties are consulted.
+    const size_t bytes = V8Operations::shallowSize(toRef(Value(object)));
+    if (!bytes)
+        return;
+    auto* sampler = m_allocationSampler.value();
+    sampler->remaining -= bytes;
+    if (sampler->remaining <= 0)
+        sampler->record(toRef(&state), toRef(object), bytes, GC_get_gc_no());
+}
+
+std::vector<V8Operations::AllocationFrame> V8Operations::allocationStack(ExecutionStateRef* state, size_t depth)
+{
+    // Allocation sites need function starts, not the PC of each caller.
+    // Avoid regenerating bytecode location tables while sampling the heap.
+    StackTraceDataOnStackVector trace;
+    SandBox::createStackTrace(trace, *toImpl(state));
+    std::vector<AllocationFrame> result;
+    const size_t count = std::min(depth, trace.size());
+    for (size_t i = count; i > 0; --i) {
+        auto& item = trace[i - 1];
+        AllocationFrame frame;
+        frame.name = item.functionName->toNonGCUTF8StringData();
+        if (item.script) {
+            auto info = scriptInfo(toRef(item.script.value()));
+            auto start = item.callee ? functionInfo(toRef(item.callee.value())) : FunctionInfo();
+            frame.scriptId = info.id;
+            frame.scriptName = info.resource && info.resource->isString()
+                ? info.resource->asString()->toStdUTF8String()
+                : item.srcName->toNonGCUTF8StringData();
+            frame.position = std::max(0, start.position);
+            frame.line = std::max(0, start.line) + 1 + info.lineOffset;
+            frame.column = std::max(0, start.column) + 1 + (start.line > 0 ? 0 : info.columnOffset);
+        }
+        result.push_back(std::move(frame));
+    }
+    if (result.empty()) {
+        result.emplace_back();
+        result.back().name = trace.size() ? "(JS)" : "(V8 API)";
+    }
+    return result;
 }
 
 size_t V8Operations::shallowSize(ValueRef* value)

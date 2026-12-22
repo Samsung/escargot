@@ -39,6 +39,7 @@ class JobQueue;
 #if defined(ESCARGOT_V8_COMPAT)
 struct V8ContinuationData;
 struct V8VMData;
+class V8AllocationSampler;
 #endif
 class Job;
 class FinalizationRegistryCleanupJob;
@@ -347,6 +348,11 @@ public:
     Optional<V8VMData*> v8Data() const { return m_v8Data; }
     void setV8Data(Optional<V8VMData*> data) { m_v8Data = data; }
     void trackArrayBuffer(ArrayBufferObject* buffer);
+    ALWAYS_INLINE void sampleObjectAllocation(ExecutionState& state, Object* object)
+    {
+        if (UNLIKELY(m_allocationSampler))
+            sampleObjectAllocationSlow(state, object);
+    }
     void keepDuringJob(PointerValue* value);
     bool allowAtomicsWait() const;
 #endif
@@ -725,6 +731,8 @@ private:
     bool m_preserveErrorStack = false;
     Optional<V8ContinuationData*> m_continuationData;
     Optional<V8VMData*> m_v8Data;
+    Optional<V8AllocationSampler*> m_allocationSampler;
+    void sampleObjectAllocationSlow(ExecutionState& state, Object* object);
 #endif
 
     ControlFlowRecordPool m_controlFlowRecordPool;

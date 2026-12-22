@@ -23,6 +23,15 @@ class ObjectTemplateAccess;
 class V8ShapeRef;
 struct WASMModuleData;
 
+class V8AllocationSampler {
+public:
+    double remaining;
+    virtual void record(ExecutionStateRef* state, ObjectRef* object, size_t size, uint64_t epoch) = 0;
+
+protected:
+    ~V8AllocationSampler() = default;
+};
+
 // Adapter-only operations that need runtime types. No runtime or V8 objects
 // cross this boundary. Both sides use the same public Ref representation.
 class ESCARGOT_EXPORT V8Operations {
@@ -48,6 +57,16 @@ public:
     static void visitContextRoots(ContextRef* context, HeapVisitor& visitor);
     static void visitObjectEdges(ObjectRef* object, HeapVisitor& visitor);
     static size_t shallowSize(ValueRef* value);
+    static void setAllocationSampler(VMInstanceRef* vm, OptionalRef<V8AllocationSampler> sampler);
+    struct AllocationFrame {
+        std::string name;
+        std::string scriptName;
+        int scriptId = 0;
+        int position = 0;
+        int line = 0;
+        int column = 0;
+    };
+    static std::vector<AllocationFrame> allocationStack(ExecutionStateRef* state, size_t depth);
     static std::string numberText(double value);
     static V8ShapeRef* captureShape(ValueRef* value);
     static bool matchesShape(V8ShapeRef* shape, ValueRef* value);

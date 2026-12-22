@@ -12,8 +12,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
+#include <cmath>
+#include <deque>
+#include <limits>
+#include <random>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace v8 {
 
@@ -112,7 +118,195 @@ HeapProfiler::HeapProfiler(Isolate* isolate)
 {
 }
 
-HeapProfiler::~HeapProfiler() = default;
+HeapProfiler::~HeapProfiler()
+{
+    StopSamplingHeapProfiler();
+}
+
+namespace {
+
+class SampledProfile final : public AllocationProfile {
+public:
+    Node* GetRootNode() override { return &nodes.front(); }
+    const std::vector<Sample>& GetSamples() override { return samples; }
+
+    std::deque<Node> nodes;
+    std::vector<Sample> samples;
+};
+
+} // namespace
+
+struct HeapProfiler::Sampler final : Escargot::V8AllocationSampler, std::enable_shared_from_this<Sampler> {
+    using Frame = Ops::AllocationFrame;
+    struct Site {
+        Frame frame;
+        uint32_t id;
+        uint32_t parent;
+        std::vector<uint32_t> children;
+    };
+    struct Entry {
+        AllocationProfile::Sample sample;
+        Escargot::PersistentRefHolder<Escargot::ObjectRef> object;
+    };
+    // Creating weak handles and converting frame names to JS strings may
+    // allocate. Keep the sampling cursor fixed during either operation.
+    struct Pause {
+        explicit Pause(Sampler& sampler)
+            : remaining(sampler.remaining)
+            , resumeAt(std::exchange(remaining, std::numeric_limits<double>::infinity()))
+        {
+        }
+        ~Pause() { remaining = resumeAt; }
+        double& remaining;
+        double resumeAt;
+    };
+
+    Sampler(uint64_t interval, size_t depth, SamplingFlags flags, uint64_t seed)
+        : depth(depth)
+        , flags(flags)
+        , random(seed)
+        , spacing(1.0 / interval)
+    {
+        remaining = spacing(random);
+        Frame root;
+        root.name = "(root)";
+        sites.push_back({ std::move(root), 1, 0, {} });
+    }
+
+    uint32_t child(uint32_t parent, Frame&& frame)
+    {
+        auto& children = sites[parent - 1].children;
+        for (uint32_t id : children) {
+            const auto& other = sites[id - 1].frame;
+            if (other.scriptId == frame.scriptId && other.position == frame.position && other.name == frame.name)
+                return id;
+        }
+        uint32_t id = static_cast<uint32_t>(sites.size() + 1);
+        children.push_back(id);
+        sites.push_back({ std::move(frame), id, parent, {} });
+        return id;
+    }
+
+    void prune()
+    {
+        if (flags & kSamplingIncludeObjectsCollectedByMajorGC)
+            return;
+        entries.erase(std::remove_if(entries.begin(), entries.end(), [](Entry& entry) { return !entry.object.get(); }), entries.end());
+    }
+
+    void record(Escargot::ExecutionStateRef* state, Escargot::ObjectRef* object, size_t bytes, uint64_t epoch) override
+    {
+        auto keepAlive = shared_from_this();
+        Pause pause(*this);
+        pause.resumeAt = spacing(random);
+        if (lastEpoch != epoch) {
+            prune();
+            lastEpoch = epoch;
+        }
+        uint32_t id = 1;
+        for (auto& frame : Ops::allocationStack(state, depth))
+            id = child(id, std::move(frame));
+
+        // One object is recorded at most once. Weight it by the inverse
+        // probability of a Poisson sample in an allocation of this size.
+        double count = -1.0 / std::expm1(-static_cast<double>(bytes) * spacing.lambda());
+        Entry entry;
+        entry.sample = { id, bytes, static_cast<unsigned>(std::min<double>(UINT_MAX, std::round(count))), ++nextId };
+        // BDWGC performs a full mark even for a requested minor collection.
+        if (!(flags & kSamplingIncludeObjectsCollectedByMajorGC)) {
+            entry.object.reset(object);
+            entry.object.setWeak();
+        }
+        entries.push_back(std::move(entry));
+    }
+
+    std::unique_ptr<AllocationProfile> snapshot(Isolate* isolate)
+    {
+        Pause pause(*this);
+        prune();
+        auto result = std::make_unique<SampledProfile>();
+        std::vector<bool> live(sites.size() + 1);
+        live[1] = true;
+        for (const auto& entry : entries) {
+            live[entry.sample.node_id] = true;
+            result->samples.push_back(entry.sample);
+        }
+        // Parents precede their children. Only copy paths with samples, but
+        // preserve site and sample IDs across successive profiles.
+        for (auto it = sites.rbegin(); it != sites.rend(); ++it) {
+            if (live[it->id])
+                live[it->parent] = true;
+        }
+        auto string = [isolate](const std::string& text) {
+            return String::NewFromUtf8(isolate, text.data(), NewStringType::kNormal, static_cast<int>(text.size())).ToLocalChecked();
+        };
+        std::unordered_map<uint32_t, AllocationProfile::Node*> nodes;
+        for (const auto& site : sites) {
+            if (!live[site.id])
+                continue;
+            const auto& frame = site.frame;
+            auto& node = result->nodes.emplace_back();
+            node.name = string(frame.name);
+            node.script_name = string(frame.scriptName);
+            node.script_id = frame.scriptId;
+            node.start_position = frame.position;
+            node.line_number = frame.line;
+            node.column_number = frame.column;
+            node.node_id = site.id;
+            nodes.emplace(site.id, &node);
+            if (site.parent)
+                nodes.at(site.parent)->children.push_back(&node);
+        }
+        for (const auto& sample : result->samples) {
+            auto& counts = nodes.at(sample.node_id)->allocations;
+            auto it = std::find_if(counts.begin(), counts.end(), [&](const AllocationProfile::Allocation& alloc) { return alloc.size == sample.size; });
+            if (it == counts.end())
+                counts.push_back({ sample.size, sample.count });
+            else
+                it->count += std::min(UINT_MAX - it->count, sample.count);
+        }
+        return result;
+    }
+
+    size_t depth;
+    SamplingFlags flags;
+    std::mt19937_64 random;
+    std::exponential_distribution<double> spacing;
+    std::vector<Site> sites;
+    std::vector<Entry> entries;
+    uint64_t lastEpoch = 0;
+    uint64_t nextId = 0;
+};
+
+bool HeapProfiler::StartSamplingHeapProfiler(uint64_t interval, int depth, SamplingFlags flags)
+{
+    if (m_sampler || !interval || depth < 0)
+        return false;
+    m_sampler = std::make_shared<Sampler>(interval, static_cast<size_t>(depth), flags, m_isolate->GetHashSeed());
+    Ops::setAllocationSampler(m_isolate->escargotVM(), m_sampler.get());
+    return true;
+}
+
+void HeapProfiler::StopSamplingHeapProfiler()
+{
+    if (m_sampler) {
+        Ops::setAllocationSampler(m_isolate->escargotVM(), nullptr);
+        m_sampler.reset();
+    }
+}
+
+AllocationProfile* HeapProfiler::GetAllocationProfile()
+{
+    auto sampler = m_sampler;
+    if (!sampler)
+        return nullptr;
+    if (sampler->flags & kSamplingForceGC) {
+        m_isolate->RequestGarbageCollectionForTesting(Isolate::kFullGarbageCollection);
+        if (sampler != m_sampler)
+            return nullptr;
+    }
+    return sampler->snapshot(m_isolate).release();
+}
 
 EmbedderGraph::Node* EmbedderGraph::V8Node(const Local<Data>& data)
 {
