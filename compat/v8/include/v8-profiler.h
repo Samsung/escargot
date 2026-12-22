@@ -169,7 +169,13 @@ private:
     CpuProfilingMode m_mode;
     unsigned m_maxSamples;
     int m_interval;
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+    // V8 8.8 embedders pass profiling options by copy. Each copy must
+    // retain its own context handle if a filter was supplied.
+    Persistent<Context, CopyablePersistentTraits<Context>> m_filter;
+#else
     Global<Context> m_filter;
+#endif
 };
 
 class CpuProfileNode {

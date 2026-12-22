@@ -13232,7 +13232,13 @@ TEST_F(V8CompatSafety, CpuProfilerFiltersContextsAndLimitsRecordedSamples)
     auto* second = v8::CpuProfiler::New(isolate(), v8::kStandardNaming, v8::kEagerLogging);
     first->SetSamplingInterval(1000000);
     second->SetSamplingInterval(1000000);
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+    v8::CpuProfilingOptions options(v8::kLeafNodeLineNumbers, 100, 0, context);
+    auto filtered = first->Start(options);
+    options = {};
+#else
     auto filtered = first->Start(v8::CpuProfilingOptions(v8::kLeafNodeLineNumbers, 100, 0, context));
+#endif
     auto limited = second->Start(str("limited"), v8::CpuProfilingOptions(v8::kLeafNodeLineNumbers, 2),
                                  std::make_unique<Limit>(discarded));
     auto sample = [](const v8::FunctionCallbackInfo<v8::Value>& args) {
