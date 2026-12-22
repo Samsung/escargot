@@ -8,9 +8,103 @@
 
 #include "v8-cppgc.h"
 #include "v8-platform.h"
+#include "cppgc/persistent.h"
 #include "V8CompatInternal.h"
 
 #include <map>
+#include <mutex>
+
+namespace cppgc {
+namespace internal {
+// The collector owns the base slot and clears weak links before finalizers.
+// Retain the adjustment separately so even a non-leading mixin points to the
+// right subobject without keeping an interior pointer on the native stack.
+struct PersistentSlot {
+    PersistentSlot(uint8_t* base, size_t offset, bool weak)
+        : root(base)
+        , offset(offset)
+    {
+        if (weak)
+            root.setWeak();
+        std::lock_guard<std::mutex> guard(lock);
+        next = first;
+        if (next)
+            next.value()->previous = this;
+        first = this;
+        ++registrations;
+    }
+
+    ~PersistentSlot()
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        if (previous)
+            previous.value()->next = next;
+        else
+            first = next;
+        if (next)
+            next.value()->previous = previous;
+    }
+
+    // Explicit shutdown and constructor unwinding bypass normal GC.
+    // Detach only the slots that belong to the objects being discarded.
+    template <typename Predicate>
+    static void invalidate(Predicate matches)
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        for (auto slot = first; slot; slot = slot.value()->next) {
+            auto& root = slot.value()->root;
+            v8::internal::Optional<uint8_t*> base(root.get());
+            if (base.unwrap() && matches(base.unwrap()))
+                root.reset(nullptr);
+        }
+    }
+
+    Escargot::PersistentRefHolder<uint8_t> root;
+    size_t offset;
+    v8::Optional<PersistentSlot*> previous;
+    v8::Optional<PersistentSlot*> next;
+    // Persistent handles are created on the owning heap's thread.
+    static thread_local size_t registrations;
+    static std::mutex lock;
+    static v8::Optional<PersistentSlot*> first;
+};
+thread_local size_t PersistentSlot::registrations = 0;
+std::mutex PersistentSlot::lock;
+v8::Optional<PersistentSlot*> PersistentSlot::first;
+
+PersistentBase::PersistentBase() = default;
+PersistentBase::PersistentBase(PersistentBase&&) noexcept = default;
+PersistentBase& PersistentBase::operator=(PersistentBase&&) noexcept = default;
+PersistentBase::~PersistentBase() = default;
+
+void PersistentBase::assign(v8::internal::Optional<const void*> value, bool weak)
+{
+    if (!value.unwrap()) {
+        m_slot.reset();
+        return;
+    }
+    if (get().unwrap() == value.unwrap())
+        return;
+    auto base = Escargot::V8Operations::allocationBase(value.unwrap());
+    if (!base) {
+        v8::detail::Failure::api("cppgc::Persistent", "Expected a managed object");
+        return;
+    }
+    auto offset = reinterpret_cast<uintptr_t>(value.unwrap()) - reinterpret_cast<uintptr_t>(base.value());
+    m_slot = std::make_unique<PersistentSlot>(base.value(), offset, weak);
+}
+
+v8::internal::Optional<void*> PersistentBase::get() const
+{
+    if (!m_slot)
+        return {};
+    v8::internal::Optional<uint8_t*> base(m_slot->root.get());
+    if (!base.unwrap())
+        return {};
+    return v8::internal::Optional<void*>(base.unwrap() + m_slot->offset);
+}
+} // namespace internal
+} // namespace cppgc
 
 namespace v8 {
 
@@ -157,11 +251,22 @@ void CppHeap::Terminate()
         return;
     }
     m_impl->state = Impl::State::Terminating;
+    using Slot = cppgc::internal::PersistentSlot;
+    auto belongsToHeap = [&](uint8_t* base) {
+        return m_impl->records.count(reinterpret_cast<uintptr_t>(base)) != 0;
+    };
+    Slot::invalidate(belongsToHeap);
     // A finalizer can already be queued. Each record stays with its
     // registration and the callback will observe that the owner is gone.
     while (!m_impl->records.empty()) {
         auto entry = m_impl->records.begin();
-        Impl::finalize(entry->second->reference.target->object, entry->second);
+        auto* object = entry->second->reference.target->object;
+        auto registrations = Slot::registrations;
+        Impl::finalize(object, entry->second);
+        // Destructors may create new objects and register new roots.
+        if (registrations != Slot::registrations) {
+            Slot::invalidate([&](uint8_t* base) { return base == object || belongsToHeap(base); });
+        }
     }
     m_impl->state = Impl::State::Terminated;
 }
@@ -295,6 +400,7 @@ AllocationHandle::Allocation::~Allocation()
     auto& pending = handle.m_heap.m_impl->constructing;
     if (pending && pending.value() == recordStorage) {
         // The constructor threw after exposing its wrapper.
+        internal::PersistentSlot::invalidate([&](uint8_t* base) { return base == object; });
         pending.value()->reference.target.reset();
         pending = pending.value()->next;
     }

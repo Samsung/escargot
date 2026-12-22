@@ -3561,6 +3561,11 @@ std::vector<V8Operations::AllocationFrame> V8Operations::allocationStack(Executi
     return result;
 }
 
+OptionalRef<uint8_t> V8Operations::allocationBase(const void* address)
+{
+    return static_cast<uint8_t*>(GC_base(const_cast<void*>(address)));
+}
+
 size_t V8Operations::allocationSize(const void* base)
 {
     return GC_size(base);

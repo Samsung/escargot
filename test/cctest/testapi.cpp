@@ -29,6 +29,7 @@ using namespace Escargot;
 #endif
 
 #if defined(ESCARGOT_TEST_V8_COMPAT)
+#include "cppgc/persistent.h"
 #include "v8-cppgc.h"
 #include "v8-fast-api-calls.h"
 #include "v8-metrics.h"
@@ -14623,14 +14624,17 @@ TEST_F(V8CompatSafety, CppHeapAllowsWrapperRegistrationInsideConstructor)
     object->SetAlignedPointerInInternalField(0, &managed);
 #if GTEST_HAS_EXCEPTIONS
     struct Failed final : cppgc::GarbageCollected<Failed> {
-        explicit Failed(v8::Local<v8::Object> wrapper)
+        Failed(v8::Local<v8::Object> wrapper, cppgc::Persistent<Failed>& root)
         {
+            root = this;
             wrapper->SetAlignedPointerInInternalField(1, this);
             throw 1;
         }
         void Trace(cppgc::Visitor*) const { ADD_FAILURE(); }
     };
-    EXPECT_THROW(cppgc::MakeGarbageCollected<Failed>(heap->GetAllocationHandle(), object), int);
+    cppgc::Persistent<Failed> failed;
+    EXPECT_THROW(cppgc::MakeGarbageCollected<Failed>(heap->GetAllocationHandle(), object, failed), int);
+    EXPECT_FALSE(failed);
     EXPECT_EQ(object->GetAlignedPointerFromInternalField(1), nullptr);
 #endif
     wrapV8CppDuringConstruction(isolate(), object, destroyed);
@@ -14708,6 +14712,81 @@ TEST_F(V8CompatSafety, CppHeapStatisticsGroupManagedAllocationsByName)
     EXPECT_EQ(heap->CollectStatistics(Stats::kBrief).committed_size_bytes, 0u);
 }
 
+struct V8CppMixin : cppgc::GarbageCollectedMixin {
+    int payload = 73;
+};
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+holdV8CppMixin(v8::CppHeap& heap, cppgc::WeakPersistent<V8CppMixin>& weak, cppgc::Persistent<V8CppMixin>& root, int& destroyed)
+{
+    struct Owner final : cppgc::GarbageCollected<Owner>, cppgc::NameProvider, V8CppMixin {
+        Owner(cppgc::WeakPersistent<V8CppMixin>& weak, int& destroyed)
+            : destroyed(destroyed)
+        {
+            weak = this;
+        }
+        ~Owner() { ++destroyed; }
+        const char* GetHumanReadableName() const override { return "Owner"; }
+        void Trace(cppgc::Visitor*) const override {}
+        int& destroyed;
+    };
+    auto* owner = cppgc::MakeGarbageCollected<Owner>(heap.GetAllocationHandle(), weak, destroyed);
+    ASSERT_EQ(weak.Get(), static_cast<V8CppMixin*>(owner));
+    EXPECT_NE(static_cast<void*>(weak.Get()), static_cast<void*>(owner));
+    cppgc::Persistent<Owner> strong(owner);
+    cppgc::Persistent<V8CppMixin> base(strong);
+    strong.Clear();
+    auto moved = std::move(base);
+    EXPECT_FALSE(base);
+    EXPECT_EQ(moved->payload, 73);
+    EXPECT_EQ(moved.To<Owner>().Get(), owner);
+    EXPECT_EQ(moved.Release(), static_cast<V8CppMixin*>(owner));
+    EXPECT_FALSE(moved);
+    root = weak;
+}
+
+TEST_F(V8CompatSafety, CppHeapPersistentRootsPreserveMixinOffsetsAndExpire)
+{
+    int destroyed = 0;
+    auto platform = v8::platform::NewDefaultPlatform(1);
+    auto heap = v8::CppHeap::Create(platform.get(), v8::CppHeapCreateParams{ {} });
+    ASSERT_TRUE(heap);
+    isolate()->AttachCppHeap(heap.get());
+    cppgc::WeakPersistent<V8CppMixin> weak;
+    cppgc::Persistent<V8CppMixin> root;
+    holdV8CppMixin(*heap, weak, root, destroyed);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(destroyed, 0);
+    ASSERT_TRUE(weak);
+    EXPECT_EQ(weak->payload, 73);
+    root.Clear();
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(destroyed, 1);
+    EXPECT_FALSE(weak);
+
+    int otherDestroyed = 0;
+    auto other = v8::CppHeap::Create(platform.get(), v8::CppHeapCreateParams{ {} });
+    cppgc::WeakPersistent<V8CppMixin> otherWeak;
+    cppgc::Persistent<V8CppMixin> otherRoot;
+    holdV8CppMixin(*other, otherWeak, otherRoot, otherDestroyed);
+    holdV8CppMixin(*heap, weak, root, destroyed);
+    isolate()->DetachCppHeap();
+    heap->Terminate();
+    EXPECT_EQ(destroyed, 2);
+    EXPECT_FALSE(weak);
+    EXPECT_FALSE(root);
+    EXPECT_TRUE(otherRoot);
+    EXPECT_TRUE(otherWeak);
+    EXPECT_EQ(otherDestroyed, 0);
+    other->Terminate();
+    EXPECT_EQ(otherDestroyed, 1);
+}
+
 TEST_F(V8CompatSafety, CppHeapCreatedWithIsolateIsReleasedExactlyOnce)
 {
     int destroyed = 0;
@@ -14745,10 +14824,11 @@ TEST_F(V8CompatSafety, CppHeapCreatedWithIsolateIsReleasedExactlyOnce)
 TEST_F(V8CompatSafety, CppHeapTerminationDrainsNewAllocationsOnce)
 {
     struct Parent final : cppgc::GarbageCollected<Parent> {
-        Parent(v8::CppHeap& heap, int& destroyed, int& visits)
+        Parent(v8::CppHeap& heap, int& destroyed, int& visits, cppgc::Persistent<V8CppNode>& spawned)
             : heap(heap)
             , destroyed(destroyed)
             , visits(visits)
+            , spawned(spawned)
         {
         }
 
@@ -14756,7 +14836,7 @@ TEST_F(V8CompatSafety, CppHeapTerminationDrainsNewAllocationsOnce)
         {
             ++destroyed;
             heap.Terminate();
-            cppgc::MakeGarbageCollected<V8CppNode>(heap.GetAllocationHandle(), destroyed, visits);
+            spawned = cppgc::MakeGarbageCollected<V8CppNode>(heap.GetAllocationHandle(), destroyed, visits);
         }
 
         void Trace(cppgc::Visitor*) const {}
@@ -14764,15 +14844,18 @@ TEST_F(V8CompatSafety, CppHeapTerminationDrainsNewAllocationsOnce)
         v8::CppHeap& heap;
         int& destroyed;
         int& visits;
+        cppgc::Persistent<V8CppNode>& spawned;
     };
 
     int destroyed = 0;
     int visits = 0;
+    cppgc::Persistent<V8CppNode> spawned;
     auto platform = v8::platform::NewDefaultPlatform(1);
     auto heap = v8::CppHeap::Create(platform.get(), v8::CppHeapCreateParams{ {} });
     ASSERT_TRUE(heap);
-    cppgc::MakeGarbageCollected<Parent>(heap->GetAllocationHandle(), *heap, destroyed, visits);
+    cppgc::MakeGarbageCollected<Parent>(heap->GetAllocationHandle(), *heap, destroyed, visits, spawned);
     heap->Terminate();
+    EXPECT_FALSE(spawned);
     EXPECT_EQ(destroyed, 2);
     heap.reset();
     collectV8WeakObjects(isolate());
