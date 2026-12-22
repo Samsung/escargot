@@ -12297,6 +12297,42 @@ TEST_F(V8CompatSafety, SerializedValuesUseV8WireTagsAndRetainContainerIdentity)
     EXPECT_EQ("ok", text(legacy.ReadValue(context).ToLocalChecked()));
 }
 
+TEST_F(V8CompatSafety, SerializedValuesCanOmitBothHeaderCalls)
+{
+    auto input = eval(R"(
+        const bytes = new Uint8Array([42]);
+        const original = { list: ['value'], bytes, buffer: bytes.buffer };
+        original.self = original;
+        original
+    )");
+    v8::ValueSerializer writer(isolate());
+    ASSERT_TRUE(writer.WriteValue(context, input).FromMaybe(false));
+    auto bytes = writer.Release();
+    std::unique_ptr<uint8_t, decltype(&std::free)> data(bytes.first, &std::free);
+    ASSERT_GT(bytes.second, 0u);
+    EXPECT_EQ('o', data.get()[0]);
+
+    v8::ValueDeserializer reader(isolate(), data.get(), bytes.second);
+    v8::Local<v8::Value> result;
+    ASSERT_TRUE(reader.ReadValue(context).ToLocal(&result));
+    EXPECT_EQ(0u, reader.GetWireFormatVersion());
+    expose("copy", result);
+    EXPECT_TRUE(eval("copy !== original && copy.self === copy && copy.list[0] === 'value'"
+                     " && copy.bytes instanceof Uint8Array && copy.bytes[0] === 42"
+                     " && copy.buffer === copy.bytes.buffer && copy.buffer !== bytes.buffer")
+                    ->IsTrue());
+
+    // Explicitly asking for a header still requires a supported wire version.
+    v8::TryCatch catcher(isolate());
+    v8::ValueDeserializer strict(isolate(), data.get(), bytes.second);
+    EXPECT_TRUE(strict.ReadHeader(context).IsNothing());
+    EXPECT_TRUE(catcher.HasCaught());
+    catcher.Reset();
+    strict.SetSupportsLegacyWireFormat(true);
+    ASSERT_TRUE(strict.ReadHeader(context).FromMaybe(false));
+    EXPECT_FALSE(strict.ReadValue(context).IsEmpty());
+}
+
 TEST_F(V8CompatSafety, TransfersAndHostObjectsPreserveReferences)
 {
     struct Bindings : v8::ValueSerializer::Delegate, v8::ValueDeserializer::Delegate {

@@ -1167,6 +1167,8 @@ struct ValueDeserializer::Impl {
     // after the key/value pairs, without an opening tag.
     Result unversioned(State* state)
     {
+        if (!data)
+            return {};
         std::vector<Root> stack;
         while (cursor < size) {
             bool array = consume(Wire::EndSparse);
@@ -1187,8 +1189,9 @@ struct ValueDeserializer::Impl {
                     ++cursor;
                     continue;
                 }
-                auto item = read(state, 0);
-                if (!item || stack.size() >= kMaxItems)
+                auto start = cursor;
+                auto item = read(state, nesting);
+                if (!item || cursor == start || stack.size() >= kMaxItems)
                     return {};
                 stack.emplace_back(item.value());
             }
@@ -1483,8 +1486,8 @@ MaybeLocal<Value> ValueDeserializer::ReadValue(Local<Context> context)
     auto& impl = *m_impl;
     if (context.IsEmpty() || context->GetIsolate() != impl.isolate || impl.failed)
         return {};
-    if (!impl.header && !ReadHeader(context).FromMaybe(false))
-        return {};
+    // ReadHeader is explicit. Embedders such as Cobalt pair WriteValue
+    // and ReadValue directly, leaving the wire version at zero.
     auto value = detail::evaluate(context, [&](State* state) {
         auto item = impl.ev8 ? impl.readAdapterValue(state, impl.nesting)
             : impl.version   ? impl.read(state, impl.nesting)
