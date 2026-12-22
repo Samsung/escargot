@@ -12314,17 +12314,28 @@ TEST_F(V8CompatSafety, DefaultArrayBufferAllocatorClearsReusedStorage)
     }
 }
 
+static size_t v8ArrayBufferAllocationCount(size_t length, size_t minimum)
+{
+    // Earlier tests can leave a large reusable heap, including unmapped pages.
+    // The VM checks the budget before charging the next backing store.
+    const size_t capacity = Memory::heapSize() + GC_get_unmapped_bytes();
+    const size_t budget = capacity / GC_get_free_space_divisor();
+    return std::max(minimum, budget / length + 2);
+}
+
 TEST_F(V8CompatSafety, ApiArrayBufferAllocationPressureCollectsDeadStorage)
 {
     auto kept = v8::ArrayBuffer::New(isolate(), 16);
     auto backing = kept->GetBackingStore();
     static_cast<unsigned char*>(backing->Data())[0] = 42;
     size_t before = m_allocator->frees;
-    for (size_t i = 0; i < 64; ++i) {
+    const size_t length = 1024 * 1024;
+    const size_t count = v8ArrayBufferAllocationCount(length, 64);
+    for (size_t i = 0; i < count; ++i) {
         v8::HandleScope handles(isolate());
-        auto buffer = v8::ArrayBuffer::New(isolate(), 1024 * 1024);
+        auto buffer = v8::ArrayBuffer::New(isolate(), length);
         ASSERT_FALSE(buffer.IsEmpty());
-        ASSERT_EQ(buffer->ByteLength(), 1024u * 1024u);
+        ASSERT_EQ(buffer->ByteLength(), length);
     }
     // No explicit GC: native payload allocations must supply enough pressure.
     EXPECT_GT(m_allocator->frees, before);
@@ -12337,9 +12348,10 @@ TEST_F(V8CompatSafety, TransferredArrayBuffersSupplyAllocationPressure)
     isolate()->LowMemoryNotification();
     const auto freed = m_allocator->frees;
     const size_t length = 1024 * 1024;
+    const size_t count = v8ArrayBufferAllocationCount(length, 24);
     // Cobalt hands ownership of preallocated network data to the isolate.
     // The allocator must receive it back without an explicit collection.
-    for (size_t i = 0; i < 24; ++i) {
+    for (size_t i = 0; i < count; ++i) {
         v8::HandleScope handles(isolate());
         v8::Optional<void*> data = std::calloc(length, 1);
         ASSERT_NE(data.value_or(nullptr), nullptr);
