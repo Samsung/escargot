@@ -4699,8 +4699,11 @@ public:
     static Local<Value> SyntaxError(Local<String> message, Isolate* isolate);
     static Local<Value> SyntaxError(Local<String> message, Local<Value> options);
     static Local<Value> WasmCompileError(Local<String> message, Local<Value> options = {});
+    static Local<Value> WasmCompileError(Local<String> message, Isolate* isolate);
     static Local<Value> WasmLinkError(Local<String> message, Local<Value> options = {});
+    static Local<Value> WasmLinkError(Local<String> message, Isolate* isolate);
     static Local<Value> WasmRuntimeError(Local<String> message, Local<Value> options = {});
+    static Local<Value> WasmRuntimeError(Local<String> message, Isolate* isolate);
     static Local<Value> URIError(Local<String> message) { return URIError(message, Isolate::GetCurrent()); }
     static Local<Value> URIError(Local<String> message, Isolate* isolate);
 };
@@ -4802,6 +4805,10 @@ private:
 
 class V8 {
 public:
+    enum class WasmMemoryType { kMemory32,
+                                kMemory64 };
+    static size_t GetWasmMemoryReservationSizeInBytes(WasmMemoryType type, size_t byteCapacity);
+    static bool EnableWebAssemblyTrapHandler(bool useV8SignalHandler);
     static void SetIsCrossOriginIsolated();
     static void GetSharedMemoryStatistics(SharedMemoryStatistics* statistics) { *statistics = {}; }
     static void SetEntropySource(EntropySource source);

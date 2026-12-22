@@ -12126,8 +12126,31 @@ TEST_F(V8CompatSafety, WasmCompilationChecksPolicyBeforeQueuingWork)
     EXPECT_TRUE(eval("new WebAssembly.Module(bytes)")->IsWasmModuleObject());
 }
 
+TEST_F(V8CompatSafety, WasmErrorsSupportIsolateAndOptionsOverloads)
+{
+    auto message = str("module");
+    expose("compileError", v8::Exception::WasmCompileError(message, isolate()));
+    expose("linkError", v8::Exception::WasmLinkError(message, nullptr));
+    expose("runtimeError", v8::Exception::WasmRuntimeError(message, isolate()));
+    expose("withCause", v8::Exception::WasmCompileError(message, eval("({cause: runtimeError})")));
+    EXPECT_TRUE(eval("compileError instanceof WebAssembly.CompileError && "
+                     "linkError instanceof WebAssembly.LinkError && "
+                     "runtimeError instanceof WebAssembly.RuntimeError && "
+                     "compileError.message === 'module' && !('cause' in compileError) && "
+                     "withCause.cause === runtimeError")
+                    ->IsTrue());
+}
+
 TEST_F(V8CompatSafety, WasmMemoryGrowthReplacesOnlyTheLiveBuffer)
 {
+    using Type = v8::V8::WasmMemoryType;
+    EXPECT_FALSE(v8::V8::EnableWebAssemblyTrapHandler(false));
+    EXPECT_EQ(65536u, v8::V8::GetWasmMemoryReservationSizeInBytes(Type::kMemory32, 65536));
+    EXPECT_EQ(65536u, v8::V8::GetWasmMemoryReservationSizeInBytes(Type::kMemory64, 65536));
+#if SIZE_MAX > UINT32_MAX
+    EXPECT_EQ(UINT64_C(1) << 32, v8::V8::GetWasmMemoryReservationSizeInBytes(Type::kMemory32, SIZE_MAX));
+    EXPECT_EQ(UINT64_C(1) << 33, v8::V8::GetWasmMemoryReservationSizeInBytes(Type::kMemory64, UINT64_C(1) << 33));
+#endif
     auto value = eval("new WebAssembly.Memory({initial: 1, maximum: 2})");
     ASSERT_TRUE(value->IsWasmMemoryObject());
     auto memory = value.As<v8::WasmMemoryObject>();

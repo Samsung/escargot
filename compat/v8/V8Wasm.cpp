@@ -16,6 +16,24 @@ namespace v8 {
 
 using WasmOps = Escargot::V8Operations;
 
+size_t V8::GetWasmMemoryReservationSizeInBytes(WasmMemoryType type, size_t byteCapacity)
+{
+    // Walrus grows its mapping up to the declared capacity and needs no
+    // guard regions. Memory32 addresses at most 4 GiB of linear memory.
+#if defined(ENABLE_WASM)
+    constexpr uint64_t memory32Limit = UINT64_C(1) << 32;
+    if (type == WasmMemoryType::kMemory32 && byteCapacity > memory32Limit)
+        return static_cast<size_t>(memory32Limit);
+#endif
+    return byteCapacity;
+}
+
+bool V8::EnableWebAssemblyTrapHandler(bool)
+{
+    // Walrus performs explicit bounds checks and never installs a V8 signal handler.
+    return false;
+}
+
 namespace {
 
 std::string moduleUrl(const Escargot::WASMModuleData& data)
@@ -156,11 +174,13 @@ CompiledWasmModule WasmModuleObject::GetCompiledModule()
 }
 
 #if defined(ENABLE_WASM)
-static Local<Value> makeWasmError(WasmOps::WasmError kind, Local<String> message, Local<Value> options)
+static Local<Value> makeWasmError(WasmOps::WasmError kind, Local<String> message, Local<Value> options, Isolate* isolate)
 {
-    if (message.IsEmpty())
+    if (!isolate)
+        isolate = Isolate::GetCurrent();
+    if (!isolate || message.IsEmpty())
         return {};
-    auto context = Isolate::GetCurrent()->GetCurrentContext();
+    auto context = isolate->GetCurrentContext();
     if (context.IsEmpty())
         return {};
     return detail::evaluateLocal<Value>(context, [&](Escargot::ExecutionStateRef* state) {
@@ -176,7 +196,16 @@ static Local<Value> makeWasmError(WasmOps::WasmError kind, Local<String> message
 Local<Value> Exception::WasmCompileError(Local<String> message, Local<Value> options)
 {
 #if defined(ENABLE_WASM)
-    return makeWasmError(WasmOps::WasmError::Compile, message, options);
+    return makeWasmError(WasmOps::WasmError::Compile, message, options, Isolate::GetCurrent());
+#else
+    return {};
+#endif
+}
+
+Local<Value> Exception::WasmCompileError(Local<String> message, Isolate* isolate)
+{
+#if defined(ENABLE_WASM)
+    return makeWasmError(WasmOps::WasmError::Compile, message, {}, isolate);
 #else
     return {};
 #endif
@@ -185,7 +214,16 @@ Local<Value> Exception::WasmCompileError(Local<String> message, Local<Value> opt
 Local<Value> Exception::WasmLinkError(Local<String> message, Local<Value> options)
 {
 #if defined(ENABLE_WASM)
-    return makeWasmError(WasmOps::WasmError::Link, message, options);
+    return makeWasmError(WasmOps::WasmError::Link, message, options, Isolate::GetCurrent());
+#else
+    return {};
+#endif
+}
+
+Local<Value> Exception::WasmLinkError(Local<String> message, Isolate* isolate)
+{
+#if defined(ENABLE_WASM)
+    return makeWasmError(WasmOps::WasmError::Link, message, {}, isolate);
 #else
     return {};
 #endif
@@ -194,7 +232,16 @@ Local<Value> Exception::WasmLinkError(Local<String> message, Local<Value> option
 Local<Value> Exception::WasmRuntimeError(Local<String> message, Local<Value> options)
 {
 #if defined(ENABLE_WASM)
-    return makeWasmError(WasmOps::WasmError::Runtime, message, options);
+    return makeWasmError(WasmOps::WasmError::Runtime, message, options, Isolate::GetCurrent());
+#else
+    return {};
+#endif
+}
+
+Local<Value> Exception::WasmRuntimeError(Local<String> message, Isolate* isolate)
+{
+#if defined(ENABLE_WASM)
+    return makeWasmError(WasmOps::WasmError::Runtime, message, {}, isolate);
 #else
     return {};
 #endif
