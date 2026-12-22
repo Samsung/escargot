@@ -7,9 +7,10 @@
  */
 
 #include "V8CompatInternal.h"
+#include "wasm/WASMModuleData.h"
 
 #include <cstdio>
-#include <string_view>
+#include <cstring>
 
 namespace v8 {
 
@@ -17,56 +18,9 @@ using WasmOps = Escargot::V8Operations;
 
 namespace {
 
-// Sections, name subsections and UTF-8 names use a u32 LEB128 length.
-bool readPayload(std::string_view& input, std::string_view& payload)
+std::string moduleUrl(const Escargot::WASMModuleData& data)
 {
-    uint32_t length = 0;
-    for (unsigned shift = 0; shift < 32 && !input.empty(); shift += 7) {
-        uint8_t b = static_cast<uint8_t>(input.front());
-        input.remove_prefix(1);
-        if (shift == 28 && b > 15)
-            return false;
-        length |= static_cast<uint32_t>(b & 127) << shift;
-        if (!(b & 128)) {
-            if (length > input.size())
-                return false;
-            payload = input.substr(0, length);
-            input.remove_prefix(length);
-            return true;
-        }
-    }
-    return false;
-}
-
-std::string_view wasmName(std::string_view input)
-{
-    if (input.size() < 8)
-        return {};
-    input.remove_prefix(8);
-    while (!input.empty()) {
-        auto id = input.front();
-        input.remove_prefix(1);
-        std::string_view section;
-        if (!readPayload(input, section))
-            break;
-        std::string_view key;
-        if (id || !readPayload(section, key) || key != "name")
-            continue;
-        while (!section.empty()) {
-            auto kind = section.front();
-            section.remove_prefix(1);
-            std::string_view field, name;
-            if (!readPayload(section, field))
-                break;
-            if (!kind && readPayload(field, name))
-                return name;
-        }
-    }
-    return {};
-}
-
-std::string moduleUrl(const std::vector<uint8_t>& bytes)
-{
+    const auto& bytes = data.bytes;
     // V8 names anonymous scripts with the packed 30-bit string hash of
     // their wire bytes, using the length directly for long inputs.
     uint32_t hash = static_cast<uint32_t>(bytes.size());
@@ -85,24 +39,39 @@ std::string moduleUrl(const std::vector<uint8_t>& bytes)
     }
     char suffix[9];
     std::snprintf(suffix, sizeof(suffix), "%08x", static_cast<unsigned>((hash << 2) | 2));
-    auto name = wasmName({ reinterpret_cast<const char*>(bytes.data()), bytes.size() });
     std::string url = "wasm://wasm/";
-    if (!name.empty()) {
-        url.append(name);
-        url += '-';
-    }
+    using Span = Escargot::WASMModuleData::Span;
+    data.visitCustomSections([&](Span key, Span section, Span) {
+        if (key.size != 4 || std::memcmp(key.bytes, "name", 4) != 0)
+            return true;
+        uint8_t kind;
+        while (section.readByte(kind)) {
+            Span field = section;
+            if (!section.readPayload(field))
+                break;
+            Span name = field;
+            if (!kind && field.readPayload(name)) {
+                if (name.size) {
+                    url.append(reinterpret_cast<const char*>(name.bytes), name.size);
+                    url += '-';
+                }
+                return false;
+            }
+        }
+        return true;
+    });
     return url + suffix;
 }
 
 } // namespace
 
-CompiledWasmModule::CompiledWasmModule(std::shared_ptr<const Escargot::V8WasmModuleData> data)
+CompiledWasmModule::CompiledWasmModule(std::shared_ptr<const Escargot::WASMModuleData> data)
     : m_data(std::move(data))
 {
     // A borrowed VM may contain modules created before the adapter was
     // attached. Their original wire bytes are unavailable.
     if (m_data)
-        m_url = m_data->url.empty() ? moduleUrl(m_data->bytes) : m_data->url;
+        m_url = m_data->url.empty() ? moduleUrl(*m_data) : m_data->url;
 }
 
 MemorySpan<const uint8_t> CompiledWasmModule::GetWireBytesRef() const
@@ -150,7 +119,7 @@ MaybeLocal<WasmModuleObject> WasmModuleObject::Compile(Isolate* isolate, MemoryS
     auto context = isolate->GetCurrentContext();
     if (context.IsEmpty() || (!wireBytes.empty() && !wireBytes.data()))
         return {};
-    auto data = std::make_shared<Escargot::V8WasmModuleData>();
+    auto data = std::make_shared<Escargot::WASMModuleData>();
     if (!wireBytes.empty())
         data->bytes.assign(wireBytes.begin(), wireBytes.end());
     auto result = detail::evaluate(context, [&](Escargot::ExecutionStateRef* state) {
@@ -243,7 +212,7 @@ public:
     Isolate* isolate;
     Global<Context> context;
     Global<Promise::Resolver> resolver;
-    std::shared_ptr<Escargot::V8WasmModuleData> data = std::make_shared<Escargot::V8WasmModuleData>();
+    std::shared_ptr<Escargot::WASMModuleData> data = std::make_shared<Escargot::WASMModuleData>();
     bool forInstantiation = false;
     std::shared_ptr<Client> client;
     std::function<void(CompiledWasmModule)> onSerializable;

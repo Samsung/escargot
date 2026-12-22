@@ -21,11 +21,7 @@ namespace Escargot {
 
 class ObjectTemplateAccess;
 class V8ShapeRef;
-
-struct V8WasmModuleData {
-    std::vector<uint8_t> bytes;
-    std::string url;
-};
+struct WASMModuleData;
 
 // Adapter-only operations that need runtime types. No runtime or V8 objects
 // cross this boundary. Both sides use the same public Ref representation.
@@ -276,14 +272,14 @@ public:
     enum class WasmError { Compile,
                            Link,
                            Runtime };
-    using WasmSources = std::unordered_multimap<size_t, std::weak_ptr<const V8WasmModuleData>>;
+    using WasmSources = std::unordered_multimap<size_t, std::weak_ptr<const WASMModuleData>>;
     static void setWasmHooks(VMInstanceRef* vm, WasmPolicy policy, WasmSources& sources);
     static bool isWasmModule(ValueRef* value);
     static bool isWasmMemory(ValueRef* value);
     static bool isWasmMemoryBuffer(ArrayBufferRef* value);
     static ValueRef* wasmBuffer(ValueRef* value);
-    static std::shared_ptr<const V8WasmModuleData> wasmModuleData(ValueRef* value);
-    static ValueRef* compileWasm(ExecutionStateRef* state, const std::shared_ptr<const V8WasmModuleData>& data);
+    static std::shared_ptr<const WASMModuleData> wasmModuleData(ValueRef* value);
+    static ValueRef* compileWasm(ExecutionStateRef* state, const std::shared_ptr<const WASMModuleData>& data);
     static ErrorObjectRef* wasmError(ExecutionStateRef* state, WasmError code, StringRef* message);
 #endif
     using CreateRealm = OptionalRef<ContextRef> (*)(ExecutionStateRef*);

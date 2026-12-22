@@ -37,6 +37,7 @@
 #include "runtime/Job.h"
 #include "runtime/IteratorObject.h"
 #include "wasm/WASMObject.h"
+#include "wasm/WASMModuleData.h"
 #include "wasm/ExportedFunctionObject.h"
 #include "wasm/WASMValueConverter.h"
 #include "wasm/WASMOperations.h"
@@ -95,16 +96,8 @@ static Value builtinWASMValidate(ExecutionState& state, Value thisValue, size_t 
 
     ArrayBufferObject* srcBuffer = WASMOperations::copyStableBufferBytes(state, source).asPointerValue()->asArrayBufferObject();
     ASSERT(!srcBuffer->isDetachedBuffer());
-    size_t byteLength = srcBuffer->byteLength();
-
-    own wasm_byte_vec_t binary;
-    wasm_byte_vec_new_uninitialized(&binary, byteLength);
-    memcpy(binary.data, srcBuffer->data(), byteLength);
-
-    bool result = wasm_module_validate(ThreadLocal::wasmStore(), &binary);
-    wasm_byte_vec_delete(&binary);
-
-    return Value(result);
+    wasm_byte_vec_t binary{ srcBuffer->byteLength(), reinterpret_cast<char*>(srcBuffer->data()) };
+    return Value(wasm_module_validate(ThreadLocal::wasmStore(), &binary));
 }
 
 #if defined(ESCARGOT_V8_COMPAT)
@@ -231,19 +224,22 @@ static Value builtinWASMModuleCustomSections(ExecutionState& state, Value thisVa
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssemblyDotModule().string(), false, strings->lazyWASMCustomSections().string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
     }
 
-    // TODO wasm-c-api do not support custom sections
-    // Let module be moduleObject.[[Module]].
-    // wasm_module_t* module = moduleValue.asObject()->asWASMModuleObject()->module();
-    // Let bytes be moduleObject.[[Bytes]].
-    // Let customSections be << >>
-    // For each custom section customSection of bytes, interpreted according to the module grammar,
-    // Let name be the name of customSection, decoded as UTF-8.
-    // Assert: name is not failure (moduleObject.[[Module]] is valid).
-    // If name equals sectionName as string values,
-    // Append a new ArrayBuffer containing a copy of the bytes in bytes for the range matched by this customsec production to customSections.
-    // Return customSections.
-
-    return Value();
+    const auto name = argv[1].toString(state)->toNonGCUTF8StringData();
+    const auto source = moduleValue.asObject()->asWASMModuleObject()->source;
+    ValueVector result;
+    if (source) {
+        using Span = WASMModuleData::Span;
+        source->visitCustomSections([&](Span key, Span payload, Span) {
+            if (key.size != name.size() || (key.size && memcmp(key.bytes, name.data(), key.size)))
+                return true;
+            auto* buffer = ArrayBufferObject::allocateArrayBuffer(state, state.context()->globalObject()->arrayBuffer(), payload.size);
+            if (payload.size)
+                memcpy(buffer->data(), payload.bytes, payload.size);
+            result.pushBack(buffer);
+            return true;
+        });
+    }
+    return new ArrayObject(state, result.data(), result.size());
 }
 
 // WebAssembly.Instance

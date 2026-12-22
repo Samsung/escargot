@@ -32,6 +32,7 @@
 #include "runtime/TypedArrayObject.h"
 #include "runtime/ExtendedNativeFunctionObject.h"
 #include "wasm/WASMObject.h"
+#include "wasm/WASMModuleData.h"
 #include "wasm/ExportedFunctionObject.h"
 #include "wasm/WASMValueConverter.h"
 #include "wasm/WASMOperations.h"
@@ -256,14 +257,11 @@ Value WASMOperations::compileModule(ExecutionState& state, Value thisValue, size
 
     ArrayBufferObject* srcBuffer = source.asPointerValue()->asArrayBufferObject();
     ASSERT(!srcBuffer->isDetachedBuffer());
-    size_t byteLength = srcBuffer->byteLength();
-
-    own wasm_byte_vec_t binary;
-    wasm_byte_vec_new_uninitialized(&binary, byteLength);
-    memcpy(binary.data, srcBuffer->data(), byteLength);
-
-    own wasm_module_t* module = wasm_module_new(ThreadLocal::wasmStore(), &binary);
-    wasm_byte_vec_delete(&binary);
+    const size_t byteLength = srcBuffer->byteLength();
+    // copyStableBufferBytes already isolated the bytes from the caller.
+    // Walrus borrows them only for the duration of the parse.
+    wasm_byte_vec_t binary{ byteLength, reinterpret_cast<char*>(srcBuffer->data()) };
+    Optional<wasm_module_t*> module = wasm_module_new(ThreadLocal::wasmStore(), &binary);
 
     if (!module) {
         // throw WebAssembly.CompileError
@@ -280,10 +278,26 @@ Value WASMOperations::compileModule(ExecutionState& state, Value thisValue, size
     });
 
     // Construct a WebAssembly module object
-    auto* result = new WASMModuleObject(state, proto, module);
+    auto* result = new WASMModuleObject(state, proto, module.value());
 #if defined(ESCARGOT_V8_COMPAT)
     V8HostHooks::retainWasmSource(state, result, srcBuffer->data(), byteLength);
 #endif
+    // The adapter already keeps the entire module for cross-isolate transfer.
+    // Other contexts only need the encoded custom sections, in wire order.
+    if (!result->source && byteLength > WASMModuleData::headerSize) {
+        using Span = WASMModuleData::Span;
+        Span input{ srcBuffer->data() + WASMModuleData::headerSize, byteLength - WASMModuleData::headerSize };
+        std::shared_ptr<WASMModuleData> sections;
+        WASMModuleData::visitCustomSections(input, [&](Span, Span, Span encoded) {
+            if (!sections) {
+                sections = std::make_shared<WASMModuleData>();
+                sections->customSectionsOnly = true;
+            }
+            sections->bytes.insert(sections->bytes.end(), encoded.bytes, encoded.bytes + encoded.size);
+            return true;
+        });
+        result->source = std::move(sections);
+    }
     return result;
 }
 

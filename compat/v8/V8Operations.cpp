@@ -23,6 +23,7 @@
 #if defined(ENABLE_WASM)
 #include "wasm.h"
 #include "runtime/ThreadLocal.h"
+#include "wasm/WASMModuleData.h"
 #include "wasm/WASMObject.h"
 #include "runtime/ExtendedNativeFunctionObject.h"
 #endif
@@ -104,7 +105,7 @@ struct V8VMData : public gc {
     Optional<V8Operations::WasmSources*> wasmSources;
     GC_word wasmEpoch = 0;
 
-    std::shared_ptr<const V8WasmModuleData> internWasmSource(const std::shared_ptr<const V8WasmModuleData>& source)
+    std::shared_ptr<const WASMModuleData> internWasmSource(const std::shared_ptr<const WASMModuleData>& source)
     {
         if (!wasmSources)
             return source;
@@ -292,10 +293,10 @@ void V8HostHooks::retainWasmSource(ExecutionState& state, WASMModuleObject* modu
     auto vm = state.context()->vmInstance()->v8Data();
     if (!vm)
         return;
-    auto data = std::make_shared<V8WasmModuleData>();
+    auto data = std::make_shared<WASMModuleData>();
     if (length)
         data->bytes.assign(bytes, bytes + length);
-    module->v8Module = vm->internWasmSource(data);
+    module->source = vm->internWasmSource(data);
 }
 
 bool V8Operations::isWasmModule(ValueRef* value)
@@ -318,12 +319,15 @@ ValueRef* V8Operations::wasmBuffer(ValueRef* value)
     return toRef(Value(toImpl(value->asObject())->asWASMMemoryObject()->buffer()));
 }
 
-std::shared_ptr<const V8WasmModuleData> V8Operations::wasmModuleData(ValueRef* value)
+std::shared_ptr<const WASMModuleData> V8Operations::wasmModuleData(ValueRef* value)
 {
-    return toImpl(value->asObject())->asWASMModuleObject()->v8Module;
+    auto source = toImpl(value->asObject())->asWASMModuleObject()->source;
+    if (source && source->customSectionsOnly)
+        return {};
+    return source;
 }
 
-ValueRef* V8Operations::compileWasm(ExecutionStateRef* state, const std::shared_ptr<const V8WasmModuleData>& data)
+ValueRef* V8Operations::compileWasm(ExecutionStateRef* state, const std::shared_ptr<const WASMModuleData>& data)
 {
     auto& exec = *toImpl(state);
     // wasm_module_new borrows the input span only while parsing. A compiled
@@ -337,7 +341,7 @@ ValueRef* V8Operations::compileWasm(ExecutionStateRef* state, const std::shared_
     }
     auto* object = new WASMModuleObject(exec, exec.context()->globalObject()->wasmModulePrototype(), module.value());
     auto vm = exec.context()->vmInstance()->v8Data();
-    object->v8Module = vm ? vm->internWasmSource(data) : data;
+    object->source = vm ? vm->internWasmSource(data) : data;
     return toRef(Value(object));
 }
 

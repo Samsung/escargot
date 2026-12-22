@@ -80,9 +80,7 @@ WASMModuleObject::WASMModuleObject(ExecutionState& state, Object* proto, wasm_mo
     addFinalizer([](PointerValue* obj, void* data) {
         WASMModuleObject* self = (WASMModuleObject*)obj;
         wasm_module_delete(self->module());
-#if defined(ESCARGOT_V8_COMPAT)
-        self->v8Module.reset();
-#endif
+        self->source.reset();
     },
                  nullptr);
 }

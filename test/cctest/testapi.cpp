@@ -11726,14 +11726,19 @@ TEST_F(V8CompatSafety, BrowserConstructorsAndByteCopies)
 #if defined(ENABLE_WASM)
 TEST_F(V8CompatSafety, WasmModulesRetainWireBytesAcrossTransfers)
 {
-    uint8_t bytes[] = { 0, 97, 115, 109, 1, 0, 0, 0 };
+    uint8_t bytes[] = {
+        0, 97, 115, 109, 1, 0, 0, 0,
+        0, 10, 4, 'n', 'a', 'm', 'e', 0, 3, 2, 'j', 's',
+        0, 3, 1, 'x', 42
+    };
     auto module = v8::WasmModuleObject::Compile(isolate(), { bytes, sizeof(bytes) }).ToLocalChecked();
     expose("module", module);
-    bytes[1] = 0;
+    memset(bytes, 0, sizeof(bytes));
     auto compiled = module->GetCompiledModule();
     auto wire = compiled.GetWireBytesRef();
     ASSERT_EQ(sizeof(bytes), wire.size());
     EXPECT_EQ(97, wire[1]);
+    EXPECT_EQ(0u, compiled.source_url().find("wasm://wasm/js-"));
     EXPECT_TRUE(module->IsWasmModuleObject());
     EXPECT_FALSE(eval("Object.create(WebAssembly.Module.prototype)")->IsWasmModuleObject());
 
@@ -11770,6 +11775,12 @@ TEST_F(V8CompatSafety, WasmModulesRetainWireBytesAcrossTransfers)
     EXPECT_EQ(1, transfer.writes);
     EXPECT_EQ(1, transfer.reads);
     EXPECT_TRUE(eval("copies[0] !== module && copies[0] === copies[1] && new WebAssembly.Instance(copies[0]) instanceof WebAssembly.Instance")->IsTrue());
+    EXPECT_TRUE(eval(R"JS((() => {
+        const section = m => new Uint8Array(WebAssembly.Module.customSections(m, "x")[0]);
+        section(module)[0] = 0;
+        return section(module)[0] === 42 && section(copies[0])[0] === 42;
+    })())JS")
+                    ->IsTrue());
 }
 
 TEST_F(V8CompatSafety, WasmStreamingSharesSourceButCreatesDistinctModules)

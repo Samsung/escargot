@@ -31,7 +31,7 @@
 
 namespace Escargot {
 class V8ShapeRef;
-struct V8WasmModuleData;
+struct WASMModuleData;
 } // namespace Escargot
 
 namespace v8 {
@@ -1322,8 +1322,8 @@ public:
 
 private:
     friend class WasmModuleObject;
-    explicit CompiledWasmModule(std::shared_ptr<const Escargot::V8WasmModuleData> data);
-    std::shared_ptr<const Escargot::V8WasmModuleData> m_data;
+    explicit CompiledWasmModule(std::shared_ptr<const Escargot::WASMModuleData> data);
+    std::shared_ptr<const Escargot::WASMModuleData> m_data;
     std::string m_url;
 };
 
