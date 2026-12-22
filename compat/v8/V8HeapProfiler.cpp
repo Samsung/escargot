@@ -16,7 +16,9 @@
 #include <cmath>
 #include <deque>
 #include <limits>
+#include <map>
 #include <random>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -120,6 +122,7 @@ HeapProfiler::HeapProfiler(Isolate* isolate)
 
 HeapProfiler::~HeapProfiler()
 {
+    StopTrackingHeapObjects();
     StopSamplingHeapProfiler();
 }
 
@@ -143,6 +146,9 @@ struct HeapProfiler::Sampler final : Escargot::V8AllocationSampler, std::enable_
         uint32_t id;
         uint32_t parent;
         std::vector<uint32_t> children;
+        uint64_t count = 0;
+        uint64_t bytes = 0;
+        SnapshotObjectId functionId = 0;
     };
     struct Entry {
         AllocationProfile::Sample sample;
@@ -165,9 +171,10 @@ struct HeapProfiler::Sampler final : Escargot::V8AllocationSampler, std::enable_
         : depth(depth)
         , flags(flags)
         , random(seed)
-        , spacing(1.0 / interval)
+        , spacing(interval ? 1.0 / interval : 1.0)
+        , trackAll(!interval)
     {
-        remaining = spacing(random);
+        remaining = trackAll ? 0 : spacing(random);
         Frame root;
         root.name = "(root)";
         sites.push_back({ std::move(root), 1, 0, {} });
@@ -198,7 +205,15 @@ struct HeapProfiler::Sampler final : Escargot::V8AllocationSampler, std::enable_
     {
         auto keepAlive = shared_from_this();
         Pause pause(*this);
-        pause.resumeAt = spacing(random);
+        pause.resumeAt = trackAll ? 0 : spacing(random);
+        // An exact allocation trace and a statistical profile can coexist.
+        // Advance the latter's independent cursor even while tracking every
+        // object for the former.
+        if (auto sample = concurrentSample) {
+            sample->remaining -= bytes;
+            if (sample->remaining <= 0)
+                sample->record(state, object, bytes, epoch);
+        }
         if (lastEpoch != epoch) {
             prune();
             lastEpoch = epoch;
@@ -209,7 +224,13 @@ struct HeapProfiler::Sampler final : Escargot::V8AllocationSampler, std::enable_
 
         // One object is recorded at most once. Weight it by the inverse
         // probability of a Poisson sample in an allocation of this size.
-        double count = -1.0 / std::expm1(-static_cast<double>(bytes) * spacing.lambda());
+        double count = 1;
+        if (trackAll) {
+            ++sites[id - 1].count;
+            sites[id - 1].bytes += bytes;
+        } else {
+            count = -1.0 / std::expm1(-static_cast<double>(bytes) * spacing.lambda());
+        }
         Entry entry;
         entry.sample = { id, bytes, static_cast<unsigned>(std::min<double>(UINT_MAX, std::round(count))), ++nextId };
         // BDWGC performs a full mark even for a requested minor collection.
@@ -272,26 +293,35 @@ struct HeapProfiler::Sampler final : Escargot::V8AllocationSampler, std::enable_
     SamplingFlags flags;
     std::mt19937_64 random;
     std::exponential_distribution<double> spacing;
+    bool trackAll;
+    std::shared_ptr<Sampler> concurrentSample;
     std::vector<Site> sites;
     std::vector<Entry> entries;
     uint64_t lastEpoch = 0;
     uint64_t nextId = 0;
 };
 
+void HeapProfiler::updateAllocationSampler()
+{
+    if (m_tracker)
+        m_tracker->concurrentSample = m_sampler;
+    Ops::setAllocationSampler(m_isolate->escargotVM(), m_tracker ? m_tracker.get() : m_sampler.get());
+}
+
 bool HeapProfiler::StartSamplingHeapProfiler(uint64_t interval, int depth, SamplingFlags flags)
 {
     if (m_sampler || !interval || depth < 0)
         return false;
     m_sampler = std::make_shared<Sampler>(interval, static_cast<size_t>(depth), flags, m_isolate->GetHashSeed());
-    Ops::setAllocationSampler(m_isolate->escargotVM(), m_sampler.get());
+    updateAllocationSampler();
     return true;
 }
 
 void HeapProfiler::StopSamplingHeapProfiler()
 {
     if (m_sampler) {
-        Ops::setAllocationSampler(m_isolate->escargotVM(), nullptr);
-        m_sampler.reset();
+        auto stopped = std::move(m_sampler);
+        updateAllocationSampler();
     }
 }
 
@@ -418,13 +448,17 @@ std::vector<Local<Value>> HeapProfiler::GetDetachedJSWrapperObjects()
     return result;
 }
 
-void HeapProfiler::StartTrackingHeapObjects(bool)
+void HeapProfiler::StartTrackingHeapObjects(bool trackAllocations)
 {
     ReachableObjects objects(m_isolate);
     m_ids->prune();
     objects.forEach([&](NativeValue* value) { m_ids->assign(value); });
     if (!m_ids->tracking)
         m_ids->tracking = std::make_shared<IdTable::Tracking>();
+    if (trackAllocations && !m_tracker) {
+        m_tracker = std::make_shared<Sampler>(0, 64, kSamplingNoFlags, 0);
+        updateAllocationSampler();
+    }
 }
 
 SnapshotObjectId HeapProfiler::GetHeapStats(OutputStream* stream, int64_t* timestampUs)
@@ -486,6 +520,10 @@ SnapshotObjectId HeapProfiler::GetHeapStats(OutputStream* stream, int64_t* times
 
 void HeapProfiler::StopTrackingHeapObjects()
 {
+    if (m_tracker) {
+        auto stopped = std::move(m_tracker);
+        updateAllocationSampler();
+    }
     m_ids->tracking.reset();
 }
 
@@ -569,6 +607,8 @@ public:
         buildEmbedderGraph();
         if (!report(m_pending.get()->size()))
             return false;
+        if (auto tracker = m_snapshot.m_profiler->m_tracker)
+            copyAllocationTrace(*tracker);
         // Publish identities only for a completed snapshot. A standalone
         // native node must be reported again to remain visible. A merged
         // node instead follows the lifetime of its JavaScript wrapper.
@@ -581,6 +621,36 @@ public:
     }
 
 private:
+    void copyAllocationTrace(HeapProfiler::Sampler& tracker)
+    {
+        HeapProfiler::Sampler::Pause pause(tracker);
+        tracker.prune();
+        // The allocation tree counts every allocation since tracking began.
+        // Only live objects in this snapshot have a link back to that tree.
+        for (auto& entry : tracker.entries) {
+            auto it = m_nodes.find(entry.object.get());
+            if (it != m_nodes.end())
+                m_snapshot.m_nodes[it->second].m_traceNodeId = entry.sample.node_id;
+        }
+        // A function may appear under multiple callers. Keep a single
+        // function record and a distinct trace node for each call path.
+        std::map<std::tuple<int, int, uint32_t>, uint32_t> functions;
+        auto& ids = *m_snapshot.m_profiler->m_ids;
+        for (auto& site : tracker.sites) {
+            const auto& frame = site.frame;
+            auto name = intern(frame.name);
+            auto key = std::make_tuple(frame.scriptId, frame.position, name);
+            auto entry = functions.try_emplace(key, static_cast<uint32_t>(functions.size()));
+            if (entry.second) {
+                if (site.parent && !site.functionId)
+                    site.functionId = ids.next++;
+                m_snapshot.m_traceFunctions.push_back({ site.functionId, name, intern(frame.scriptName),
+                                                        frame.scriptId, frame.line, frame.column });
+            }
+            m_snapshot.m_traceNodes.push_back({ entry.first->second, site.count, site.bytes, site.children });
+        }
+    }
+
     struct ScriptNode final : public Node {
         const char* Name() override { return ""; }
         size_t SizeInBytes() override { return 0; }
@@ -828,6 +898,14 @@ private:
             m_snapshot.m_maxId = std::max(id, m_snapshot.m_maxId);
             auto desc = describe(value);
             m_snapshot.m_nodes.push_back(HeapGraphNode(&m_snapshot, desc.first, id, desc.second, Ops::shallowSize(value)));
+            if (desc.first == HeapGraphNode::kClosure) {
+                auto function = Ops::functionInfo(value);
+                if (function.script) {
+                    auto script = Ops::scriptInfo(function.script.value());
+                    m_snapshot.m_locations.push_back({ result.first->second, script.id, function.line + script.lineOffset,
+                                                       function.column + (function.line ? 0 : script.columnOffset) });
+                }
+            }
         }
         m_snapshot.m_nodes[m_current].m_edges.push_back(HeapGraphEdge(&m_snapshot, type, m_current, result.first->second, name));
     }
@@ -1061,7 +1139,7 @@ void HeapSnapshot::Serialize(OutputStream* stream, SerializationFormat format) c
     writer.Key("edge_count");
     writer.Uint64(edgeCount);
     writer.Key("trace_function_count");
-    writer.Uint(0);
+    writer.Uint64(m_traceFunctions.size());
     writer.Key("extra_native_bytes");
     writer.Uint64(m_extraNativeBytes);
     writer.EndObject();
@@ -1076,7 +1154,7 @@ void HeapSnapshot::Serialize(OutputStream* stream, SerializationFormat format) c
         writer.Uint(node.m_id);
         writer.Uint64(node.m_size);
         writer.Uint64(node.m_edges.size());
-        writer.Uint(0);
+        writer.Uint(node.m_traceNodeId);
         writer.Uint(static_cast<uint8_t>(node.m_detachedness));
     }
     writer.EndArray();
@@ -1100,10 +1178,53 @@ void HeapSnapshot::Serialize(OutputStream* stream, SerializationFormat format) c
         writer.Uint(sample.second);
     }
     writer.EndArray();
-    for (auto* key : { "trace_function_infos", "trace_tree", "locations" }) {
-        writer.Key(key);
-        fields({});
+    writer.Key("trace_function_infos");
+    writer.StartArray();
+    for (const auto& function : m_traceFunctions) {
+        if (out.aborted)
+            return;
+        writer.Uint(function.id);
+        writer.Uint(function.name);
+        writer.Uint(function.scriptName);
+        writer.Int(function.scriptId);
+        writer.Int(function.line);
+        writer.Int(function.column);
     }
+    writer.EndArray();
+    writer.Key("trace_tree");
+    writer.StartArray();
+    // Trace IDs start at one, function table indices at zero. Each list
+    // of siblings is a flat sequence with a nested array for each child list.
+    auto emitTrace = [&](auto& emit, uint32_t id) -> void {
+        const auto& node = m_traceNodes[id - 1];
+        writer.Uint(id);
+        writer.Uint(node.function);
+        writer.Uint64(node.count);
+        writer.Uint64(node.size);
+        writer.StartArray();
+        for (auto child : node.children) {
+            if (out.aborted)
+                return;
+            emit(emit, child);
+        }
+        writer.EndArray();
+    };
+    if (!m_traceNodes.empty())
+        emitTrace(emitTrace, 1);
+    if (out.aborted)
+        return;
+    writer.EndArray();
+    writer.Key("locations");
+    writer.StartArray();
+    for (const auto& location : m_locations) {
+        if (out.aborted)
+            return;
+        writer.Uint64(static_cast<uint64_t>(location.index) * nodeFields.size());
+        writer.Int(location.scriptId);
+        writer.Int(location.line);
+        writer.Int(location.column);
+    }
+    writer.EndArray();
     writer.Key("strings");
     writer.StartArray();
     for (const auto& name : m_strings) {

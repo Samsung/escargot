@@ -416,6 +416,7 @@ private:
     SnapshotObjectId m_id;
     uint32_t m_name;
     size_t m_size;
+    uint32_t m_traceNodeId = 0;
     EmbedderGraph::Node::Detachedness m_detachedness = EmbedderGraph::Node::Detachedness::kUnknown;
     std::vector<HeapGraphEdge> m_edges;
 };
@@ -441,12 +442,35 @@ private:
     {
     }
     Local<String> stringAt(uint32_t index) const;
+    struct TraceFunction {
+        SnapshotObjectId id;
+        uint32_t name;
+        uint32_t scriptName;
+        int scriptId;
+        int line;
+        int column;
+    };
+    struct TraceNode {
+        uint32_t function;
+        uint64_t count;
+        uint64_t size;
+        std::vector<uint32_t> children;
+    };
+    struct Location {
+        uint32_t index;
+        int scriptId;
+        int line;
+        int column;
+    };
     HeapProfiler* m_profiler;
     SnapshotObjectId m_maxId = 1;
     size_t m_extraNativeBytes = 0;
     std::vector<HeapGraphNode> m_nodes;
     std::vector<std::string> m_strings;
     std::vector<std::pair<int64_t, SnapshotObjectId>> m_samples;
+    std::vector<TraceFunction> m_traceFunctions;
+    std::vector<TraceNode> m_traceNodes;
+    std::vector<Location> m_locations;
 };
 
 class AllocationProfile {
@@ -542,10 +566,12 @@ private:
     explicit HeapProfiler(Isolate* isolate);
     struct IdTable;
     struct Sampler;
+    void updateAllocationSampler();
     class ReachableObjects;
     Isolate* m_isolate;
     std::unique_ptr<IdTable> m_ids;
     std::shared_ptr<Sampler> m_sampler;
+    std::shared_ptr<Sampler> m_tracker;
     Optional<HeapSnapshotBuilder*> m_builder;
     std::vector<std::unique_ptr<HeapSnapshot>> m_snapshots;
 };

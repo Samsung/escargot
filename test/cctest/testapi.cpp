@@ -12825,6 +12825,60 @@ struct ProfileTestStream final : v8::OutputStream {
     int ends = 0;
 };
 
+TEST_F(V8CompatSafety, HeapSnapshotsLinkLiveAllocationsToTheirCallPaths)
+{
+    auto* profiler = isolate()->GetHeapProfiler();
+    auto old = eval("({before:true})");
+    profiler->StartTrackingHeapObjects(true);
+    ASSERT_TRUE(profiler->StartSamplingHeapProfiler(1, 1));
+    v8::ScriptOrigin origin(str("trace.js"), 2, 3);
+    auto source = str("function makeThing(n){return {number:n}}\n"
+                      "function addThings(){return [makeThing(7),makeThing(8)]}\n"
+                      "globalThis.things=addThings();things[1]");
+    auto object = v8::Script::Compile(context, source, &origin).ToLocalChecked()->Run(context).ToLocalChecked();
+    auto array = eval("things");
+    auto* snapshot = profiler->TakeHeapSnapshot();
+    ASSERT_TRUE(snapshot);
+    profiler->StopTrackingHeapObjects();
+    std::unique_ptr<v8::AllocationProfile> profile(profiler->GetAllocationProfile());
+    ASSERT_TRUE(profile);
+    EXPECT_FALSE(profile->GetSamples().empty());
+    profiler->StopSamplingHeapProfiler();
+
+    ProfileTestStream stream;
+    snapshot->Serialize(&stream);
+    ASSERT_EQ(1, stream.ends);
+    expose("dump", v8::JSON::Parse(context, str(stream.data.c_str())).ToLocalChecked());
+    expose("objectId", v8::Integer::NewFromUnsigned(isolate(), profiler->GetObjectId(object)));
+    expose("arrayId", v8::Integer::NewFromUnsigned(isolate(), profiler->GetObjectId(array)));
+    expose("oldId", v8::Integer::NewFromUnsigned(isolate(), profiler->GetObjectId(old)));
+    EXPECT_EQ("true", text(eval(R"(
+        const {nodes, strings, trace_tree, trace_function_infos: info, locations} = dump;
+        const paths = new Map();
+        function visit(tree, parent) {
+            for (let i = 0; i < tree.length; i += 5) {
+                const id = tree[i], f = 6 * tree[i + 1];
+                paths.set(id, {parent, name: strings[info[f+1]], file: strings[info[f+2]],
+                    line: info[f+4], column: info[f+5], count: tree[i+2], size: tree[i+3]});
+                visit(tree[i+4], id);
+            }
+        }
+        visit(trace_tree, 0);
+        function trace(id) {
+            for (let i = 0; i < nodes.length; i += 7)
+                if (nodes[i+2] === id) return nodes[i+5];
+        }
+        const site = paths.get(trace(objectId)), caller = paths.get(trace(arrayId));
+        info.length === 6 * dump.snapshot.trace_function_count && trace(oldId) === 0 &&
+        site.name === 'makeThing' && site.file === 'trace.js' && site.count >= 2 && site.size > 0 &&
+        site.line === 3 && site.column === 22 && site.parent === trace(arrayId) &&
+        caller.name === 'addThings' && caller.line === 4 && caller.column === 19 &&
+        locations.some((v, i) => i % 4 === 0 && nodes[v] === 5 &&
+                       locations[i+2] === 2 && locations[i+3] === 21)
+    )")));
+    profiler->DeleteAllHeapSnapshots();
+}
+
 TEST_F(V8CompatSafety, CodeEventsReportScriptAndLazyBytecodeToLiveHandlers)
 {
     struct Listener final : v8::CodeEventHandler {
