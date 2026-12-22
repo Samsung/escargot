@@ -274,6 +274,22 @@ public:
     static ValueRef* toNumeric(ExecutionStateRef* state, ValueRef* value);
     static StringRef* detailString(ExecutionStateRef* state, ValueRef* value);
     static StringRef* functionToString(ExecutionStateRef* state, ValueRef* function);
+    enum class WrapperKind : uint8_t {
+        Int32,
+        Uint32,
+        Number,
+        Boolean,
+        String,
+        Symbol,
+        BigInt,
+        Primitive,
+        Proxy,
+        Function,
+        Array,
+        PlainObject,
+        OtherObject,
+    };
+    static WrapperKind wrapperKind(ValueRef* value);
     static bool isAsyncFunction(ValueRef* value);
     using InterruptHandler = bool (*)(void*, ExecutionStateRef*);
     static void heapUsage(size_t& capacity, size_t& available);

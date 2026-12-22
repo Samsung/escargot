@@ -8707,6 +8707,33 @@ TEST_F(V8Compat, ConversionAndPropertyAccessPropagateExceptions)
     caught.Reset();
 }
 
+TEST_F(V8Compat, CallbackWrapsMixedArgumentsAndPreservesObjectIdentity)
+{
+    int token = 42;
+    expose("token", v8::External::New(isolate(), &token));
+    auto inspect = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        ASSERT_EQ(8, info.Length());
+        EXPECT_EQ(INT32_MIN, info[0].As<v8::Int32>()->Value());
+        EXPECT_EQ(UINT32_MAX, info[1].As<v8::Uint32>()->Value());
+        EXPECT_TRUE(info[2]->SameValue(v8::Number::New(info.GetIsolate(), -0.0)));
+        EXPECT_EQ(3u, info[3].As<v8::Array>()->Length());
+        EXPECT_TRUE(info[4].As<v8::Proxy>()->GetTarget()->IsFunction());
+        EXPECT_EQ(2u, info[5].As<v8::Uint16Array>()->Length());
+        ASSERT_TRUE(info[6]->IsExternal());
+        EXPECT_EQ(42, *static_cast<int*>(info[6].As<v8::External>()->Value()));
+        info.GetReturnValue().Set(info[7]);
+    };
+    expose("inspect", v8::Function::New(context, inspect).ToLocalChecked());
+    auto result = eval(R"JS(
+        const parent = {};
+        const child = Object.create(parent);
+        inspect(-2147483648, 4294967295, -0, [1, 2, 3],
+                new Proxy(() => {}, {}), new Uint16Array(2), token, parent)
+            === Object.getPrototypeOf(child);
+    )JS");
+    EXPECT_TRUE(result->IsTrue());
+}
+
 TEST_F(V8Compat, FunctionCallbackArgumentsReceiverDataAndDefaultReturn)
 {
     auto data = v8::Object::New(isolate());

@@ -64,9 +64,49 @@
 
 #include <simdutf.h>
 #include <atomic>
+#include <cmath>
+#include <limits>
 #include <tuple>
 
 namespace Escargot {
+
+V8Operations::WrapperKind V8Operations::wrapperKind(ValueRef* value)
+{
+    // Decode the public value once before selecting a local wrapper.
+    auto v = toImpl(value);
+    if (v.isInt32())
+        return WrapperKind::Int32;
+    if (v.isNumber()) {
+        double number = v.asNumber();
+        if (number > std::numeric_limits<int32_t>::max() && number <= std::numeric_limits<uint32_t>::max()
+            && std::trunc(number) == number)
+            return WrapperKind::Uint32;
+        return WrapperKind::Number;
+    }
+    if (v.isBoolean())
+        return WrapperKind::Boolean;
+    if (v.isString())
+        return WrapperKind::String;
+    if (v.isSymbol())
+        return WrapperKind::Symbol;
+    if (v.isBigInt())
+        return WrapperKind::BigInt;
+    if (!v.isObject())
+        return WrapperKind::Primitive;
+
+    // Subclasses may need specialized wrappers, even if they share the
+    // structure of an ordinary object. Match only the two exact vtables.
+    auto* obj = v.asObject();
+    if (obj->hasVTag(Object::g_objectTag) || obj->hasVTag(Object::g_prototypeObjectTag))
+        return WrapperKind::PlainObject;
+    if (obj->isArrayObject())
+        return WrapperKind::Array;
+    if (obj->isProxyObject())
+        return WrapperKind::Proxy;
+    if (obj->isCallable())
+        return WrapperKind::Function;
+    return WrapperKind::OtherObject;
+}
 
 bool V8Operations::isAsyncFunction(ValueRef* value)
 {

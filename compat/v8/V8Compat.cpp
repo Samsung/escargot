@@ -6515,40 +6515,41 @@ Data* Isolate::escapeHandle(Data* value, size_t& boundary)
 
 Local<Value> Isolate::wrapValue(Escargot::ValueRef* value)
 {
-    // Primitive arguments need no object subtype checks.
-    if (value->isNumber()) {
-        if (value->isInt32()) {
-            return makeLocal<Int32>(value);
-        }
-        double number = value->asNumber();
-        if (number > std::numeric_limits<int32_t>::max() && number <= std::numeric_limits<uint32_t>::max()
-            && std::trunc(number) == number)
-            return makeLocal<Uint32>(value);
+    auto wrapObject = [this](Escargot::ObjectRef* object) -> Local<Value> {
+        if (extraDataMagic(object->extraData()) == kExternalMagic)
+            return makeLocal<External>(object);
+        return makeLocal<Object>(object);
+    };
+    using Kind = Escargot::V8Operations::WrapperKind;
+    switch (Escargot::V8Operations::wrapperKind(value)) {
+    case Kind::Int32:
+        return makeLocal<Int32>(value);
+    case Kind::Uint32:
+        return makeLocal<Uint32>(value);
+    case Kind::Number:
         return makeLocal<Number>(value);
-    }
-    if (value->isBoolean()) {
+    case Kind::Boolean:
         return makeLocal<Boolean>(value);
-    }
-    if (value->isString()) {
+    case Kind::String:
         return makeLocal<String>(value->asString());
-    }
-    if (value->isSymbol()) {
+    case Kind::Symbol:
         return makeLocal<Symbol>(value->asSymbol());
-    }
-    if (value->isBigInt()) {
+    case Kind::BigInt:
         return makeLocal<BigInt>(value->asBigInt());
-    }
-    if (!value->isObject()) {
+    case Kind::Primitive:
         return makeLocal<Primitive>(value);
-    }
-    if (value->isProxyObject())
+    case Kind::Proxy:
         return makeLocal<Proxy>(value);
-    if (value->isCallable()) {
+    case Kind::Function:
         return makeLocal<Function>(value);
-    }
-    if (value->isArrayObject()) {
+    case Kind::Array:
         return makeLocal<Array>(value->asArrayObject());
+    case Kind::PlainObject:
+        return wrapObject(value->asObject());
+    case Kind::OtherObject:
+        break;
     }
+
     if (value->isArrayBufferObject()) {
         return makeLocal<ArrayBuffer>(value->asArrayBufferObject());
     }
@@ -6594,10 +6595,7 @@ Local<Value> Isolate::wrapValue(Escargot::ValueRef* value)
         return makeLocal<StringObject>(value->asObject());
     if (value->isSymbolObject())
         return makeLocal<SymbolObject>(value->asObject());
-    if (extraDataMagic(value->asObject()->extraData()) == kExternalMagic) {
-        return makeLocal<External>(value->asObject());
-    }
-    return makeLocal<Object>(value->asObject());
+    return wrapObject(value->asObject());
 }
 
 void Isolate::setException(Escargot::ValueRef* value)
