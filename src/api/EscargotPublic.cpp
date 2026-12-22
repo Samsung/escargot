@@ -4967,8 +4967,7 @@ bool ArrayBufferViewRef::isLengthTracking()
 
 bool ArrayBufferViewRef::isOutOfBounds()
 {
-    auto* view = toImpl(this);
-    return view->buffer()->isDetachedBuffer() || view->wasResetByInvalidByteLength();
+    return toImpl(this)->isOutOfBounds();
 }
 
 uint8_t* ArrayBufferViewRef::rawBuffer()

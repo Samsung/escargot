@@ -7985,6 +7985,62 @@ TEST_F(V8Compat, SharedArrayBuffersShareBackingStoreAcrossLocalScopes)
     EXPECT_EQ(eval("new Uint8Array(sharedSecond)[5] = 7; new Uint8Array(sharedFirst)[5]")->Int32Value(context).FromJust(), 7);
 }
 
+TEST_F(V8Compat, EmptyDataViewsStayInBoundsAfterResize)
+{
+    auto buffer = eval("new ArrayBuffer(4, { maxByteLength: 8 })").As<v8::ArrayBuffer>();
+    expose("resizable", buffer);
+    EXPECT_TRUE(eval(R"JS(
+        const tracking = new DataView(resizable);
+        const empty = new DataView(resizable, 0, 0);
+        const offset = new DataView(resizable, 1);
+        resizable.resize(0);
+        tracking.byteLength === 0 && tracking.byteOffset === 0 && empty.byteLength === 0
+    )JS")
+                    ->IsTrue());
+    EXPECT_TRUE(eval("try { tracking.getUint8(0); false } catch (e) { e instanceof RangeError }")->IsTrue());
+    EXPECT_TRUE(eval("try { offset.byteLength; false } catch (e) { e instanceof TypeError }")->IsTrue());
+    EXPECT_TRUE(eval("resizable.resize(4); tracking.byteLength === 4 && empty.byteLength === 0 && offset.byteLength === 3")->IsTrue());
+    buffer->Detach();
+    EXPECT_TRUE(eval("try { empty.byteLength; false } catch (e) { e instanceof TypeError }")->IsTrue());
+}
+
+#if defined(ENABLE_THREADING)
+TEST_F(V8Compat, SharedViewsTrackGrowthThroughAnotherBuffer)
+{
+    auto original = eval("new SharedArrayBuffer(8, { maxByteLength: 32 })").As<v8::SharedArrayBuffer>();
+    auto alias = v8::SharedArrayBuffer::New(isolate(), original->GetBackingStore());
+    ASSERT_FALSE(alias.IsEmpty());
+    EXPECT_TRUE(original != alias);
+    expose("original", original);
+    expose("alias", alias);
+    auto words = eval("new Int32Array(original, 4)").As<v8::Int32Array>();
+    auto bytes = eval("new DataView(original, 3)").As<v8::DataView>();
+    expose("words", words);
+    expose("bytes", bytes);
+    eval(R"JS(
+        const fixed = new Int32Array(original, 4, 1);
+        const fixedBytes = new DataView(original, 3, 2);
+        const other = new Uint8Array(alias);
+        alias.grow(15);
+        new Int32Array(alias, 4, 2)[1] = 197;
+    )JS");
+    EXPECT_EQ(words->Length(), 2u);
+    EXPECT_EQ(words->ByteLength(), 8u);
+    EXPECT_EQ(bytes->ByteLength(), 12u);
+    EXPECT_TRUE(eval("words[1] === 197 && !(2 in words) && fixed.length === 1 && fixedBytes.byteLength === 2")->IsTrue());
+    EXPECT_TRUE(eval("bytes.setUint8(11, 42); other[14] === 42")->IsTrue());
+    EXPECT_TRUE(eval("original.grow(16); other.length === 16 && words.length === 3 && fixed.length === 1")->IsTrue());
+    EXPECT_TRUE(eval("alias.grow(16); try { alias.grow(15); false } catch (e) { e instanceof RangeError }")->IsTrue());
+    EXPECT_TRUE(eval(R"JS(
+        const zero = new SharedArrayBuffer(0, { maxByteLength: 8 });
+        const view = new DataView(zero);
+        zero.grow(0);
+        view.byteLength === 0 && view.byteOffset === 0
+    )JS")
+                    ->IsTrue());
+}
+#endif
+
 TEST_F(V8Compat, SharedAllocatorAndBackingStoreOutliveIsolate)
 {
     std::weak_ptr<RecordingAllocator> weak;

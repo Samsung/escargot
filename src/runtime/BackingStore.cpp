@@ -221,15 +221,6 @@ int SharedBackingStore::clearSharedBackingStore(void* obj)
     return 0;
 }
 
-void SharedBackingStore::resize(size_t newByteLength)
-{
-    ASSERT(m_sharedDataBlockInfo->hasValidReference());
-    ASSERT(isResizable() && newByteLength <= maxByteLength());
-
-    m_sharedDataBlockInfo->grow(newByteLength);
-    bufferUpdated(m_sharedDataBlockInfo->data(), m_sharedDataBlockInfo->byteLength());
-}
-
 void* SharedBackingStore::operator new(size_t size)
 {
     return CustomAllocator<SharedBackingStore>().allocate(1);

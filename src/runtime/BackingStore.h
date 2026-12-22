@@ -263,10 +263,18 @@ public:
         return 0;
     }
 
-    virtual void grow(size_t newByteLength)
+    bool tryGrow(size_t newByteLength)
     {
-        UNUSED_PARAMETER(newByteLength);
-        ASSERT_NOT_REACHED();
+        ASSERT(isGrowable() && newByteLength <= maxByteLength());
+        // All wrappers share this length. If another agent wins the race,
+        // check its new length before attempting to publish ours.
+        size_t current = byteLength();
+        while (current < newByteLength) {
+            if (m_byteLength.compare_exchange_weak(current, newByteLength)) {
+                return true;
+            }
+        }
+        return current == newByteLength;
     }
 
     void* data() const
@@ -326,12 +334,6 @@ public:
         return m_maxByteLength;
     }
 
-    virtual void grow(size_t newByteLength) override
-    {
-        ASSERT(newByteLength <= m_maxByteLength);
-        m_byteLength.store(newByteLength);
-    }
-
 private:
     // defined once and never change
     const size_t m_maxByteLength;
@@ -385,8 +387,6 @@ public:
     {
         return m_sharedDataBlockInfo->byteLengthRMW(newByteLength);
     }
-
-    virtual void resize(size_t newByteLength) override;
 
     static int clearSharedBackingStore(void* obj);
 
