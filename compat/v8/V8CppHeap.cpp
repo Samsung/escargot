@@ -7,6 +7,7 @@
  */
 
 #include "v8-cppgc.h"
+#include "v8-platform.h"
 #include "V8CompatInternal.h"
 
 #include <map>
@@ -20,12 +21,12 @@ struct CppHeap::Impl {
         // Published and in-construction records always have a target.
         // A wrapper can retain the cleared record after finalization.
         detail::CppHeapReference reference;
-        cppgc::AllocationHandle::TraceCallback trace;
-        cppgc::AllocationHandle::DestroyCallback destroy;
+        const cppgc::AllocationHandle::TypeInfo* type;
         size_t size;
         Optional<Record*> next;
         bool visited;
     };
+    size_t pageSize = 0;
     std::map<uintptr_t, Record*> records;
     // A constructor can register its own JS wrapper. Keep these records
     // discoverable without invoking Trace on a partially initialized object.
@@ -54,7 +55,7 @@ struct CppHeap::Impl {
         if (target) {
             target->heap->m_impl->records.erase(reinterpret_cast<uintptr_t>(object));
             target.reset();
-            record->destroy(object);
+            record->type->destroy(object);
         }
     }
 
@@ -97,7 +98,7 @@ struct CppHeap::Impl {
                 auto* record = pending.value();
                 pending = record->next;
                 record->next.reset();
-                record->trace(record->reference.target->object, this);
+                record->type->trace(record->reference.target->object, this);
             }
         }
 
@@ -107,7 +108,7 @@ struct CppHeap::Impl {
     };
 };
 
-std::unique_ptr<CppHeap> CppHeap::Create(Platform*, const CppHeapCreateParams& params)
+std::unique_ptr<CppHeap> CppHeap::Create(Platform* platform, const CppHeapCreateParams& params)
 {
     if (!params.custom_spaces.empty()) {
         detail::Failure::api("CppHeap::Create", "Custom allocation spaces are unavailable");
@@ -120,7 +121,13 @@ std::unique_ptr<CppHeap> CppHeap::Create(Platform*, const CppHeapCreateParams& p
         detail::Failure::api("CppHeap::Create", "Invalid wrapper descriptor");
         return {};
     }
-    return std::unique_ptr<CppHeap>(new CppHeap(descriptor));
+    auto heap = std::unique_ptr<CppHeap>(new CppHeap(descriptor));
+    if (platform) {
+        internal::Optional<PageAllocator*> allocator(platform->GetPageAllocator());
+        if (allocator.unwrap())
+            heap->m_impl->pageSize = allocator.unwrap()->CommitPageSize();
+    }
+    return heap;
 }
 
 CppHeap::CppHeap(WrapperDescriptor descriptor)
@@ -157,6 +164,62 @@ void CppHeap::Terminate()
         Impl::finalize(entry->second->reference.target->object, entry->second);
     }
     m_impl->state = Impl::State::Terminated;
+}
+
+cppgc::HeapStatistics CppHeap::CollectStatistics(cppgc::HeapStatistics::DetailLevel detailLevel)
+{
+    using Statistics = cppgc::HeapStatistics;
+    Statistics stats;
+    stats.detail_level = detailLevel;
+    Statistics::SpaceStatistics space;
+    std::map<std::string_view, size_t> types;
+    Optional<uintptr_t> lastPage;
+    // BDWGC shares pages with JS and other heaps. Charge only the live
+    // payload blocks to this space, including allocator rounding. There
+    // is no per-CppHeap page pool, discarded memory or separate free list.
+    for (const auto& entry : m_impl->records) {
+        auto* record = entry.second;
+        auto* object = record->reference.target->object;
+        auto allocated = Escargot::V8Operations::allocationSize(object);
+        stats.committed_size_bytes += allocated;
+        stats.used_size_bytes += record->size;
+        if (detailLevel == Statistics::kBrief)
+            continue;
+
+        // Group by the page containing the start of the allocation. Count
+        // large allocations once, even if they span multiple pages.
+        auto pageIndex = m_impl->pageSize ? entry.first / m_impl->pageSize : entry.first;
+        if (lastPage != pageIndex) {
+            space.page_stats.emplace_back();
+            lastPage = pageIndex;
+        }
+        auto& page = space.page_stats.back();
+        page.committed_size_bytes += allocated;
+        page.resident_size_bytes += allocated;
+        page.used_size_bytes += record->size;
+
+        auto name = record->type->name(object);
+        if (name.empty())
+            continue;
+        auto type = types.try_emplace(name, types.size());
+        if (type.second)
+            stats.type_names.emplace_back(type.first->first);
+        size_t index = type.first->second;
+        if (index >= page.object_statistics.size())
+            page.object_statistics.resize(index + 1);
+        auto& objects = page.object_statistics[index];
+        objects.allocated_bytes += record->size;
+        ++objects.object_count;
+    }
+    stats.resident_size_bytes = stats.committed_size_bytes;
+    if (detailLevel == Statistics::kDetailed) {
+        space.name = "Escargot C++ heap";
+        space.committed_size_bytes = stats.committed_size_bytes;
+        space.resident_size_bytes = stats.resident_size_bytes;
+        space.used_size_bytes = stats.used_size_bytes;
+        stats.space_stats.push_back(std::move(space));
+    }
+    return stats;
 }
 
 bool CppHeap::canAttach() const
@@ -208,7 +271,7 @@ void CppHeap::trace(Escargot::Memory::GCMarkingContext& context)
 } // namespace v8
 
 namespace cppgc {
-AllocationHandle::Allocation::Allocation(AllocationHandle& handle, size_t size, TraceCallback trace, DestroyCallback destroy)
+AllocationHandle::Allocation::Allocation(AllocationHandle& handle, size_t size, const TypeInfo& type)
     : handle(handle)
 {
     using Impl = v8::CppHeap::Impl;
@@ -223,7 +286,7 @@ AllocationHandle::Allocation::Allocation(AllocationHandle& handle, size_t size, 
     object = Escargot::Memory::gcMalloc(size);
     registrations = handle.m_heap.m_registrations;
     heap.constructing = new (recordStorage) Impl::Record{
-        { v8::detail::CppHeapReference::Target{ &handle.m_heap, object } }, trace, destroy, size, heap.constructing, false
+        { v8::detail::CppHeapReference::Target{ &handle.m_heap, object } }, &type, size, heap.constructing, false
     };
 }
 

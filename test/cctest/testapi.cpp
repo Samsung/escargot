@@ -14643,6 +14643,71 @@ TEST_F(V8CompatSafety, CppHeapAllowsWrapperRegistrationInsideConstructor)
     isolate()->DetachCppHeap();
 }
 
+TEST_F(V8CompatSafety, CppHeapStatisticsGroupManagedAllocationsByName)
+{
+    struct Small final : cppgc::GarbageCollected<Small> {
+        void Trace(cppgc::Visitor*) const {}
+    };
+    struct Large final : cppgc::GarbageCollected<Large>, cppgc::NameProvider, cppgc::GarbageCollectedMixin {
+        const char* GetHumanReadableName() const override { return "Large"; }
+        void Trace(cppgc::Visitor* visitor) const override { visitor->Trace(member); }
+        cppgc::Member<Small> member;
+        char bytes[16384]{};
+    };
+    using Stats = cppgc::HeapStatistics;
+    auto platform = v8::platform::NewDefaultPlatform(1);
+    auto heap = v8::CppHeap::Create(platform.get(), v8::CppHeapCreateParams{ {} });
+    ASSERT_TRUE(heap);
+    isolate()->AttachCppHeap(heap.get());
+    auto& allocation = heap->GetAllocationHandle();
+    auto* large = cppgc::MakeGarbageCollected<Large>(allocation);
+    large->member = cppgc::MakeGarbageCollected<Small>(allocation);
+    auto* other = cppgc::MakeGarbageCollected<Small>(allocation);
+    auto brief = heap->CollectStatistics(Stats::kBrief);
+    EXPECT_EQ(brief.detail_level, Stats::kBrief);
+    EXPECT_TRUE(brief.space_stats.empty());
+    EXPECT_TRUE(brief.type_names.empty());
+    EXPECT_EQ(brief.used_size_bytes, sizeof(Large) + 2 * sizeof(Small));
+    EXPECT_GE(brief.committed_size_bytes, brief.used_size_bytes);
+    EXPECT_EQ(brief.resident_size_bytes, brief.committed_size_bytes);
+    auto detailed = heap->CollectStatistics(Stats::kDetailed);
+    EXPECT_EQ(detailed.detail_level, Stats::kDetailed);
+    EXPECT_EQ(detailed.used_size_bytes, brief.used_size_bytes);
+    EXPECT_EQ(detailed.committed_size_bytes, brief.committed_size_bytes);
+    ASSERT_EQ(detailed.space_stats.size(), 1u);
+    constexpr bool names = cppgc::NameProvider::SupportsCppClassNamesAsObjectNames();
+    ASSERT_EQ(detailed.type_names.size(), names ? 2u : 0u);
+    size_t used = 0;
+    size_t committed = 0;
+    size_t named = 0;
+    size_t unnamed = 0;
+    for (const auto& page : detailed.space_stats[0].page_stats) {
+        committed += page.committed_size_bytes;
+        size_t bytes = 0;
+        for (size_t i = 0; i < page.object_statistics.size(); ++i) {
+            const auto& item = page.object_statistics[i];
+            bytes += item.allocated_bytes;
+            if (detailed.type_names.at(i) == "Large")
+                named += item.object_count;
+            else
+                unnamed += item.object_count;
+        }
+        if (names)
+            EXPECT_EQ(bytes, page.used_size_bytes);
+        else
+            EXPECT_TRUE(page.object_statistics.empty());
+        used += page.used_size_bytes;
+    }
+    EXPECT_EQ(used, brief.used_size_bytes);
+    EXPECT_EQ(committed, brief.committed_size_bytes);
+    EXPECT_EQ(named, names ? 1u : 0u);
+    EXPECT_EQ(unnamed, names ? 2u : 0u);
+    EXPECT_NE(large->member.Get(), other);
+    isolate()->DetachCppHeap();
+    heap->Terminate();
+    EXPECT_EQ(heap->CollectStatistics(Stats::kBrief).committed_size_bytes, 0u);
+}
+
 TEST_F(V8CompatSafety, CppHeapCreatedWithIsolateIsReleasedExactlyOnce)
 {
     int destroyed = 0;

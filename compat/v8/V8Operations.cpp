@@ -3561,6 +3561,11 @@ std::vector<V8Operations::AllocationFrame> V8Operations::allocationStack(Executi
     return result;
 }
 
+size_t V8Operations::allocationSize(const void* base)
+{
+    return GC_size(base);
+}
+
 size_t V8Operations::shallowSize(ValueRef* value)
 {
     auto v = toImpl(value);

@@ -9,8 +9,10 @@
 #ifndef ESCARGOT_CPPGC_ALLOCATION_H
 #define ESCARGOT_CPPGC_ALLOCATION_H
 
+#include "name-provider.h"
 #include "visitor.h"
 #include <new>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -29,10 +31,37 @@ class AllocationHandle {
     {
     }
 
-    using TraceCallback = void (*)(const void*, Visitor*);
-    using DestroyCallback = void (*)(void*);
+    struct TypeInfo {
+        void (*trace)(const void*, Visitor*);
+        void (*destroy)(void*);
+        std::string_view (*name)(const void*);
+    };
+    template <typename T>
+    static std::string_view typeName(const void* object)
+    {
+        if constexpr (!NameProvider::SupportsCppClassNamesAsObjectNames()) {
+            return {};
+        } else if constexpr (std::is_base_of_v<NameProvider, T>) {
+            v8::internal::Optional<const char*> name(static_cast<const T*>(object)->GetHumanReadableName());
+            return name.unwrap() ? name.unwrap() : NameProvider::kNoNameDeducible;
+        } else {
+#if defined(__clang__) || defined(__GNUC__)
+            constexpr std::string_view signature = __PRETTY_FUNCTION__;
+            constexpr auto start = signature.find("T = ") + 4;
+            constexpr auto suffix = signature.find("; std::string_view =", start);
+            constexpr auto end = suffix == std::string_view::npos ? signature.rfind(']') : suffix;
+            return signature.substr(start, end - start);
+#elif defined(_MSC_VER)
+            constexpr std::string_view signature = __FUNCSIG__;
+            constexpr auto start = signature.find("typeName<") + sizeof("typeName<") - 1;
+            return signature.substr(start, signature.rfind(">(") - start);
+#else
+            return NameProvider::kNoNameDeducible;
+#endif
+        }
+    }
     struct Allocation {
-        Allocation(AllocationHandle& handle, size_t size, TraceCallback trace, DestroyCallback destroy);
+        Allocation(AllocationHandle& handle, size_t size, const TypeInfo& type);
         Allocation(const Allocation&) = delete;
         ~Allocation();
         void publish();
@@ -50,9 +79,12 @@ T* MakeGarbageCollected(AllocationHandle& handle, Args&&... args)
 {
     static_assert(std::is_base_of_v<GarbageCollected<typename T::ParentMostGarbageCollectedType>, T>);
     static_assert(alignof(T) <= alignof(std::max_align_t));
-    AllocationHandle::Allocation allocation(
-        handle, sizeof(T), [](const void* instance, Visitor* visitor) { static_cast<const T*>(instance)->Trace(visitor); },
-        [](void* instance) { static_cast<T*>(instance)->~T(); });
+    static constexpr AllocationHandle::TypeInfo type{
+        [](const void* instance, Visitor* visitor) { static_cast<const T*>(instance)->Trace(visitor); },
+        [](void* instance) { static_cast<T*>(instance)->~T(); },
+        AllocationHandle::typeName<T>
+    };
+    AllocationHandle::Allocation allocation(handle, sizeof(T), type);
     auto* object = ::new (allocation.object) T(std::forward<Args>(args)...);
     allocation.publish();
     return object;

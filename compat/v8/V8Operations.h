@@ -58,6 +58,7 @@ public:
     static void visitContextRoots(ContextRef* context, HeapVisitor& visitor);
     static void visitObjectEdges(ObjectRef* object, HeapVisitor& visitor);
     static size_t shallowSize(ValueRef* value);
+    static size_t allocationSize(const void* base);
     static void setAllocationSampler(VMInstanceRef* vm, OptionalRef<V8AllocationSampler> sampler);
     struct AllocationFrame {
         std::string name;

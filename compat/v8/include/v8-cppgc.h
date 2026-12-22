@@ -10,6 +10,7 @@
 #define ESCARGOT_V8_CPPGC_H
 
 #include "cppgc/heap.h"
+#include "cppgc/heap-statistics.h"
 #include "v8.h"
 
 namespace v8 {
@@ -59,6 +60,7 @@ public:
     cppgc::HeapHandle& GetHeapHandle() { return m_handle; }
     WrapperDescriptor wrapper_descriptor() const { return m_descriptor; }
     void Terminate();
+    cppgc::HeapStatistics CollectStatistics(cppgc::HeapStatistics::DetailLevel detailLevel);
 
 private:
     friend class Isolate;

@@ -32,5 +32,14 @@ protected:
     void operator delete(void*) noexcept { std::abort(); }
     void operator delete[](void*) = delete;
 };
+
+class GarbageCollectedMixin {
+public:
+    using IsGarbageCollectedMixinTypeMarker = void;
+    void* operator new(size_t) = delete;
+    void* operator new[](size_t) = delete;
+    void operator delete[](void*) = delete;
+    virtual void Trace(Visitor*) const {}
+};
 } // namespace cppgc
 #endif
