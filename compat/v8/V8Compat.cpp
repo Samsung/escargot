@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <charconv>
 #include <climits>
 #include <cmath>
@@ -774,6 +775,24 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::shared_ptr<detail::CpuProfiles> cpuProfiles;
     std::shared_ptr<detail::CodeListeners> codeListeners;
     std::vector<std::unique_ptr<Data>> handles;
+
+    // Use separate pools so a callback can alternate between argument
+    // types without replacing a wrapper. Only active slots root JS values.
+    static constexpr uint8_t maxCachedLocalsPerType = 32;
+    using LocalDepths = std::array<uint8_t, LocalValues::count>;
+    std::array<std::vector<std::unique_ptr<Value>>, LocalValues::count> localValues;
+    LocalDepths localDepths{};
+    std::vector<LocalDepths> localScopes;
+
+    void trimLocalValues()
+    {
+        for (size_t i = 0; i < LocalValues::count; ++i) {
+            localValues[i].resize(localDepths[i]);
+            localValues[i].shrink_to_fit();
+        }
+        localScopes.shrink_to_fit();
+    }
+
     struct EnteredContext {
         Optional<Context*> previous;
         Optional<Context*> previousEntered;
@@ -972,12 +991,15 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         // The native allocation statistic covers isolate and handle table
         // storage, including inactive entry stacks retained for reuse.
         size_t current = sizeof(Isolate) + sizeof(Impl) + handles.capacity() * sizeof(handles[0])
+            + localScopes.capacity() * sizeof(LocalDepths)
             + globals.capacity() * sizeof(globals[0])
             + freeGlobals.capacity() * sizeof(freeGlobals[0])
             + tracedGlobals.capacity() * sizeof(tracedGlobals[0])
             + wrappers.capacity() * sizeof(wrappers[0])
             + previousIsolates.capacity() * sizeof(previousIsolates[0])
             + enteredContexts.capacity() * sizeof(enteredContexts[0]);
+        for (const auto& slots : localValues)
+            current += slots.capacity() * sizeof(slots[0]) + slots.size() * sizeof(Value);
         peakHandleStorage = std::max(current, peakHandleStorage);
         return current;
     }
@@ -1246,6 +1268,14 @@ MaybeLocal<String> JSON::Stringify(Local<Context> context, Local<Value> value, L
 Value::Value(Escargot::ValueRef* value)
     : m_value(value)
 {
+}
+
+void Value::Root::setLocal(Escargot::OptionalRef<Escargot::ValueRef> value)
+{
+    // Only clones may become weak. A reusable local owns its strong slot
+    // for the whole time it spends in the isolate's cache.
+    assert(m_holder && !isWeak());
+    *m_holder = value.get();
 }
 
 Data* Value::clone() const { return new Value(escargotValue()); }
@@ -3829,6 +3859,8 @@ void Isolate::Deinitialize()
     m_impl->messageListeners.clear();
     m_impl->exceptionInfo = {};
     m_impl->handles.clear();
+    m_impl->localDepths = {};
+    m_impl->trimLocalValues();
     m_impl->enteredContexts.clear();
     while (!m_impl->customQueues.empty())
         m_impl->customQueues.back()->detach();
@@ -4167,6 +4199,11 @@ void Isolate::visitHeapRoots(const HeapRootVisitor& visitor)
     auto& handles = m_impl->handles;
     for (size_t i = 0, count = handles.size(); i < count && i < handles.size(); ++i)
         visitor(handles[i].get(), {});
+    for (size_t kind = 0; kind < LocalValues::count; ++kind) {
+        auto& depth = m_impl->localDepths[kind];
+        for (size_t i = 0, count = depth; i < count && i < depth; ++i)
+            visitor(m_impl->localValues[kind][i].get(), {});
+    }
     auto& traced = m_impl->tracedGlobals;
     for (size_t i = 0, count = traced.size(); i < count && i < traced.size(); ++i) {
         auto* handle = traced[i];
@@ -5004,6 +5041,7 @@ void Isolate::LowMemoryNotification()
     // outlives its objects. Release unused capacity on explicit pressure.
     m_impl->measureHandleStorage();
     m_impl->handles.shrink_to_fit();
+    m_impl->trimLocalValues();
     m_impl->globals.shrink_to_fit();
     m_impl->freeGlobals.shrink_to_fit();
     m_impl->tracedGlobals.shrink_to_fit();
@@ -6381,9 +6419,44 @@ void Isolate::track(Data* value)
     m_impl->handles.emplace_back(value);
 }
 
+Optional<Value*> Isolate::reuseLocalValue(size_t kind, Escargot::ValueRef* value)
+{
+    auto& slots = m_impl->localValues[kind];
+    auto& depth = m_impl->localDepths[kind];
+    if (depth == slots.size())
+        return {};
+    auto* handle = slots[depth++].get();
+    handle->m_value.setLocal(value);
+    return handle;
+}
+
+void Isolate::trackLocalValue(size_t kind, Value* value)
+{
+    auto& slots = m_impl->localValues[kind];
+    auto& depth = m_impl->localDepths[kind];
+    // Use ordinary handles for large scopes or if a nested callback
+    // populated this slot while allocating the new wrapper's root.
+    if (depth == Impl::maxCachedLocalsPerType || depth != slots.size()) {
+        track(value);
+        return;
+    }
+    value->setOwner(this);
+    slots.emplace_back(value);
+    ++depth;
+}
+
+size_t Isolate::openHandleScope()
+{
+    m_impl->localScopes.push_back(m_impl->localDepths);
+    return m_impl->handles.size();
+}
+
 size_t Isolate::handleCount() const
 {
-    return m_impl->handles.size();
+    size_t count = m_impl->handles.size();
+    for (size_t depth : m_impl->localDepths)
+        count += depth;
+    return count;
 }
 
 void Isolate::closeHandles(size_t count)
@@ -6400,6 +6473,13 @@ void Isolate::closeHandles(size_t count)
         }
     }
     handles.resize(count);
+    auto& start = m_impl->localScopes.back();
+    for (size_t i = 0; i < LocalValues::count; ++i) {
+        auto& depth = m_impl->localDepths[i];
+        while (depth > start[i])
+            m_impl->localValues[i][--depth]->m_value.setLocal({});
+    }
+    m_impl->localScopes.pop_back();
 }
 
 void Isolate::enterContext(Context* context, bool retain)
@@ -6822,6 +6902,7 @@ void Isolate::DiscardThreadSpecificMetadata()
     m_impl->previousIsolates.shrink_to_fit();
     m_impl->enteredContexts.shrink_to_fit();
     m_impl->handles.shrink_to_fit();
+    m_impl->trimLocalValues();
 }
 
 bool Isolate::IsInUse() const
@@ -6847,7 +6928,7 @@ Isolate::Scope::~Scope()
 
 HandleScope::HandleScope(Isolate* isolate)
     : m_isolate(isolate)
-    , m_start(isolate->handleCount())
+    , m_start(isolate->openHandleScope())
 {
 }
 
@@ -6858,7 +6939,7 @@ HandleScope::~HandleScope()
 
 EscapableHandleScope::EscapableHandleScope(Isolate* isolate)
     : m_isolate(isolate)
-    , m_start(isolate->handleCount())
+    , m_start(isolate->openHandleScope())
 {
 }
 

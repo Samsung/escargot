@@ -7695,6 +7695,54 @@ TEST_F(V8Compat, LocalCopySurvivesPersistentReset)
     EXPECT_EQ(local->Get(context, str("answer")).ToLocalChecked()->Int32Value(context).FromJust(), 42);
 }
 
+TEST_F(V8Compat, LocalValuesSurviveScopeGrowthCollectionAndNestedEscape)
+{
+    auto* iso = isolate();
+    auto key = str("number");
+    auto* profiler = iso->GetHeapProfiler();
+    auto baseline = v8::HandleScope::NumberOfHandles(iso);
+    v8::Local<v8::Object> escaped;
+    v8::Global<v8::Object> saved;
+    {
+        v8::EscapableHandleScope inner(iso);
+        std::vector<v8::Local<v8::Object>> objects;
+        for (int i = 0; i < 257; ++i) {
+            auto value = v8::Object::New(iso);
+            value->Set(context, key, v8::Integer::New(iso, i)).Check();
+            objects.push_back(value);
+        }
+        saved.Reset(iso, objects.back());
+        {
+            v8::HandleScope nested(iso);
+            ASSERT_TRUE(profiler->TakeHeapSnapshot());
+            EXPECT_NE(0u, profiler->GetObjectId(objects[17]));
+            EXPECT_NE(0u, profiler->GetObjectId(objects[128]));
+            profiler->DeleteAllHeapSnapshots();
+            for (int i = 0; i < 1024; ++i)
+                v8::Number::New(iso, i + 0.5);
+        }
+        iso->LowMemoryNotification();
+        for (int i = 0; i < 257; ++i) {
+            auto n = objects[i]->Get(context, key).ToLocalChecked();
+            EXPECT_EQ(i, n->Int32Value(context).FromJust());
+        }
+        escaped = inner.Escape(objects[17]);
+    }
+    EXPECT_EQ(baseline + 1, v8::HandleScope::NumberOfHandles(iso));
+    {
+        v8::HandleScope next(iso);
+        for (int i = 0; i < 64; ++i) {
+            auto replacement = v8::Object::New(iso);
+            replacement->Set(context, key, v8::Integer::New(iso, -1)).Check();
+        }
+        EXPECT_EQ("17", text(escaped->Get(context, key).ToLocalChecked()));
+    }
+    EXPECT_EQ(baseline + 1, v8::HandleScope::NumberOfHandles(iso));
+    iso->LowMemoryNotification();
+    EXPECT_EQ("17", text(escaped->Get(context, key).ToLocalChecked()));
+    EXPECT_EQ("256", text(saved.Get(iso)->Get(context, key).ToLocalChecked()));
+}
+
 TEST_F(V8Compat, HandleScopeReleasesLocalsAndKeepsEscapedOuterValue)
 {
     auto outer = v8::Object::New(isolate());

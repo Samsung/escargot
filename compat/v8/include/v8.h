@@ -543,7 +543,13 @@ public:
     MaybeLocal<String> ToString(Local<Context> context) const;
 
 private:
-    mutable Escargot::PersistentRefHolder<Escargot::ValueRef> m_value;
+    friend class Isolate;
+    class Root final : public Escargot::PersistentRefHolder<Escargot::ValueRef> {
+    public:
+        using PersistentRefHolder::PersistentRefHolder;
+        void setLocal(Escargot::OptionalRef<Escargot::ValueRef> value);
+    };
+    mutable Root m_value;
 };
 
 enum class NewStringType { kNormal,
@@ -2959,8 +2965,17 @@ public:
     template <typename T, typename... Args>
     Local<T> makeLocal(Args&&... args)
     {
+        constexpr size_t kind = LocalValues::index<T>();
+        if constexpr (kind < LocalValues::count) {
+            static_assert(sizeof(T) == sizeof(Value));
+            if (auto slot = reuseLocalValue(kind, args...))
+                return Local<T>(static_cast<T*>(slot.value()));
+        }
         T* value = new T(std::forward<Args>(args)...);
-        track(value);
+        if constexpr (kind < LocalValues::count)
+            trackLocalValue(kind, value);
+        else
+            track(value);
         return Local<T>(value);
     }
 
@@ -3038,6 +3053,25 @@ private:
     void handleMemoryPressure();
     void updateMemoryPolicy();
     void visitHandles(PersistentHandleVisitor* visitor, bool weakOnly);
+    // Only cache wrappers whose entire per-handle state is the Value root.
+    template <typename... Types>
+    struct LocalValueTypes {
+        static constexpr size_t count = sizeof...(Types);
+        template <typename T>
+        static constexpr size_t index()
+        {
+            constexpr bool matches[] = { std::is_same_v<T, Types>... };
+            for (size_t i = 0; i < count; ++i) {
+                if (matches[i])
+                    return i;
+            }
+            return count;
+        }
+    };
+    using LocalValues = LocalValueTypes<Int32, Uint32, Number, Boolean, Primitive, Object, String, Array, Function, BigInt>;
+    Optional<Value*> reuseLocalValue(size_t kind, Escargot::ValueRef* value);
+    void trackLocalValue(size_t kind, Value* value);
+    size_t openHandleScope();
     size_t handleCount() const;
     std::shared_ptr<ArrayBuffer::Allocator> arrayBufferAllocator() const;
     void closeHandles(size_t count);
@@ -3103,6 +3137,8 @@ class HandleScope {
 public:
     explicit HandleScope(Isolate* isolate);
     ~HandleScope();
+    HandleScope(const HandleScope&) = delete;
+    HandleScope& operator=(const HandleScope&) = delete;
     Isolate* GetIsolate() const { return m_isolate; }
     static int NumberOfHandles(Isolate* isolate)
     {
@@ -3139,6 +3175,8 @@ class EscapableHandleScope {
 public:
     explicit EscapableHandleScope(Isolate* isolate);
     ~EscapableHandleScope();
+    EscapableHandleScope(const EscapableHandleScope&) = delete;
+    EscapableHandleScope& operator=(const EscapableHandleScope&) = delete;
     static int NumberOfHandles(Isolate* isolate) { return HandleScope::NumberOfHandles(isolate); }
     Isolate* GetIsolate() const { return m_isolate; }
 
