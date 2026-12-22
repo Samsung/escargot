@@ -641,7 +641,8 @@ public:
         }
         size_t hash;
         if (LIKELY(data.has8BitContent)) {
-            auto ptr = data.bufferAs8Bit;
+            // Hash Latin-1 code units without sign extension so UTF-16 strings with the same text match.
+            auto ptr = reinterpret_cast<const LChar*>(data.bufferAs8Bit);
             hash = stringHash(ptr, ptr + len);
         } else {
             auto ptr = data.bufferAs16Bit;

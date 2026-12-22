@@ -10534,6 +10534,22 @@ TEST_F(V8CompatSafety, StringConversionsPreserveCodeUnits)
     EXPECT_EQ(text(v8::Null(isolate())->TypeOf(isolate())), "object");
 }
 
+TEST_F(V8CompatSafety, Latin1AndTwoByteStringsSharePropertyKeys)
+{
+    const uint8_t bytes[] = { 'm', 'e', 't', 'h', 0xf6, 'd', 0 };
+    const uint16_t units[] = { 'm', 'e', 't', 'h', 0xf6, 'd', 0 };
+    auto narrow = v8::String::NewFromOneByte(isolate(), bytes).ToLocalChecked();
+    auto wide = v8::String::NewFromTwoByte(isolate(), units).ToLocalChecked();
+    ASSERT_TRUE(narrow->StrictEquals(wide));
+
+    auto object = v8::Object::New(isolate());
+    ASSERT_TRUE(object->Set(context, narrow, v8::True(isolate())).FromJust());
+    EXPECT_TRUE(object->Get(context, wide).ToLocalChecked()->IsTrue());
+    ASSERT_TRUE(object->Set(context, wide, v8::False(isolate())).FromJust());
+    EXPECT_TRUE(object->Get(context, narrow).ToLocalChecked()->IsFalse());
+    EXPECT_EQ(object->GetOwnPropertyNames(context).ToLocalChecked()->Length(), 1u);
+}
+
 TEST_F(V8CompatSafety, PropertyNamesPreserveNumericIndices)
 {
     auto object = eval("({0: 0, 7: 0, '01': 0, 4294967294: 0, 4294967295: 0, '-0': 0})").As<v8::Object>();
