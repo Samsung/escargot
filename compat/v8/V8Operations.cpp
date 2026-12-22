@@ -107,31 +107,52 @@ struct V8VMData : public gc {
     Optional<V8Operations::WasmSources*> wasmSources;
     GC_word wasmEpoch = 0;
 
-    std::shared_ptr<const WASMModuleData> internWasmSource(const std::shared_ptr<const WASMModuleData>& source)
+    Optional<V8Operations::WasmSource*> findWasmSource(const uint8_t* bytes, size_t length)
     {
         if (!wasmSources)
-            return source;
-        // V8 reuses the first script URL for identical bytes in an isolate.
-        // Keep the index weak. The module or an exported CompiledWasmModule
-        // owns the bytes, and each Walrus store owns its own compiled code.
+            return nullptr;
         auto& sources = *wasmSources.value();
         if (wasmEpoch != GC_get_gc_no()) {
             wasmEpoch = GC_get_gc_no();
             for (auto it = sources.begin(); it != sources.end();) {
-                if (it->second.expired())
+                if (it->second.data.expired())
                     it = sources.erase(it);
                 else
                     ++it;
             }
         }
-        auto range = sources.equal_range(source->bytes.size());
+        auto range = sources.equal_range(length);
         for (auto it = range.first; it != range.second; ++it) {
-            auto existing = it->second.lock();
-            if (existing && existing->bytes == source->bytes)
-                return existing;
+            auto existing = it->second.data.lock();
+            if (existing && !memcmp(existing->bytes.data(), bytes, length))
+                return &it->second;
         }
-        sources.emplace(source->bytes.size(), source);
-        return source;
+        return nullptr;
+    }
+
+    void rememberWasmModule(WASMModuleObject* module, const uint8_t* bytes, size_t length)
+    {
+        // Retain the first script URL for identical wire bytes. The index
+        // owns neither the JS module nor the transferable source.
+        auto cached = findWasmSource(bytes, length);
+        if (cached) {
+            if (auto existing = cached->data.lock())
+                module->source = std::move(existing);
+        }
+        if (!module->source) {
+            auto data = std::make_shared<WASMModuleData>();
+            data->bytes.assign(bytes, bytes + length);
+            module->source = std::move(data);
+        }
+        if (!wasmSources)
+            return;
+        if (!cached)
+            cached = &wasmSources->emplace(length, V8Operations::WasmSource{})->second;
+        cached->data = module->source;
+        if (!cached->module.get()) {
+            cached->module.reset(toRef(module));
+            cached->module.setWeak();
+        }
     }
 
     Optional<V8Operations::WasmConstructor> wasmModule;
@@ -316,15 +337,22 @@ void V8HostHooks::checkWasmCodeGeneration(ExecutionState& state)
         data->wasmPolicy.value()(toRef(&state), true);
 }
 
-void V8HostHooks::retainWasmSource(ExecutionState& state, WASMModuleObject* module, const uint8_t* bytes, size_t length)
+Optional<WASMModuleObject*> V8HostHooks::cachedWasmModule(ExecutionState& state, const uint8_t* bytes, size_t length)
 {
     auto vm = state.context()->vmInstance()->v8Data();
-    if (!vm)
-        return;
-    auto data = std::make_shared<WASMModuleData>();
-    if (length)
-        data->bytes.assign(bytes, bytes + length);
-    module->source = vm->internWasmSource(data);
+    if (vm) {
+        if (auto entry = vm->findWasmSource(bytes, length)) {
+            if (Optional<ObjectRef*> object = entry->module.get())
+                return toImpl(object.value())->asWASMModuleObject();
+        }
+    }
+    return nullptr;
+}
+
+void V8HostHooks::retainWasmSource(ExecutionState& state, WASMModuleObject* module, const uint8_t* bytes, size_t length)
+{
+    if (auto vm = state.context()->vmInstance()->v8Data())
+        vm->rememberWasmModule(module, bytes, length);
 }
 
 bool V8Operations::isWasmModule(ValueRef* value)
@@ -358,9 +386,8 @@ std::shared_ptr<const WASMModuleData> V8Operations::wasmModuleData(ValueRef* val
 ValueRef* V8Operations::compileWasm(ExecutionStateRef* state, const std::shared_ptr<const WASMModuleData>& data, bool streamed)
 {
     auto& exec = *toImpl(state);
-    // wasm_module_new borrows the input span only while parsing. A compiled
-    // Walrus module belongs to its store, so re-import from the retained
-    // wire bytes instead of passing a store-local handle across isolates.
+    // The index is isolate-local. Transfers carry only wire bytes, so they
+    // can never share a native Walrus handle between stores.
     auto module = WASMOperations::createModule(exec, data->bytes.data(), data->bytes.size(),
                                                streamed ? WASMOperations::CompileMode::Streaming : WASMOperations::CompileMode::Sync);
     if (!module) {
@@ -369,7 +396,9 @@ ValueRef* V8Operations::compileWasm(ExecutionStateRef* state, const std::shared_
     }
     auto* object = new WASMModuleObject(exec, exec.context()->globalObject()->wasmModulePrototype(), module.value());
     auto vm = exec.context()->vmInstance()->v8Data();
-    object->source = vm ? vm->internWasmSource(data) : data;
+    object->source = data;
+    if (vm)
+        vm->rememberWasmModule(object, data->bytes.data(), data->bytes.size());
     return toRef(Value(object));
 }
 

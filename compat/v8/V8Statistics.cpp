@@ -151,7 +151,7 @@ void IsolateMetrics::dispatchWasm()
         // that interval. The C API does not expose a generated code size.
         metrics::WasmModuleDecoded decoded(event.async, event.streamed, event.success, event.moduleBytes, event.functions, event.duration);
         recorder->AddMainThreadEvent(decoded, context);
-        if (!event.success || !delivery || delivery->recorder != recorder)
+        if (!event.success || event.cached || !delivery || delivery->recorder != recorder)
             continue;
         metrics::WasmModuleCompiled compiled;
         compiled.async = event.async;

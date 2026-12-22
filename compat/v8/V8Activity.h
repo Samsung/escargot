@@ -32,6 +32,7 @@ struct V8WasmActivity {
     Kind kind = Kind::Module;
     bool async = false;
     bool streamed = false;
+    bool cached = false;
     bool success = false;
     size_t moduleBytes = 0;
     size_t functions = 0;

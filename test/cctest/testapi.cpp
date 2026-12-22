@@ -11817,7 +11817,46 @@ TEST_F(V8CompatSafety, WasmMetricsRecordSyncAsyncAndStreamingOperations)
     EXPECT_TRUE(sink->compiled.back().streamed);
     EXPECT_TRUE(sink->compiled.back().async);
     EXPECT_TRUE(sink->compiled.back().success);
+
+    // A cache hit still produces a new wrapper with the constructor's
+    // prototype, but no additional compilation event.
+    EXPECT_TRUE(eval("class Custom extends WebAssembly.Module {};"
+                     "var reused = new Custom(bytes);"
+                     "reused !== module && reused instanceof Custom && "
+                     "new WebAssembly.Instance(reused, {m: {f(){}}}) instanceof WebAssembly.Instance")
+                    ->IsTrue());
+    ASSERT_EQ(5u, sink->decoded.size());
+    EXPECT_EQ(3u, sink->compiled.size());
+    EXPECT_EQ(3u, sink->instances.size());
+    EXPECT_TRUE(eval("bytes[0] = 1; try { new WebAssembly.Module(bytes); false } catch (e) { e instanceof WebAssembly.CompileError }")->IsTrue());
+    ASSERT_EQ(6u, sink->decoded.size());
+    EXPECT_FALSE(sink->decoded.back().success);
     EXPECT_EQ(0u, sink->modules);
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static v8::CompiledWasmModule
+exportWeakWasmModule(v8::Isolate* isolate, v8::Global<v8::WasmModuleObject>& weak)
+{
+    v8::HandleScope scope(isolate);
+    const uint8_t bytes[] = { 0, 97, 115, 109, 1, 0, 0, 0 };
+    auto module = v8::WasmModuleObject::Compile(isolate, { bytes, sizeof(bytes) }).ToLocalChecked();
+    weak.Reset(isolate, module);
+    weak.SetWeak();
+    return module->GetCompiledModule();
+}
+
+TEST_F(V8CompatSafety, WasmSourceIndexDoesNotRootWrappers)
+{
+    v8::Global<v8::WasmModuleObject> weak;
+    auto compiled = exportWeakWasmModule(isolate(), weak);
+    collectV8WeakObjects(isolate());
+    ASSERT_TRUE(weak.IsEmpty());
+    auto fresh = v8::WasmModuleObject::FromCompiledModule(isolate(), compiled).ToLocalChecked();
+    expose("fresh", fresh);
+    EXPECT_TRUE(eval("new WebAssembly.Instance(fresh) instanceof WebAssembly.Instance")->IsTrue());
 }
 
 TEST_F(V8CompatSafety, WasmModulesRetainWireBytesAcrossTransfers)

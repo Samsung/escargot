@@ -4419,7 +4419,7 @@ void Isolate::SetMetricsRecorder(const std::shared_ptr<metrics::Recorder>& recor
         auto& target = isolate->m_impl->metrics.delivery;
         if (target) {
             target->wasm.emplace_back(id, activity);
-            if (activity.kind == Escargot::V8WasmActivity::Kind::Module && activity.success)
+            if (activity.kind == Escargot::V8WasmActivity::Kind::Module && activity.success && !activity.cached)
                 ++target->modules;
         }
     };

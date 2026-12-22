@@ -291,7 +291,11 @@ public:
     enum class WasmError { Compile,
                            Link,
                            Runtime };
-    using WasmSources = std::unordered_multimap<size_t, std::weak_ptr<const WASMModuleData>>;
+    struct WasmSource {
+        std::weak_ptr<const WASMModuleData> data;
+        PersistentRefHolder<ObjectRef> module;
+    };
+    using WasmSources = std::unordered_multimap<size_t, WasmSource>;
     static void setWasmHooks(VMInstanceRef* vm, WasmPolicy policy, WasmSources& sources);
     static void setWasmRecorder(VMInstanceRef* vm, V8WasmActivity::Listener recorder);
     static bool isWasmModule(ValueRef* value);

@@ -221,10 +221,10 @@ Optional<wasm_module_t*> WASMOperations::createModule(ExecutionState& state, con
     wasm_byte_vec_t binary{ size, reinterpret_cast<char*>(const_cast<uint8_t*>(bytes)) };
 #if defined(ESCARGOT_V8_COMPAT)
     V8WasmActivity activity(state);
-#endif
-    Optional<wasm_module_t*> module = wasm_module_new(ThreadLocal::wasmStore(), &binary);
-#if defined(ESCARGOT_V8_COMPAT)
+    auto cached = V8HostHooks::cachedWasmModule(state, bytes, size);
+    Optional<wasm_module_t*> module = cached ? wasm_module_copy(cached->module()) : wasm_module_new(ThreadLocal::wasmStore(), &binary);
     if (activity) {
+        activity.cached = cached.hasValue();
         activity.async = mode != CompileMode::Sync;
         activity.streamed = mode == CompileMode::Streaming;
         activity.moduleBytes = size;
@@ -232,8 +232,10 @@ Optional<wasm_module_t*> WASMOperations::createModule(ExecutionState& state, con
             activity.functions = WASMModuleData::definedFunctionCount({ bytes, size });
         activity.finish(state, V8WasmActivity::Kind::Module, module.hasValue());
     }
-#endif
     return module;
+#else
+    return wasm_module_new(ThreadLocal::wasmStore(), &binary);
+#endif
 }
 
 Value WASMOperations::compileModule(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)

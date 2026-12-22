@@ -41,6 +41,7 @@ public:
     static std::function<void()> asyncWaitCompletion(ExecutionState& state);
 #if defined(ENABLE_WASM)
     static void checkWasmCodeGeneration(ExecutionState& state);
+    static Optional<WASMModuleObject*> cachedWasmModule(ExecutionState& state, const uint8_t* bytes, size_t length);
     static void wrapWasmResolvers(ExecutionState& state, PromiseReaction::Capability& capability);
     static bool interceptWasmConstructor(ExecutionState& state, bool module, const Value& receiver,
                                          size_t argc, Value* argv, Optional<Object*> newTarget, Value& result);
