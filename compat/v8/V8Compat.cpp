@@ -386,7 +386,9 @@ struct InternalSlot {
 struct ObjectFieldsData {
     uint64_t magic;
     int count;
+    CppHeapPointerTag tag;
     Optional<Escargot::FunctionTemplateRef*> constructor;
+    internal::Optional<void*> wrappable;
 
     InternalSlot* slots() { return reinterpret_cast<InternalSlot*>(this + 1); }
 };
@@ -425,10 +427,9 @@ Optional<ObjectFieldsData*> ensureObjectFields(Escargot::ObjectRef* object)
     if (extraDataMagic(data) == kObjectFieldsMagic) {
         return static_cast<ObjectFieldsData*>(data);
     }
-    TemplateFieldsData bufferFields{ kTemplateFieldsMagic, ArrayBuffer::kInternalFieldCount, {} };
-    if (!data && usesBufferFields(object)) {
-        data = &bufferFields;
-    }
+    TemplateFieldsData defaults{ kTemplateFieldsMagic, usesBufferFields(object) ? ArrayBuffer::kInternalFieldCount : 0, {} };
+    if (!data)
+        data = &defaults;
     if (extraDataMagic(data) != kTemplateFieldsMagic) {
         return {};
     }
@@ -436,7 +437,7 @@ Optional<ObjectFieldsData*> ensureObjectFields(Escargot::ObjectRef* object)
     int count = metadata->count;
     size_t size = sizeof(ObjectFieldsData) + static_cast<size_t>(count) * sizeof(InternalSlot);
     auto* fields = new (Escargot::Memory::gcMalloc(size)) ObjectFieldsData{
-        kObjectFieldsMagic, count, metadata->constructor
+        kObjectFieldsMagic, count, CppHeapPointerTag::kNullTag, metadata->constructor, {}
     };
     for (int i = 0; i < count; ++i) {
         new (&fields->slots()[i]) InternalSlot();
@@ -2222,14 +2223,47 @@ bool Object::IsApiWrapper() const
     auto* data = object->extraData();
     if (extraDataMagic(data) == kTemplateFieldsMagic)
         return static_cast<TemplateFieldsData*>(data)->constructor.has_value();
-    if (extraDataMagic(data) == kObjectFieldsMagic)
-        return static_cast<ObjectFieldsData*>(data)->constructor.has_value();
+    if (extraDataMagic(data) == kObjectFieldsMagic) {
+        auto* fields = static_cast<ObjectFieldsData*>(data);
+        return fields->constructor.has_value() || fields->wrappable.unwrap();
+    }
     return false;
 }
 
 int Object::InternalFieldCount() const
 {
     return internalFieldCount(escargotValue()->asObject());
+}
+
+Local<Object> Object::wrapperObject(const PersistentBase<Object>& object)
+{
+    return object.m_value;
+}
+
+Local<Object> Object::wrapperObject(const BasicTracedReference<Object>& object)
+{
+    return object.IsEmpty() ? Local<Object>() : Local<Object>(static_cast<Object*>(object.m_value.get()));
+}
+
+void Object::setWrappable(internal::Optional<void*> pointer, CppHeapPointerTag tag)
+{
+    auto* object = escargotValue()->asObject();
+    if (!pointer.unwrap() && extraDataMagic(object->extraData()) != kObjectFieldsMagic)
+        return;
+    if (auto fields = ensureObjectFields(object)) {
+        // This is a separate embedder-owned pointer. Numbered internal
+        // fields remain available to the host and its heap tracer.
+        fields.value()->wrappable = pointer;
+        fields.value()->tag = pointer.unwrap() ? tag : CppHeapPointerTag::kNullTag;
+    }
+}
+
+internal::Optional<void*> Object::wrappable(CppHeapPointerTagRange tags) const
+{
+    auto* fields = static_cast<ObjectFieldsData*>(escargotValue()->asObject()->extraData());
+    if (extraDataMagic(fields) != kObjectFieldsMagic || fields->tag < tags.lower_bound || fields->tag > tags.upper_bound)
+        return {};
+    return fields->wrappable;
 }
 
 void Object::SetAlignedPointerInInternalField(int index, void* value)
@@ -2261,7 +2295,11 @@ void* Object::GetAlignedPointerFromInternalField(int index) const
 bool detail::hasNativeWrapper(Escargot::ObjectRef* object)
 {
     auto* fields = static_cast<ObjectFieldsData*>(object->extraData());
-    if (extraDataMagic(fields) != kObjectFieldsMagic || usesBufferFields(object))
+    if (extraDataMagic(fields) != kObjectFieldsMagic)
+        return false;
+    if (fields->wrappable.unwrap())
+        return true;
+    if (usesBufferFields(object))
         return false;
     for (int i = 0; i < fields->count; ++i) {
         const auto& slot = fields->slots()[i];
@@ -6987,7 +7025,7 @@ Maybe<void> Context::DeepFreeze(DeepFreezeDelegate* delegate)
     HandleScope scope(state.isolate);
     auto result = detail::evaluate(Local<Context>(this), [&](Escargot::ExecutionStateRef* exec) {
         Ops::deepFreeze(exec, [](Escargot::ObjectRef* object, Ops::HeapVisitor& graph, void* data) {
-            if (extraDataMagic(object->extraData()) != kExternalMagic && (usesBufferFields(object) || !internalFieldCount(object)))
+            if (extraDataMagic(object->extraData()) != kExternalMagic && (usesBufferFields(object) || !internalFieldCount(object)) && !detail::hasNativeWrapper(object))
                 return true;
             auto& state = *static_cast<State*>(data);
             if (!state.delegate)

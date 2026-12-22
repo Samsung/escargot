@@ -10,6 +10,7 @@
 #define ESCARGOT_V8_COMPAT_H
 
 #include <EscargotPublic.h>
+#include "v8-sandbox.h"
 #include "v8-source-location.h"
 #include "v8-version.h"
 
@@ -999,6 +1000,39 @@ public:
     void* GetAlignedPointerFromInternalField(Isolate*, int index) const { return GetAlignedPointerFromInternalField(index); }
     void SetInternalField(int index, Local<detail::InternalFieldType> value);
     Local<detail::InternalFieldType> GetInternalField(int index) const;
+
+    template <CppHeapPointerTag tag, typename Handle>
+    static void Wrap(Isolate* isolate, const Handle& wrapper, void* wrappable)
+    {
+        Wrap(isolate, wrapper, wrappable, tag);
+    }
+    template <typename Handle>
+    static void Wrap(Isolate* isolate, const Handle& wrapper, void* wrappable, CppHeapPointerTag tag)
+    {
+        auto object = wrapperObject(wrapper);
+        if (!object.IsEmpty() && object->owner() == isolate)
+            object->setWrappable(internal::Optional<void*>(wrappable), tag);
+    }
+    template <CppHeapPointerTag tag, typename T = void, typename Handle>
+    static T* Unwrap(Isolate* isolate, const Handle& wrapper)
+    {
+        return Unwrap<T>(isolate, wrapper, CppHeapPointerTagRange(tag, tag));
+    }
+    template <typename T = void, typename Handle>
+    static T* Unwrap(Isolate* isolate, const Handle& wrapper, CppHeapPointerTagRange tags)
+    {
+        auto object = wrapperObject(wrapper);
+        if (object.IsEmpty() || object->owner() != isolate)
+            return nullptr;
+        return static_cast<T*>(object->wrappable(tags).unwrap());
+    }
+
+private:
+    static Local<Object> wrapperObject(const Local<Object>& object) { return object; }
+    static Local<Object> wrapperObject(const PersistentBase<Object>& object);
+    static Local<Object> wrapperObject(const BasicTracedReference<Object>& object);
+    void setWrappable(internal::Optional<void*> pointer, CppHeapPointerTag tag);
+    internal::Optional<void*> wrappable(CppHeapPointerTagRange tags) const;
 };
 
 class BooleanObject : public Object {

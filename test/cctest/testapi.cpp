@@ -8745,6 +8745,48 @@ TEST_F(V8Compat, StrictEqualityAndOwnPropertiesOfNativeRows)
     EXPECT_TRUE(caught.HasCaught());
 }
 
+TEST_F(V8Compat, TaggedWrappersShareTheNativePointerAcrossHandleKinds)
+{
+    using Tag = v8::CppHeapPointerTag;
+    using Object = v8::Object;
+    constexpr auto first = static_cast<Tag>(7);
+    constexpr auto last = static_cast<Tag>(9);
+    constexpr v8::CppHeapPointerTagRange range(first, last);
+    EXPECT_TRUE(range.CheckTagOf(14));
+    EXPECT_TRUE(range.CheckTagOf(19));
+    EXPECT_FALSE(range.CheckTagOf(20));
+    auto type = v8::FunctionTemplate::New(isolate());
+    type->InstanceTemplate()->SetInternalFieldCount(2);
+    auto constructor = type->GetFunction(context).ToLocalChecked();
+    auto wrapper = constructor->NewInstance(context).ToLocalChecked();
+    auto sibling = constructor->NewInstance(context).ToLocalChecked();
+    v8::Global<Object> persistent(isolate(), wrapper);
+    v8::TracedReference<Object> traced(isolate(), wrapper);
+    alignas(8) int data = 17;
+    alignas(8) int replacement = 29;
+    alignas(8) int field = 41;
+    wrapper->SetInternalField(0, sibling);
+    wrapper->SetAlignedPointerInInternalField(1, &field);
+    EXPECT_EQ(nullptr, Object::Unwrap<first>(isolate(), wrapper));
+    Object::Wrap<first>(isolate(), wrapper, &data);
+    EXPECT_EQ(&data, (Object::Unwrap<first, int>(isolate(), persistent)));
+    EXPECT_EQ(&data, Object::Unwrap<int>(isolate(), traced, range));
+    EXPECT_EQ(nullptr, Object::Unwrap<last>(isolate(), wrapper));
+    EXPECT_EQ(nullptr, Object::Unwrap<first>(isolate(), sibling));
+    Object::Wrap(isolate(), persistent, &replacement, last);
+    isolate()->LowMemoryNotification();
+    EXPECT_EQ(&replacement, Object::Unwrap<int>(isolate(), wrapper, v8::kAnyCppHeapPointer));
+    EXPECT_EQ(&replacement, Object::Unwrap<int>(isolate(), traced, range));
+    EXPECT_TRUE(type->HasInstance(wrapper));
+    EXPECT_EQ(2, wrapper->InternalFieldCount());
+    EXPECT_EQ(sibling, wrapper->GetInternalField(0));
+    EXPECT_EQ(&field, wrapper->GetAlignedPointerFromInternalField(1));
+    Object::Wrap<last>(isolate(), traced, nullptr);
+    EXPECT_EQ(nullptr, Object::Unwrap<last>(isolate(), persistent));
+    traced.Reset();
+    EXPECT_EQ(nullptr, Object::Unwrap<last>(isolate(), traced));
+}
+
 TEST_F(V8Compat, ObjectTemplateAttributesAndIndependentInternalFields)
 {
     auto objectTemplate = v8::ObjectTemplate::New(isolate());
