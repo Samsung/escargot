@@ -10,8 +10,10 @@
 #define ESCARGOT_V8_COMPAT_H
 
 #include <EscargotPublic.h>
+#include "cppgc/common.h"
 #include "v8-sandbox.h"
 #include "v8-source-location.h"
+#include "v8-value-serializer-version.h"
 #include "v8-version.h"
 
 #include <array>
@@ -402,8 +404,10 @@ struct StoredField {
 
 #if defined(ESCARGOT_V8_COMPAT_COBALT)
 using InternalFieldType = Value;
+using PrimitiveCastInput = Value;
 #else
 using InternalFieldType = Data;
+using PrimitiveCastInput = Data;
 #endif
 } // namespace detail
 
@@ -565,14 +569,14 @@ public:
 class Name : public Primitive {
 public:
     int GetIdentityHash() const { return static_cast<int>(GetHash()); }
-    static Name* Cast(v8::Value* value) { return static_cast<Name*>(value); }
+    static Name* Cast(detail::PrimitiveCastInput* value) { return static_cast<Name*>(value); }
     explicit Name(Escargot::ValueRef* value);
     Data* clone() const override;
 };
 
 class String : public Name {
 public:
-    static String* Cast(v8::Value* value) { return static_cast<String*>(value); }
+    static String* Cast(detail::PrimitiveCastInput* value) { return static_cast<String*>(value); }
     static constexpr int kMaxLength = sizeof(void*) == 4 ? (1 << 28) - 16 : (1 << 29) - 24;
 
     enum Encoding { TWO_BYTE_ENCODING = 0,
@@ -672,7 +676,7 @@ public:
     bool IsExternalOneByte() const;
     bool IsExternalTwoByte() const;
     ExternalStringResource* GetExternalStringResource() const;
-    ExternalOneByteStringResource* GetExternalOneByteStringResource() const;
+    const ExternalOneByteStringResource* GetExternalOneByteStringResource() const;
     ExternalStringResourceBase* GetExternalStringResourceBase(Encoding* encoding) const;
     ExternalStringResourceBase* GetExternalStringResourceBase(Isolate*, Encoding* encoding) const
     {
@@ -721,7 +725,11 @@ public:
     public:
         Value(Isolate* isolate, Local<v8::Value> value);
         const uint16_t* operator*() const { return m_text.empty() ? nullptr : m_text.data(); }
+#if V8_MAJOR_VERSION >= 13
+        uint32_t length() const { return m_text.empty() ? 0 : static_cast<uint32_t>(m_text.size() - 1); }
+#else
         int length() const { return m_text.empty() ? 0 : static_cast<int>(m_text.size() - 1); }
+#endif
 
     private:
         std::vector<uint16_t> m_text;
@@ -731,7 +739,11 @@ public:
     public:
         Utf8Value(Isolate* isolate, Local<v8::Value> value);
         const char* operator*() const { return m_text ? m_text->c_str() : nullptr; }
+#if V8_MAJOR_VERSION >= 13
+        size_t length() const { return m_text ? m_text->size() : 0; }
+#else
         int length() const { return m_text ? static_cast<int>(m_text->size()) : 0; }
+#endif
 
     private:
         Optional<std::string> m_text;
@@ -772,7 +784,7 @@ private:
 
 class Symbol : public Name {
 public:
-    static Symbol* Cast(v8::Value* value) { return static_cast<Symbol*>(value); }
+    static Symbol* Cast(detail::PrimitiveCastInput* value) { return static_cast<Symbol*>(value); }
     explicit Symbol(Escargot::SymbolRef* value);
     Data* clone() const override;
     static Local<Symbol> New(Isolate* isolate, Local<String> description = Local<String>());
@@ -806,7 +818,7 @@ public:
 
 class Number : public Numeric {
 public:
-    static Number* Cast(v8::Value* value) { return static_cast<Number*>(value); }
+    static Number* Cast(detail::PrimitiveCastInput* value) { return static_cast<Number*>(value); }
     explicit Number(Escargot::ValueRef* value);
     Data* clone() const override;
     static Local<Number> New(Isolate* isolate, double value);
@@ -815,7 +827,7 @@ public:
 
 class Integer : public Number {
 public:
-    static Integer* Cast(v8::Value* value) { return static_cast<Integer*>(value); }
+    static Integer* Cast(detail::PrimitiveCastInput* value) { return static_cast<Integer*>(value); }
     explicit Integer(Escargot::ValueRef* value);
     Data* clone() const override;
     static Local<Integer> New(Isolate* isolate, int32_t value);
@@ -825,7 +837,7 @@ public:
 
 class Int32 : public Integer {
 public:
-    static Int32* Cast(v8::Value* value);
+    static Int32* Cast(detail::PrimitiveCastInput* value);
     explicit Int32(Escargot::ValueRef* value);
     Data* clone() const override;
     int32_t Value() const;
@@ -833,7 +845,7 @@ public:
 
 class Uint32 : public Integer {
 public:
-    static Uint32* Cast(v8::Value* value);
+    static Uint32* Cast(detail::PrimitiveCastInput* value);
     using Integer::Integer;
     Data* clone() const override { return new Uint32(escargotValue()); }
     uint32_t Value() const { return static_cast<uint32_t>(static_cast<int64_t>(escargotValue()->asNumber())); }
@@ -841,7 +853,7 @@ public:
 
 class BigInt : public Numeric {
 public:
-    static BigInt* Cast(v8::Value* value) { return static_cast<BigInt*>(value); }
+    static BigInt* Cast(detail::PrimitiveCastInput* value) { return static_cast<BigInt*>(value); }
     explicit BigInt(Escargot::BigIntRef* value);
     Data* clone() const override;
     static Local<BigInt> New(Isolate* isolate, int64_t value);
@@ -855,7 +867,7 @@ public:
 
 class Boolean : public Primitive {
 public:
-    static Boolean* Cast(v8::Value* value) { return static_cast<Boolean*>(value); }
+    static Boolean* Cast(detail::PrimitiveCastInput* value) { return static_cast<Boolean*>(value); }
     explicit Boolean(Escargot::ValueRef* value);
     Data* clone() const override;
     static Local<Boolean> New(Isolate* isolate, bool value);
@@ -2342,8 +2354,7 @@ enum GCCallbackFlags {
     kGCCallbackScheduleIdleGarbageCollection = 1 << 6,
 };
 using GCCallback = void (*)(GCType, GCCallbackFlags);
-enum class StackState { kMayContainHeapPointers,
-                        kNoHeapPointers };
+using StackState = cppgc::EmbedderStackState;
 using NearHeapLimitCallback = size_t (*)(void*, size_t, size_t);
 enum class MicrotasksPolicy { kExplicit,
                               kScoped,
@@ -2804,7 +2815,7 @@ public:
     std::string GetDefaultLocale();
     void LocaleConfigurationChangeNotification();
     void ClearCachesForTesting();
-    static int GetNumberOfDataSlots();
+    static uint32_t GetNumberOfDataSlots();
     void SetData(uint32_t slot, void* data);
     void* GetData(uint32_t slot) const;
     Local<Value> GetContinuationPreservedEmbedderData();
@@ -3425,6 +3436,7 @@ public:
     Local<Integer> ResourceColumnOffset() const;
 
 private:
+    friend class ScriptCompiler;
     std::string m_resourceName;
     Local<Value> m_resource, m_sourceMap;
     int m_line, m_column, m_id;
@@ -3624,10 +3636,17 @@ public:
         return CreateSyntheticModule(isolate, name, MemorySpan<const Local<String>>(exports.data(), exports.size()), evaluate);
     }
     Maybe<bool> SetSyntheticModuleExport(Isolate* isolate, Local<String> name, Local<Value> value);
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+    void SetSyntheticModuleExport(Local<String> name, Local<Value> value)
+    {
+        SetSyntheticModuleExport(owner(), name, value).Check();
+    }
+#else
     Maybe<bool> SetSyntheticModuleExport(Local<String> name, Local<Value> value)
     {
         return SetSyntheticModuleExport(owner(), name, value);
     }
+#endif
     bool HasTopLevelAwait() const;
     bool IsGraphAsync() const;
     std::pair<LocalVector<Module>, LocalVector<Message>> GetStalledTopLevelAwaitMessages(Isolate* isolate);
@@ -3653,8 +3672,12 @@ public:
     {
     }
     Local<Value> GetResourceName() const;
-    Local<Data> GetHostDefinedOptions() const;
-    Local<PrimitiveArray> HostDefinedOptions() const { return GetHostDefinedOptions().As<PrimitiveArray>(); }
+    Local<Data> HostDefinedOptions() const;
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+    Local<PrimitiveArray> GetHostDefinedOptions() const { return HostDefinedOptions().As<PrimitiveArray>(); }
+#else
+    Local<Data> GetHostDefinedOptions() const { return HostDefinedOptions(); }
+#endif
     Optional<detail::StoredField*> storeField() const override
     {
         return detail::StoredField::create([ref = m_script.get()] { return new ScriptOrModule(ref); });
@@ -3857,7 +3880,7 @@ public:
         }
         const CachedData* GetCachedData() const { return m_cachedData.get(); }
         const CompilationDetails& GetCompilationDetails() const { return m_details; }
-        ScriptOriginOptions GetResourceOptions() const { return m_origin.Options(); }
+        const ScriptOriginOptions& GetResourceOptions() const { return m_origin.m_options; }
         Local<String> source_string() const { return m_source; }
         const ScriptOrigin& origin() const { return m_origin; }
         CachedData* cached_data() const { return m_cachedData.get(); }
@@ -4393,10 +4416,17 @@ public:
         return *this;
     }
 
+#if V8_MAJOR_VERSION >= 13
     Local<Data> Get(Isolate* isolate) const
     {
         return IsEmpty() ? Local<Data>() : isolate->adoptLocal(m_value->clone());
     }
+#else
+    Local<Value> Get(Isolate* isolate) const
+    {
+        return IsEmpty() ? Local<Value>() : isolate->adoptLocal(m_value->clone()).As<Value>();
+    }
+#endif
     bool IsEmptyThreadSafe() const { return !m_hasSlot.load(std::memory_order_acquire); }
     bool IsEmpty() const;
     void Reset()
@@ -4845,15 +4875,6 @@ private:
     MicrotaskQueue* m_queue;
     Type m_type;
 };
-
-constexpr uint32_t CurrentValueSerializerFormatVersion()
-{
-#if defined(ESCARGOT_V8_COMPAT_COBALT)
-    return 13;
-#else
-    return 15;
-#endif
-}
 
 class ValueSerializer {
 public:

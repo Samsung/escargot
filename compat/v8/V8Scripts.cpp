@@ -492,7 +492,7 @@ Local<Value> ScriptOrModule::GetResourceName() const
     return detail::scriptOrigin(owner(), m_script.get()).ResourceName();
 }
 
-Local<Data> ScriptOrModule::GetHostDefinedOptions() const
+Local<Data> ScriptOrModule::HostDefinedOptions() const
 {
     return detail::scriptOrigin(owner(), m_script.get()).GetHostDefinedOptions();
 }

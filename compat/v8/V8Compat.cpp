@@ -4128,7 +4128,7 @@ Context::BackupIncumbentScope::~BackupIncumbentScope()
     incumbent = m_previous;
 }
 
-int Isolate::GetNumberOfDataSlots()
+uint32_t Isolate::GetNumberOfDataSlots()
 {
     return 4;
 }

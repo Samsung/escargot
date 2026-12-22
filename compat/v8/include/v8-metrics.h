@@ -150,7 +150,11 @@ public:
     class ContextId {
     public:
         ContextId() = default;
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+        static const ContextId Empty() { return {}; }
+#else
         static ContextId Empty() { return {}; }
+#endif
         bool IsEmpty() const { return !m_id; }
         bool operator==(const ContextId& other) const { return m_id == other.m_id; }
         bool operator!=(const ContextId& other) const { return !(*this == other); }

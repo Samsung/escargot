@@ -7553,6 +7553,29 @@ protected:
     std::unique_ptr<v8::Context::Scope> m_contextScope;
 };
 
+TEST_F(V8Compat, PrimitiveCastsAcceptTheSelectedHandleType)
+{
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+    using Input = v8::Local<v8::Value>;
+#else
+    using Input = v8::Local<v8::Data>;
+#endif
+    Input string = str("cast");
+    Input symbol = v8::Symbol::New(isolate(), str("name"));
+    Input integer = v8::Integer::New(isolate(), 42);
+    Input big = v8::BigInt::New(isolate(), -41);
+    Input boolean = v8::True(isolate());
+    EXPECT_TRUE(v8::Name::Cast(*string)->IsString());
+    EXPECT_EQ(v8::String::Cast(*string)->Length(), 4);
+    EXPECT_EQ(text(v8::Symbol::Cast(*symbol)->Description(isolate())), "name");
+    EXPECT_EQ(v8::Number::Cast(*integer)->Value(), 42);
+    EXPECT_EQ(v8::Integer::Cast(*integer)->Value(), 42);
+    EXPECT_EQ(v8::Int32::Cast(*integer)->Value(), 42);
+    EXPECT_EQ(v8::Uint32::Cast(*integer)->Value(), 42u);
+    EXPECT_EQ(v8::BigInt::Cast(*big)->Int64Value(), -41);
+    EXPECT_TRUE(v8::Boolean::Cast(*boolean)->Value());
+}
+
 TEST_F(V8Compat, EmptyAndMaybeHandles)
 {
     v8::Local<v8::Object> empty;
@@ -11192,13 +11215,26 @@ TEST_F(V8CompatSafety, CompiledFunctionsResolveExtensionsInScopeOrder)
         auto inner = eval("({ n: 2 })").As<v8::Object>();
         v8::Local<v8::Object> extensions[] = { outer, inner };
         v8::Local<v8::String> parameters[] = { str("x") };
-        v8::ScriptCompiler::Source source(str("return () => n + x"), v8::ScriptOrigin(str("embed.js"), 2, 3));
+        auto options = v8::PrimitiveArray::New(isolate(), 1);
+        options->Set(isolate(), 0, str("host"));
+        v8::ScriptOrigin origin(str("embed.js"), 2, 3, true, -1, {}, false, false, false, options);
+        v8::ScriptCompiler::Source source(str("return () => n + x"), origin);
+        const auto* resourceOptions = &source.GetResourceOptions();
+        EXPECT_TRUE(resourceOptions->IsSharedCrossOrigin());
         v8::Local<v8::ScriptOrModule> script;
         auto fn = v8::ScriptCompiler::CompileFunctionInContext(context, &source, 1, parameters, 2, extensions,
                                                                v8::ScriptCompiler::kNoCompileOptions,
                                                                v8::ScriptCompiler::kNoCacheNoReason, &script)
                       .ToLocalChecked();
         EXPECT_EQ(text(script->GetResourceName()), "embed.js");
+        EXPECT_EQ(resourceOptions, &source.GetResourceOptions());
+#if defined(ESCARGOT_V8_COMPAT_COBALT)
+        auto host = script->GetHostDefinedOptions();
+#else
+        auto host = script->HostDefinedOptions().As<v8::PrimitiveArray>();
+#endif
+        ASSERT_FALSE(host.IsEmpty());
+        EXPECT_EQ(text(host->Get(isolate(), 0)), "host");
         EXPECT_EQ(text(fn->GetName()), "");
         EXPECT_EQ(fn->GetScriptLineNumber(), 2);
         EXPECT_EQ(fn->GetScriptColumnNumber(), 3);
@@ -14291,7 +14327,7 @@ TEST_F(V8CompatSafety, HeapTracerVisitsDistinctSlotsAndReceivesStackState)
     tracer.SetStackStart(nullptr);
     tracer.IncreaseAllocatedSize(256);
     tracer.DecreaseAllocatedSize(256);
-    tracer.GarbageCollectionForTesting(Tracer::EmbedderStackState::kNoHeapPointers);
+    tracer.GarbageCollectionForTesting(cppgc::EmbedderStackState::kNoHeapPointers);
     EXPECT_TRUE(tracer.forced);
     EXPECT_TRUE(tracer.empty);
     isolate()->SetEmbedderHeapTracer(nullptr);

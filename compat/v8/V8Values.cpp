@@ -117,22 +117,24 @@ int64_t Integer::Value() const
     return static_cast<int64_t>(value);
 }
 
-Int32* Int32::Cast(v8::Value* value)
+Int32* Int32::Cast(detail::PrimitiveCastInput* input)
 {
-    if (!value->IsInt32()) {
+    auto value = input->valueView();
+    if (!value || !value.value()->IsInt32()) {
         detail::Failure::api("v8::Int32::Cast", "Value is not a 32-bit signed integer");
         return nullptr;
     }
-    return value->owner()->makeLocal<Int32>(value->escargotValue()).get();
+    return value.value()->owner()->makeLocal<Int32>(value.value()->escargotValue()).get();
 }
 
-Uint32* Uint32::Cast(v8::Value* value)
+Uint32* Uint32::Cast(detail::PrimitiveCastInput* input)
 {
-    if (!value->IsUint32()) {
+    auto value = input->valueView();
+    if (!value || !value.value()->IsUint32()) {
         detail::Failure::api("v8::Uint32::Cast", "Value is not a 32-bit unsigned integer");
         return nullptr;
     }
-    return value->owner()->makeLocal<Uint32>(value->escargotValue()).get();
+    return value.value()->owner()->makeLocal<Uint32>(value.value()->escargotValue()).get();
 }
 
 Local<Value> BooleanObject::New(Isolate* isolate, bool value)

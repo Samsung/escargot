@@ -438,7 +438,7 @@ String::ExternalStringResource* String::GetExternalStringResource() const
     return !IsOneByte() ? static_cast<ExternalStringResource*>(GetExternalStringResourceBase(nullptr)) : nullptr;
 }
 
-String::ExternalOneByteStringResource* String::GetExternalOneByteStringResource() const
+const String::ExternalOneByteStringResource* String::GetExternalOneByteStringResource() const
 {
     return IsOneByte() ? static_cast<ExternalOneByteStringResource*>(GetExternalStringResourceBase(nullptr)) : nullptr;
 }

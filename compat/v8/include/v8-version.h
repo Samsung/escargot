@@ -19,8 +19,14 @@
 #define V8_MAJOR_VERSION 13
 #define V8_MINOR_VERSION 6
 #endif
+#endif
+#ifndef V8_BUILD_NUMBER
 #define V8_BUILD_NUMBER 0
+#endif
+#ifndef V8_PATCH_LEVEL
 #define V8_PATCH_LEVEL 0
+#endif
+#ifndef V8_IS_CANDIDATE_VERSION
 #define V8_IS_CANDIDATE_VERSION 0
 #endif
 
