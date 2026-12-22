@@ -380,9 +380,26 @@ Escargot::ObjectTemplateRef* ensureInstanceTemplate(Escargot::FunctionTemplateRe
 struct InternalSlot {
     Optional<void*> pointer;
     enum Kind { Pointer,
+                CppHeapPointer,
                 Value,
                 Data };
     Kind kind = Pointer;
+
+    bool isPointer() const { return kind == Pointer || kind == CppHeapPointer; }
+    Optional<detail::CppHeapReference::Target> cppHeapTarget() const
+    {
+        if (kind != CppHeapPointer || !pointer)
+            return {};
+        return static_cast<detail::CppHeapReference*>(pointer.value())->target;
+    }
+    Optional<void*> alignedPointer() const
+    {
+        if (kind == Pointer)
+            return pointer;
+        if (auto target = cppHeapTarget())
+            return target->object;
+        return {};
+    }
 };
 
 struct ObjectFieldsData {
@@ -701,10 +718,40 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         }
     }
 
+    void traceWrappers(Escargot::Memory::GCMarkingContext& context, CppHeap* heap)
+    {
+        auto descriptor = heap->wrapper_descriptor();
+        int typeIndex = descriptor.wrappable_type_index;
+        int instanceIndex = descriptor.wrappable_instance_index;
+        if (typeIndex < 0 || instanceIndex < 0)
+            return;
+        for (auto& wrapper : wrappers) {
+            Escargot::OptionalRef<Escargot::ObjectRef> object = wrapper.holder.get();
+            if (!object || !context.isMarked(object.value()))
+                continue;
+            auto* fields = static_cast<ObjectFieldsData*>(object->extraData());
+            if (extraDataMagic(fields) != kObjectFieldsMagic || typeIndex >= fields->count || instanceIndex >= fields->count)
+                continue;
+            auto target = fields->slots()[instanceIndex].cppHeapTarget();
+            if (!target || target->heap != heap)
+                continue;
+            // Either field can be rewritten. Only interpret the type for
+            // a live allocation that belongs to the currently attached heap.
+            if (auto type = fields->slots()[typeIndex].alignedPointer()) {
+                uint16_t id;
+                std::memcpy(&id, type.value(), sizeof(id));
+                if (id == descriptor.embedder_id_for_garbage_collected)
+                    context.markAllocation(target->object);
+            }
+        }
+    }
+
     void trace(Escargot::Memory::GCMarkingContext& context) override
     {
-        if (cppHeap)
+        if (cppHeap) {
+            traceWrappers(context, cppHeap.value());
             cppHeap.value()->trace(context);
+        }
         if (!embedderHeapTracer.has_value()) {
             return;
         }
@@ -728,12 +775,13 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
                 continue;
             }
             auto* fields = static_cast<ObjectFieldsData*>(object->extraData());
-            if (fields->count < 2 || fields->slots()[0].kind != InternalSlot::Pointer
-                || fields->slots()[1].kind != InternalSlot::Pointer || !fields->slots()[0].pointer.has_value()) {
+            if (fields->count < 2 || !fields->slots()[1].isPointer())
                 continue;
-            }
+            auto first = fields->slots()[0].alignedPointer();
+            if (!first)
+                continue;
             wrapper.reported = true;
-            references.emplace_back(fields->slots()[0].pointer.value(), fields->slots()[1].pointer.value_or(nullptr));
+            references.emplace_back(first.value(), fields->slots()[1].alignedPointer().value_or(nullptr));
         }
         if (!references.empty()) {
             tracer->RegisterV8References(references);
@@ -2213,10 +2261,7 @@ WeakCallbackFields weakCallbackFields(Escargot::ObjectRef* object)
     if (extraDataMagic(data) == kObjectFieldsMagic) {
         auto* fields = static_cast<ObjectFieldsData*>(data);
         for (int i = 0; i < kEmbedderFieldsInWeakCallback && i < fields->count; ++i) {
-            const auto& slot = fields->slots()[i];
-            if (slot.kind == InternalSlot::Pointer && slot.pointer.has_value()) {
-                result[i] = slot.pointer;
-            }
+            result[i] = fields->slots()[i].alignedPointer();
         }
     }
     return result;
@@ -2312,9 +2357,20 @@ void Object::SetAlignedPointerInInternalField(int index, void* value)
         return;
     }
     auto fields = ensureObjectFields(object);
-    if (fields.has_value()) {
-        fields.value()->slots()[index] = { value == nullptr ? Optional<void*>() : Optional<void*>(value), InternalSlot::Pointer };
+    if (!fields)
+        return;
+    auto& slot = fields.value()->slots()[index];
+    auto heap = GetIsolate()->m_impl->cppHeap;
+    if (value && heap) {
+        auto descriptor = heap.value()->wrapper_descriptor();
+        if (descriptor.wrappable_instance_index == index && descriptor.wrappable_type_index < fields.value()->count) {
+            if (auto ref = heap.value()->reference(value)) {
+                slot = { ref.value(), InternalSlot::CppHeapPointer };
+                return;
+            }
+        }
     }
+    slot = { value == nullptr ? Optional<void*>() : Optional<void*>(value), InternalSlot::Pointer };
 }
 
 void* Object::GetAlignedPointerFromInternalField(int index) const
@@ -2328,7 +2384,7 @@ void* Object::GetAlignedPointerFromInternalField(int index) const
         return nullptr;
     }
     InternalSlot& slot = static_cast<ObjectFieldsData*>(data)->slots()[index];
-    return slot.kind == InternalSlot::Pointer ? slot.pointer.value_or(nullptr) : nullptr;
+    return slot.alignedPointer().value_or(nullptr);
 }
 
 bool detail::hasNativeWrapper(Escargot::ObjectRef* object)
@@ -2342,7 +2398,7 @@ bool detail::hasNativeWrapper(Escargot::ObjectRef* object)
         return false;
     for (int i = 0; i < fields->count; ++i) {
         const auto& slot = fields->slots()[i];
-        if (slot.kind == InternalSlot::Pointer && slot.pointer)
+        if (slot.alignedPointer())
             return true;
     }
     return false;

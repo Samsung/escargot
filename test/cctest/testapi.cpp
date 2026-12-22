@@ -14530,6 +14530,119 @@ TEST_F(V8CompatSafety, CppHeapFollowsNativeMembersAndTracedReferences)
     EXPECT_EQ(destroyed, 32);
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+setV8CppInstance(v8::CppHeap& heap, v8::Local<v8::Object> object, int& destroyed, int& visits)
+{
+    auto* node = cppgc::MakeGarbageCollected<V8CppNode>(heap.GetAllocationHandle(), destroyed, visits);
+    auto index = heap.wrapper_descriptor().wrappable_instance_index;
+    object->SetAlignedPointerInInternalField(index, node);
+    EXPECT_EQ(object->GetAlignedPointerFromInternalField(index), node);
+}
+
+TEST_F(V8CompatSafety, CppHeapFollowsOnlyMatchingWrapperDescriptors)
+{
+    int destroyed = 0;
+    int visits = 0;
+    static uint16_t managed = 41;
+    static uint16_t other = 42;
+    auto platform = v8::platform::NewDefaultPlatform(1);
+    auto heap = v8::CppHeap::Create(platform.get(), v8::CppHeapCreateParams{ {}, { 3, 1, managed } });
+    ASSERT_TRUE(heap);
+    isolate()->AttachCppHeap(heap.get());
+    auto templ = v8::ObjectTemplate::New(isolate());
+    templ->SetInternalFieldCount(4);
+    auto object = templ->NewInstance(isolate()->GetCurrentContext()).ToLocalChecked();
+    // Writing the instance first must not depend on a previous type tag.
+    setV8CppInstance(*heap, object, destroyed, visits);
+    object->SetAlignedPointerInInternalField(3, &managed);
+    collectV8WeakObjects(isolate());
+    EXPECT_GT(visits, 0);
+    EXPECT_EQ(destroyed, 0);
+    object->SetAlignedPointerInInternalField(3, &other);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(destroyed, 1);
+    EXPECT_EQ(object->GetAlignedPointerFromInternalField(1), nullptr);
+    EXPECT_EQ(object->GetAlignedPointerFromInternalField(3), &other);
+    object->SetAlignedPointerInInternalField(3, &managed);
+    setV8CppInstance(*heap, object, destroyed, visits);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(destroyed, 1);
+    object->SetAlignedPointerInInternalField(1, nullptr);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(destroyed, 2);
+    setV8CppInstance(*heap, object, destroyed, visits);
+    isolate()->DetachCppHeap();
+    heap->Terminate();
+    EXPECT_EQ(destroyed, 3);
+    EXPECT_EQ(object->GetAlignedPointerFromInternalField(1), nullptr);
+    object->SetAlignedPointerInInternalField(1, &other);
+    EXPECT_EQ(object->GetAlignedPointerFromInternalField(1), &other);
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+wrapV8CppDuringConstruction(v8::Isolate* isolate, v8::Local<v8::Object> wrapper, int& destroyed)
+{
+    struct Owner final : cppgc::GarbageCollected<Owner> {
+        Owner(v8::Isolate* isolate, v8::Local<v8::Object> wrapper, int& destroyed)
+            : destroyed(destroyed)
+        {
+            wrapper->SetAlignedPointerInInternalField(1, this);
+            isolate->LowMemoryNotification();
+            EXPECT_EQ(wrapper->GetAlignedPointerFromInternalField(1), this);
+            ready = true;
+        }
+        ~Owner() { ++destroyed; }
+        void Trace(cppgc::Visitor*) const { EXPECT_TRUE(ready); }
+        int& destroyed;
+        bool ready = false;
+    };
+    cppgc::MakeGarbageCollected<Owner>(isolate->GetCppHeap()->GetAllocationHandle(), isolate, wrapper, destroyed);
+}
+
+TEST_F(V8CompatSafety, CppHeapAllowsWrapperRegistrationInsideConstructor)
+{
+    int destroyed = 0;
+    static uint16_t managed = 41;
+    auto platform = v8::platform::NewDefaultPlatform(1);
+    auto heap = v8::CppHeap::Create(platform.get(), v8::CppHeapCreateParams{ {}, { 0, 1, managed } });
+    ASSERT_TRUE(heap);
+    isolate()->AttachCppHeap(heap.get());
+    auto templ = v8::ObjectTemplate::New(isolate());
+    templ->SetInternalFieldCount(2);
+    auto object = templ->NewInstance(isolate()->GetCurrentContext()).ToLocalChecked();
+    object->SetAlignedPointerInInternalField(0, &managed);
+#if GTEST_HAS_EXCEPTIONS
+    struct Failed final : cppgc::GarbageCollected<Failed> {
+        explicit Failed(v8::Local<v8::Object> wrapper)
+        {
+            wrapper->SetAlignedPointerInInternalField(1, this);
+            throw 1;
+        }
+        void Trace(cppgc::Visitor*) const { ADD_FAILURE(); }
+    };
+    EXPECT_THROW(cppgc::MakeGarbageCollected<Failed>(heap->GetAllocationHandle(), object), int);
+    EXPECT_EQ(object->GetAlignedPointerFromInternalField(1), nullptr);
+#endif
+    wrapV8CppDuringConstruction(isolate(), object, destroyed);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(destroyed, 0);
+    object->SetAlignedPointerInInternalField(0, nullptr);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(destroyed, 1);
+    EXPECT_EQ(object->GetAlignedPointerFromInternalField(1), nullptr);
+    isolate()->DetachCppHeap();
+}
+
 TEST_F(V8CompatSafety, CppHeapCreatedWithIsolateIsReleasedExactlyOnce)
 {
     int destroyed = 0;

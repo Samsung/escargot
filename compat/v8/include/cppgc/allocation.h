@@ -32,12 +32,16 @@ class AllocationHandle {
     using TraceCallback = void (*)(const void*, Visitor*);
     using DestroyCallback = void (*)(void*);
     struct Allocation {
+        Allocation(AllocationHandle& handle, size_t size, TraceCallback trace, DestroyCallback destroy);
+        Allocation(const Allocation&) = delete;
+        ~Allocation();
+        void publish();
+
+        AllocationHandle& handle;
         void* object;
         void* recordStorage;
         size_t registrations;
     };
-    Allocation allocate(size_t size);
-    void publish(Allocation allocation, size_t size, TraceCallback trace, DestroyCallback destroy);
     v8::CppHeap& m_heap;
 };
 
@@ -46,11 +50,11 @@ T* MakeGarbageCollected(AllocationHandle& handle, Args&&... args)
 {
     static_assert(std::is_base_of_v<GarbageCollected<typename T::ParentMostGarbageCollectedType>, T>);
     static_assert(alignof(T) <= alignof(std::max_align_t));
-    auto allocation = handle.allocate(sizeof(T));
-    auto* object = ::new (allocation.object) T(std::forward<Args>(args)...);
-    handle.publish(
-        allocation, sizeof(T), [](const void* instance, Visitor* visitor) { static_cast<const T*>(instance)->Trace(visitor); },
+    AllocationHandle::Allocation allocation(
+        handle, sizeof(T), [](const void* instance, Visitor* visitor) { static_cast<const T*>(instance)->Trace(visitor); },
         [](void* instance) { static_cast<T*>(instance)->~T(); });
+    auto* object = ::new (allocation.object) T(std::forward<Args>(args)...);
+    allocation.publish();
     return object;
 }
 

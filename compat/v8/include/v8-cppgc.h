@@ -14,14 +14,41 @@
 
 namespace v8 {
 
+namespace detail {
+struct CppHeapReference;
+}
+
+// Older embedders describe JS-to-C++ edges using two internal fields.
+// The first uint16_t in the type information identifies managed instances.
+struct WrapperDescriptor final {
+    using InternalFieldIndex = int;
+    static constexpr uint16_t kUnknownEmbedderId = UINT16_MAX;
+
+    constexpr WrapperDescriptor(InternalFieldIndex type, InternalFieldIndex instance, uint16_t id)
+        : wrappable_type_index(type)
+        , wrappable_instance_index(instance)
+        , embedder_id_for_garbage_collected(id)
+    {
+    }
+    InternalFieldIndex wrappable_type_index;
+    InternalFieldIndex wrappable_instance_index;
+    uint16_t embedder_id_for_garbage_collected;
+};
+
 struct CppHeapCreateParams {
     explicit CppHeapCreateParams(std::vector<std::unique_ptr<cppgc::CustomSpaceBase>> spaces)
+        : CppHeapCreateParams(std::move(spaces), { -1, -1, WrapperDescriptor::kUnknownEmbedderId })
+    {
+    }
+    CppHeapCreateParams(std::vector<std::unique_ptr<cppgc::CustomSpaceBase>> spaces, WrapperDescriptor descriptor)
         : custom_spaces(std::move(spaces))
+        , wrapper_descriptor(descriptor)
     {
     }
     CppHeapCreateParams(const CppHeapCreateParams&) = delete;
     CppHeapCreateParams& operator=(const CppHeapCreateParams&) = delete;
     std::vector<std::unique_ptr<cppgc::CustomSpaceBase>> custom_spaces;
+    WrapperDescriptor wrapper_descriptor;
 };
 
 class CppHeap {
@@ -30,12 +57,15 @@ public:
     virtual ~CppHeap();
     cppgc::AllocationHandle& GetAllocationHandle() { return m_allocation; }
     cppgc::HeapHandle& GetHeapHandle() { return m_handle; }
+    WrapperDescriptor wrapper_descriptor() const { return m_descriptor; }
     void Terminate();
 
 private:
     friend class Isolate;
     friend class cppgc::AllocationHandle;
-    CppHeap();
+    friend class Object;
+    explicit CppHeap(WrapperDescriptor descriptor);
+    Optional<detail::CppHeapReference*> reference(void* object) const;
     bool canAttach() const;
     void markStart();
     void trace(Escargot::Memory::GCMarkingContext& context);
@@ -44,6 +74,7 @@ private:
     std::unique_ptr<Impl> m_impl;
     cppgc::AllocationHandle m_allocation;
     cppgc::HeapHandle m_handle;
+    WrapperDescriptor m_descriptor;
     bool contains(const void* address) const;
     void published(const void* address, size_t size, size_t registrations);
     size_t m_registrations = 0;

@@ -7,6 +7,7 @@
  */
 
 #include "v8-cppgc.h"
+#include "V8CompatInternal.h"
 
 #include <map>
 
@@ -16,15 +17,19 @@ struct CppHeap::Impl {
     // This table is outside the managed heap. A wrapper or another native
     // object must reach the payload before Trace() can visit its members.
     struct Record {
-        Optional<Impl*> owner;
+        // Published and in-construction records always have a target.
+        // A wrapper can retain the cleared record after finalization.
+        detail::CppHeapReference reference;
         cppgc::AllocationHandle::TraceCallback trace;
         cppgc::AllocationHandle::DestroyCallback destroy;
-        void* object;
         size_t size;
         Optional<Record*> next;
         bool visited;
     };
     std::map<uintptr_t, Record*> records;
+    // A constructor can register its own JS wrapper. Keep these records
+    // discoverable without invoking Trace on a partially initialized object.
+    Optional<Record*> constructing;
     enum class State : uint8_t { Active,
                                  Terminating,
                                  Terminated };
@@ -45,9 +50,10 @@ struct CppHeap::Impl {
     static void finalize(void* object, void* data)
     {
         auto* record = static_cast<Record*>(data);
-        if (record->owner) {
-            record->owner.value()->records.erase(reinterpret_cast<uintptr_t>(object));
-            record->owner.reset();
+        auto& target = record->reference.target;
+        if (target) {
+            target->heap->m_impl->records.erase(reinterpret_cast<uintptr_t>(object));
+            target.reset();
             record->destroy(object);
         }
     }
@@ -71,7 +77,7 @@ struct CppHeap::Impl {
         void visit(const void* object) override
         {
             if (auto record = heap.findRecord(object)) {
-                context.markAllocation(record.value()->object);
+                context.markAllocation(record.value()->reference.target->object);
                 enqueue(record.value());
             }
         }
@@ -91,7 +97,7 @@ struct CppHeap::Impl {
                 auto* record = pending.value();
                 pending = record->next;
                 record->next.reset();
-                record->trace(record->object, this);
+                record->trace(record->reference.target->object, this);
             }
         }
 
@@ -107,12 +113,20 @@ std::unique_ptr<CppHeap> CppHeap::Create(Platform*, const CppHeapCreateParams& p
         detail::Failure::api("CppHeap::Create", "Custom allocation spaces are unavailable");
         return {};
     }
-    return std::unique_ptr<CppHeap>(new CppHeap());
+    auto descriptor = params.wrapper_descriptor;
+    bool disabled = descriptor.wrappable_type_index == -1 && descriptor.wrappable_instance_index == -1
+        && descriptor.embedder_id_for_garbage_collected == WrapperDescriptor::kUnknownEmbedderId;
+    if (!disabled && (descriptor.wrappable_type_index < 0 || descriptor.wrappable_instance_index < 0 || descriptor.wrappable_instance_index == descriptor.wrappable_type_index || descriptor.embedder_id_for_garbage_collected == WrapperDescriptor::kUnknownEmbedderId)) {
+        detail::Failure::api("CppHeap::Create", "Invalid wrapper descriptor");
+        return {};
+    }
+    return std::unique_ptr<CppHeap>(new CppHeap(descriptor));
 }
 
-CppHeap::CppHeap()
+CppHeap::CppHeap(WrapperDescriptor descriptor)
     : m_impl(new Impl())
     , m_allocation(*this)
+    , m_descriptor(descriptor)
 {
 }
 
@@ -131,12 +145,16 @@ void CppHeap::Terminate()
     }
     if (m_impl->state != Impl::State::Active)
         return;
+    if (m_impl->constructing) {
+        detail::Failure::api("CppHeap::Terminate", "An allocation is in progress");
+        return;
+    }
     m_impl->state = Impl::State::Terminating;
     // A finalizer can already be queued. Each record stays with its
     // registration and the callback will observe that the owner is gone.
     while (!m_impl->records.empty()) {
         auto entry = m_impl->records.begin();
-        Impl::finalize(entry->second->object, entry->second);
+        Impl::finalize(entry->second->reference.target->object, entry->second);
     }
     m_impl->state = Impl::State::Terminated;
 }
@@ -149,6 +167,19 @@ bool CppHeap::canAttach() const
 bool CppHeap::contains(const void* address) const
 {
     return m_impl->findRecord(address).has_value();
+}
+
+Optional<detail::CppHeapReference*> CppHeap::reference(void* object) const
+{
+    for (auto pending = m_impl->constructing; pending; pending = pending.value()->next) {
+        auto& reference = pending.value()->reference;
+        if (reference.target->object == object)
+            return &reference;
+    }
+    auto found = m_impl->records.find(reinterpret_cast<uintptr_t>(object));
+    if (found == m_impl->records.end())
+        return {};
+    return &found->second->reference;
 }
 
 void CppHeap::published(const void* address, size_t size, size_t registrations)
@@ -168,7 +199,7 @@ void CppHeap::trace(Escargot::Memory::GCMarkingContext& context)
     Impl::Marker visitor(*m_impl, context);
     for (auto& entry : m_impl->records) {
         auto* record = entry.second;
-        if (!record->visited && context.isMarkedAllocation(record->object))
+        if (!record->visited && context.isMarkedAllocation(record->reference.target->object))
             visitor.enqueue(record);
     }
     visitor.drain();
@@ -177,33 +208,45 @@ void CppHeap::trace(Escargot::Memory::GCMarkingContext& context)
 } // namespace v8
 
 namespace cppgc {
-AllocationHandle::Allocation AllocationHandle::allocate(size_t size)
+AllocationHandle::Allocation::Allocation(AllocationHandle& handle, size_t size, TraceCallback trace, DestroyCallback destroy)
+    : handle(handle)
 {
-    if (m_heap.m_impl->state == v8::CppHeap::Impl::State::Terminated) {
+    using Impl = v8::CppHeap::Impl;
+    auto& heap = *handle.m_heap.m_impl;
+    if (heap.state == Impl::State::Terminated) {
         v8::detail::Failure::api("MakeGarbageCollected", "C++ heap has terminated");
         std::abort();
     }
-    // A constructor may allocate children and then trigger collection
-    // before it is safe to call Trace on the parent. Scan in-object
-    // pointers conservatively from the moment storage is allocated.
-    // Reserve the record as well. After construction, publish the
-    // object's Trace callback before making another managed allocation.
-    // Members in external storage are visible only through that callback.
-    void* record = Escargot::Memory::gcMallocAtomic(sizeof(v8::CppHeap::Impl::Record));
-    return { Escargot::Memory::gcMalloc(size), record, m_heap.m_registrations };
+    // Hold both allocations through construction. Direct members are scanned
+    // conservatively until the completed object's Trace method can run.
+    recordStorage = Escargot::Memory::gcMallocAtomic(sizeof(Impl::Record));
+    object = Escargot::Memory::gcMalloc(size);
+    registrations = handle.m_heap.m_registrations;
+    heap.constructing = new (recordStorage) Impl::Record{
+        { v8::detail::CppHeapReference::Target{ &handle.m_heap, object } }, trace, destroy, size, heap.constructing, false
+    };
 }
 
-void AllocationHandle::publish(Allocation allocation, size_t size, TraceCallback trace, DestroyCallback destroy)
+AllocationHandle::Allocation::~Allocation()
+{
+    auto& pending = handle.m_heap.m_impl->constructing;
+    if (pending && pending.value() == recordStorage) {
+        // The constructor threw after exposing its wrapper.
+        pending.value()->reference.target.reset();
+        pending = pending.value()->next;
+    }
+}
+
+void AllocationHandle::Allocation::publish()
 {
     using Impl = v8::CppHeap::Impl;
-    auto& heap = *m_heap.m_impl;
-    auto* object = allocation.object;
-    auto* record = new (allocation.recordStorage) Impl::Record{
-        &heap, trace, destroy, object, size, {}, false
-    };
+    auto& heap = *handle.m_heap.m_impl;
+    auto* record = static_cast<Impl::Record*>(recordStorage);
     heap.records.emplace(reinterpret_cast<uintptr_t>(object), record);
+    heap.constructing = record->next;
+    record->next.reset();
     Escargot::Memory::gcRegisterFinalizer(object, Impl::finalize, record);
-    m_heap.published(object, size, allocation.registrations);
+    handle.m_heap.published(object, record->size, registrations);
 }
 
 } // namespace cppgc

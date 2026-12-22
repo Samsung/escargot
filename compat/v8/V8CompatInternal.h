@@ -17,6 +17,16 @@
 namespace v8 {
 namespace detail {
 
+// Stored at the start of an atomic allocation. A scanned internal field
+// keeps the record alive without making the payload an unconditional root.
+struct CppHeapReference {
+    struct Target {
+        CppHeap* heap;
+        void* object;
+    };
+    Optional<Target> target;
+};
+
 void collectCpuSample(CpuProfiles& profiles, Optional<Escargot::ExecutionStateRef*> state, bool manual,
                       std::optional<uint64_t> traceId = std::nullopt, bool idle = false, Optional<CpuProfile*> target = {});
 
