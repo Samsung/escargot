@@ -7266,6 +7266,31 @@ TEST(Evaluator, DataViewPrototypeHasNoViewInternals)
     EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("issue-1822.js"), false), "true");
 }
 
+TEST(Evaluator, BufferViewConstructorsRespectFixedAndAutomaticLengths)
+{
+    const char source[] = R"JS(
+        (() => {
+            let length;
+            class Words extends Uint16Array {
+                constructor(...args) {
+                    super(...args);
+                    length = args[2];
+                }
+            }
+            new Words(new ArrayBuffer(8)).subarray(1);
+            if (length !== 3) return false;
+
+            const buffer = new ArrayBuffer(8, { maxByteLength: 16 });
+            const tracking = new DataView(buffer, 2, undefined);
+            const fixed = new DataView(buffer, 2, 6);
+            buffer.resize(12);
+            return tracking.byteLength === 10 && fixed.byteLength === 6;
+        })()
+    )JS";
+    auto context = ContextRef::create(g_instance.get());
+    EXPECT_EQ(evalScript(context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("view-length.js"), false), "true");
+}
+
 TEST(Evaluator, TrackingTypedArraysCountOnlyWholeElements)
 {
     const char source[] = R"JS(
@@ -12414,6 +12439,33 @@ TEST_F(V8CompatSafety, TransfersAndHostObjectsPreserveReferences)
     ASSERT_TRUE(missing.ReadHeader(context).FromMaybe(false));
     EXPECT_TRUE(missing.ReadValue(context).IsEmpty());
     EXPECT_TRUE(catcher.HasCaught());
+}
+
+TEST_F(V8CompatSafety, SerializedViewsPreserveLengthTracking)
+{
+    auto input = eval(R"JS(
+        const fixed = new ArrayBuffer(8);
+        const dynamic = new ArrayBuffer(8, { maxByteLength: 16 });
+        [new Int32Array(fixed), new DataView(fixed, 2),
+         new Int32Array(dynamic, 4), new DataView(dynamic, 2, undefined),
+         new Int32Array(dynamic, 4, 1)]
+    )JS");
+    v8::ValueSerializer writer(isolate());
+    writer.WriteHeader();
+    ASSERT_TRUE(writer.WriteValue(context, input).FromMaybe(false));
+    auto bytes = writer.Release();
+    std::unique_ptr<uint8_t, decltype(&std::free)> data(bytes.first, &std::free);
+    v8::ValueDeserializer reader(isolate(), data.get(), bytes.second);
+    ASSERT_TRUE(reader.ReadHeader(context).FromMaybe(false));
+    v8::Local<v8::Value> result;
+    ASSERT_TRUE(reader.ReadValue(context).ToLocal(&result));
+    expose("views", result);
+    EXPECT_TRUE(eval(R"JS(
+        views[2].buffer.resize(12);
+        views[0].buffer === views[1].buffer && views[0].length === 2 &&
+        views[1].byteLength === 6 && views[2].length === 2 &&
+        views[3].byteLength === 10 && views[4].length === 1
+    )JS")->BooleanValue(isolate()));
 }
 
 TEST_F(V8CompatSafety, SerializedValuesKeepIdentityAndOwnProperties)

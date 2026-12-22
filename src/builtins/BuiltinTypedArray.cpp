@@ -346,7 +346,7 @@ static void initializeTypedArrayFromArrayBuffer(ExecutionState& state, TypedArra
         }
     }
 
-    obj->setBuffer(buffer, offset, newByteLength, newLength, length.isUndefined());
+    obj->setBuffer(buffer, offset, newByteLength, newLength, length.isUndefined() && buffer->isResizableArrayBuffer());
 }
 
 static void initializeTypedArrayFromList(ExecutionState& state, TypedArrayObject* obj, const ValueVectorWithInlineStorage& values)

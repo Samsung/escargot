@@ -124,7 +124,7 @@ static Value builtinDataViewConstructor(ExecutionState& state, Value thisValue, 
     // Set O.[[ByteLength]] to viewByteLength.
     // Set O.[[ByteOffset]] to offset.
     // Return O.
-    O->setBuffer(buffer, offset, viewByteLength ? viewByteLength.value() : bufferByteLegnth - offset, 0, argc < 3);
+    O->setBuffer(buffer, offset, viewByteLength ? viewByteLength.value() : bufferByteLegnth - offset, 0, !viewByteLength.hasValue());
     return O;
 }
 
