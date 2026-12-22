@@ -18,6 +18,7 @@
 namespace Escargot {
 
 class ArrayBuffer;
+class ByteCodeBlock;
 class WASMModuleObject;
 class Object;
 struct V8VMData;
@@ -35,6 +36,7 @@ public:
         std::function<void()> m_finish;
     };
     static std::mt19937& randomEngine(ExecutionState& state);
+    static void byteCodeCompiled(ByteCodeBlock* block);
     static Context* createShadowRealm(ExecutionState& state);
     static Optional<String*> boundScriptSource(Object* function);
     static bool isWrapperError(ExecutionState& state, Object* object);

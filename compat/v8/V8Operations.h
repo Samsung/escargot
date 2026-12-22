@@ -67,6 +67,20 @@ public:
         int column = 0;
     };
     static std::vector<AllocationFrame> allocationStack(ExecutionStateRef* state, size_t depth);
+    struct CodeInfo {
+        enum Kind { Script,
+                    Function,
+                    Eval };
+        Kind kind;
+        uintptr_t address;
+        size_t size;
+        std::string name;
+        std::string script;
+        int line;
+        int column;
+    };
+    static void setCodeEventsEnabled(VMInstanceRef* vm, bool enabled);
+    static void visitCode(VMInstanceRef* vm, OptionalRef<ContextRef> replayContext, const std::function<void(const CodeInfo&)>& visit);
     static std::string numberText(double value);
     static V8ShapeRef* captureShape(ValueRef* value);
     static bool matchesShape(V8ShapeRef* shape, ValueRef* value);

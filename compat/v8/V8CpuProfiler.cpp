@@ -11,6 +11,7 @@
 #include "V8ProfilerStream.h"
 
 #include <condition_variable>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 
@@ -37,6 +38,57 @@ Local<String> localString(Isolate* isolate, const std::string& value)
 } // namespace
 
 namespace detail {
+
+struct CodeListeners {
+    explicit CodeListeners(Isolate* isolate)
+        : isolate(isolate)
+    {
+    }
+
+    void notify(uint64_t replay = 0)
+    {
+        if (handlers.empty() || (delivering && !replay))
+            return;
+        Escargot::OptionalRef<Escargot::ContextRef> context;
+        if (replay) {
+            context = isolate->codeReplayContext();
+            if (!context)
+                return;
+        }
+        bool previous = std::exchange(delivering, true);
+        const auto last = nextId;
+        using Ops = Escargot::V8Operations;
+        Ops::visitCode(isolate->escargotVM(), context, [&](const Ops::CodeInfo& info) {
+            HandleScope handles(isolate);
+            CodeEvent event;
+            event.m_type = info.kind == Ops::CodeInfo::Function ? kFunctionType
+                : info.kind == Ops::CodeInfo::Eval              ? kEvalType
+                                                                : kScriptType;
+            event.m_address = info.address;
+            event.m_size = info.size;
+            event.m_name = localString(isolate, info.name);
+            event.m_script = localString(isolate, info.script);
+            event.m_line = info.line;
+            event.m_column = info.column;
+            // A listener may disable or destroy itself or another listener.
+            // Registrations created during delivery get their own replay.
+            auto it = replay ? handlers.find(replay) : handlers.begin();
+            while (it != handlers.end() && it->first <= last) {
+                const auto id = it->first;
+                it->second->Handle(&event);
+                if (replay)
+                    break;
+                it = handlers.upper_bound(id);
+            }
+        });
+        delivering = previous;
+    }
+
+    Isolate* isolate;
+    std::map<uint64_t, CodeEventHandler*> handlers;
+    uint64_t nextId = 0;
+    bool delivering = false;
+};
 
 struct CpuProfiles {
     static CpuProfiles& get(Isolate* isolate)
@@ -309,6 +361,59 @@ void collectCpuSample(CpuProfiles& profiles, Optional<Escargot::ExecutionStateRe
     profiles.collect(state, manual, traceId, idle, target);
 }
 } // namespace detail
+
+const char* CodeEvent::GetCodeEventTypeName(CodeEventType type)
+{
+    static constexpr const char* names[] = {
+        "Unknown",
+#define V(Name) #Name,
+        CODE_EVENTS_LIST(V)
+#undef V
+    };
+    auto index = static_cast<unsigned>(type);
+    return index < std::size(names) ? names[index] : names[0];
+}
+
+CodeEventHandler::CodeEventHandler(Isolate* isolate)
+{
+    auto& listeners = isolate->codeListeners();
+    if (!listeners)
+        listeners = std::make_shared<detail::CodeListeners>(isolate);
+    m_listeners = listeners;
+}
+
+CodeEventHandler::~CodeEventHandler()
+{
+    Disable();
+}
+
+void CodeEventHandler::Enable()
+{
+    auto listeners = m_listeners.lock();
+    if (!listeners || m_id)
+        return;
+    if (listeners->handlers.empty())
+        Escargot::V8Operations::setCodeEventsEnabled(listeners->isolate->escargotVM(), true);
+    m_id = ++listeners->nextId;
+    listeners->handlers.emplace(m_id, this);
+    listeners->notify(m_id);
+}
+
+void CodeEventHandler::Disable()
+{
+    auto listeners = m_listeners.lock();
+    if (!listeners || !m_id)
+        return;
+    listeners->handlers.erase(std::exchange(m_id, 0));
+    if (listeners->handlers.empty())
+        Escargot::V8Operations::setCodeEventsEnabled(listeners->isolate->escargotVM(), false);
+}
+
+void Isolate::dispatchCodeEvents()
+{
+    if (auto listeners = codeListeners())
+        listeners->notify();
+}
 
 EmbedderStateScope::EmbedderStateScope(Isolate* isolate, Local<Context> context, EmbedderStateTag tag)
     : m_profiles(detail::CpuProfiles::get(isolate))

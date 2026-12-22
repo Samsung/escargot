@@ -80,6 +80,8 @@ struct V8VMData : public gc {
     {
     }
     V8Operations::InterruptHandler interruptHandler;
+    bool recordCode = false;
+    Vector<ByteCodeBlock*, GCUtil::gc_malloc_allocator<ByteCodeBlock*>> pendingCode;
     struct WeakBuffer {
         Optional<ArrayBufferObject*> target;
         void* operator new(size_t size) { return GC_MALLOC_ATOMIC(size); }
@@ -2453,6 +2455,25 @@ bool V8Operations::isNopFunction(ExecutionStateRef* state, ValueRef* function)
     return false;
 }
 
+static V8Operations::FunctionInfo functionLocation(InterpretedCodeBlock* block, int bodyOffset)
+{
+    V8Operations::FunctionInfo info;
+    auto start = parameterStart(block);
+    info.script = toRef(block->script());
+    info.position = static_cast<int>(start.index);
+    info.line = static_cast<int>(start.line) - 1;
+    info.column = static_cast<int>(start.column);
+    if (bodyOffset) {
+        // The host source starts after the wrapper's opening line.
+        info.position = std::max(0, info.position - bodyOffset);
+        if (info.line == 0)
+            info.column = 0;
+        else
+            --info.line;
+    }
+    return info;
+}
+
 V8Operations::FunctionInfo V8Operations::functionInfo(ValueRef* function)
 {
     FunctionInfo info;
@@ -2466,20 +2487,8 @@ V8Operations::FunctionInfo V8Operations::functionInfo(ValueRef* function)
     }
     if (value.isObject() && value.asObject()->isScriptFunctionObject()) {
         auto* block = value.asObject()->asScriptFunctionObject()->interpretedCodeBlock();
-        auto start = parameterStart(block);
-        info.script = toRef(block->script());
-        info.position = static_cast<int>(start.index);
-        info.line = static_cast<int>(start.line) - 1;
-        info.column = static_cast<int>(start.column);
-        auto* script = block->script();
-        if (script->m_embedderMetadata && script->m_embedderMetadata->info.functionBodyOffset) {
-            // The host source starts after the wrapper's opening line.
-            info.position = std::max(0, info.position - script->m_embedderMetadata->info.functionBodyOffset);
-            if (info.line == 0)
-                info.column = 0;
-            else
-                --info.line;
-        }
+        auto metadata = block->script()->m_embedderMetadata;
+        return functionLocation(block, metadata ? metadata->info.functionBodyOffset : 0);
     }
     return info;
 }
@@ -3335,6 +3344,86 @@ bool V8Operations::matchesShape(V8ShapeRef* shape, ValueRef* value)
     return candidate.kind != V8ShapeRef::Unknown && candidate.kind == shape->kind
         && candidate.structure.unwrap() == shape->structure.unwrap()
         && candidate.prototype.unwrap() == shape->prototype.unwrap();
+}
+
+void V8HostHooks::byteCodeCompiled(ByteCodeBlock* block)
+{
+    // Generation and cache loading run with collection disabled. Deliver
+    // events after the host script origin is attached and GC is enabled.
+    auto data = block->codeBlock()->context()->vmInstance()->v8Data();
+    if (UNLIKELY(data && data->recordCode))
+        data->pendingCode.push_back(block);
+}
+
+void V8Operations::setCodeEventsEnabled(VMInstanceRef* vm, bool enabled)
+{
+    if (auto data = toImpl(vm)->v8Data()) {
+        data->recordCode = enabled;
+        if (!enabled)
+            data->pendingCode.clear();
+    }
+}
+
+void V8Operations::visitCode(VMInstanceRef* vm, OptionalRef<ContextRef> replayContext, const std::function<void(const CodeInfo&)>& visit)
+{
+    auto* instance = toImpl(vm);
+    auto data = instance->v8Data();
+    if (!data || !data->recordCode || GC_is_disabled())
+        return;
+    // Keep the instruction buffers alive if a subscriber runs JS or collects
+    // while processing an event. Nested compilations go into the next batch.
+    decltype(data->pendingCode) blocks;
+    if (replayContext) {
+        ExecutionState state(toImpl(replayContext.value()));
+        std::vector<ByteCodeBlock*> live;
+        iterateSpecificKindOfObject(state, HeapObjectKind::ByteCodeBlockKind, [&](ExecutionState&, void* cell) {
+            auto* block = static_cast<ByteCodeBlock*>(cell);
+            if (block->m_vm && block->m_vm.value() == instance && block->m_isAccounted)
+                live.push_back(block);
+        });
+        if (live.empty())
+            return;
+        // The heap visitor must not allocate GC memory. Transfer its raw
+        // results to traced storage before any allocation can collect them.
+        GC_disable();
+        blocks.assign(live.data(), live.data() + live.size());
+        GC_enable();
+    } else {
+        blocks = std::move(data->pendingCode);
+    }
+    for (auto* block : blocks) {
+        if (!data->recordCode)
+            break;
+        if (!block->currentCodeSize())
+            continue;
+        auto* code = block->codeBlock();
+        auto* script = code->script();
+        CodeInfo event;
+        event.address = reinterpret_cast<uintptr_t>(block->m_code.data());
+        event.size = block->currentCodeSize();
+        auto origin = script->m_embedderMetadata ? script->m_embedderMetadata->info : ScriptInfo();
+        if (origin.resource && origin.resource->isString())
+            event.script = origin.resource->asString()->toStdUTF8String();
+        else if (!script->m_embedderMetadata)
+            event.script = script->srcName()->toNonGCUTF8StringData();
+        event.line = origin.lineOffset + 1;
+        event.column = origin.columnOffset + 1;
+        if (code->isKindOfFunction()) {
+            event.kind = CodeInfo::Function;
+            event.name = code->functionName().string()->toNonGCUTF8StringData();
+            auto location = functionLocation(code, origin.functionBodyOffset);
+            event.line += location.line;
+            event.column = location.column + 1 + (location.line ? 0 : origin.columnOffset);
+        } else {
+            event.kind = code->isEvalCode() ? CodeInfo::Eval : CodeInfo::Script;
+            if (replayContext) {
+                event.name = std::move(event.script);
+                event.script.clear();
+                event.line = event.column = 0;
+            }
+        }
+        visit(event);
+    }
 }
 
 void V8Operations::setAllocationSampler(VMInstanceRef* vm, OptionalRef<V8AllocationSampler> sampler)

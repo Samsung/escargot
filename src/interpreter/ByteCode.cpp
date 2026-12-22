@@ -23,6 +23,9 @@
 #include "ByteCodeInterpreter.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8HostHooks.h"
+#endif
 #include "parser/Lexer.h"
 #include "parser/ScriptParser.h"
 #include "parser/ast/AST.h"
@@ -399,6 +402,9 @@ void ByteCodeBlock::accountCompiledByteCodeSize()
     if (m_vm->optimizeForSize()) {
         m_vm->accountExternalAllocation(nativeSize);
     }
+#if defined(ESCARGOT_V8_COMPAT)
+    V8HostHooks::byteCodeCompiled(this);
+#endif
 }
 
 void* ByteCodeBlock::operator new(size_t size)

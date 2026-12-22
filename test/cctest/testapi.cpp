@@ -12796,6 +12796,61 @@ struct ProfileTestStream final : v8::OutputStream {
     int ends = 0;
 };
 
+TEST_F(V8CompatSafety, CodeEventsReportScriptAndLazyBytecodeToLiveHandlers)
+{
+    struct Listener final : v8::CodeEventHandler {
+        explicit Listener(v8::Isolate* isolate)
+            : CodeEventHandler(isolate)
+            , isolate(isolate)
+        {
+        }
+        void Handle(v8::CodeEvent* event) override
+        {
+            v8::String::Utf8Value script(isolate, event->GetScriptName());
+            if (std::string(*script) != "events.js")
+                return;
+            v8::String::Utf8Value name(isolate, event->GetFunctionName());
+            EXPECT_GT(event->GetCodeSize(), 0u);
+            EXPECT_NE(0u, event->GetCodeStartAddress());
+            EXPECT_EQ(0u, event->GetPreviousCodeStartAddress());
+            EXPECT_STREQ("", event->GetComment());
+            std::string type = v8::CodeEvent::GetCodeEventTypeName(event->GetCodeType());
+            events.push_back(type + " " + *name + " " + std::to_string(event->GetScriptLine()) + ":" + std::to_string(event->GetScriptColumn()));
+            if (stop)
+                Disable();
+        }
+        v8::Isolate* isolate;
+        std::vector<std::string> events;
+        bool stop = false;
+    };
+    Listener first(isolate());
+    first.Enable();
+    first.Enable();
+    v8::ScriptOrigin origin(str("events.js"), 2, 3);
+    auto script = v8::Script::Compile(context, str("function ceventsAfter(){return 41;}\n"
+                                                   "function ceventsLazy(){return ceventsAfter()+1;} ceventsLazy()"),
+                                      &origin)
+                      .ToLocalChecked();
+    ASSERT_EQ(1u, first.events.size());
+    EXPECT_EQ("Script  3:4", first.events.front());
+    Listener once(isolate());
+    once.stop = true;
+    once.Enable();
+    EXPECT_EQ("42", text(script->Run(context).ToLocalChecked()));
+    ASSERT_EQ(3u, first.events.size());
+    EXPECT_EQ("Function ceventsLazy 4:21", first.events[1]);
+    EXPECT_EQ("Function ceventsAfter 3:25", first.events[2]);
+    EXPECT_EQ(1u, once.events.size());
+    first.Disable();
+    first.Disable();
+    Listener replay(isolate());
+    replay.Enable();
+    EXPECT_NE(replay.events.end(), std::find(replay.events.begin(), replay.events.end(), first.events[1]));
+    EXPECT_NE(replay.events.end(), std::find(replay.events.begin(), replay.events.end(), first.events[2]));
+    EXPECT_EQ("42", text(eval("ceventsLazy()")));
+    EXPECT_EQ(3u, first.events.size());
+}
+
 TEST_F(V8CompatSafety, CpuProfilerPreservesCallSitesAndEmbedderStates)
 {
     auto* profiler = v8::CpuProfiler::New(isolate());

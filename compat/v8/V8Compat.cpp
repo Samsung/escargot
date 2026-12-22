@@ -772,6 +772,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     std::shared_ptr<ArrayBuffer::Allocator> arrayBufferAllocator;
     std::unique_ptr<HeapProfiler> heapProfiler;
     std::shared_ptr<detail::CpuProfiles> cpuProfiles;
+    std::shared_ptr<detail::CodeListeners> codeListeners;
     std::vector<std::unique_ptr<Data>> handles;
     struct EnteredContext {
         Optional<Context*> previous;
@@ -3788,6 +3789,7 @@ void Isolate::Deinitialize()
 #endif
     // Join the profiling timer before disconnecting the VM interrupt hook.
     m_impl->cpuProfiles.reset();
+    m_impl->codeListeners.reset();
     m_impl->taskTarget.reset();
     if (!m_impl->borrowedVM && escargotVM()->hasPendingJobFromAnotherThread())
         Escargot::V8Operations::cancelAsyncWaiters(escargotVM());
@@ -4112,6 +4114,25 @@ void* Isolate::GetData(uint32_t slot) const
 std::shared_ptr<detail::CpuProfiles>& Isolate::cpuProfiles()
 {
     return m_impl->cpuProfiles;
+}
+
+Escargot::OptionalRef<Escargot::ContextRef> Isolate::codeReplayContext()
+{
+    auto current = GetCurrentContext();
+    if (!current.IsEmpty())
+        return current->escargotContext();
+    // Enable() also works outside a Context::Scope. A heap walk only
+    // needs one live context to create its temporary execution state.
+    for (auto& entry : m_impl->contextSettings) {
+        if (auto* context = entry.second.owner.get())
+            return context;
+    }
+    return {};
+}
+
+std::shared_ptr<detail::CodeListeners>& Isolate::codeListeners()
+{
+    return m_impl->codeListeners;
 }
 
 void CpuProfiler::CollectSample(Isolate* isolate, std::optional<uint64_t> traceId)
@@ -5748,6 +5769,8 @@ void Isolate::drainWeakSecondPasses()
         if (m_impl->stats)
             m_impl->stats->afterGC();
     }
+    if (m_impl->codeListeners)
+        dispatchCodeEvents();
     m_impl->metrics.dispatch();
     if (!m_impl->measurements.empty())
         scheduleMeasurements();
@@ -6113,8 +6136,11 @@ void MicrotaskQueue::PerformCheckpoint(Isolate* isolate)
         }
     }
     // A job can compile a module without entering another C++ API scope.
-    if (!isolate->m_impl->apiCallDepth)
+    if (!isolate->m_impl->apiCallDepth) {
+        if (isolate->m_impl->codeListeners)
+            isolate->dispatchCodeEvents();
         isolate->m_impl->metrics.dispatch();
+    }
     // A listener may remove itself or enqueue work for the next checkpoint.
     if (!m_impl->completed.empty() || !m_impl->legacyCompleted.empty()) {
         auto listeners = m_impl->completed;
@@ -7269,7 +7295,10 @@ MaybeLocal<Script> Script::CompileSource(Local<Context> context, Escargot::Scrip
         return {};
     }
     detail::attachScriptOrigin(parsed.script.value(), origin);
-    return isolate->makeLocal<Script>(parsed.script.value());
+    auto script = isolate->makeLocal<Script>(parsed.script.value());
+    if (isolate->m_impl->codeListeners)
+        isolate->dispatchCodeEvents();
+    return script;
 }
 
 MaybeLocal<Value> Script::Run(Local<Context> context, Local<Data>)

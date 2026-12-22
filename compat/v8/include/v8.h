@@ -43,6 +43,7 @@ class CpuProfile;
 
 namespace detail {
 struct CpuProfiles;
+struct CodeListeners;
 struct Failure {
     static void api(const char* location, const char* message);
     [[noreturn]] static void fatal(const char* file, int line, const char* message);
@@ -3000,6 +3001,11 @@ private:
     friend class HeapProfiler;
     friend struct detail::CpuProfiles;
     friend class CpuProfiler;
+    friend class CodeEventHandler;
+    friend struct detail::CodeListeners;
+    Escargot::OptionalRef<Escargot::ContextRef> codeReplayContext();
+    std::shared_ptr<detail::CodeListeners>& codeListeners();
+    void dispatchCodeEvents();
     std::shared_ptr<detail::CpuProfiles>& cpuProfiles();
     using HeapRootVisitor = std::function<void(Data*, Optional<std::string_view>)>;
     void visitHeapRoots(const HeapRootVisitor& visitor);

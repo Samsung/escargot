@@ -16,6 +16,67 @@
 
 namespace v8 {
 
+#define CODE_EVENTS_LIST(V) \
+    V(Builtin)              \
+    V(Callback)             \
+    V(Eval)                 \
+    V(Function)             \
+    V(InterpretedFunction)  \
+    V(Handler)              \
+    V(BytecodeHandler)      \
+    V(LazyCompile)          \
+    V(RegExp)               \
+    V(Script)               \
+    V(Stub)                 \
+    V(Relocation)
+
+enum CodeEventType {
+    kUnknownType = 0,
+#define V(Name) k##Name##Type,
+    CODE_EVENTS_LIST(V)
+#undef V
+};
+
+class CodeEvent {
+public:
+    uintptr_t GetCodeStartAddress() { return m_address; }
+    size_t GetCodeSize() { return m_size; }
+    Local<String> GetFunctionName() { return m_name; }
+    Local<String> GetScriptName() { return m_script; }
+    int GetScriptLine() { return m_line; }
+    int GetScriptColumn() { return m_column; }
+    CodeEventType GetCodeType() { return m_type; }
+    const char* GetComment() { return ""; }
+    static const char* GetCodeEventTypeName(CodeEventType type);
+    // Escargot's bytecode is not relocated.
+    uintptr_t GetPreviousCodeStartAddress() { return 0; }
+
+private:
+    friend struct detail::CodeListeners;
+    uintptr_t m_address;
+    size_t m_size;
+    Local<String> m_name;
+    Local<String> m_script;
+    int m_line;
+    int m_column;
+    CodeEventType m_type;
+};
+
+class CodeEventHandler {
+public:
+    explicit CodeEventHandler(Isolate* isolate);
+    virtual ~CodeEventHandler();
+    CodeEventHandler(const CodeEventHandler&) = delete;
+    CodeEventHandler& operator=(const CodeEventHandler&) = delete;
+    virtual void Handle(CodeEvent* event) = 0;
+    void Enable();
+    void Disable();
+
+private:
+    std::weak_ptr<detail::CodeListeners> m_listeners;
+    uint64_t m_id = 0;
+};
+
 using SnapshotObjectId = uint32_t;
 using NativeObject = void*;
 
