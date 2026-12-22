@@ -14,6 +14,10 @@
 namespace v8 {
 namespace platform {
 
+namespace tracing {
+class TracingController;
+}
+
 enum class IdleTaskSupport { kDisabled,
                              kEnabled };
 enum class InProcessStackDumping { kDisabled,
@@ -27,6 +31,8 @@ enum class MessageLoopBehavior { kDoNotWait,
 bool PumpMessageLoop(Platform* platform, Isolate* isolate,
                      MessageLoopBehavior behavior = MessageLoopBehavior::kDoNotWait);
 void RunIdleTasks(Platform* platform, Isolate* isolate, double idleTimeInSeconds);
+// The default platform assumes ownership of the controller.
+void SetTracingController(Platform* platform, tracing::TracingController* controller);
 void NotifyIsolateShutdown(Platform* platform, Isolate* isolate);
 
 std::unique_ptr<Platform> NewDefaultPlatform(

@@ -11042,6 +11042,24 @@ TEST_F(V8CompatSafety, FastApiRegistrationUsesTheInterpretedCallbackAndSignature
     EXPECT_TRUE(descriptor.GetTypeInfo()->HasOptions());
     EXPECT_EQ(descriptor.ArgumentInfo(1).GetFlags(), v8::CTypeInfo::Flags::kClampBit);
 
+    using Type = v8::CTypeInfo;
+    struct Wrapper {
+    };
+    auto fast = +[](v8::ApiObject, Wrapper*, Wrapper**, int32_t, v8::FastApiCallbackOptions& options) {
+        options.fallback = true;
+        ADD_FAILURE();
+    };
+    auto legacy = v8::CFunction::MakeWithFallbackSupport(fast);
+    EXPECT_EQ(legacy.ArgumentCount(), 4u);
+    EXPECT_TRUE(legacy.GetTypeInfo()->HasOptions());
+    EXPECT_EQ(legacy.ArgumentInfo(0).GetType(), Type::Type::kV8Value);
+    EXPECT_FALSE(legacy.ArgumentInfo(1).IsArray());
+    EXPECT_EQ(legacy.ArgumentInfo(1).GetWrapperInfo(), nullptr);
+    EXPECT_TRUE(legacy.ArgumentInfo(2).IsArray());
+    EXPECT_EQ(legacy.ArgumentInfo(3).GetId(), Type::FromCType(Type::Type::kInt32).GetId());
+    EXPECT_EQ(&legacy.ArgumentInfo(4), &Type::Invalid());
+    EXPECT_EQ(v8::CFunction::Make(fast, legacy.GetTypeInfo()).GetAddress(), legacy.GetAddress());
+
     auto receiver = v8::FunctionTemplate::New(isolate());
     auto signature = v8::Signature::New(isolate(), receiver);
     auto method = v8::FunctionTemplate::NewWithCFunctionOverloads(isolate(), [](const v8::FunctionCallbackInfo<v8::Value>& info) {
@@ -13928,7 +13946,12 @@ TEST_F(V8CompatSafety, TracingRetainsCopiedArgumentsAndUpdatesCompletedEvents)
     };
     std::ostringstream json;
     {
-        Controller controller;
+        auto platform = v8::platform::NewSingleThreadedDefaultPlatform();
+        auto owned = std::make_unique<Controller>();
+        auto& controller = *owned;
+        v8::platform::SetTracingController(platform.get(), owned.release());
+        EXPECT_EQ(&controller, platform->GetTracingController());
+        v8::platform::SetTracingController(platform.get(), &controller);
         auto* group = controller.GetCategoryGroupEnabled("host,v8");
         EXPECT_EQ(0, *group);
         auto* writer = tracing::TraceWriter::CreateJSONTraceWriter(json);

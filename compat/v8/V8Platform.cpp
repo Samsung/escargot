@@ -709,6 +709,14 @@ public:
     {
         return m_tracingController.get();
     }
+    std::unique_ptr<TracingController> replaceTracingController(tracing::TracingController* controller)
+    {
+        if (controller == m_tracingController.get())
+            return {};
+        auto previous = std::move(m_tracingController);
+        m_tracingController.reset(controller);
+        return previous;
+    }
 
 private:
 #if defined(__linux__)
@@ -783,6 +791,19 @@ void RunIdleTasks(Platform* platform, Isolate* isolate, double seconds)
         runner = found->second->runner(isolate);
     }
     runner->runIdle(seconds);
+}
+
+void SetTracingController(Platform* platform, tracing::TracingController* controller)
+{
+    if (!controller)
+        return;
+    // Destroy the replaced controller outside the registry lock. Its writer
+    // can call back into the platform while flushing the last trace events.
+    std::unique_ptr<TracingController> previous;
+    std::lock_guard<std::mutex> lock(g_platformsMutex);
+    auto found = g_platforms.find(platform);
+    if (found != g_platforms.end())
+        previous = found->second->replaceTracingController(controller);
 }
 
 void NotifyIsolateShutdown(Platform* platform, Isolate* isolate)

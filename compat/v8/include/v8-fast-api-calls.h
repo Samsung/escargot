@@ -35,6 +35,8 @@ public:
     enum class SequenceType : uint8_t { kScalar,
                                         kIsSequence,
                                         kIsArrayBuffer };
+    enum class ArgFlags : uint8_t { kNone = 0,
+                                    kIsArrayBit = 1 };
     enum class Flags : uint8_t { kNone = 0,
                                  kAllowSharedBit = 1,
                                  kEnforceRangeBit = 2,
@@ -42,6 +44,23 @@ public:
                                  kIsRestrictedBit = 8 };
     using Identifier = uint32_t;
     static constexpr Type kCallbackOptionsType = static_cast<Type>(255);
+
+    static constexpr CTypeInfo FromCType(Type type, ArgFlags flags = ArgFlags::kNone)
+    {
+        return CTypeInfo(type, flags == ArgFlags::kIsArrayBit ? SequenceType::kIsSequence : SequenceType::kScalar);
+    }
+    static constexpr CTypeInfo FromWrapperType(ArgFlags flags = ArgFlags::kNone)
+    {
+        return FromCType(Type::kV8Value, flags);
+    }
+    // V8 8.8's wrapper constructor carries an array flag but no embedder data.
+    const void* GetWrapperInfo() const { return nullptr; }
+    constexpr bool IsArray() const { return m_sequence == SequenceType::kIsSequence; }
+    static const CTypeInfo& Invalid()
+    {
+        static const CTypeInfo invalid(Type::kVoid);
+        return invalid;
+    }
 
     explicit constexpr CTypeInfo(Type type, Flags flags = Flags::kNone)
         : CTypeInfo(type, SequenceType::kScalar, flags)
@@ -74,6 +93,10 @@ private:
     Flags m_flags;
 };
 
+struct ApiObject {
+    uintptr_t address;
+};
+
 struct FastOneByteString {
     const char* data;
     uint32_t length;
@@ -83,6 +106,7 @@ struct FastApiCallbackOptions {
     static FastApiCallbackOptions CreateForTesting(Isolate*) { return {}; }
     detail::PointerField<Isolate> isolate;
     Local<Value> data;
+    bool fallback = false;
 };
 
 union AnyCType {
@@ -108,6 +132,8 @@ class CFunctionInfo {
 public:
     enum class Int64Representation : uint8_t { kNumber,
                                                kBigInt };
+    CFunctionInfo() = default;
+    virtual ~CFunctionInfo() = default;
     CFunctionInfo(const CTypeInfo& result, unsigned count, const CTypeInfo* arguments, Int64Representation representation = Int64Representation::kNumber)
         : m_result(result)
         , m_arguments(arguments, count)
@@ -115,15 +141,15 @@ public:
     {
     }
     bool HasOptions() const { return !m_arguments.empty() && m_arguments[m_arguments.size() - 1].GetType() == CTypeInfo::kCallbackOptionsType; }
-    unsigned ArgumentCount() const { return static_cast<unsigned>(m_arguments.size()) - HasOptions(); }
-    const CTypeInfo& ArgumentInfo(unsigned index) const { return m_arguments[index]; }
-    const CTypeInfo& ReturnInfo() const { return m_result; }
+    virtual unsigned ArgumentCount() const { return static_cast<unsigned>(m_arguments.size()) - HasOptions(); }
+    virtual const CTypeInfo& ArgumentInfo(unsigned index) const { return index < m_arguments.size() && index < ArgumentCount() ? m_arguments[index] : CTypeInfo::Invalid(); }
+    virtual const CTypeInfo& ReturnInfo() const { return m_result; }
     Int64Representation GetInt64Representation() const { return m_representation; }
 
 private:
-    CTypeInfo m_result;
+    CTypeInfo m_result{ CTypeInfo::Type::kVoid };
     MemorySpan<const CTypeInfo> m_arguments;
-    Int64Representation m_representation;
+    Int64Representation m_representation = Int64Representation::kNumber;
 };
 class CFunction {
 public:
@@ -146,6 +172,13 @@ public:
 
     template <typename F>
     static CFunction Make(F* fn, Int64Representation representation = Int64Representation::kNumber);
+    template <typename F>
+    static CFunction Make(F* fn, const CFunctionInfo* info)
+    {
+        return CFunction(reinterpret_cast<const void*>(fn), info);
+    }
+    template <typename F>
+    static CFunction MakeWithFallbackSupport(F* fn);
     template <typename R, typename... Args, typename S, typename... Other>
     static CFunction Make(R (*fn)(Args...), S (*patch)(Other...), Int64Representation representation = Int64Representation::kNumber)
     {
@@ -196,8 +229,10 @@ public:
             return CTypeInfo(Type::kAny, flags);
         else if constexpr (std::is_same_v<T, const FastOneByteString&>)
             return CTypeInfo(Type::kSeqOneByteString, flags);
-        else if constexpr (std::is_same_v<T, FastApiCallbackOptions&>)
+        else if constexpr (std::is_same_v<T, FastApiCallbackOptions&> || std::is_same_v<T, FastApiCallbackOptions*>)
             return CTypeInfo(CTypeInfo::kCallbackOptionsType, flags);
+        else if constexpr (std::is_same_v<T, ApiObject> || std::is_pointer_v<T>)
+            return CTypeInfo::FromWrapperType(std::is_pointer_v<std::remove_pointer_t<T>> ? CTypeInfo::ArgFlags::kIsArrayBit : CTypeInfo::ArgFlags::kNone);
         else
             static_assert(!std::is_same_v<T, T>, "Unsupported C function type");
     }
@@ -223,6 +258,11 @@ public:
         using Builder = std::tuple_element_t<N, std::tuple<Params...>>;
         using Replacement = CTypeInfoBuilder<typename Builder::BaseType, Builder::Build().GetFlags(), Flags...>;
         return replace<N, Replacement>(std::index_sequence_for<Params...>{});
+    }
+    auto WithFallback() const
+    {
+        static_assert(sizeof...(Params) >= 2, "The receiver or fallback argument is missing");
+        return replace<sizeof...(Params) - 1, CTypeInfoBuilder<FastApiCallbackOptions&>>(std::index_sequence_for<Params...>{});
     }
     template <typename R, typename... Args>
     auto Patch(R (*fn)(Args...))
@@ -265,6 +305,12 @@ CFunction CFunction::Make(F* fn, Int64Representation representation)
     return representation == Int64Representation::kBigInt
         ? builder.template Build<Int64Representation::kBigInt>()
         : builder.Build();
+}
+
+template <typename F>
+CFunction CFunction::MakeWithFallbackSupport(F* fn)
+{
+    return CFunctionBuilder().Fn(fn).WithFallback().Build();
 }
 
 constexpr CTypeInfo kTypeInfoInt32(CTypeInfo::Type::kInt32);
