@@ -12443,29 +12443,69 @@ TEST_F(V8CompatSafety, TransfersAndHostObjectsPreserveReferences)
 
 TEST_F(V8CompatSafety, SerializedViewsPreserveLengthTracking)
 {
-    auto input = eval(R"JS(
-        const fixed = new ArrayBuffer(8);
-        const dynamic = new ArrayBuffer(8, { maxByteLength: 16 });
-        [new Int32Array(fixed), new DataView(fixed, 2),
-         new Int32Array(dynamic, 4), new DataView(dynamic, 2, undefined),
-         new Int32Array(dynamic, 4, 1)]
+    struct SharedBuffers : v8::ValueSerializer::Delegate, v8::ValueDeserializer::Delegate {
+        std::vector<std::shared_ptr<v8::BackingStore>> stores;
+        void ThrowDataCloneError(v8::Local<v8::String>) override { ADD_FAILURE(); }
+        v8::Maybe<uint32_t> GetSharedArrayBufferId(v8::Isolate*, v8::Local<v8::SharedArrayBuffer> buffer) override
+        {
+            stores.push_back(buffer->GetBackingStore());
+            return v8::Just(static_cast<uint32_t>(stores.size() - 1));
+        }
+        v8::MaybeLocal<v8::SharedArrayBuffer> GetSharedArrayBufferFromId(v8::Isolate* isolate, uint32_t id) override
+        {
+            if (id >= stores.size())
+                return {};
+            return v8::SharedArrayBuffer::New(isolate, stores[id]);
+        }
+    } buffers;
+
+    auto checkClone = [&](const char* source, const char* check) {
+        v8::ValueSerializer writer(isolate(), &buffers);
+        writer.WriteHeader();
+        ASSERT_TRUE(writer.WriteValue(context, eval(source)).FromMaybe(false));
+        auto bytes = writer.Release();
+        std::unique_ptr<uint8_t, decltype(&std::free)> data(bytes.first, &std::free);
+        v8::ValueDeserializer reader(isolate(), data.get(), bytes.second, &buffers);
+        ASSERT_TRUE(reader.ReadHeader(context).FromMaybe(false));
+        v8::Local<v8::Value> result;
+        ASSERT_TRUE(reader.ReadValue(context).ToLocal(&result));
+        expose("views", result);
+        EXPECT_TRUE(eval(check)->BooleanValue(isolate()));
+    };
+
+    checkClone("const fixed = new ArrayBuffer(8); [new Int32Array(fixed), new DataView(fixed, 2)]",
+               "views[0].buffer === views[1].buffer && views[0].length === 2 && views[1].byteLength === 6");
+#if defined(ENABLE_THREADING)
+    checkClone("const shared = new Int32Array(new SharedArrayBuffer(8)); shared",
+               "views[1] = 42; shared[1] === 42 && views.length === 2");
+#endif
+
+    const char* resizable = R"JS(
+        const buffer = new ArrayBuffer(8, { maxByteLength: 16 });
+        [new Int32Array(buffer, 4), new DataView(buffer, 2, undefined), new Int32Array(buffer, 4, 1)]
+    )JS";
+    if (v8::CurrentValueSerializerFormatVersion() < 14) {
+        v8::TryCatch caught(isolate());
+        v8::ValueSerializer writer(isolate());
+        writer.WriteHeader();
+        EXPECT_TRUE(writer.WriteValue(context, eval(resizable)).IsNothing());
+        EXPECT_TRUE(caught.HasCaught());
+        return;
+    }
+    checkClone(resizable, R"JS(
+        views[0].buffer.resize(12);
+        views[0].length === 2 && views[1].byteLength === 10 && views[2].length === 1
     )JS");
-    v8::ValueSerializer writer(isolate());
-    writer.WriteHeader();
-    ASSERT_TRUE(writer.WriteValue(context, input).FromMaybe(false));
-    auto bytes = writer.Release();
-    std::unique_ptr<uint8_t, decltype(&std::free)> data(bytes.first, &std::free);
-    v8::ValueDeserializer reader(isolate(), data.get(), bytes.second);
-    ASSERT_TRUE(reader.ReadHeader(context).FromMaybe(false));
-    v8::Local<v8::Value> result;
-    ASSERT_TRUE(reader.ReadValue(context).ToLocal(&result));
-    expose("views", result);
-    EXPECT_TRUE(eval(R"JS(
-        views[2].buffer.resize(12);
-        views[0].buffer === views[1].buffer && views[0].length === 2 &&
-        views[1].byteLength === 6 && views[2].length === 2 &&
-        views[3].byteLength === 10 && views[4].length === 1
-    )JS")->BooleanValue(isolate()));
+#if defined(ENABLE_THREADING)
+    checkClone(R"JS(
+        const growable = new SharedArrayBuffer(8, { maxByteLength: 16 });
+        [new Int32Array(growable), new DataView(growable, 2), new Int32Array(growable, 0, 2)]
+    )JS",
+               R"JS(
+        views[0].buffer.grow(12);
+        views[0].length === 3 && views[1].byteLength === 10 && views[2].length === 2
+    )JS");
+#endif
 }
 
 TEST_F(V8CompatSafety, SerializedValuesKeepIdentityAndOwnProperties)
