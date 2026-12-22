@@ -101,6 +101,7 @@ pub type escargot_function_callback = Option<
         out_value: *mut escargot_value,
     ) -> escargot_status,
 >;
+pub type escargot_function_finalizer = Option<unsafe extern "C" fn(data: *mut c_void)>;
 pub type escargot_backing_store_deleter =
     Option<unsafe extern "C" fn(data: *mut c_void, length: usize, callback_data: *mut c_void)>;
 pub type escargot_execute_callback = Option<
@@ -113,6 +114,7 @@ unsafe extern "C" {
     pub fn escargot_finalize() -> escargot_status;
     pub fn escargot_thread_initialize() -> escargot_status;
     pub fn escargot_thread_finalize() -> escargot_status;
+    pub fn escargot_gc() -> escargot_status;
     pub fn escargot_vm_create(
         locale: *const c_char,
         timezone: *const c_char,
@@ -281,6 +283,17 @@ unsafe extern "C" {
         data: *mut c_void,
         out_result: *mut escargot_result,
     ) -> escargot_status;
+    pub fn escargot_function_create_with_finalizer(
+        context: escargot_context,
+        name: *const c_char,
+        name_length: usize,
+        argument_count: u32,
+        constructible: c_int,
+        callback: escargot_function_callback,
+        data: *mut c_void,
+        finalizer: escargot_function_finalizer,
+        out_result: *mut escargot_result,
+    ) -> escargot_status;
     pub fn escargot_object_template_create(out_template: *mut escargot_template)
         -> escargot_status;
     pub fn escargot_function_template_create(
@@ -291,6 +304,17 @@ unsafe extern "C" {
         constructible: c_int,
         callback: escargot_function_callback,
         data: *mut c_void,
+        out_template: *mut escargot_template,
+    ) -> escargot_status;
+    pub fn escargot_function_template_create_with_finalizer(
+        context: escargot_context,
+        name: *const c_char,
+        name_length: usize,
+        argument_count: u32,
+        constructible: c_int,
+        callback: escargot_function_callback,
+        data: *mut c_void,
+        finalizer: escargot_function_finalizer,
         out_template: *mut escargot_template,
     ) -> escargot_status;
     pub fn escargot_template_set(
@@ -415,6 +439,10 @@ mod tests {
         .unwrap_or(ESCARGOT_INTERNAL_ERROR)
     }
 
+    unsafe extern "C" fn count_release(data: *mut c_void) {
+        unsafe { *data.cast::<u32>() += 1 };
+    }
+
     #[test]
     fn raw_callback_round_trip_uses_the_c_abi() {
         unsafe {
@@ -463,9 +491,77 @@ mod tests {
             assert_eq!(answer, 42.0);
             escargot_result_release(result);
             escargot_result_release(function);
+
+            // One finalizer per creation function, both released by the VM.
+            let mut releases = [0u32; 2];
+            let releases = releases.as_mut_ptr();
+            let mut function = ptr::null_mut();
+            assert_eq!(
+                escargot_function_create_with_finalizer(
+                    context,
+                    c"f".as_ptr(),
+                    1,
+                    0,
+                    0,
+                    Some(add_offset),
+                    releases.cast(),
+                    Some(count_release),
+                    &mut function
+                ),
+                ESCARGOT_OK
+            );
+            let mut template = ptr::null_mut();
+            assert_eq!(
+                escargot_function_template_create_with_finalizer(
+                    context,
+                    c"t".as_ptr(),
+                    1,
+                    0,
+                    0,
+                    Some(add_offset),
+                    releases.add(1).cast(),
+                    Some(count_release),
+                    &mut template
+                ),
+                ESCARGOT_OK
+            );
+            // The host still holds the global object, and through it the function.
+            // Only destroying the VM can release its data.
+            let global = escargot_context_get_global(context);
+            let mut reference = ptr::null_mut();
+            assert_eq!(
+                escargot_reference_create(global, &mut reference),
+                ESCARGOT_OK
+            );
+            let mut key = ptr::null_mut();
+            assert_eq!(
+                escargot_string_create_utf8(c"f".as_ptr(), 1, &mut key),
+                ESCARGOT_OK
+            );
+            let mut set = ptr::null_mut();
+            assert_eq!(
+                escargot_object_set_property(
+                    context,
+                    global,
+                    key,
+                    escargot_result_value(function),
+                    &mut set
+                ),
+                ESCARGOT_OK
+            );
+            escargot_result_release(set);
+            escargot_result_release(function);
+            assert_eq!(escargot_gc(), ESCARGOT_OK);
+            assert_eq!([*releases, *releases.add(1)], [0, 0]);
             assert_eq!(escargot_context_destroy(context), ESCARGOT_OK);
             assert_eq!(escargot_vm_destroy(vm), ESCARGOT_OK);
+            assert_eq!([*releases, *releases.add(1)], [1, 1]);
+            escargot_template_release(template);
+            assert_eq!(escargot_finalize(), ESCARGOT_INVALID_STATE);
+            escargot_reference_release(reference);
+            // The final collection must not release the data again.
             assert_eq!(escargot_finalize(), ESCARGOT_OK);
+            assert_eq!([*releases, *releases.add(1)], [1, 1]);
         }
     }
 }

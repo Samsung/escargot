@@ -6493,6 +6493,236 @@ TEST(CAPI, CallbackReentryAndLifetime)
     EXPECT_EQ(escargot_context_destroy(ctx), ESCARGOT_OK);
     EXPECT_EQ(escargot_vm_destroy(instance), ESCARGOT_OK);
 }
+
+static escargot_status returnUndefinedCallback(escargot_context, escargot_value, size_t, const escargot_value*, escargot_value, void*, escargot_value*)
+{
+    return ESCARGOT_OK;
+}
+
+static void countRelease(void* data)
+{
+    ++*static_cast<int*>(data);
+}
+
+class CAPIFinalizer : public testing::Test {
+protected:
+    void SetUp() override
+    {
+        ASSERT_EQ(escargot_vm_create(nullptr, nullptr, &m_vm), ESCARGOT_OK);
+        ASSERT_EQ(escargot_context_create(m_vm, &m_context), ESCARGOT_OK);
+    }
+    void TearDown() override
+    {
+        if (m_vm)
+            destroyVM();
+    }
+    void destroyVM()
+    {
+        EXPECT_EQ(escargot_context_destroy(m_context), ESCARGOT_OK);
+        EXPECT_EQ(escargot_vm_destroy(m_vm), ESCARGOT_OK);
+        m_vm = nullptr;
+    }
+    static void collect()
+    {
+        for (size_t i = 0; i < 5; ++i)
+            EXPECT_EQ(escargot_gc(), ESCARGOT_OK);
+    }
+
+    escargot_vm m_vm = nullptr;
+    escargot_context m_context = nullptr;
+};
+
+TEST_F(CAPIFinalizer, FunctionIsReleasedOnceByGCOrVMDestroy)
+{
+    int held = 0;
+    escargot_result heldFunction = nullptr;
+    ASSERT_EQ(escargot_function_create_with_finalizer(m_context, "held", 4, 0, 0, returnUndefinedCallback, &held, countRelease, &heldFunction), ESCARGOT_OK);
+    // Stack scanning is conservative, so GC may miss a few of these.
+    std::vector<int> dropped(200);
+    for (auto& count : dropped) {
+        escargot_result function = nullptr;
+        ASSERT_EQ(escargot_function_create_with_finalizer(m_context, "f", 1, 0, 0, returnUndefinedCallback, &count, countRelease, &function), ESCARGOT_OK);
+        escargot_result_release(function);
+    }
+    collect();
+    EXPECT_EQ(held, 0);
+    EXPECT_GT(std::count(dropped.begin(), dropped.end(), 1), 100);
+
+    destroyVM();
+    EXPECT_EQ(held, 1);
+    EXPECT_EQ(std::count(dropped.begin(), dropped.end(), 1), 200);
+
+    escargot_result_release(heldFunction);
+    collect();
+    EXPECT_EQ(held, 1);
+    EXPECT_EQ(std::count(dropped.begin(), dropped.end(), 1), 200);
+}
+
+TEST_F(CAPIFinalizer, FunctionOfHostOwnedVMIsReleasedByGC)
+{
+    std::vector<int> dropped(200);
+    for (auto& count : dropped) {
+        escargot_result function = nullptr;
+        ASSERT_EQ(escargot_function_create_with_finalizer(CAPI::toC(g_context.get()), "f", 1, 0, 0, returnUndefinedCallback, &count, countRelease, &function), ESCARGOT_OK);
+        escargot_result_release(function);
+    }
+    collect();
+    EXPECT_GT(std::count(dropped.begin(), dropped.end(), 1), 100);
+    EXPECT_EQ(std::count_if(dropped.begin(), dropped.end(), [](int count) { return count > 1; }), 0);
+    // Later collections write to the counters of functions GC missed so far.
+    static std::vector<int> keepAlive;
+    keepAlive.swap(dropped);
+}
+
+TEST_F(CAPIFinalizer, TemplateSharesDataWithItsInstances)
+{
+    escargot_context second = nullptr;
+    ASSERT_EQ(escargot_context_create(m_vm, &second), ESCARGOT_OK);
+    std::vector<int> counts(100);
+    std::vector<escargot_result> instances;
+    for (auto& count : counts) {
+        escargot_template templ = nullptr;
+        ASSERT_EQ(escargot_function_template_create_with_finalizer(m_context, "t", 1, 0, 0, returnUndefinedCallback, &count, countRelease, &templ), ESCARGOT_OK);
+        for (auto context : { m_context, second }) {
+            escargot_result instance = nullptr;
+            ASSERT_EQ(escargot_template_instantiate(context, templ, &instance), ESCARGOT_OK);
+            instances.push_back(instance);
+        }
+        escargot_template_release(templ);
+    }
+    // Instances keep data alive without the template handle.
+    collect();
+    EXPECT_EQ(std::count(counts.begin(), counts.end(), 0), 100);
+    for (auto instance : instances)
+        escargot_result_release(instance);
+    collect();
+    EXPECT_EQ(std::count_if(counts.begin(), counts.end(), [](int count) { return count > 1; }), 0);
+
+    EXPECT_EQ(escargot_context_destroy(second), ESCARGOT_OK);
+    destroyVM();
+    EXPECT_EQ(std::count(counts.begin(), counts.end(), 1), 100);
+    collect();
+    EXPECT_EQ(std::count(counts.begin(), counts.end(), 1), 100);
+}
+
+TEST_F(CAPIFinalizer, InstantiatedTemplateIsReleasedAfterContextDestroy)
+{
+    // One context per template, because GC may miss a few contexts.
+    std::vector<int> counts(20);
+    std::vector<escargot_context> contexts;
+    for (auto& count : counts) {
+        escargot_context context = nullptr;
+        ASSERT_EQ(escargot_context_create(m_vm, &context), ESCARGOT_OK);
+        contexts.push_back(context);
+        escargot_template templ = nullptr;
+        ASSERT_EQ(escargot_function_template_create_with_finalizer(context, "t", 1, 0, 0, returnUndefinedCallback, &count, countRelease, &templ), ESCARGOT_OK);
+        escargot_result instance = nullptr;
+        ASSERT_EQ(escargot_template_instantiate(context, templ, &instance), ESCARGOT_OK);
+        escargot_result_release(instance);
+        escargot_template_release(templ);
+    }
+    // Each context still caches its instance.
+    collect();
+    EXPECT_EQ(std::count(counts.begin(), counts.end(), 0), 20);
+    for (auto context : contexts)
+        EXPECT_EQ(escargot_context_destroy(context), ESCARGOT_OK);
+    collect();
+    EXPECT_GT(std::count(counts.begin(), counts.end(), 1), 10);
+    destroyVM();
+    EXPECT_EQ(std::count(counts.begin(), counts.end(), 1), 20);
+}
+
+TEST_F(CAPIFinalizer, InstanceInAnotherVMThrowsAfterRelease)
+{
+    int count = 0;
+    auto other = CAPI::toC(g_context.get());
+    escargot_template templ = nullptr;
+    ASSERT_EQ(escargot_function_template_create_with_finalizer(m_context, "t", 1, 0, 0, returnUndefinedCallback, &count, countRelease, &templ), ESCARGOT_OK);
+    escargot_result instance = nullptr, call = nullptr;
+    ASSERT_EQ(escargot_template_instantiate(other, templ, &instance), ESCARGOT_OK);
+    EXPECT_EQ(escargot_function_call(other, escargot_result_value(instance), escargot_value_undefined(), 0, nullptr, &call), ESCARGOT_OK);
+    escargot_result_release(call);
+
+    destroyVM();
+    EXPECT_EQ(count, 1);
+    ASSERT_EQ(escargot_function_call(other, escargot_result_value(instance), escargot_value_undefined(), 0, nullptr, &call), ESCARGOT_PENDING_EXCEPTION);
+    escargot_result text = nullptr;
+    ASSERT_EQ(escargot_value_to_string(other, escargot_result_exception(call), &text), ESCARGOT_OK);
+    EXPECT_EQ(CAPI::fromC(escargot_result_value(text))->asString()->toStdUTF8String(), "TypeError: Native callback was released");
+    escargot_result_release(text);
+    escargot_result_release(call);
+    escargot_result_release(instance);
+    escargot_template_release(templ);
+}
+
+TEST_F(CAPIFinalizer, FailedCreationLeavesDataToCaller)
+{
+    int count = 0;
+    escargot_result function = nullptr;
+    escargot_template templ = nullptr;
+    EXPECT_EQ(escargot_function_create_with_finalizer(nullptr, "f", 1, 0, 0, returnUndefinedCallback, &count, countRelease, &function), ESCARGOT_INVALID_ARGUMENT);
+    EXPECT_EQ(escargot_function_create_with_finalizer(m_context, "f", 1, 0, 0, nullptr, &count, countRelease, &function), ESCARGOT_INVALID_ARGUMENT);
+    EXPECT_EQ(escargot_function_create_with_finalizer(m_context, "f", 1, 0, 0, returnUndefinedCallback, &count, nullptr, &function), ESCARGOT_INVALID_ARGUMENT);
+    EXPECT_EQ(escargot_function_create_with_finalizer(m_context, "f", 1, 0, 0, returnUndefinedCallback, &count, countRelease, nullptr), ESCARGOT_INVALID_ARGUMENT);
+    EXPECT_EQ(escargot_function_template_create_with_finalizer(m_context, nullptr, 1, 0, 0, returnUndefinedCallback, &count, countRelease, &templ), ESCARGOT_INVALID_ARGUMENT);
+    EXPECT_EQ(escargot_function_template_create_with_finalizer(m_context, "f", 1, 0, 0, returnUndefinedCallback, &count, nullptr, &templ), ESCARGOT_INVALID_ARGUMENT);
+    EXPECT_EQ(function, nullptr);
+    EXPECT_EQ(templ, nullptr);
+    collect();
+    destroyVM();
+    EXPECT_EQ(count, 0);
+}
+
+TEST_F(CAPIFinalizer, ReferenceCycleIsReleasedByVMDestroy)
+{
+    struct Data {
+        escargot_reference global = nullptr;
+        int count = 0;
+    } data;
+    // data -> global object -> function -> data
+    auto global = escargot_context_get_global(m_context);
+    ASSERT_EQ(escargot_reference_create(global, &data.global), ESCARGOT_OK);
+    escargot_result function = nullptr;
+    ASSERT_EQ(escargot_function_create_with_finalizer(m_context, "f", 1, 0, 0, returnUndefinedCallback, &data, [](void* data) { ++static_cast<Data*>(data)->count; }, &function), ESCARGOT_OK);
+    escargot_value key = nullptr;
+    ASSERT_EQ(escargot_string_create_utf8("f", 1, &key), ESCARGOT_OK);
+    escargot_result set = nullptr;
+    ASSERT_EQ(escargot_object_set_property(m_context, global, key, escargot_result_value(function), &set), ESCARGOT_OK);
+    escargot_result_release(set);
+    escargot_result_release(function);
+
+    collect();
+    EXPECT_EQ(data.count, 0);
+    destroyVM();
+    EXPECT_EQ(data.count, 1);
+    escargot_reference_release(data.global);
+    collect();
+    EXPECT_EQ(data.count, 1);
+}
+
+TEST_F(CAPIFinalizer, DataStaysAliveDuringItsOwnCall)
+{
+    int count = 0;
+    escargot_result function = nullptr;
+    ASSERT_EQ(escargot_function_create_with_finalizer(m_context, "once", 4, 0, 0, [](escargot_context context, escargot_value, size_t, const escargot_value*, escargot_value, void* data, escargot_value*) -> escargot_status {
+            escargot_result removed = nullptr;
+            EXPECT_EQ(escargot_context_eval(context, "delete globalThis.once", 22, "", 0, &removed), ESCARGOT_OK);
+            escargot_result_release(removed);
+            collect();
+            EXPECT_EQ(*static_cast<int*>(data), 0);
+            return ESCARGOT_OK; }, &count, countRelease, &function), ESCARGOT_OK);
+    escargot_value key = nullptr;
+    ASSERT_EQ(escargot_string_create_utf8("once", 4, &key), ESCARGOT_OK);
+    escargot_result result = nullptr;
+    ASSERT_EQ(escargot_object_set_property(m_context, escargot_context_get_global(m_context), key, escargot_result_value(function), &result), ESCARGOT_OK);
+    escargot_result_release(result);
+    escargot_result_release(function);
+    ASSERT_EQ(escargot_context_eval(m_context, "once()", 6, "", 0, &result), ESCARGOT_OK);
+    escargot_result_release(result);
+    destroyVM();
+    EXPECT_EQ(count, 1);
+}
+
 TEST(CAPI, TemplatesAndBackingStores)
 {
     escargot_template templ = nullptr;

@@ -79,6 +79,10 @@ ESCARGOT_C_EXPORT escargot_status ESCARGOT_C_CALL escargot_initialize(void);
 ESCARGOT_C_EXPORT escargot_status ESCARGOT_C_CALL escargot_finalize(void);
 ESCARGOT_C_EXPORT escargot_status ESCARGOT_C_CALL escargot_thread_initialize(void);
 ESCARGOT_C_EXPORT escargot_status ESCARGOT_C_CALL escargot_thread_finalize(void);
+/* Runs a full collection of the calling thread's heap, which all its VMs share.
+ * Finalizers of unreachable objects can run before it returns. The native stack
+ * is scanned conservatively, so a dead object can survive a collection. */
+ESCARGOT_C_EXPORT escargot_status ESCARGOT_C_CALL escargot_gc(void);
 ESCARGOT_C_EXPORT escargot_status ESCARGOT_C_CALL escargot_vm_create(const char* locale, const char* timezone, escargot_vm* out_vm);
 ESCARGOT_C_EXPORT escargot_status ESCARGOT_C_CALL escargot_vm_destroy(escargot_vm vm);
 ESCARGOT_C_EXPORT escargot_status ESCARGOT_C_CALL escargot_context_create(escargot_vm vm, escargot_context* out_context);
@@ -143,16 +147,36 @@ ESCARGOT_C_EXPORT escargot_status ESCARGOT_C_CALL escargot_function_construct(es
 
 /* Synchronous callbacks only. Return OK with a value (NULL means undefined),
  * or PENDING_EXCEPTION with the exception value in out_value. Never unwind
- * through this callback. The host keeps data alive while the function is
- * reachable. Callback values are borrowed for the duration of the call. */
+ * through this callback. Callback values are borrowed for the duration of the
+ * call. The host keeps data alive while the function is reachable, or passes
+ * a finalizer to the *_with_finalizer variants to learn when to release it. */
 typedef escargot_status(ESCARGOT_C_CALL* escargot_function_callback)(escargot_context context, escargot_value receiver, size_t argc, const escargot_value* argv, escargot_value new_target, void* data, escargot_value* out_value);
 ESCARGOT_C_EXPORT escargot_status ESCARGOT_C_CALL escargot_function_create(escargot_context context, const char* name, size_t name_length, uint32_t argument_count, int constructible, escargot_function_callback callback, void* data, escargot_result* out_result);
+/* Releases the data of a callback. If creation returns anything other than
+ * ESCARGOT_OK, the caller still owns data and the finalizer never runs. After
+ * ESCARGOT_OK it runs exactly once, on the thread that created the function:
+ * when GC finds the function unreachable, or in escargot_vm_destroy if that
+ * comes first. For a VM owned by a C++ host, runtime finalization is the
+ * latest point. GC can run it inside any engine call that allocates, so do not
+ * call the engine or unwind from it; to release engine handles, queue data and
+ * release them later. GC never releases data that holds a strong reference from
+ * which the function is reachable, such as its global object. Do not call the
+ * function after its VM was destroyed. */
+typedef void(ESCARGOT_C_CALL* escargot_function_finalizer)(void* data);
+ESCARGOT_C_EXPORT escargot_status ESCARGOT_C_CALL escargot_function_create_with_finalizer(escargot_context context, const char* name, size_t name_length, uint32_t argument_count, int constructible, escargot_function_callback callback, void* data, escargot_function_finalizer finalizer, escargot_result* out_result);
 
 /* Templates are owned handles. Do not modify them after instantiation. They
  * preserve per-context function identity for V8-style template adapters. */
 typedef struct escargot_template__* escargot_template;
 ESCARGOT_C_EXPORT escargot_status ESCARGOT_C_CALL escargot_object_template_create(escargot_template* out_template);
 ESCARGOT_C_EXPORT escargot_status ESCARGOT_C_CALL escargot_function_template_create(escargot_context context, const char* name, size_t name_length, uint32_t argument_count, int constructible, escargot_function_callback callback, void* data, escargot_template* out_template);
+/* data is shared by the template and every function instantiated from it, so
+ * GC runs the finalizer once, after all of them became unreachable. A context
+ * caches the template and its function once instantiated, so releasing the
+ * handles is not enough; every such context has to be destroyed as well.
+ * Destroying the VM of context releases data even if the template or instances
+ * in other VMs are still live. Calling such an instance throws a TypeError. */
+ESCARGOT_C_EXPORT escargot_status ESCARGOT_C_CALL escargot_function_template_create_with_finalizer(escargot_context context, const char* name, size_t name_length, uint32_t argument_count, int constructible, escargot_function_callback callback, void* data, escargot_function_finalizer finalizer, escargot_template* out_template);
 ESCARGOT_C_EXPORT escargot_status ESCARGOT_C_CALL escargot_template_set(escargot_template target, escargot_value key, escargot_value value, int writable, int enumerable, int configurable);
 ESCARGOT_C_EXPORT escargot_status ESCARGOT_C_CALL escargot_template_set_template(escargot_template target, escargot_value key, escargot_template value, int writable, int enumerable, int configurable);
 ESCARGOT_C_EXPORT escargot_status ESCARGOT_C_CALL escargot_template_instantiate(escargot_context context, escargot_template target, escargot_result* out_result);
