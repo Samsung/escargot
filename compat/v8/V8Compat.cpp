@@ -7210,6 +7210,7 @@ Context::Scope::~Scope()
 
 Script::Script(Escargot::ScriptRef* script)
     : m_script(script)
+    , m_code(Escargot::V8Operations::scriptCode(script).get())
 {
 }
 
@@ -7234,7 +7235,7 @@ const void* Script::identity() const
 
 Data* Script::clone() const
 {
-    return m_function.get() ? new Script(m_script.get(), m_function.get()) : new Script(m_script.get());
+    return new Script(m_script.get(), m_function.get(), m_code.get());
 }
 
 MaybeLocal<Script> Script::Compile(Local<Context> context, Local<String> source,
@@ -7315,11 +7316,11 @@ MaybeLocal<Value> Script::Run(Local<Context> context)
         auto argument = Undefined(owner()).As<Value>();
         return owner()->makeLocal<Function>(function)->Call(context, context->Global(), 1, &argument);
     }
-    // A bound script keeps its creation realm, including after its initial
-    // bytecode has been discarded and the source must be compiled again.
+    // A bound script always runs in its creation realm.
     if (m_script.get()->context() != context->escargotContext())
         context = owner()->makeLocal<Context>(owner(), m_script.get()->context());
-    if (m_script.get()->isExecuted()) {
+    Escargot::OptionalRef<Escargot::ByteCodeBlock> code = m_code.get();
+    if (!code) {
         auto origin = detail::scriptOrigin(owner(), m_script.get());
         Local<Script> fresh;
         if (!CompileSource(context, m_script.get()->source(), &origin).ToLocal(&fresh))
@@ -7331,10 +7332,7 @@ MaybeLocal<Value> Script::Run(Local<Context> context)
     Escargot::V8Activity activity(context->GetIsolate()->escargotVM(), Escargot::V8Activity::Kind::Execute);
     auto result = Escargot::Evaluator::executeWithDeferredSource(
         context->escargotContext(),
-        [](Escargot::ExecutionStateRef* state, Escargot::ScriptRef* script) {
-            return script->execute(state);
-        },
-        m_script.get());
+        Escargot::V8Operations::runScript, m_script.get(), code.value());
     if (!result.isSuccessful()) {
         context->GetIsolate()->setException(result);
         return {};

@@ -377,6 +377,9 @@ private:
 class InterpretedCodeBlock : public CodeBlock {
     friend class CodeBlockScopeCache;
     friend class ScriptParser;
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+#endif
     friend int getValidValueInInterpretedCodeBlock(void* ptr, GC_mark_pair* arr);
     friend void initializeCustomAllocators();
 #if defined(ENABLE_CODE_CACHE)

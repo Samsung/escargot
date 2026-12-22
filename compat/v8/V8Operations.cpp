@@ -2057,6 +2057,22 @@ Optional<String*> V8HostHooks::boundScriptSource(Object* function)
     return {};
 }
 
+OptionalRef<ByteCodeBlock> V8Operations::scriptCode(ScriptRef* script)
+{
+    return toImpl(script)->topCodeBlock()->byteCodeBlock();
+}
+
+ValueRef* V8Operations::runScript(ExecutionStateRef* state, ScriptRef* script, ByteCodeBlock* code)
+{
+    // Script::execute normally detaches the program after a successful run.
+    // Reattach it only for the duration of another call on this bound script.
+    auto* top = toImpl(script)->topCodeBlock();
+    ASSERT(code->codeBlock() == top);
+    if (!top->byteCodeBlock())
+        top->m_byteCodeBlock = code;
+    return script->execute(state);
+}
+
 OptionalRef<ValueRef> V8Operations::scriptFunction(ScriptRef* script, bool create)
 {
     auto* native = toImpl(script);

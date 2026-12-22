@@ -19,6 +19,7 @@
 
 namespace Escargot {
 
+class ByteCodeBlock;
 class ObjectTemplateAccess;
 class V8ShapeRef;
 struct WASMModuleData;
@@ -97,6 +98,8 @@ public:
         OptionalRef<ValueRef> sourceMap;
         OptionalRef<ValueVectorRef> hostOptions;
     };
+    static OptionalRef<ByteCodeBlock> scriptCode(ScriptRef* script);
+    static ValueRef* runScript(ExecutionStateRef* state, ScriptRef* script, ByteCodeBlock* code);
     static OptionalRef<ValueRef> scriptFunction(ScriptRef* script, bool create);
     static ScriptInfo scriptInfo(ScriptRef* script);
     static void setScriptInfo(ScriptRef* script, const ScriptInfo& info);

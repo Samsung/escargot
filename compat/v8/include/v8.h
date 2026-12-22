@@ -31,6 +31,7 @@
 #include <vector>
 
 namespace Escargot {
+class ByteCodeBlock;
 class V8ShapeRef;
 struct WASMModuleData;
 } // namespace Escargot
@@ -3355,14 +3356,20 @@ public:
     explicit Script(Escargot::ScriptRef* script);
     bool IsValue() const override { return true; }
     Optional<Value*> valueView() override;
-    Script(Escargot::OptionalRef<Escargot::ScriptRef> script, Escargot::ValueRef* function)
+    Script(Escargot::OptionalRef<Escargot::ScriptRef> script, Escargot::OptionalRef<Escargot::ValueRef> function,
+           Escargot::OptionalRef<Escargot::ByteCodeBlock> code = {})
         : m_script(script.get())
-        , m_function(function)
+        , m_function(function.get())
+        , m_code(code.get())
     {
     }
     Optional<detail::StoredField*> storeField() const override
     {
-        return detail::StoredField::create([script = Escargot::OptionalRef<Escargot::ScriptRef>(m_script.get()), function = internal::Optional<Escargot::ValueRef*>(m_function.get())] { return new Script(script, function.unwrap()); });
+        return detail::StoredField::create([script = Escargot::OptionalRef<Escargot::ScriptRef>(m_script.get()),
+                                            function = Escargot::OptionalRef<Escargot::ValueRef>(m_function.get()),
+                                            code = Escargot::OptionalRef<Escargot::ByteCodeBlock>(m_code.get())] {
+            return new Script(script, function, code);
+        });
     }
     Data* clone() const override;
     const void* identity() const override;
@@ -3390,6 +3397,9 @@ private:
     friend class UnboundScript;
     mutable Escargot::PersistentRefHolder<Escargot::ScriptRef> m_script;
     mutable Escargot::PersistentRefHolder<Escargot::ValueRef> m_function;
+    // Keep the compiled program with its bound handles, independently of
+    // the source retained by functions that outlive those handles.
+    mutable Escargot::PersistentRefHolder<Escargot::ByteCodeBlock> m_code;
 };
 
 class UnboundScript : public Data {

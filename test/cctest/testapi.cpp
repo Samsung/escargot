@@ -10996,6 +10996,35 @@ TEST_F(V8CompatSafety, UnboundScriptsKeepOriginWhenRebound)
     }
 }
 
+TEST_F(V8CompatSafety, BoundScriptsReuseTemplateSitesAndRecreateDeclarations)
+{
+    v8::Global<v8::Script> saved;
+    {
+        v8::HandleScope handles(isolate());
+        auto source = str("function tag(strings) { return strings }"
+                          "var old = globalThis.previous, site = tag`value`;"
+                          "globalThis.previous = {site, tag};"
+                          "[!!old && old.site === site, !!old && old.tag === tag]");
+        auto script = v8::Script::Compile(context, source).ToLocalChecked();
+        EXPECT_EQ("false,false", text(script->Run(context).ToLocalChecked()));
+        saved.Reset(isolate(), script);
+    }
+    isolate()->LowMemoryNotification();
+    auto other = v8::Context::New(isolate());
+    auto script = saved.Get(isolate());
+    saved.Reset();
+    EXPECT_EQ("true,false", text(script->Run(other).ToLocalChecked()));
+    EXPECT_TRUE(other->Global()->Get(other, str("previous")).ToLocalChecked()->IsUndefined());
+    EXPECT_EQ("true,false", text(script->Run(context).ToLocalChecked()));
+
+    auto lexical = v8::Script::Compile(context, str("let onlyOnce = 7; onlyOnce")).ToLocalChecked();
+    EXPECT_EQ("7", text(lexical->Run(context).ToLocalChecked()));
+    v8::TryCatch caught(isolate());
+    EXPECT_TRUE(lexical->Run(context).IsEmpty());
+    ASSERT_TRUE(caught.HasCaught());
+    EXPECT_EQ(0u, text(caught.Exception()).find("SyntaxError"));
+}
+
 TEST_F(V8CompatSafety, FunctionScriptRebindsOnlyTheFunctionInTheTargetContext)
 {
     auto source = str("globalThis.originalOnly = true; (function read() { return this.answer; })");
@@ -12840,6 +12869,8 @@ TEST_F(V8CompatSafety, CodeEventsReportScriptAndLazyBytecodeToLiveHandlers)
     ASSERT_EQ(3u, first.events.size());
     EXPECT_EQ("Function ceventsLazy 4:21", first.events[1]);
     EXPECT_EQ("Function ceventsAfter 3:25", first.events[2]);
+    EXPECT_EQ("42", text(script->Run(context).ToLocalChecked()));
+    EXPECT_EQ(3u, first.events.size());
     EXPECT_EQ(1u, once.events.size());
     first.Disable();
     first.Disable();
