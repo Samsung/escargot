@@ -2761,6 +2761,7 @@ public:
         detail::PointerField<std::remove_pointer_t<CounterLookupCallback>> counter_lookup_callback;
         detail::PointerField<std::remove_pointer_t<CreateHistogramCallback>> create_histogram_callback;
         detail::PointerField<std::remove_pointer_t<AddHistogramSampleCallback>> add_histogram_sample_callback;
+        detail::PointerField<CppHeap> cpp_heap;
         detail::PointerField<ArrayBuffer::Allocator> array_buffer_allocator;
         std::shared_ptr<ArrayBuffer::Allocator> array_buffer_allocator_shared;
     };
@@ -2975,6 +2976,12 @@ public:
     void SetEmbedderHeapTracer(EmbedderHeapTracer* tracer);
     void SetEmbedderRootsHandler(EmbedderRootsHandler* handler);
     EmbedderHeapTracer* GetEmbedderHeapTracer() const;
+
+    using ReleaseCppHeapCallback = void (*)(std::unique_ptr<CppHeap>);
+    void SetReleaseCppHeapCallbackForTesting(ReleaseCppHeapCallback callback);
+    void AttachCppHeap(CppHeap* heap);
+    void DetachCppHeap();
+    CppHeap* GetCppHeap() const;
     bool InContext() const;
     bool AddMessageListener(MessageCallback callback, Local<Value> data = {});
     bool AddMessageListenerWithErrorLevel(MessageCallback callback, int levels, Local<Value> data = {});
@@ -3036,6 +3043,11 @@ public:
     static Escargot::ValueRef* checkGeneratedSource(Escargot::ExecutionStateRef* state, Escargot::ValueRef* input, bool function, bool codeLike);
 
 private:
+    friend class TracedGlobalBase;
+    friend class CppHeap;
+    bool tracesCppHandle(const TracedGlobalBase* handle) const;
+    void updateCppHandles(const void* address, size_t size, size_t registrations);
+    void refreshTracedHandles();
     Isolate();
     void initializeVM(Optional<Escargot::VMInstanceRef*> vm);
     ~Isolate();
@@ -4512,7 +4524,7 @@ public:
             return;
         // Immediate values cannot be targets of disappearing links.
         bool weak = value.value()->isStoredInHeap()
-            && (tracing || m_finalizer.has_value());
+            && (tracing || m_finalizer.has_value() || (m_isolate && m_isolate.value()->tracesCppHandle(this)));
         if (weak && !m_weakened) {
             m_value->setWeakReference();
             m_weakened = true;

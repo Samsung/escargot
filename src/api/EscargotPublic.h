@@ -262,6 +262,11 @@ public:
         virtual ~GCMarkingContext() = default;
         virtual bool isMarked(ValueRef* value) const = 0;
         virtual void mark(ValueRef* value) = 0;
+
+        // Native objects allocated by gcMalloc or gcMallocAtomic are not
+        // tagged JS values. Use their allocation address without decoding it.
+        virtual bool isMarkedAllocation(const void* object) const = 0;
+        virtual void markAllocation(void* object) = 0;
     };
     class GCMarkingListener {
     public:

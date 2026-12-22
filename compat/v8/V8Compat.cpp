@@ -7,6 +7,7 @@
  */
 
 #include "V8CompatInternal.h"
+#include "v8-cppgc.h"
 #include "V8Statistics.h"
 #include "v8-profiler.h"
 #include "v8-metrics.h"
@@ -597,6 +598,8 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         // An incremental mark can be abandoned and restarted. Finish the old
         // embedder session before dropping its visited set.
         markEnd(data);
+        if (self->cppHeap)
+            self->cppHeap.value()->markStart();
         if (self->collecting || (g_currentIsolate && g_currentIsolate.value()->m_impl.get() == self)) {
             auto id = metrics::Recorder::ContextId::Empty();
             if (self->metrics.delivery && self->currentContext)
@@ -700,6 +703,8 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
 
     void trace(Escargot::Memory::GCMarkingContext& context) override
     {
+        if (cppHeap)
+            cppHeap.value()->trace(context);
         if (!embedderHeapTracer.has_value()) {
             return;
         }
@@ -807,6 +812,9 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
     Escargot::PersistentRefHolder<Escargot::ValueRef> exception;
     ExceptionInfo exceptionInfo;
     Optional<EmbedderHeapTracer*> embedderHeapTracer;
+    std::unique_ptr<CppHeap> ownedCppHeap;
+    Optional<CppHeap*> cppHeap;
+    Optional<ReleaseCppHeapCallback> releaseCppHeap;
     Optional<EmbedderRootsHandler*> rootsHandler;
     bool checkingRoots = false;
     std::vector<TracedGlobalBase*> tracedGlobals;
@@ -3839,6 +3847,14 @@ void Isolate::Deinitialize()
         m_impl->embedderHeapTracer.value()->isolate_ = nullptr;
         m_impl->embedderHeapTracer.reset();
     }
+    if (m_impl->cppHeap) {
+        m_impl->cppHeap.value()->m_isolate.reset();
+        m_impl->cppHeap.reset();
+        if (m_impl->ownedCppHeap && m_impl->releaseCppHeap)
+            m_impl->releaseCppHeap.value()(std::move(m_impl->ownedCppHeap));
+        else
+            m_impl->ownedCppHeap.reset();
+    }
     Escargot::Memory::removeGCMarkingListener(m_impl.get());
     Escargot::Memory::removeGCEventListener(Escargot::Memory::MARK_START, Impl::markStart, m_impl.get());
     Escargot::Memory::removeGCEventListener(Escargot::Memory::MARK_END, Impl::collectionFinished, m_impl.get());
@@ -3980,6 +3996,11 @@ void Isolate::Initialize(Isolate* isolate, const CreateParams& params)
     if (optimizeForSize) {
         auto* vm = isolate->escargotVM();
         vm->setConfig(vm->config() | static_cast<size_t>(Escargot::VMInstanceRef::ConfigFlag::OptimizeForSize));
+    }
+    if (auto* heap = params.cpp_heap.unwrap()) {
+        isolate->AttachCppHeap(heap);
+        if (isolate->GetCppHeap() == heap)
+            isolate->m_impl->ownedCppHeap.reset(heap);
     }
     if (params.array_buffer_allocator_shared) {
         isolate->m_impl->arrayBufferAllocator = params.array_buffer_allocator_shared;
@@ -5573,6 +5594,69 @@ void Isolate::SetEmbedderHeapTracer(EmbedderHeapTracer* tracer)
     Escargot::Memory::enableGC();
 }
 
+void Isolate::AttachCppHeap(CppHeap* heap)
+{
+    if (m_impl->ownedCppHeap)
+        return;
+    if (m_impl->cppHeap || !heap || !heap->canAttach()) {
+        detail::Failure::api("Isolate::AttachCppHeap", "Expected an unattached C++ heap and an isolate without a C++ heap");
+        return;
+    }
+    heap->m_isolate = this;
+    heap->m_registrations += m_impl->tracedGlobals.size();
+    m_impl->cppHeap = heap;
+    refreshTracedHandles();
+}
+
+void Isolate::DetachCppHeap()
+{
+    if (!m_impl->ownedCppHeap && m_impl->cppHeap) {
+        m_impl->cppHeap.value()->m_isolate.reset();
+        m_impl->cppHeap.reset();
+        refreshTracedHandles();
+    }
+}
+
+bool Isolate::tracesCppHandle(const TracedGlobalBase* handle) const
+{
+    return m_impl->cppHeap && m_impl->cppHeap.value()->contains(handle);
+}
+
+void Isolate::refreshTracedHandles()
+{
+    Escargot::Memory::disableGC();
+    for (auto* handle : m_impl->tracedGlobals)
+        handle->updateTracing(m_impl->embedderHeapTracer.has_value());
+    Escargot::Memory::enableGC();
+}
+
+void Isolate::updateCppHandles(const void* address, size_t size, size_t registrations)
+{
+    // During construction a member's handle is a strong root. Once the
+    // enclosing object can be traced, its Trace method owns those edges.
+    // Registration appends and removal preserves order. Even if a GC
+    // removed older handles, all new members are in this suffix.
+    auto& handles = m_impl->tracedGlobals;
+    Escargot::Memory::disableGC();
+    auto begin = reinterpret_cast<uintptr_t>(address);
+    for (size_t i = handles.size() - std::min(handles.size(), registrations); i < handles.size(); ++i) {
+        auto* handle = handles[i];
+        if (reinterpret_cast<uintptr_t>(handle) - begin < size)
+            handle->updateTracing(true);
+    }
+    Escargot::Memory::enableGC();
+}
+
+CppHeap* Isolate::GetCppHeap() const
+{
+    return m_impl->cppHeap.value_or(nullptr);
+}
+
+void Isolate::SetReleaseCppHeapCallbackForTesting(ReleaseCppHeapCallback callback)
+{
+    m_impl->releaseCppHeap = callback ? Optional<ReleaseCppHeapCallback>(callback) : std::nullopt;
+}
+
 EmbedderHeapTracer* Isolate::GetEmbedderHeapTracer() const
 {
     return m_impl->embedderHeapTracer.value_or(nullptr);
@@ -5698,6 +5782,8 @@ void Isolate::registerTracedGlobal(TracedGlobalBase* handle)
     uintptr_t address = reinterpret_cast<uintptr_t>(handle);
     handle->m_stackRoot = start && address >= std::min(start, current) && address <= std::max(start, current);
     m_impl->tracedGlobals.push_back(handle);
+    if (m_impl->cppHeap)
+        ++m_impl->cppHeap.value()->m_registrations;
     handle->updateTracing(m_impl->embedderHeapTracer.has_value());
 }
 

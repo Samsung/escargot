@@ -29,6 +29,7 @@ using namespace Escargot;
 #endif
 
 #if defined(ESCARGOT_TEST_V8_COMPAT)
+#include "v8-cppgc.h"
 #include "v8-fast-api-calls.h"
 #include "v8-metrics.h"
 #include "v8-profiler.h"
@@ -14446,6 +14447,158 @@ TEST_F(V8CompatSafety, WeakCallbacksRunDuringAllocationDrivenGC)
     EXPECT_EQ(state.firstPasses, 1);
     EXPECT_EQ(state.secondPasses, 1);
     EXPECT_TRUE(weak.IsEmpty());
+}
+
+struct V8CppNode final : public cppgc::GarbageCollected<V8CppNode> {
+    V8CppNode(int& destroyed, int& visits)
+        : destroyed(destroyed)
+        , visits(visits)
+    {
+    }
+
+    V8CppNode(int& destroyed, int& visits, v8::Isolate* isolate, v8::Local<v8::Object> object)
+        : V8CppNode(destroyed, visits)
+    {
+        target.Reset(isolate, object);
+        // The parent cannot be traced until this constructor returns.
+        first = cppgc::MakeGarbageCollected<V8CppNode>(isolate->GetCppHeap()->GetAllocationHandle(), destroyed, visits);
+        isolate->LowMemoryNotification();
+    }
+
+    ~V8CppNode() { ++destroyed; }
+
+    void Trace(cppgc::Visitor* visitor) const
+    {
+        ++visits;
+        visitor->Trace(first);
+        visitor->Trace(target);
+        for (const auto& child : children)
+            visitor->Trace(child);
+    }
+
+    int& destroyed;
+    int& visits;
+    cppgc::Member<V8CppNode> first;
+    std::vector<cppgc::Member<V8CppNode>> children;
+    v8::TracedReference<v8::Object> target;
+};
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+createV8CppGraph(v8::Isolate* isolate, int& destroyed, int& visits)
+{
+    v8::HandleScope handles(isolate);
+    auto context = isolate->GetCurrentContext();
+    auto& allocation = isolate->GetCppHeap()->GetAllocationHandle();
+    auto object = v8::Object::New(isolate);
+    auto* root = cppgc::MakeGarbageCollected<V8CppNode>(allocation, destroyed, visits, isolate, object);
+    v8::Object::Wrap<v8::CppHeapPointerTag::kDefaultTag>(isolate, object, root);
+    auto* tail = root->first.Get();
+    for (size_t i = 2; i < 32; ++i) {
+        auto* next = cppgc::MakeGarbageCollected<V8CppNode>(allocation, destroyed, visits);
+        tail->children.emplace_back(next);
+        tail = next;
+    }
+    tail->children.emplace_back(root);
+    EXPECT_TRUE(context->Global()->Set(context, v8::String::NewFromUtf8Literal(isolate, "cppRoot"), object).FromJust());
+}
+
+TEST_F(V8CompatSafety, CppHeapFollowsNativeMembersAndTracedReferences)
+{
+    int destroyed = 0;
+    int visits = 0;
+    auto platform = v8::platform::NewDefaultPlatform(1);
+    auto heap = v8::CppHeap::Create(platform.get(), v8::CppHeapCreateParams{ {} });
+    ASSERT_TRUE(heap);
+    EXPECT_EQ(isolate()->GetCppHeap(), nullptr);
+    isolate()->AttachCppHeap(heap.get());
+    EXPECT_EQ(isolate()->GetCppHeap(), heap.get());
+    createV8CppGraph(isolate(), destroyed, visits);
+    collectV8WeakObjects(isolate());
+    EXPECT_GE(visits, 32);
+    EXPECT_EQ(destroyed, 0);
+    eval("delete globalThis.cppRoot");
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(destroyed, 32);
+    isolate()->DetachCppHeap();
+    EXPECT_EQ(isolate()->GetCppHeap(), nullptr);
+    heap->Terminate();
+    EXPECT_EQ(destroyed, 32);
+}
+
+TEST_F(V8CompatSafety, CppHeapCreatedWithIsolateIsReleasedExactlyOnce)
+{
+    int destroyed = 0;
+    int visits = 0;
+    auto platform = v8::platform::NewDefaultPlatform(1);
+    auto heap = v8::CppHeap::Create(platform.get(), v8::CppHeapCreateParams{ {} });
+    v8::Isolate::CreateParams params;
+    ASSERT_TRUE(heap);
+    auto* expected = heap.get();
+    params.cpp_heap = heap.release();
+    std::unique_ptr<v8::Isolate, DisposeIsolate> child(v8::Isolate::New(params));
+    child->DetachCppHeap();
+    EXPECT_EQ(child->GetCppHeap(), expected);
+    static int releases;
+    releases = 0;
+    child->SetReleaseCppHeapCallbackForTesting([](std::unique_ptr<v8::CppHeap> owned) {
+        ++releases;
+        owned->Terminate();
+    });
+    {
+        v8::Isolate::Scope scope(child.get());
+        v8::HandleScope handles(child.get());
+        auto context = v8::Context::New(child.get());
+        v8::Context::Scope current(context);
+        createV8CppGraph(child.get(), destroyed, visits);
+        EXPECT_EQ(destroyed, 0);
+    }
+    child.reset();
+    EXPECT_EQ(releases, 1);
+    EXPECT_EQ(destroyed, 32);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(destroyed, 32);
+}
+
+TEST_F(V8CompatSafety, CppHeapTerminationDrainsNewAllocationsOnce)
+{
+    struct Parent final : cppgc::GarbageCollected<Parent> {
+        Parent(v8::CppHeap& heap, int& destroyed, int& visits)
+            : heap(heap)
+            , destroyed(destroyed)
+            , visits(visits)
+        {
+        }
+
+        ~Parent()
+        {
+            ++destroyed;
+            heap.Terminate();
+            cppgc::MakeGarbageCollected<V8CppNode>(heap.GetAllocationHandle(), destroyed, visits);
+        }
+
+        void Trace(cppgc::Visitor*) const {}
+
+        v8::CppHeap& heap;
+        int& destroyed;
+        int& visits;
+    };
+
+    int destroyed = 0;
+    int visits = 0;
+    auto platform = v8::platform::NewDefaultPlatform(1);
+    auto heap = v8::CppHeap::Create(platform.get(), v8::CppHeapCreateParams{ {} });
+    ASSERT_TRUE(heap);
+    cppgc::MakeGarbageCollected<Parent>(heap->GetAllocationHandle(), *heap, destroyed, visits);
+    heap->Terminate();
+    EXPECT_EQ(destroyed, 2);
+    heap.reset();
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(destroyed, 2);
 }
 
 struct V8CrossHeapNode {

@@ -341,6 +341,7 @@ INCLUDE (${PROJECT_SOURCE_DIR}/build/escargot.cmake)
 IF (ESCARGOT_V8_COMPAT)
     SET (V8_COMPAT_SOURCES
         compat/v8/V8Compat.cpp
+        compat/v8/V8CppHeap.cpp
         compat/v8/V8Values.cpp
         compat/v8/V8Collections.cpp
         compat/v8/V8Buffers.cpp

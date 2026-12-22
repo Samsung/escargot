@@ -798,9 +798,19 @@ public:
         auto encoded = EncodedValue::fromPayload(value);
         if (encoded.isStoredInHeap()) {
             auto* pointer = reinterpret_cast<GC_word*>(untagPointer(static_cast<uintptr_t>(encoded.payload())));
-            GC_mark_pair pair{ nullptr, pointer };
-            m_top = GC_mark_and_push_ptrs(m_top, m_limit, &pair, 1);
+            markAllocation(pointer);
         }
+    }
+
+    bool isMarkedAllocation(const void* object) const override
+    {
+        return isMarkedHeapObject(object);
+    }
+
+    void markAllocation(void* object) override
+    {
+        GC_mark_pair pair{ nullptr, static_cast<GC_word*>(object) };
+        m_top = GC_mark_and_push_ptrs(m_top, m_limit, &pair, 1);
     }
 
     GC_ms_entry* top() const { return m_top; }
