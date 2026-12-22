@@ -1420,6 +1420,11 @@ public:
         Data* clone() const override;                                             \
         static Local<Name> New(Local<ArrayBuffer> buffer,                         \
                                size_t byteOffset, size_t length);                 \
+        static Local<Name> New(Local<SharedArrayBuffer> buffer,                   \
+                               size_t byteOffset, size_t length)                  \
+        {                                                                         \
+            return New(Local<ArrayBuffer>(buffer), byteOffset, length);           \
+        }                                                                         \
     };
 ESCARGOT_V8_TYPED_ARRAY_LIST(ESCARGOT_V8_DECLARE_TYPED_ARRAY)
 #undef ESCARGOT_V8_DECLARE_TYPED_ARRAY
@@ -1431,6 +1436,11 @@ public:
     Data* clone() const override;
     static Local<DataView> New(Local<ArrayBuffer> buffer,
                                size_t byteOffset, size_t byteLength);
+    static Local<DataView> New(Local<SharedArrayBuffer> buffer,
+                               size_t byteOffset, size_t byteLength)
+    {
+        return New(Local<ArrayBuffer>(buffer), byteOffset, byteLength);
+    }
 };
 
 class Date : public Object {

@@ -7915,13 +7915,16 @@ TEST_F(V8Compat, SharedArrayBuffersShareBackingStoreAcrossLocalScopes)
     EXPECT_EQ(first->ByteLength(), 16u);
     EXPECT_EQ(first->GetBackingStore()->Data(), second->GetBackingStore()->Data());
     EXPECT_TRUE(second->GetBackingStore()->IsShared());
-    auto view = v8::Uint32Array::New(second, 4, 2);
+    using Shared = v8::Local<v8::SharedArrayBuffer>;
+    v8::Local<v8::Uint32Array> (*newWords)(Shared, size_t, size_t) = v8::Uint32Array::New;
+    auto view = newWords(second, 4, 2);
     ASSERT_FALSE(view.IsEmpty());
     EXPECT_TRUE(view->Buffer() == second);
     EXPECT_TRUE(view->Buffer()->IsSharedArrayBuffer());
     EXPECT_FALSE(view->Buffer()->IsDetachable());
     EXPECT_EQ(view->GetContents({}).data(), static_cast<uint8_t*>(first->Data()) + 4);
-    auto bytes = v8::DataView::New(first, 3, 6);
+    v8::Local<v8::DataView> (*newBytes)(Shared, size_t, size_t) = v8::DataView::New;
+    auto bytes = newBytes(first, 3, 6);
     ASSERT_FALSE(bytes.IsEmpty());
     EXPECT_TRUE(bytes->Buffer() == first);
     EXPECT_EQ(bytes->ByteLength(), 6u);
