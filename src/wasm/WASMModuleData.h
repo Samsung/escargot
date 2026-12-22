@@ -32,27 +32,50 @@ struct WASMModuleData {
             return true;
         }
 
-        // Section payloads and UTF-8 names both start with a u32 LEB128 size.
-        bool readPayload(Span& result)
+        bool readUint32(uint32_t& result)
         {
-            uint32_t length = 0;
+            result = 0;
             for (unsigned shift = 0; shift < 32; shift += 7) {
                 uint8_t byte;
                 if (!readByte(byte) || (shift == 28 && byte > 15))
                     return false;
-                length |= static_cast<uint32_t>(byte & 127) << shift;
-                if (!(byte & 128)) {
-                    if (length > size)
-                        return false;
-                    result = { bytes, length };
-                    bytes += length;
-                    size -= length;
+                result |= static_cast<uint32_t>(byte & 127) << shift;
+                if (!(byte & 128))
                     return true;
-                }
             }
             return false;
         }
+
+        // Section payloads and UTF-8 names both start with a u32 LEB128 size.
+        bool readPayload(Span& result)
+        {
+            uint32_t length;
+            if (!readUint32(length) || length > size)
+                return false;
+            result = { bytes, length };
+            bytes += length;
+            size -= length;
+            return true;
+        }
     };
+
+    // Count defined functions in the validated function section. Imported
+    // functions are reported separately when an instance is created.
+    static size_t definedFunctionCount(Span module)
+    {
+        if (module.size <= headerSize)
+            return 0;
+        Span input{ module.bytes + headerSize, module.size - headerSize };
+        uint8_t kind;
+        Span section = input;
+        while (input.readByte(kind) && input.readPayload(section)) {
+            if (kind == 3) {
+                uint32_t count;
+                return section.readUint32(count) ? count : 0;
+            }
+        }
+        return 0;
+    }
 
     template <typename Visitor>
     static void visitCustomSections(Span input, Visitor visit)

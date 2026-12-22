@@ -293,12 +293,13 @@ public:
                            Runtime };
     using WasmSources = std::unordered_multimap<size_t, std::weak_ptr<const WASMModuleData>>;
     static void setWasmHooks(VMInstanceRef* vm, WasmPolicy policy, WasmSources& sources);
+    static void setWasmRecorder(VMInstanceRef* vm, V8WasmActivity::Listener recorder);
     static bool isWasmModule(ValueRef* value);
     static bool isWasmMemory(ValueRef* value);
     static bool isWasmMemoryBuffer(ArrayBufferRef* value);
     static ValueRef* wasmBuffer(ValueRef* value);
     static std::shared_ptr<const WASMModuleData> wasmModuleData(ValueRef* value);
-    static ValueRef* compileWasm(ExecutionStateRef* state, const std::shared_ptr<const WASMModuleData>& data);
+    static ValueRef* compileWasm(ExecutionStateRef* state, const std::shared_ptr<const WASMModuleData>& data, bool streamed = false);
     static ErrorObjectRef* wasmError(ExecutionStateRef* state, WasmError code, StringRef* message);
 #endif
     using CreateRealm = OptionalRef<ContextRef> (*)(ExecutionStateRef*);

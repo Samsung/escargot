@@ -79,6 +79,72 @@ struct GarbageCollectionYoungCycle {
     double main_thread_efficiency_in_bytes_per_us = -1;
 };
 
+struct WasmModuleDecoded {
+    WasmModuleDecoded() = default;
+    WasmModuleDecoded(bool async, bool streamed, bool success, size_t bytes, size_t functions, int64_t duration)
+        : async(async)
+        , streamed(streamed)
+        , success(success)
+        , module_size_in_bytes(bytes)
+        , function_count(functions)
+        , wall_clock_duration_in_us(duration)
+    {
+    }
+    bool async = false;
+    bool streamed = false;
+    bool success = false;
+    size_t module_size_in_bytes = 0;
+    size_t function_count = 0;
+    int64_t wall_clock_duration_in_us = -1;
+    int64_t wall_clock_time_in_us = -1;
+};
+
+struct WasmModuleCompiled {
+    WasmModuleCompiled() = default;
+    WasmModuleCompiled(bool async, bool streamed, bool cached, bool deserialized, bool lazy,
+                       bool success, size_t bytes, size_t bailouts, int64_t duration)
+        : async(async)
+        , streamed(streamed)
+        , cached(cached)
+        , deserialized(deserialized)
+        , lazy(lazy)
+        , success(success)
+        , code_size_in_bytes(bytes)
+        , liftoff_bailout_count(bailouts)
+        , wall_clock_duration_in_us(duration)
+    {
+    }
+    bool async = false;
+    bool streamed = false;
+    bool cached = false;
+    bool deserialized = false;
+    bool lazy = false;
+    bool success = false;
+    size_t code_size_in_bytes = 0;
+    size_t liftoff_bailout_count = 0;
+    int64_t wall_clock_duration_in_us = -1;
+    int64_t wall_clock_time_in_us = -1;
+};
+
+struct WasmModuleInstantiated {
+    bool async = false;
+    bool success = false;
+    size_t imported_function_count = 0;
+    int64_t wall_clock_duration_in_us = -1;
+    int64_t wall_clock_time_in_us = -1;
+};
+
+struct WasmModuleTieredUp {
+    bool lazy = false;
+    size_t code_size_in_bytes = 0;
+    int64_t wall_clock_time_in_us = -1;
+    int64_t wall_clock_duration_in_us = -1;
+};
+
+struct WasmModulesPerIsolate {
+    size_t count = 0;
+};
+
 class Recorder {
 public:
     class ContextId {
@@ -105,6 +171,11 @@ public:
     virtual void AddMainThreadEvent(const GarbageCollectionFullMainThreadBatchedIncrementalMark&, ContextId) {}
     virtual void AddMainThreadEvent(const GarbageCollectionFullMainThreadBatchedIncrementalSweep&, ContextId) {}
     virtual void AddMainThreadEvent(const GarbageCollectionYoungCycle&, ContextId) {}
+    virtual void AddMainThreadEvent(const WasmModuleDecoded&, ContextId) {}
+    virtual void AddMainThreadEvent(const WasmModuleCompiled&, ContextId) {}
+    virtual void AddMainThreadEvent(const WasmModuleInstantiated&, ContextId) {}
+    virtual void AddMainThreadEvent(const WasmModuleTieredUp&, ContextId) {}
+    virtual void AddThreadSafeEvent(const WasmModulesPerIsolate&) {}
     virtual void NotifyIsolateDisposal() {}
 
     static ContextId GetContextId(Local<Context> context);

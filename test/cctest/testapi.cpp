@@ -11743,6 +11743,83 @@ TEST_F(V8CompatSafety, BrowserConstructorsAndByteCopies)
 }
 
 #if defined(ENABLE_WASM)
+TEST_F(V8CompatSafety, WasmMetricsRecordSyncAsyncAndStreamingOperations)
+{
+    namespace metrics = v8::metrics;
+    struct Sink final : metrics::Recorder {
+        ContextId expected;
+        std::vector<metrics::WasmModuleDecoded> decoded;
+        std::vector<metrics::WasmModuleCompiled> compiled;
+        std::vector<metrics::WasmModuleInstantiated> instances;
+        size_t modules = 0;
+
+        void AddMainThreadEvent(const metrics::WasmModuleDecoded& event, ContextId id) override
+        {
+            EXPECT_EQ(expected, id);
+            EXPECT_GE(event.wall_clock_duration_in_us, 0);
+            decoded.push_back(event);
+        }
+        void AddMainThreadEvent(const metrics::WasmModuleCompiled& event, ContextId id) override
+        {
+            EXPECT_EQ(expected, id);
+            EXPECT_GE(event.wall_clock_duration_in_us, 0);
+            compiled.push_back(event);
+        }
+        void AddMainThreadEvent(const metrics::WasmModuleInstantiated& event, ContextId id) override
+        {
+            EXPECT_EQ(expected, id);
+            EXPECT_GE(event.wall_clock_duration_in_us, 0);
+            instances.push_back(event);
+        }
+        void AddThreadSafeEvent(const metrics::WasmModulesPerIsolate& event) override { modules = event.count; }
+        void NotifyIsolateDisposal() override { EXPECT_EQ(3u, modules); }
+    };
+    auto sink = std::make_shared<Sink>();
+    sink->expected = metrics::Recorder::GetContextId(context);
+    isolate()->SetMetricsRecorder(sink);
+    isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    // One imported function and one declared function.
+    eval("var bytes = Uint8Array.of(0,97,115,109,1,0,0,0,1,4,1,96,0,0,2,7,1,1,109,1,102,0,0,3,2,1,0,10,4,1,2,0,11);"
+         "var module = new WebAssembly.Module(bytes);"
+         "new WebAssembly.Instance(module, {m: {f(){}}})");
+    ASSERT_EQ(1u, sink->decoded.size());
+    EXPECT_FALSE(sink->decoded[0].async);
+    EXPECT_FALSE(sink->decoded[0].streamed);
+    EXPECT_EQ(33u, sink->decoded[0].module_size_in_bytes);
+    EXPECT_EQ(1u, sink->decoded[0].function_count);
+    ASSERT_EQ(1u, sink->instances.size());
+    EXPECT_TRUE(sink->instances[0].success);
+    EXPECT_EQ(1u, sink->instances[0].imported_function_count);
+    EXPECT_TRUE(eval("try { new WebAssembly.Module(bytes.subarray(0, 3)); false } catch(e) { e instanceof WebAssembly.CompileError }")->IsTrue());
+    ASSERT_EQ(2u, sink->decoded.size());
+    EXPECT_FALSE(sink->decoded.back().success);
+    EXPECT_EQ(3u, sink->decoded.back().module_size_in_bytes);
+    ASSERT_EQ(1u, sink->compiled.size());
+
+    auto promise = eval("WebAssembly.instantiate(new Uint8Array([0,97,115,109,1,0,0,0]))").As<v8::Promise>();
+    isolate()->PerformMicrotaskCheckpoint();
+    ASSERT_EQ(v8::Promise::kFulfilled, promise->State());
+    ASSERT_EQ(2u, sink->compiled.size());
+    EXPECT_TRUE(sink->compiled.back().async);
+    EXPECT_FALSE(sink->compiled.back().streamed);
+    ASSERT_EQ(2u, sink->instances.size());
+    EXPECT_FALSE(sink->instances.back().async);
+    EXPECT_EQ(0u, sink->instances.back().imported_function_count);
+
+    v8::WasmModuleObjectBuilderStreaming builder(isolate());
+    const uint8_t bytes[] = { 0, 97, 115, 109, 1, 0, 0, 0, 0, 2, 1, 'x' };
+    builder.OnBytesReceived(bytes, sizeof(bytes));
+    builder.Finish();
+    isolate()->PerformMicrotaskCheckpoint();
+    ASSERT_EQ(4u, sink->decoded.size());
+    ASSERT_EQ(3u, sink->compiled.size());
+    EXPECT_TRUE(sink->decoded.back().streamed);
+    EXPECT_TRUE(sink->compiled.back().streamed);
+    EXPECT_TRUE(sink->compiled.back().async);
+    EXPECT_TRUE(sink->compiled.back().success);
+    EXPECT_EQ(0u, sink->modules);
+}
+
 TEST_F(V8CompatSafety, WasmModulesRetainWireBytesAcrossTransfers)
 {
     uint8_t bytes[] = {

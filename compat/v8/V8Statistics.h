@@ -18,7 +18,7 @@
 namespace v8 {
 namespace detail {
 
-struct CollectionMetrics {
+struct IsolateMetrics {
     using Id = metrics::Recorder::ContextId;
     struct Cycle {
         Id context;
@@ -40,6 +40,10 @@ struct CollectionMetrics {
         std::shared_ptr<metrics::Recorder> recorder;
         std::array<Cycle, 64> pending;
         size_t count = 0;
+#if defined(ENABLE_WASM)
+        std::vector<std::pair<Id, Escargot::V8WasmActivity>> wasm;
+        size_t modules = 0;
+#endif
     };
 
     void begin(int reason, Isolate::Priority priority, Id context);
@@ -47,9 +51,13 @@ struct CollectionMetrics {
     void reclaim();
     void end();
     void dispatch();
+#if defined(ENABLE_WASM)
+    void dispatchWasm();
+#endif
     void dispose();
 
     std::unique_ptr<Delivery> delivery;
+    bool dispatching = false;
     int64_t atomicMicros = 0;
     Optional<Cycle> current;
 };

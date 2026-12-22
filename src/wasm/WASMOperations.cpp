@@ -25,6 +25,7 @@
 #include "runtime/VMInstance.h"
 #if defined(ESCARGOT_V8_COMPAT)
 #include "runtime/V8HostHooks.h"
+#include "../../compat/v8/V8Activity.h"
 #endif
 #include "runtime/Job.h"
 #include "runtime/ArrayBufferObject.h"
@@ -185,39 +186,7 @@ static Value wasmInstantiateModule(ExecutionState& state, Value thisValue, size_
     wasm_extern_vec_new_empty(&imports);
     WASMOperations::readImportsOfModule(state, module, importObject, &imports);
 
-    // Instantiate the core of a WebAssembly module module with imports, and let instance be the result.
-    own wasm_trap_t* trap = nullptr;
-    state.context()->wasmCache()->clearPendingHostFunctionError();
-    own wasm_instance_t* instance = wasm_instance_new(ThreadLocal::wasmStore(), module, &imports, &trap);
-    wasm_extern_vec_delete(&imports);
-    state.context()->wasmCache()->refreshGrownMemoryBuffers(state);
-
-    if (!instance) {
-        own wasm_name_t message;
-        wasm_trap_message(trap, &message);
-        ESCARGOT_LOG_ERROR("[WASM Message] %s\n", message.data);
-        wasm_name_delete(&message);
-        wasm_trap_delete(trap);
-
-        if (state.context()->wasmCache()->pendingHostFunctionError().hasValue()) {
-            Value hostError = state.context()->wasmCache()->pendingHostFunctionError().value();
-            state.context()->wasmCache()->clearPendingHostFunctionError();
-            state.context()->throwException(state, hostError);
-            return Value();
-        }
-
-        ErrorObject::throwBuiltinError(state, ErrorCode::WASMLinkError, ErrorObject::Messages::WASM_InstantiateModuleError);
-    }
-
-    // Initialize instanceObject from module and instance.
-    // Create an exports object from module and instance and let exportsObject be the result.
-    Object* exportsObject = WASMOperations::createExportsObject(state, module, instance);
-
-    // FIXME consider getting proto by GetPrototypeFromConstructor
-    // Let instanceObject be a new Instance.
-    // Set instanceObject.[[Instance]] to instance.
-    // Set instanceObject.[[Exports]] to exportsObject.
-    WASMInstanceObject* instanceObject = new WASMInstanceObject(state, instance, exportsObject);
+    Value instanceObject = WASMOperations::createInstance(state, module, imports, nullptr);
 
     // Let result be the WebAssemblyInstantiatedSource value <<[ "module" -> module, "instance" -> instance ]>>.
     Object* result = new Object(state);
@@ -246,6 +215,27 @@ Value WASMOperations::copyStableBufferBytes(ExecutionState& state, Value source)
     return copyBuffer;
 }
 
+Optional<wasm_module_t*> WASMOperations::createModule(ExecutionState& state, const uint8_t* bytes, size_t size, CompileMode mode)
+{
+    // Walrus borrows the stable bytes only for the duration of the parse.
+    wasm_byte_vec_t binary{ size, reinterpret_cast<char*>(const_cast<uint8_t*>(bytes)) };
+#if defined(ESCARGOT_V8_COMPAT)
+    V8WasmActivity activity(state);
+#endif
+    Optional<wasm_module_t*> module = wasm_module_new(ThreadLocal::wasmStore(), &binary);
+#if defined(ESCARGOT_V8_COMPAT)
+    if (activity) {
+        activity.async = mode != CompileMode::Sync;
+        activity.streamed = mode == CompileMode::Streaming;
+        activity.moduleBytes = size;
+        if (module)
+            activity.functions = WASMModuleData::definedFunctionCount({ bytes, size });
+        activity.finish(state, V8WasmActivity::Kind::Module, module.hasValue());
+    }
+#endif
+    return module;
+}
+
 Value WASMOperations::compileModule(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     ASSERT(argc > 0);
@@ -258,10 +248,7 @@ Value WASMOperations::compileModule(ExecutionState& state, Value thisValue, size
     ArrayBufferObject* srcBuffer = source.asPointerValue()->asArrayBufferObject();
     ASSERT(!srcBuffer->isDetachedBuffer());
     const size_t byteLength = srcBuffer->byteLength();
-    // copyStableBufferBytes already isolated the bytes from the caller.
-    // Walrus borrows them only for the duration of the parse.
-    wasm_byte_vec_t binary{ byteLength, reinterpret_cast<char*>(srcBuffer->data()) };
-    Optional<wasm_module_t*> module = wasm_module_new(ThreadLocal::wasmStore(), &binary);
+    auto module = createModule(state, srcBuffer->data(), byteLength, newTarget ? CompileMode::Sync : CompileMode::Async);
 
     if (!module) {
         // throw WebAssembly.CompileError
@@ -612,10 +599,30 @@ Value WASMOperations::instantiateCoreModule(ExecutionState& state, Value thisVal
     own wasm_extern_vec_t imports = { importsSize, importsData };
     callee->setInternalSlotAsPointer(1, nullptr);
 
+    return createInstance(state, module, imports, nullptr);
+}
+
+Value WASMOperations::createInstance(ExecutionState& state, wasm_module_t* module, wasm_extern_vec_t& imports, Optional<Object*> newTarget)
+{
     // Instantiate the core of a WebAssembly module module with imports, and let instance be the result.
-    own wasm_trap_t* trap = nullptr;
+    // Walrus writes the trap out parameter on the failure path only.
+    own wasm_trap_t* trap;
     state.context()->wasmCache()->clearPendingHostFunctionError();
-    own wasm_instance_t* instance = wasm_instance_new(ThreadLocal::wasmStore(), module, &imports, &trap);
+#if defined(ESCARGOT_V8_COMPAT)
+    V8WasmActivity activity(state);
+#endif
+    Optional<wasm_instance_t*> instance = wasm_instance_new(ThreadLocal::wasmStore(), module, &imports, &trap);
+#if defined(ESCARGOT_V8_COMPAT)
+    if (activity) {
+        // Even when a promise job queues the work, instantiation itself runs
+        // synchronously on the isolate thread, as in V8.
+        for (size_t i = 0; i < imports.size; ++i) {
+            if (wasm_extern_kind(imports.data[i]) == WASM_EXTERN_FUNC)
+                ++activity.functions;
+        }
+        activity.finish(state, V8WasmActivity::Kind::Instance, instance.hasValue());
+    }
+#endif
     wasm_extern_vec_delete(&imports);
     state.context()->wasmCache()->refreshGrownMemoryBuffers(state);
 
@@ -634,18 +641,17 @@ Value WASMOperations::instantiateCoreModule(ExecutionState& state, Value thisVal
         }
 
         ErrorObject::throwBuiltinError(state, ErrorCode::WASMLinkError, ErrorObject::Messages::WASM_InstantiateModuleError);
+        return Value();
     }
 
-    // Create an exports object from module and instance and let exportsObject be the result.
-    Object* exportsObject = WASMOperations::createExportsObject(state, module, instance);
+    Object* exportsObject = createExportsObject(state, module, instance.value());
+    if (!newTarget)
+        return new WASMInstanceObject(state, instance.value(), exportsObject);
 
-    // FIXME consider getting proto by GetPrototypeFromConstructor
-    // Let instanceObject be a new Instance.
-    // Initialize instanceObject from module and instance. If this throws an exception, catch it, reject promise with the exception, and terminate these substeps.
-    WASMInstanceObject* instanceObject = new WASMInstanceObject(state, instance, exportsObject);
-
-    // Resolve promise with instanceObject.
-    return instanceObject;
+    Object* proto = Object::getPrototypeFromConstructor(state, newTarget.value(), [](ExecutionState& state, Context* constructorRealm) -> Object* {
+        return constructorRealm->globalObject()->wasmInstancePrototype();
+    });
+    return new WASMInstanceObject(state, proto, instance.value(), exportsObject);
 }
 
 Object* WASMOperations::instantiatePromiseOfModuleWithImportObject(ExecutionState& state, PromiseObject* promiseOfModule, Value importObj)

@@ -290,7 +290,7 @@ void WasmStreaming::Finish(bool)
     {
         TryCatch caught(isolate);
         success = detail::evaluateLocal<Value>(context, [&](Escargot::ExecutionStateRef* state) {
-                      return WasmOps::compileWasm(state, stream->data);
+                      return WasmOps::compileWasm(state, stream->data, true);
                   }).ToLocal(&result);
         if (!success)
             result = caught.Exception();

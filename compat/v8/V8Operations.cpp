@@ -25,6 +25,7 @@
 #include "runtime/ThreadLocal.h"
 #include "wasm/WASMModuleData.h"
 #include "wasm/WASMObject.h"
+#include "wasm/WASMOperations.h"
 #include "runtime/ExtendedNativeFunctionObject.h"
 #endif
 #include "runtime/V8UseCounter.h"
@@ -101,6 +102,7 @@ struct V8VMData : public gc {
     Optional<V8Operations::SourcePolicy> policy;
 #if defined(ENABLE_WASM)
     Optional<V8Operations::WasmPolicy> wasmPolicy;
+    Optional<V8WasmActivity::Listener> wasmRecorder;
     Optional<V8Operations::WasmResolve> wasmResolve;
     Optional<V8Operations::WasmSources*> wasmSources;
     GC_word wasmEpoch = 0;
@@ -212,6 +214,32 @@ bool V8HostHooks::isWrapperError(ExecutionState& state, Object* object)
 }
 
 #if defined(ENABLE_WASM)
+V8WasmActivity::V8WasmActivity(ExecutionState& state)
+{
+    auto data = state.context()->vmInstance()->v8Data();
+    if (data && data->wasmRecorder) {
+        m_active = true;
+        m_start = std::chrono::steady_clock::now();
+    }
+}
+
+void V8WasmActivity::finish(ExecutionState& state, Kind operation, bool succeeded)
+{
+    auto data = state.context()->vmInstance()->v8Data();
+    if (data && data->wasmRecorder) {
+        kind = operation;
+        success = succeeded;
+        duration = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - m_start).count();
+        data->wasmRecorder.value()(toRef(&state), *this);
+    }
+}
+
+void V8Operations::setWasmRecorder(VMInstanceRef* vm, V8WasmActivity::Listener recorder)
+{
+    if (auto data = toImpl(vm)->v8Data())
+        data->wasmRecorder = recorder;
+}
+
 void V8Operations::setWasmHooks(VMInstanceRef* vm, WasmPolicy policy, WasmSources& sources)
 {
     if (auto data = toImpl(vm)->v8Data()) {
@@ -327,14 +355,14 @@ std::shared_ptr<const WASMModuleData> V8Operations::wasmModuleData(ValueRef* val
     return source;
 }
 
-ValueRef* V8Operations::compileWasm(ExecutionStateRef* state, const std::shared_ptr<const WASMModuleData>& data)
+ValueRef* V8Operations::compileWasm(ExecutionStateRef* state, const std::shared_ptr<const WASMModuleData>& data, bool streamed)
 {
     auto& exec = *toImpl(state);
     // wasm_module_new borrows the input span only while parsing. A compiled
     // Walrus module belongs to its store, so re-import from the retained
     // wire bytes instead of passing a store-local handle across isolates.
-    wasm_byte_vec_t binary{ data->bytes.size(), reinterpret_cast<char*>(const_cast<uint8_t*>(data->bytes.data())) };
-    Optional<wasm_module_t*> module = wasm_module_new(ThreadLocal::wasmStore(), &binary);
+    auto module = WASMOperations::createModule(exec, data->bytes.data(), data->bytes.size(),
+                                               streamed ? WASMOperations::CompileMode::Streaming : WASMOperations::CompileMode::Sync);
     if (!module) {
         ErrorObject::throwBuiltinError(exec, ErrorCode::WASMCompileError, ErrorObject::Messages::WASM_CompileError);
         return ValueRef::createUndefined();

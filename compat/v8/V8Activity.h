@@ -17,6 +17,32 @@ namespace Escargot {
 
 class Context;
 
+#if defined(ENABLE_WASM)
+class ExecutionState;
+
+struct V8WasmActivity {
+    enum class Kind { Module,
+                      Instance };
+    using Listener = void (*)(ExecutionStateRef*, const V8WasmActivity&);
+
+    explicit V8WasmActivity(ExecutionState& state);
+    explicit operator bool() const { return m_active; }
+    void finish(ExecutionState& state, Kind operation, bool succeeded);
+
+    Kind kind = Kind::Module;
+    bool async = false;
+    bool streamed = false;
+    bool success = false;
+    size_t moduleBytes = 0;
+    size_t functions = 0;
+    int64_t duration = 0;
+
+private:
+    bool m_active = false;
+    std::chrono::steady_clock::time_point m_start;
+};
+#endif
+
 // Shared by the compiler and the adapter. Keep timing off the normal path
 // until an embedder asks the owning VM for statistics.
 class ESCARGOT_EXPORT V8Activity {

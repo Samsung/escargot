@@ -955,7 +955,7 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
         return heapBudget + std::min(youngBudget, SIZE_MAX - heapBudget);
     }
     bool measurementPosted = false;
-    detail::CollectionMetrics metrics;
+    detail::IsolateMetrics metrics;
     std::unique_ptr<detail::RuntimeStats> stats;
     bool trackHeapObjects = g_trackHeapObjects.load(std::memory_order_relaxed);
     std::vector<detail::HeapClass> objectStats;
@@ -4402,12 +4402,29 @@ void Isolate::SetMetricsRecorder(const std::shared_ptr<metrics::Recorder>& recor
     if (delivery && delivery->recorder == recorder)
         return;
     if (recorder) {
-        auto replacement = std::make_unique<detail::CollectionMetrics::Delivery>();
+        auto replacement = std::make_unique<detail::IsolateMetrics::Delivery>();
         replacement->recorder = recorder;
         delivery = std::move(replacement);
     } else {
         delivery.reset();
     }
+#if defined(ENABLE_WASM)
+    auto record = [](Escargot::ExecutionStateRef* state, const Escargot::V8WasmActivity& activity) {
+        if (!g_currentIsolate || g_currentIsolate.value()->escargotVM() != state->context()->vmInstance())
+            return;
+        auto* isolate = g_currentIsolate.value();
+        HandleScope scope(isolate);
+        auto context = isolate->makeLocal<Context>(isolate, state->context());
+        auto id = metrics::Recorder::GetContextId(context);
+        auto& target = isolate->m_impl->metrics.delivery;
+        if (target) {
+            target->wasm.emplace_back(id, activity);
+            if (activity.kind == Escargot::V8WasmActivity::Kind::Module && activity.success)
+                ++target->modules;
+        }
+    };
+    Escargot::V8Operations::setWasmRecorder(escargotVM(), recorder ? +record : nullptr);
+#endif
 }
 
 metrics::Recorder::ContextId metrics::Recorder::GetContextId(Local<Context> context)
@@ -6057,6 +6074,9 @@ void MicrotaskQueue::PerformCheckpoint(Isolate* isolate)
             break;
         }
     }
+    // A job can compile a module without entering another C++ API scope.
+    if (!isolate->m_impl->apiCallDepth)
+        isolate->m_impl->metrics.dispatch();
     // A listener may remove itself or enqueue work for the next checkpoint.
     if (!m_impl->completed.empty() || !m_impl->legacyCompleted.empty()) {
         auto listeners = m_impl->completed;

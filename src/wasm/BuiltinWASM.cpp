@@ -268,46 +268,7 @@ static Value builtinWASMInstanceConstructor(ExecutionState& state, Value thisVal
     wasm_extern_vec_new_empty(&imports);
     WASMOperations::readImportsOfModule(state, module, importObject, &imports);
 
-    // Instantiate the core of a WebAssembly module module with imports, and let instance be the result.
-    own wasm_trap_t* trap = nullptr;
-    state.context()->wasmCache()->clearPendingHostFunctionError();
-    own wasm_instance_t* instance = wasm_instance_new(ThreadLocal::wasmStore(), module, &imports, &trap);
-    wasm_extern_vec_delete(&imports);
-    state.context()->wasmCache()->refreshGrownMemoryBuffers(state);
-
-    if (!instance) {
-        own wasm_name_t message;
-        wasm_trap_message(trap, &message);
-        ESCARGOT_LOG_ERROR("[WASM Message] %s\n", message.data);
-        wasm_name_delete(&message);
-        wasm_trap_delete(trap);
-
-        if (state.context()->wasmCache()->pendingHostFunctionError().hasValue()) {
-            Value hostError = state.context()->wasmCache()->pendingHostFunctionError().value();
-            state.context()->wasmCache()->clearPendingHostFunctionError();
-            state.context()->throwException(state, hostError);
-            return Value();
-        }
-
-        ErrorObject::throwBuiltinError(state, ErrorCode::WASMLinkError, ErrorObject::Messages::WASM_InstantiateModuleError);
-    }
-
-    // Initialize this from module and instance.
-    // Create an exports object from module and instance and let exportsObject be the result.
-    Object* exportsObject = WASMOperations::createExportsObject(state, module, instance);
-
-    // Let proto be ? GetPrototypeFromConstructor(newTarget, "%WebAssemblyInstancePrototype%").
-    Object* proto = Object::getPrototypeFromConstructor(state, newTarget.value(), [](ExecutionState& state, Context* constructorRealm) -> Object* {
-        return constructorRealm->globalObject()->wasmInstancePrototype();
-    });
-
-    // Let instanceObject be a new Instance.
-    // Set instanceObject.[[Instance]] to instance.
-    // Set instanceObject.[[Exports]] to exportsObject.
-    WASMInstanceObject* instanceObject = new WASMInstanceObject(state, proto, instance, exportsObject);
-
-    // Return instanceObject.
-    return instanceObject;
+    return WASMOperations::createInstance(state, module, imports, newTarget);
 }
 
 static Value builtinWASMInstanceExportsGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)

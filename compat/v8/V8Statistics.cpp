@@ -39,7 +39,7 @@ static int64_t clockMicros()
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-void CollectionMetrics::begin(int reason, Isolate::Priority priority, Id context)
+void IsolateMetrics::begin(int reason, Isolate::Priority priority, Id context)
 {
     // MARK_START can be repeated after an abandoned incremental slice.
     auto& cycle = current.emplace();
@@ -53,19 +53,19 @@ void CollectionMetrics::begin(int reason, Isolate::Priority priority, Id context
     }
 }
 
-void CollectionMetrics::marked()
+void IsolateMetrics::marked()
 {
     if (current && delivery)
         current->marked = clockMicros();
 }
 
-void CollectionMetrics::reclaim()
+void IsolateMetrics::reclaim()
 {
     if (current && delivery)
         current->reclaim = clockMicros();
 }
 
-void CollectionMetrics::end()
+void IsolateMetrics::end()
 {
     if (!current)
         return;
@@ -89,8 +89,15 @@ static metrics::GarbageCollectionSizes collectionSizes(int64_t before, int64_t a
     return { before, after, std::max<int64_t>(0, before - after) };
 }
 
-void CollectionMetrics::dispatch()
+void IsolateMetrics::dispatch()
 {
+    if (!delivery || dispatching)
+        return;
+    Dispatch scope(dispatching);
+#if defined(ENABLE_WASM)
+    if (!delivery->wasm.empty())
+        dispatchWasm();
+#endif
     if (!delivery || !delivery->count)
         return;
     auto recorder = delivery->recorder;
@@ -123,10 +130,47 @@ void CollectionMetrics::dispatch()
     }
 }
 
-void CollectionMetrics::dispose()
+#if defined(ENABLE_WASM)
+void IsolateMetrics::dispatchWasm()
+{
+    auto recorder = delivery->recorder;
+    auto pending = std::move(delivery->wasm);
+    for (const auto& [context, event] : pending) {
+        if (!delivery || delivery->recorder != recorder)
+            break;
+        if (event.kind == Escargot::V8WasmActivity::Kind::Instance) {
+            metrics::WasmModuleInstantiated instance;
+            instance.async = event.async;
+            instance.success = event.success;
+            instance.imported_function_count = event.functions;
+            instance.wall_clock_duration_in_us = event.duration;
+            recorder->AddMainThreadEvent(instance, context);
+            continue;
+        }
+        // Walrus decodes and compiles in one call. Both events describe
+        // that interval. The C API does not expose a generated code size.
+        metrics::WasmModuleDecoded decoded(event.async, event.streamed, event.success, event.moduleBytes, event.functions, event.duration);
+        recorder->AddMainThreadEvent(decoded, context);
+        if (!event.success || !delivery || delivery->recorder != recorder)
+            continue;
+        metrics::WasmModuleCompiled compiled;
+        compiled.async = event.async;
+        compiled.streamed = event.streamed;
+        compiled.success = true;
+        compiled.wall_clock_duration_in_us = event.duration;
+        recorder->AddMainThreadEvent(compiled, context);
+    }
+}
+#endif
+
+void IsolateMetrics::dispose()
 {
     if (delivery) {
         auto old = std::move(delivery);
+#if defined(ENABLE_WASM)
+        if (old->modules)
+            old->recorder->AddThreadSafeEvent(metrics::WasmModulesPerIsolate{ old->modules });
+#endif
         old->recorder->NotifyIsolateDisposal();
     }
 }
