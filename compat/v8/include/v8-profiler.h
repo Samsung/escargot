@@ -341,7 +341,7 @@ public:
     virtual Node* V8Node(const Local<Data>& data);
     virtual Node* AddNode(std::unique_ptr<Node> node) = 0;
     virtual void AddEdge(Node* from, Node* to, const char* name = nullptr) = 0;
-    virtual void AddNativeSize(size_t size) {}
+    virtual void AddNativeSize(size_t) {}
 };
 
 class HeapGraphNode;

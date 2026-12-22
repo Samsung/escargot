@@ -9612,6 +9612,8 @@ TEST_F(V8CompatModules, CyclesAndAsyncDependenciesKeepLiveBindings)
     second = compile("second", "export const y = 22");
     auto requests = main->GetModuleRequests();
     ASSERT_EQ(requests->Length(), 2);
+    EXPECT_TRUE(requests->Get(context, -1).IsEmpty());
+    EXPECT_TRUE(requests->Get(context, requests->Length()).IsEmpty());
     auto request = requests->Get(context, 0).As<v8::ModuleRequest>();
     EXPECT_EQ(text(request->GetSpecifier()), "first");
     EXPECT_EQ(request->GetSourceOffset(), 18);

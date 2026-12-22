@@ -56,14 +56,13 @@ public:
     }
     Data* clone() const override { return new ModuleRequestArray(m_script.get(), values()); }
     int Length() const override { return static_cast<int>(m_script.get()->moduleRequestsLength()); }
-    Local<Data> Get(Local<Context>, int index) const override
+
+private:
+    Local<Data> elementAt(int index) const override
     {
-        if (index < 0 || index >= Length())
-            return {};
         return owner()->makeLocal<ModuleRequest>(m_script.get(), index);
     }
 
-private:
     mutable Escargot::PersistentRefHolder<Escargot::ScriptRef> m_script;
 };
 

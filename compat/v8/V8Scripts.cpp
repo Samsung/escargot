@@ -191,6 +191,11 @@ Local<Data> FixedArray::Get(Local<Context>, int index) const
 {
     if (index < 0 || index >= Length())
         return {};
+    return elementAt(index);
+}
+
+Local<Data> FixedArray::elementAt(int index) const
+{
     return owner()->wrapValue(values()->at(index));
 }
 

@@ -269,7 +269,7 @@ public:
         virtual void trace(GCMarkingContext& context) = 0;
         // Called only once ordinary tracing and WeakMap edges have reached
         // a fixed point. Marking here can start another tracing round.
-        virtual void retainFinalizers(GCMarkingContext& context) {}
+        virtual void retainFinalizers(GCMarkingContext&) {}
     };
     static void addGCMarkingListener(GCMarkingListener* listener);
     static void removeGCMarkingListener(GCMarkingListener* listener);
@@ -535,7 +535,7 @@ public:
     {
     }
 
-    OptionalRef(std::nullptr_t value)
+    OptionalRef(std::nullptr_t)
         : m_value(nullptr)
     {
     }
@@ -2554,7 +2554,7 @@ public:
     {
         return calloc(sizeInByte, 1);
     }
-    virtual void onFreeArrayBufferObjectDataBuffer(void* buffer, size_t sizeInByte, void* deleterData)
+    virtual void onFreeArrayBufferObjectDataBuffer(void* buffer, size_t, void*)
     {
         return free(buffer);
     }
@@ -2613,7 +2613,7 @@ public:
     }
     void notifyHostImportModuleDynamicallyResult(ContextRef* relatedContext, ScriptRef* referrer, StringRef* src, PromiseObjectRef* promise, LoadModuleResult loadModuleResult);
 
-    virtual bool canBlockExecution(ContextRef* relatedContext)
+    virtual bool canBlockExecution(ContextRef*)
     {
         return true;
     }

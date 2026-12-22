@@ -3353,10 +3353,11 @@ public:
     Data* clone() const override { return new FixedArray(m_values.get()); }
     const void* identity() const override { return m_values.get(); }
     virtual int Length() const { return static_cast<int>(m_values.get()->size()); }
-    virtual Local<Data> Get(Local<Context> context, int index) const;
+    Local<Data> Get(Local<Context> context, int index) const;
     Escargot::ValueVectorRef* values() const { return m_values.get(); }
 
 private:
+    virtual Local<Data> elementAt(int index) const;
     mutable Escargot::PersistentRefHolder<Escargot::ValueVectorRef> m_values;
 };
 
