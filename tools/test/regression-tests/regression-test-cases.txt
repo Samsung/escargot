@@ -203,6 +203,7 @@ issue-esm_async_export_0.mjs
 issue-esm_async_export_1.mjs
 issue-ghsa-4xcm-ch84-cf27.js
 issue-ghsa-9g62-qphp-p5c2.js
+issue-lazy-global-deleted-or-replaced.js
 issue-nested-eval-throw-finally-allocation.js
 issue-proxy-descriptor-mutation.js
 issue-proxy-ownkeys-reentry.js

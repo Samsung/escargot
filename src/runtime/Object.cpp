@@ -2094,8 +2094,12 @@ void Object::redefineOwnProperty(ExecutionState& state, const ObjectPropertyName
     ASSERT(desc.isWritable());
     ASSERT(desc.isConfigurable());
 
+    // the builtin is installed lazily, so user code may have deleted its placeholder
+    // or replaced it with a property of its own before this runs. leave those alone.
     auto findResult = findPropertyInStructure(P);
-    ASSERT(findResult.first != SIZE_MAX);
+    if (UNLIKELY(findResult.first == SIZE_MAX || !findResult.second->isNativeAccessorProperty())) {
+        return;
+    }
 
     size_t idx = findResult.first;
     auto current = *findResult.second.value();
