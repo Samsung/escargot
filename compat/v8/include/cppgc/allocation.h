@@ -9,6 +9,7 @@
 #ifndef ESCARGOT_CPPGC_ALLOCATION_H
 #define ESCARGOT_CPPGC_ALLOCATION_H
 
+#include "custom-space.h"
 #include "name-provider.h"
 #include "visitor.h"
 #include <new>
@@ -35,7 +36,19 @@ class AllocationHandle {
         void (*trace)(const void*, Visitor*);
         void (*destroy)(void*);
         std::string_view (*name)(const void*);
+        v8::Optional<CustomSpaceIndex> customSpace;
     };
+    template <typename T>
+    static constexpr v8::Optional<CustomSpaceIndex> customSpace()
+    {
+        using Space = typename SpaceTrait<T>::Space;
+        if constexpr (std::is_void_v<Space>) {
+            return {};
+        } else {
+            static_assert(std::is_base_of_v<CustomSpaceBase, Space>);
+            return Space::kSpaceIndex;
+        }
+    }
     template <typename T>
     static std::string_view typeName(const void* object)
     {
@@ -82,7 +95,8 @@ T* MakeGarbageCollected(AllocationHandle& handle, Args&&... args)
     static constexpr AllocationHandle::TypeInfo type{
         [](const void* instance, Visitor* visitor) { static_cast<const T*>(instance)->Trace(visitor); },
         [](void* instance) { static_cast<T*>(instance)->~T(); },
-        AllocationHandle::typeName<T>
+        AllocationHandle::typeName<T>,
+        AllocationHandle::customSpace<T>()
     };
     AllocationHandle::Allocation allocation(handle, sizeof(T), type);
     auto* object = ::new (allocation.object) T(std::forward<Args>(args)...);

@@ -29,6 +29,7 @@ using namespace Escargot;
 #endif
 
 #if defined(ESCARGOT_TEST_V8_COMPAT)
+#include "cppgc/custom-space.h"
 #include "cppgc/persistent.h"
 #include "v8-cppgc.h"
 #include "v8-fast-api-calls.h"
@@ -7474,6 +7475,22 @@ TEST(Evaluator, StringWrapperToNumberUsesPrimitiveConversion)
 }
 
 #if defined(ESCARGOT_TEST_V8_COMPAT)
+template <size_t Index>
+struct V8CppSpace final : cppgc::CustomSpace<V8CppSpace<Index>> {
+    static constexpr cppgc::CustomSpaceIndex kSpaceIndex = Index;
+};
+
+template <size_t Index>
+struct V8CppPayload final : cppgc::GarbageCollected<V8CppPayload<Index>> {
+    char bytes[32 + Index * 16]{};
+    void Trace(cppgc::Visitor*) const {}
+};
+
+template <size_t Index>
+struct cppgc::SpaceTrait<V8CppPayload<Index>> {
+    using Space = V8CppSpace<Index>;
+};
+
 namespace {
 
 class V8Compat : public testing::Test {
@@ -14650,6 +14667,76 @@ TEST_F(V8CompatSafety, CppHeapAllowsWrapperRegistrationInsideConstructor)
     EXPECT_EQ(destroyed, 1);
     EXPECT_EQ(object->GetAlignedPointerFromInternalField(1), nullptr);
     isolate()->DetachCppHeap();
+}
+
+template <typename T>
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+makeV8SpaceRoot(cppgc::AllocationHandle& allocation, cppgc::Persistent<T>& root)
+{
+    root = cppgc::MakeGarbageCollected<T>(allocation);
+}
+
+TEST_F(V8CompatSafety, CppHeapCustomSpacesReportTheLastCompletedCollection)
+{
+    using First = V8CppPayload<0>;
+    using Second = V8CppPayload<1>;
+    using Results = std::vector<std::pair<size_t, size_t>>;
+    struct Receiver final : v8::CustomSpaceStatisticsReceiver {
+        explicit Receiver(Results& results)
+            : results(results)
+        {
+        }
+        void AllocatedBytes(cppgc::CustomSpaceIndex index, size_t bytes) override
+        {
+            results.emplace_back(index.value, bytes);
+        }
+        Results& results;
+    };
+    std::vector<std::unique_ptr<cppgc::CustomSpaceBase>> spaces;
+    spaces.push_back(std::make_unique<V8CppSpace<0>>());
+    spaces.push_back(std::make_unique<V8CppSpace<1>>());
+    auto platform = v8::platform::NewDefaultPlatform(1);
+    auto heap = v8::CppHeap::Create(platform.get(), v8::CppHeapCreateParams{ std::move(spaces) });
+    ASSERT_TRUE(heap);
+    isolate()->AttachCppHeap(heap.get());
+    auto check = [&](size_t first, size_t second) {
+        Results results;
+        heap->CollectCustomSpaceStatisticsAtLastGC({ 1, 0, 1 }, std::make_unique<Receiver>(results));
+        Results expected{ { 1, second }, { 0, first }, { 1, second } };
+        EXPECT_EQ(results, expected);
+    };
+    check(0, 0);
+    cppgc::Persistent<First> first;
+    cppgc::Persistent<Second> second;
+    makeV8SpaceRoot(heap->GetAllocationHandle(), first);
+    heap->CollectGarbageForTesting(cppgc::EmbedderStackState::kNoHeapPointers);
+    check(sizeof(First), 0);
+    makeV8SpaceRoot(heap->GetAllocationHandle(), second);
+    check(sizeof(First), 0);
+    auto stats = heap->CollectStatistics(cppgc::HeapStatistics::kDetailed);
+    ASSERT_EQ(stats.space_stats.size(), 3u);
+    EXPECT_EQ(stats.used_size_bytes, sizeof(First) + sizeof(Second));
+    EXPECT_EQ(stats.space_stats[0].used_size_bytes, 0u);
+    EXPECT_EQ(stats.space_stats[1].used_size_bytes, sizeof(First));
+    EXPECT_EQ(stats.space_stats[2].used_size_bytes, sizeof(Second));
+    collectV8WeakObjects(isolate());
+    check(sizeof(First), sizeof(Second));
+    first.Clear();
+    collectV8WeakObjects(isolate());
+    check(0, sizeof(Second));
+    isolate()->DetachCppHeap();
+    heap->EnableDetachedGarbageCollectionsForTesting();
+    second.Clear();
+    for (int i = 0; i < 8; ++i) {
+        clearV8WeakStack();
+        heap->CollectGarbageForTesting(cppgc::EmbedderStackState::kNoHeapPointers);
+    }
+    check(0, 0);
 }
 
 TEST_F(V8CompatSafety, CppHeapStatisticsGroupManagedAllocationsByName)

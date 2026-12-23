@@ -52,6 +52,12 @@ struct CppHeapCreateParams {
     WrapperDescriptor wrapper_descriptor;
 };
 
+class CustomSpaceStatisticsReceiver {
+public:
+    virtual ~CustomSpaceStatisticsReceiver() = default;
+    virtual void AllocatedBytes(cppgc::CustomSpaceIndex spaceIndex, size_t bytes) = 0;
+};
+
 class CppHeap {
 public:
     static std::unique_ptr<CppHeap> Create(Platform* platform, const CppHeapCreateParams& params);
@@ -64,6 +70,8 @@ public:
     void CollectGarbageForTesting(cppgc::EmbedderStackState stackState);
     void CollectGarbageInYoungGenerationForTesting(cppgc::EmbedderStackState stackState);
     cppgc::HeapStatistics CollectStatistics(cppgc::HeapStatistics::DetailLevel detailLevel);
+    void CollectCustomSpaceStatisticsAtLastGC(std::vector<cppgc::CustomSpaceIndex> spaces,
+                                              std::unique_ptr<CustomSpaceStatisticsReceiver> receiver);
 
 private:
     friend class Isolate;
@@ -74,6 +82,7 @@ private:
     bool canAttach() const;
     void collectForTesting(Isolate::GarbageCollectionType type, cppgc::EmbedderStackState stackState);
     void markStart();
+    void markEnd();
     void trace(Escargot::Memory::GCMarkingContext& context);
 
     struct Impl;

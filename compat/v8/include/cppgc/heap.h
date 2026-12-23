@@ -17,9 +17,5 @@ class HeapHandle {
     friend class v8::CppHeap;
     HeapHandle() = default;
 };
-class CustomSpaceBase {
-public:
-    virtual ~CustomSpaceBase() = default;
-};
 } // namespace cppgc
 #endif

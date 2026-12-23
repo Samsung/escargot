@@ -679,9 +679,12 @@ struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
 
     static void collectionFinished(void* data)
     {
-        ++static_cast<Impl*>(data)->gcEpoch;
-        static_cast<Impl*>(data)->metrics.marked();
-        for (auto& slot : static_cast<Impl*>(data)->finalizers) {
+        auto* self = static_cast<Impl*>(data);
+        ++self->gcEpoch;
+        if (self->cppHeap)
+            self->cppHeap.value()->markEnd();
+        self->metrics.marked();
+        for (auto& slot : self->finalizers) {
             if (slot.state == Finalizable::Candidate)
                 slot.state = Finalizable::Pending;
         }

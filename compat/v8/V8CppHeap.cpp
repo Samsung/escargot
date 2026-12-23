@@ -120,6 +120,13 @@ struct CppHeap::Impl final : Escargot::Memory::GCMarkingListener {
         Optional<Record*> next;
         bool visited;
     };
+    // Spaces partition the live allocations by type on BDWGC's shared,
+    // nonmoving heap. Only publish counters after a completed mark.
+    struct CustomSpace {
+        size_t markedBytes = 0;
+        size_t lastGCBytes = 0;
+    };
+    std::vector<CustomSpace> customSpaces;
     size_t pageSize = 0;
     std::map<uintptr_t, Record*> records;
     // A constructor can register its own JS wrapper. Keep these records
@@ -134,8 +141,17 @@ struct CppHeap::Impl final : Escargot::Memory::GCMarkingListener {
 
     static void markStart(void* data)
     {
-        for (auto& entry : static_cast<Impl*>(data)->records)
+        auto* heap = static_cast<Impl*>(data);
+        for (auto& entry : heap->records)
             entry.second->visited = false;
+        for (auto& space : heap->customSpaces)
+            space.markedBytes = 0;
+    }
+
+    static void markEnd(void* data)
+    {
+        for (auto& space : static_cast<Impl*>(data)->customSpaces)
+            space.lastGCBytes = space.markedBytes;
     }
 
     void trace(Escargot::Memory::GCMarkingContext& context) override;
@@ -174,6 +190,8 @@ struct CppHeap::Impl final : Escargot::Memory::GCMarkingListener {
         {
             if (!record->visited) {
                 record->visited = true;
+                if (auto index = record->type->customSpace)
+                    heap.customSpaces[index->value].markedBytes += record->size;
                 record->next = pending;
                 pending = record;
             }
@@ -214,9 +232,12 @@ struct CppHeap::Impl final : Escargot::Memory::GCMarkingListener {
 
 std::unique_ptr<CppHeap> CppHeap::Create(Platform* platform, const CppHeapCreateParams& params)
 {
-    if (!params.custom_spaces.empty()) {
-        detail::Failure::api("CppHeap::Create", "Custom allocation spaces are unavailable");
-        return {};
+    for (size_t i = 0; i < params.custom_spaces.size(); ++i) {
+        const auto& space = params.custom_spaces[i];
+        if (!space || space->GetCustomSpaceIndex().value != i) {
+            detail::Failure::api("CppHeap::Create", "Expected consecutive custom spaces starting at zero");
+            return {};
+        }
     }
     auto descriptor = params.wrapper_descriptor;
     bool disabled = descriptor.wrappable_type_index == -1 && descriptor.wrappable_instance_index == -1
@@ -226,6 +247,7 @@ std::unique_ptr<CppHeap> CppHeap::Create(Platform* platform, const CppHeapCreate
         return {};
     }
     auto heap = std::unique_ptr<CppHeap>(new CppHeap(descriptor));
+    heap->m_impl->customSpaces.resize(params.custom_spaces.size());
     if (platform) {
         internal::Optional<PageAllocator*> allocator(platform->GetPageAllocator());
         if (allocator.unwrap())
@@ -281,6 +303,7 @@ void CppHeap::Terminate()
     m_impl->state = Impl::State::Terminated;
     if (m_impl->detachedRuntime) {
         Escargot::Memory::removeGCEventListener(Escargot::Memory::MARK_START, Impl::markStart, m_impl.get());
+        Escargot::Memory::removeGCEventListener(Escargot::Memory::MARK_END, Impl::markEnd, m_impl.get());
         Escargot::Memory::removeGCMarkingListener(m_impl.get());
         m_impl->detachedRuntime.reset();
     }
@@ -299,6 +322,7 @@ void CppHeap::EnableDetachedGarbageCollectionsForTesting()
     m_impl->detachedRuntime.emplace();
     Escargot::Memory::addGCMarkingListener(m_impl.get());
     Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_START, Impl::markStart, m_impl.get());
+    Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_END, Impl::markEnd, m_impl.get());
 }
 
 void CppHeap::CollectGarbageForTesting(cppgc::EmbedderStackState stackState)
@@ -335,9 +359,16 @@ cppgc::HeapStatistics CppHeap::CollectStatistics(cppgc::HeapStatistics::DetailLe
     using Statistics = cppgc::HeapStatistics;
     Statistics stats;
     stats.detail_level = detailLevel;
-    Statistics::SpaceStatistics space;
     std::map<std::string_view, size_t> types;
-    Optional<uintptr_t> lastPage;
+    std::vector<Optional<uintptr_t>> lastPages;
+    if (detailLevel == Statistics::kDetailed) {
+        auto count = 1 + m_impl->customSpaces.size();
+        lastPages.resize(count);
+        stats.space_stats.resize(count);
+        stats.space_stats.front().name = "Escargot C++ heap";
+        for (size_t i = 1; i < count; ++i)
+            stats.space_stats[i].name = "CustomSpace" + std::to_string(i - 1);
+    }
     // BDWGC shares pages with JS and other heaps. Charge only the live
     // payload blocks to this space, including allocator rounding. There
     // is no per-CppHeap page pool, discarded memory or separate free list.
@@ -349,6 +380,14 @@ cppgc::HeapStatistics CppHeap::CollectStatistics(cppgc::HeapStatistics::DetailLe
         stats.used_size_bytes += record->size;
         if (detailLevel == Statistics::kBrief)
             continue;
+
+        const auto& custom = record->type->customSpace;
+        size_t spaceIndex = custom ? custom->value + 1 : 0;
+        auto& space = stats.space_stats[spaceIndex];
+        space.committed_size_bytes += allocated;
+        space.resident_size_bytes += allocated;
+        space.used_size_bytes += record->size;
+        auto& lastPage = lastPages[spaceIndex];
 
         // Group by the page containing the start of the allocation. Count
         // large allocations once, even if they span multiple pages.
@@ -376,14 +415,29 @@ cppgc::HeapStatistics CppHeap::CollectStatistics(cppgc::HeapStatistics::DetailLe
         ++objects.object_count;
     }
     stats.resident_size_bytes = stats.committed_size_bytes;
-    if (detailLevel == Statistics::kDetailed) {
-        space.name = "Escargot C++ heap";
-        space.committed_size_bytes = stats.committed_size_bytes;
-        space.resident_size_bytes = stats.resident_size_bytes;
-        space.used_size_bytes = stats.used_size_bytes;
-        stats.space_stats.push_back(std::move(space));
-    }
     return stats;
+}
+
+void CppHeap::CollectCustomSpaceStatisticsAtLastGC(std::vector<cppgc::CustomSpaceIndex> spaces,
+                                                   std::unique_ptr<CustomSpaceStatisticsReceiver> receiver)
+{
+    if (!receiver) {
+        detail::Failure::api("CppHeap::CollectCustomSpaceStatisticsAtLastGC", "Expected a receiver");
+        return;
+    }
+    // A receiver can itself initiate another collection. Snapshot all
+    // requested counts before invoking it, including repeated indices.
+    std::vector<size_t> bytes;
+    bytes.reserve(spaces.size());
+    for (auto index : spaces) {
+        if (index.value >= m_impl->customSpaces.size()) {
+            detail::Failure::api("CppHeap::CollectCustomSpaceStatisticsAtLastGC", "Unknown custom space");
+            return;
+        }
+        bytes.push_back(m_impl->customSpaces[index.value].lastGCBytes);
+    }
+    for (size_t i = 0; i < spaces.size(); ++i)
+        receiver->AllocatedBytes(spaces[i], bytes[i]);
 }
 
 bool CppHeap::canAttach() const
@@ -420,6 +474,11 @@ void CppHeap::markStart()
     Impl::markStart(m_impl.get());
 }
 
+void CppHeap::markEnd()
+{
+    Impl::markEnd(m_impl.get());
+}
+
 void CppHeap::trace(Escargot::Memory::GCMarkingContext& context)
 {
     m_impl->trace(context);
@@ -446,6 +505,10 @@ AllocationHandle::Allocation::Allocation(AllocationHandle& handle, size_t size, 
     auto& heap = *handle.m_heap.m_impl;
     if (heap.state == Impl::State::Terminated) {
         v8::detail::Failure::api("MakeGarbageCollected", "C++ heap has terminated");
+        std::abort();
+    }
+    if (type.customSpace && type.customSpace->value >= heap.customSpaces.size()) {
+        v8::detail::Failure::api("MakeGarbageCollected", "Custom space is not registered on this heap");
         std::abort();
     }
     // Hold both allocations through construction. Direct members are scanned
