@@ -5886,15 +5886,20 @@ TEST(WeakPtr, WeakMapValueDoesNotRetainKey)
 
 #if defined(ESCARGOT_64) && defined(ESCARGOT_USE_32BIT_IN_64BIT) && defined(__x86_64__) && defined(__GLIBC__)
 static volatile int packedRegisterRootFinalized;
+static uint64_t packedRegisterRootGeneration;
 
-static void packedRegisterRootFinalizer(void*, void*)
+static void packedRegisterRootFinalizer(void* object, void*)
 {
-    ++packedRegisterRootFinalized;
+    // A root from a previous run may become collectible during this one.
+    if (*static_cast<const uint64_t*>(object) == packedRegisterRootGeneration) {
+        ++packedRegisterRootFinalized;
+    }
 }
 
 __attribute__((noinline)) static uint64_t makePackedRegisterRoot()
 {
-    void* object = GC_MALLOC(64);
+    auto* object = static_cast<uint64_t*>(GC_MALLOC(64));
+    *object = ++packedRegisterRootGeneration;
     GC_REGISTER_FINALIZER_NO_ORDER(object, packedRegisterRootFinalizer, nullptr, nullptr, nullptr);
     const uintptr_t base = GC_get_cage_base();
     EXPECT_EQ(base & 0xffffffffULL, 0u);
