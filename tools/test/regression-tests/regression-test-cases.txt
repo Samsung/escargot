@@ -166,6 +166,7 @@ issue-1884-update-expression-tdz.js
 issue-1893-for-in-of-head-binding.js
 issue-1894-parameter-initializer-lookup.js
 issue-1894-parameter-scope-lookup.js
+issue-1895-matchall-species-object.js
 issue-1896-shorthand-default-capture.js
 issue-1911-parameter-assignment-tdz.js
 issue-225.js
@@ -204,8 +205,10 @@ issue-esm_async_export_0.mjs
 issue-esm_async_export_1.mjs
 issue-ghsa-4xcm-ch84-cf27.js
 issue-ghsa-9g62-qphp-p5c2.js
+issue-json-parse-deep-nesting.js
 issue-lazy-global-deleted-or-replaced.js
 issue-nested-eval-throw-finally-allocation.js
 issue-proxy-descriptor-mutation.js
 issue-proxy-ownkeys-reentry.js
+issue-toString-throw-finally.js
 issue-typedarray-sparse-array-limit.js
