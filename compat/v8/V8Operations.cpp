@@ -566,6 +566,26 @@ void V8Operations::finishIncrementalCollection()
     }
 }
 
+void V8Operations::collectWithoutStackForTesting()
+{
+    if (GC_is_disabled() || GC_get_mark_stack_func() || GC_get_push_other_roots() || GC_get_finalizer_notifier()) {
+        Memory::gc();
+        return;
+    }
+
+    // The detached embedder has no roots in registers or on the stack.
+    // Defer finalizers until ordinary scanning is restored, since a
+    // destructor can allocate and trigger another collection.
+    int onDemand = GC_get_finalize_on_demand();
+    GC_set_finalize_on_demand(1);
+    GC_register_mark_stack_func([]() {});
+    GC_gcollect_and_unmap();
+    GC_register_mark_stack_func(nullptr);
+    GC_set_finalize_on_demand(onDemand);
+    if (!onDemand)
+        GC_invoke_finalizers();
+}
+
 void V8Operations::accountEmbedderAllocation(VMInstanceRef* vm, size_t bytes)
 {
     auto* instance = toImpl(vm);

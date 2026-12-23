@@ -40,6 +40,7 @@ public:
     ~RuntimeScope();
 
     bool optimizeForSize() const { return m_optimizeForSize; }
+    bool ownsCollectorExclusively() const;
 
 private:
     bool m_optimizeForSize = false;

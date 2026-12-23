@@ -564,6 +564,11 @@ detail::RuntimeScope::RuntimeScope(bool borrowed)
     ++g_threadRuntimeUsers;
 }
 
+bool detail::RuntimeScope::ownsCollectorExclusively() const
+{
+    return g_ownsThreadInitialization && g_threadRuntimeUsers == 1;
+}
+
 detail::RuntimeScope::~RuntimeScope()
 {
     if (--g_threadRuntimeUsers == 0 && g_ownsThreadInitialization) {

@@ -347,10 +347,15 @@ void CppHeap::collectForTesting(Isolate::GarbageCollectionType type, cppgc::Embe
     }
     if (m_impl->collecting)
         return;
-    // BDWGC always marks the full native heap and scans the stack. Only
-    // an attached isolate has a young-reference policy for JS wrappers.
+    // BDWGC performs a full mark for either request. An empty embedder
+    // stack says nothing about a host VM, another heap, or unpublished
+    // objects held on the stack during construction.
     m_impl->collecting = true;
-    Escargot::Memory::gc();
+    if (stackState == cppgc::EmbedderStackState::kNoHeapPointers && !m_impl->constructing
+        && m_impl->detachedRuntime->ownsCollectorExclusively())
+        Escargot::V8Operations::collectWithoutStackForTesting();
+    else
+        Escargot::Memory::gc();
     m_impl->collecting = false;
 }
 

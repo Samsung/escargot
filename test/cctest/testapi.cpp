@@ -15035,14 +15035,37 @@ TEST(V8CompatLifecycle, DetachedCppHeapSharesTheWorkerRuntime)
         int visits = 0;
         cppgc::Persistent<V8CppNode> root(cppgc::MakeGarbageCollected<V8CppNode>(heap->GetAllocationHandle(), destroyed, visits));
         auto* isolate = v8::Isolate::New(v8::Isolate::CreateParams{});
-        isolate->Dispose();
-        EXPECT_TRUE(Globals::isInitialized());
-        heap->CollectGarbageForTesting(cppgc::EmbedderStackState::kNoHeapPointers);
-        EXPECT_GT(visits, 0);
-        EXPECT_EQ(destroyed, 0);
+        using State = cppgc::EmbedderStackState;
+        {
+            cppgc::WeakPersistent<V8CppNode> weak(cppgc::MakeGarbageCollected<V8CppNode>(heap->GetAllocationHandle(), destroyed, visits));
+            // Preserve the address as an integer to model a stale stack word.
+            volatile uintptr_t oldAddress = reinterpret_cast<uintptr_t>(weak.Get());
+            heap->CollectGarbageForTesting(State::kNoHeapPointers);
+            EXPECT_TRUE(weak);
+            isolate->Dispose();
+            EXPECT_TRUE(Globals::isInitialized());
+            heap->CollectGarbageForTesting(State::kMayContainHeapPointers);
+            EXPECT_TRUE(weak);
+            EXPECT_EQ(destroyed, 0);
+            heap->CollectGarbageForTesting(State::kNoHeapPointers);
+            EXPECT_FALSE(weak);
+            EXPECT_NE(oldAddress, 0u);
+            EXPECT_EQ(destroyed, 1);
+            EXPECT_GT(visits, 0);
+        }
+        // A custom scanner remains in control even for an empty stack.
+        static thread_local int scans;
+        scans = 0;
+        GC_mark_stack_func scan = [] { ++scans; };
+        EXPECT_EQ(GC_get_mark_stack_func(), nullptr);
+        GC_register_mark_stack_func(scan);
+        heap->CollectGarbageForTesting(State::kNoHeapPointers);
+        EXPECT_EQ(GC_get_mark_stack_func(), scan);
+        GC_register_mark_stack_func(nullptr);
+        EXPECT_GT(scans, 0);
         heap.reset();
         EXPECT_FALSE(root);
-        EXPECT_EQ(destroyed, 1);
+        EXPECT_EQ(destroyed, 2);
         EXPECT_FALSE(Globals::isInitialized());
     });
     worker.join();
