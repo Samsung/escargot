@@ -30,6 +30,21 @@ struct CppHeapReference {
 void collectCpuSample(CpuProfiles& profiles, Optional<Escargot::ExecutionStateRef*> state, bool manual,
                       std::optional<uint64_t> traceId = std::nullopt, bool idle = false, Optional<CpuProfile*> target = {});
 
+// Isolates and detached C++ heaps share a thread-local collector. The
+// last user releases it only if the adapter initialized it.
+class RuntimeScope {
+public:
+    explicit RuntimeScope(bool borrowed = false);
+    RuntimeScope(const RuntimeScope&) = delete;
+    RuntimeScope& operator=(const RuntimeScope&) = delete;
+    ~RuntimeScope();
+
+    bool optimizeForSize() const { return m_optimizeForSize; }
+
+private:
+    bool m_optimizeForSize = false;
+};
+
 class CallbackStateScope {
 public:
     explicit CallbackStateScope(Escargot::ExecutionStateRef* state);

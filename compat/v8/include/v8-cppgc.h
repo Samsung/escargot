@@ -60,6 +60,9 @@ public:
     cppgc::HeapHandle& GetHeapHandle() { return m_handle; }
     WrapperDescriptor wrapper_descriptor() const { return m_descriptor; }
     void Terminate();
+    void EnableDetachedGarbageCollectionsForTesting();
+    void CollectGarbageForTesting(cppgc::EmbedderStackState stackState);
+    void CollectGarbageInYoungGenerationForTesting(cppgc::EmbedderStackState stackState);
     cppgc::HeapStatistics CollectStatistics(cppgc::HeapStatistics::DetailLevel detailLevel);
 
 private:
@@ -69,6 +72,7 @@ private:
     explicit CppHeap(WrapperDescriptor descriptor);
     Optional<detail::CppHeapReference*> reference(void* object) const;
     bool canAttach() const;
+    void collectForTesting(Isolate::GarbageCollectionType type, cppgc::EmbedderStackState stackState);
     void markStart();
     void trace(Escargot::Memory::GCMarkingContext& context);
 

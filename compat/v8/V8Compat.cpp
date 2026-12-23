@@ -154,11 +154,11 @@ Optional<Platform*> g_v8Platform;
 std::mutex g_platformMutex;
 thread_local Optional<Isolate*> g_currentIsolate;
 thread_local uintptr_t g_nativeStackLimit = 0;
-thread_local unsigned g_threadIsolateCount = 0;
+thread_local unsigned g_threadRuntimeUsers = 0;
 thread_local bool g_ownsThreadInitialization = false;
 thread_local Optional<Escargot::ExecutionStateRef*> g_callbackState;
 thread_local size_t g_callbackDepth = 0;
-std::atomic<unsigned> g_isolateCount{ 0 };
+std::atomic<unsigned> g_runtimeUsers{ 0 };
 std::atomic<bool> g_lockerActive{ false };
 
 // Cobalt creates its platform on a web module thread and disposes it on
@@ -538,6 +538,41 @@ Escargot::ValueRef* runFunctionTemplateCallback(
 
 } // namespace
 
+detail::RuntimeScope::RuntimeScope(bool borrowed)
+{
+    if (borrowed) {
+        ++g_threadRuntimeUsers;
+        ++g_runtimeUsers;
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_platformMutex);
+        initializePlatformIfNeeded();
+        m_optimizeForSize = g_optimizeForSize;
+        ++g_runtimeUsers;
+    }
+    if (g_threadRuntimeUsers == 0 && !Escargot::Globals::isInitialized()) {
+        Escargot::Globals::initializeThread();
+        g_ownsThreadInitialization = true;
+        // Only tune a collector created by the adapter. Preserve an existing
+        // host thread's policy and BDWGC's explicit environment override.
+        if (m_optimizeForSize && !std::getenv("GC_FREE_SPACE_DIVISOR")) {
+            // Halve the normal allocation budget (Heap::initialize uses 12).
+            Escargot::Memory::setGCFrequency(24);
+        }
+    }
+    ++g_threadRuntimeUsers;
+}
+
+detail::RuntimeScope::~RuntimeScope()
+{
+    if (--g_threadRuntimeUsers == 0 && g_ownsThreadInitialization) {
+        Escargot::Globals::finalizeThread();
+        g_ownsThreadInitialization = false;
+    }
+    --g_runtimeUsers;
+}
+
 detail::CallbackStateScope::CallbackStateScope(Escargot::ExecutionStateRef* state)
     : m_previous(g_callbackState)
 {
@@ -592,6 +627,13 @@ struct MicrotaskQueue::Impl {
 };
 
 struct Isolate::Impl : Escargot::Memory::GCMarkingListener {
+    explicit Impl(bool borrowed)
+        : runtime(borrowed)
+        , borrowedVM(borrowed)
+    {
+    }
+
+    detail::RuntimeScope runtime;
     std::thread::id ownerThread = std::this_thread::get_id();
     std::recursive_mutex lockerMutex;
     size_t lockerDepth = 0;
@@ -3778,9 +3820,8 @@ uint64_t Isolate::GetHashSeed()
 
 void Isolate::initializeVM(Optional<Escargot::VMInstanceRef*> vm)
 {
-    m_impl.reset(new Impl());
+    m_impl.reset(new Impl(vm.has_value()));
     if (vm.has_value()) {
-        m_impl->borrowedVM = true;
         m_impl->vm.reset(vm.value());
     } else {
         m_impl->vm = Escargot::VMInstanceRef::create();
@@ -3981,12 +4022,7 @@ void Isolate::Deinitialize()
         Escargot::V8Operations::applyStackLimit(g_nativeStackLimit, 0);
         g_currentIsolate.reset();
     }
-    if (--g_threadIsolateCount == 0 && g_ownsThreadInitialization) {
-        Escargot::Globals::finalizeThread();
-        g_ownsThreadInitialization = false;
-    }
     m_impl.reset();
-    --g_isolateCount;
 }
 
 Isolate* Isolate::Allocate()
@@ -4017,24 +4053,6 @@ void Isolate::Initialize(Isolate* isolate, const CreateParams& params)
 {
     if (isolate->m_impl)
         detail::Failure::fatal(__FILE__, __LINE__, "Isolate already initialized");
-    bool optimizeForSize;
-    {
-        std::lock_guard<std::mutex> lock(g_platformMutex);
-        initializePlatformIfNeeded();
-        optimizeForSize = g_optimizeForSize;
-        ++g_isolateCount;
-    }
-    if (g_threadIsolateCount == 0 && !Escargot::Globals::isInitialized()) {
-        Escargot::Globals::initializeThread();
-        g_ownsThreadInitialization = true;
-        // Only tune a collector created by the adapter. Preserve an existing
-        // host thread's policy and BDWGC's explicit environment override.
-        if (optimizeForSize && !std::getenv("GC_FREE_SPACE_DIVISOR")) {
-            // Halve the normal allocation budget (Heap::initialize uses 12).
-            Escargot::Memory::setGCFrequency(24);
-        }
-    }
-    ++g_threadIsolateCount;
     isolate->initializeVM({});
     if (auto callback = params.code_event_handler.unwrap())
         isolate->SetJitCodeEventHandler(kJitCodeEventDefault, callback);
@@ -4049,7 +4067,7 @@ void Isolate::Initialize(Isolate* isolate, const CreateParams& params)
         isolate->SetAddHistogramSampleFunction(callback);
     isolate->SetStackLimit(reinterpret_cast<uintptr_t>(params.constraints.stack_limit()));
     isolate->configureHeapBudget(params.constraints);
-    if (optimizeForSize) {
+    if (isolate->m_impl->runtime.optimizeForSize()) {
         auto* vm = isolate->escargotVM();
         vm->setConfig(vm->config() | static_cast<size_t>(Escargot::VMInstanceRef::ConfigFlag::OptimizeForSize));
     }
@@ -4072,8 +4090,6 @@ Isolate* Isolate::NewFromEscargot(Escargot::VMInstanceRef* vm)
 {
     // The hosting API already initialized this thread and owns its VM. The
     // adapter retains it without taking over process/thread initialization.
-    ++g_threadIsolateCount;
-    ++g_isolateCount;
     auto* isolate = Allocate();
     isolate->initializeVM(vm);
     isolate->m_impl->arrayBufferAllocator.reset(ArrayBuffer::Allocator::NewDefaultAllocator());
@@ -8376,7 +8392,7 @@ void V8::SetFlagsFromString(const char* flags, size_t length)
 bool V8::Dispose()
 {
     std::unique_lock<std::mutex> lock(g_platformMutex);
-    if (g_isolateCount != 0) {
+    if (g_runtimeUsers != 0) {
         return false;
     }
     if (g_ownsPlatform) {

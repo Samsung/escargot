@@ -108,7 +108,7 @@ v8::internal::Optional<void*> PersistentBase::get() const
 
 namespace v8 {
 
-struct CppHeap::Impl {
+struct CppHeap::Impl final : Escargot::Memory::GCMarkingListener {
     // This table is outside the managed heap. A wrapper or another native
     // object must reach the payload before Trace() can visit its members.
     struct Record {
@@ -129,6 +129,16 @@ struct CppHeap::Impl {
                                  Terminating,
                                  Terminated };
     State state = State::Active;
+    Optional<detail::RuntimeScope> detachedRuntime;
+    bool collecting = false;
+
+    static void markStart(void* data)
+    {
+        for (auto& entry : static_cast<Impl*>(data)->records)
+            entry.second->visited = false;
+    }
+
+    void trace(Escargot::Memory::GCMarkingContext& context) override;
 
     Optional<Record*> findRecord(const void* address) const
     {
@@ -269,6 +279,55 @@ void CppHeap::Terminate()
         }
     }
     m_impl->state = Impl::State::Terminated;
+    if (m_impl->detachedRuntime) {
+        Escargot::Memory::removeGCEventListener(Escargot::Memory::MARK_START, Impl::markStart, m_impl.get());
+        Escargot::Memory::removeGCMarkingListener(m_impl.get());
+        m_impl->detachedRuntime.reset();
+    }
+}
+
+void CppHeap::EnableDetachedGarbageCollectionsForTesting()
+{
+    if (m_impl->detachedRuntime)
+        return;
+    if (!canAttach()) {
+        detail::Failure::api("CppHeap::EnableDetachedGarbageCollectionsForTesting", "Expected an active, unattached C++ heap");
+        return;
+    }
+    // Without an isolate there is no wrapper pass to drive native tracing.
+    // Listen to allocation-driven collections as well as explicit requests.
+    m_impl->detachedRuntime.emplace();
+    Escargot::Memory::addGCMarkingListener(m_impl.get());
+    Escargot::Memory::addGCEventListener(Escargot::Memory::MARK_START, Impl::markStart, m_impl.get());
+}
+
+void CppHeap::CollectGarbageForTesting(cppgc::EmbedderStackState stackState)
+{
+    collectForTesting(Isolate::kFullGarbageCollection, stackState);
+}
+
+void CppHeap::CollectGarbageInYoungGenerationForTesting(cppgc::EmbedderStackState stackState)
+{
+    collectForTesting(Isolate::kMinorGarbageCollection, stackState);
+}
+
+void CppHeap::collectForTesting(Isolate::GarbageCollectionType type, cppgc::EmbedderStackState stackState)
+{
+    if (m_isolate) {
+        m_isolate.value()->RequestGarbageCollectionForTesting(type, stackState);
+        return;
+    }
+    if (!m_impl->detachedRuntime || m_impl->state != Impl::State::Active) {
+        detail::Failure::api("CppHeap::CollectGarbageForTesting", "Enable detached collections or attach the C++ heap");
+        return;
+    }
+    if (m_impl->collecting)
+        return;
+    // BDWGC always marks the full native heap and scans the stack. Only
+    // an attached isolate has a young-reference policy for JS wrappers.
+    m_impl->collecting = true;
+    Escargot::Memory::gc();
+    m_impl->collecting = false;
 }
 
 cppgc::HeapStatistics CppHeap::CollectStatistics(cppgc::HeapStatistics::DetailLevel detailLevel)
@@ -329,7 +388,7 @@ cppgc::HeapStatistics CppHeap::CollectStatistics(cppgc::HeapStatistics::DetailLe
 
 bool CppHeap::canAttach() const
 {
-    return !m_isolate && m_impl->state == Impl::State::Active;
+    return !m_isolate && !m_impl->detachedRuntime && m_impl->state == Impl::State::Active;
 }
 
 bool CppHeap::contains(const void* address) const
@@ -358,14 +417,18 @@ void CppHeap::published(const void* address, size_t size, size_t registrations)
 
 void CppHeap::markStart()
 {
-    for (auto& entry : m_impl->records)
-        entry.second->visited = false;
+    Impl::markStart(m_impl.get());
 }
 
 void CppHeap::trace(Escargot::Memory::GCMarkingContext& context)
 {
-    Impl::Marker visitor(*m_impl, context);
-    for (auto& entry : m_impl->records) {
+    m_impl->trace(context);
+}
+
+void CppHeap::Impl::trace(Escargot::Memory::GCMarkingContext& context)
+{
+    Marker visitor(*this, context);
+    for (auto& entry : records) {
         auto* record = entry.second;
         if (!record->visited && context.isMarkedAllocation(record->reference.target->object))
             visitor.enqueue(record);

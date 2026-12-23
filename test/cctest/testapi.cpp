@@ -14881,6 +14881,88 @@ TEST_F(V8CompatSafety, CppHeapWeakMembersFollowVisitorStrength)
     isolate()->DetachCppHeap();
 }
 
+TEST_F(V8CompatSafety, CppHeapCollectionsFollowAttachment)
+{
+    int destroyed = 0;
+    int visits = 0;
+    auto platform = v8::platform::NewDefaultPlatform(1);
+    auto heap = v8::CppHeap::Create(platform.get(), v8::CppHeapCreateParams{ {} });
+    ASSERT_TRUE(heap);
+    isolate()->AttachCppHeap(heap.get());
+    auto& allocation = heap->GetAllocationHandle();
+    cppgc::Persistent<V8CppObserver> observer(cppgc::MakeGarbageCollected<V8CppObserver>(allocation));
+    setV8CppObserver(allocation, *observer, destroyed, visits);
+    int callbacks = 0;
+    v8::Isolate::GCCallbackWithData count = [](v8::Isolate*, v8::GCType, v8::GCCallbackFlags flags, void* data) {
+        EXPECT_TRUE(flags & v8::kGCCallbackFlagForced);
+        ++*static_cast<int*>(data);
+    };
+    isolate()->AddGCEpilogueCallback(count, &callbacks);
+    using State = cppgc::EmbedderStackState;
+    heap->CollectGarbageInYoungGenerationForTesting(State::kMayContainHeapPointers);
+    heap->CollectGarbageForTesting(State::kNoHeapPointers);
+    EXPECT_EQ(callbacks, 2);
+    EXPECT_GE(visits, 4);
+    EXPECT_EQ(destroyed, 0);
+
+    isolate()->DetachCppHeap();
+    heap->EnableDetachedGarbageCollectionsForTesting();
+    const int attachedVisits = visits;
+    clearV8WeakStack();
+    Memory::gc();
+    EXPECT_GT(visits, attachedVisits);
+    EXPECT_EQ(destroyed, 0);
+    observer->keepFirst = false;
+    for (int i = 0; i < 8; ++i) {
+        clearV8WeakStack();
+        heap->CollectGarbageInYoungGenerationForTesting(State::kNoHeapPointers);
+    }
+    EXPECT_FALSE(observer->first);
+    EXPECT_EQ(destroyed, 1);
+    observer->entries.front().strong.Clear();
+    for (int i = 0; i < 8; ++i) {
+        clearV8WeakStack();
+        heap->CollectGarbageForTesting(State::kMayContainHeapPointers);
+    }
+    EXPECT_FALSE(observer->entries.front().weak);
+    EXPECT_EQ(destroyed, 2);
+    EXPECT_EQ(callbacks, 2);
+    isolate()->RemoveGCEpilogueCallback(count, &callbacks);
+    heap->Terminate();
+    EXPECT_FALSE(observer);
+    isolate()->LowMemoryNotification();
+}
+
+#if defined(ENABLE_THREADING)
+TEST(V8CompatLifecycle, DetachedCppHeapSharesTheWorkerRuntime)
+{
+    std::thread worker([] {
+        EXPECT_FALSE(Globals::isInitialized());
+        auto platform = v8::platform::NewDefaultPlatform(1);
+        auto heap = v8::CppHeap::Create(platform.get(), v8::CppHeapCreateParams{ {} });
+        ASSERT_TRUE(heap);
+        heap->EnableDetachedGarbageCollectionsForTesting();
+        EXPECT_TRUE(Globals::isInitialized());
+        EXPECT_FALSE(v8::V8::Dispose());
+        int destroyed = 0;
+        int visits = 0;
+        cppgc::Persistent<V8CppNode> root(cppgc::MakeGarbageCollected<V8CppNode>(heap->GetAllocationHandle(), destroyed, visits));
+        auto* isolate = v8::Isolate::New(v8::Isolate::CreateParams{});
+        isolate->Dispose();
+        EXPECT_TRUE(Globals::isInitialized());
+        heap->CollectGarbageForTesting(cppgc::EmbedderStackState::kNoHeapPointers);
+        EXPECT_GT(visits, 0);
+        EXPECT_EQ(destroyed, 0);
+        heap.reset();
+        EXPECT_FALSE(root);
+        EXPECT_EQ(destroyed, 1);
+        EXPECT_FALSE(Globals::isInitialized());
+    });
+    worker.join();
+    EXPECT_TRUE(Globals::isInitialized());
+}
+#endif
+
 TEST_F(V8CompatSafety, CppHeapCreatedWithIsolateIsReleasedExactlyOnce)
 {
     int destroyed = 0;
