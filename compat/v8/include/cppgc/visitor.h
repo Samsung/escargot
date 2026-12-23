@@ -22,9 +22,32 @@ public:
     template <class T>
     void Trace(const Member<T>& reference)
     {
-        if (reference.Get()) {
-            visit(reference.Get());
-        }
+        traceMember(reference);
+    }
+
+    template <class T>
+    void Trace(const WeakMember<T>&)
+    {
+        // The collector already watches the member's disappearing link.
+    }
+
+    template <class T>
+    void TraceStrongly(const WeakMember<T>& reference)
+    {
+        traceMember(reference);
+    }
+
+    template <class T>
+    auto Trace(const T& object) -> decltype(object.Trace(this), void())
+    {
+        object.Trace(this);
+    }
+
+    template <class T>
+    void TraceMultiple(const T* start, size_t length)
+    {
+        for (size_t i = 0; i < length; ++i)
+            Trace(start[i]);
     }
 
     void Trace(const v8::TracedGlobalBase& reference)
@@ -36,6 +59,15 @@ protected:
     virtual ~Visitor() = default;
     virtual void visit(const void* object) = 0;
     virtual void visit(const v8::TracedGlobalBase& reference) = 0;
+
+private:
+    template <class T>
+    void traceMember(const T& reference)
+    {
+        v8::internal::Optional<const void*> target(reference.Get());
+        if (target.unwrap())
+            visit(target.unwrap());
+    }
 };
 } // namespace cppgc
 #endif

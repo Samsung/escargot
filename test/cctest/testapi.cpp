@@ -14805,6 +14805,82 @@ TEST_F(V8CompatSafety, CppHeapPersistentRootsPreserveMixinOffsetsAndExpire)
     EXPECT_EQ(otherDestroyed, 1);
 }
 
+struct V8CppObserver final : cppgc::GarbageCollected<V8CppObserver> {
+    struct Entry {
+        cppgc::Member<V8CppNode> strong;
+        cppgc::WeakMember<V8CppNode> weak;
+
+        void Trace(cppgc::Visitor* visitor) const
+        {
+            visitor->Trace(strong);
+            visitor->Trace(weak);
+        }
+    };
+
+    void Trace(cppgc::Visitor* visitor) const
+    {
+        visitor->TraceMultiple(entries.data(), entries.size());
+        if (keepFirst)
+            visitor->TraceStrongly(first);
+        else
+            visitor->Trace(first);
+    }
+
+    std::vector<Entry> entries;
+    cppgc::WeakMember<V8CppNode> first;
+    bool keepFirst = true;
+};
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+setV8CppObserver(cppgc::AllocationHandle& allocation, V8CppObserver& observer, int& destroyed, int& visits)
+{
+    cppgc::Member<V8CppNode> first(cppgc::MakeGarbageCollected<V8CppNode>(allocation, destroyed, visits));
+    observer.first = std::move(first);
+    EXPECT_FALSE(first);
+    cppgc::WeakMember<V8CppNode> second(cppgc::MakeGarbageCollected<V8CppNode>(allocation, destroyed, visits));
+    auto copy = second;
+    cppgc::Member<V8CppNode> strong;
+    strong.Swap(second);
+    EXPECT_FALSE(second);
+    EXPECT_EQ(copy.Get(), strong.Get());
+    observer.entries.push_back({ std::move(strong), std::move(copy) });
+    EXPECT_FALSE(strong);
+    EXPECT_FALSE(copy);
+}
+
+TEST_F(V8CompatSafety, CppHeapWeakMembersFollowVisitorStrength)
+{
+    int destroyed = 0;
+    int visits = 0;
+    auto platform = v8::platform::NewDefaultPlatform(1);
+    auto heap = v8::CppHeap::Create(platform.get(), v8::CppHeapCreateParams{ {} });
+    ASSERT_TRUE(heap);
+    isolate()->AttachCppHeap(heap.get());
+    auto& allocation = heap->GetAllocationHandle();
+    cppgc::Persistent<V8CppObserver> observer(cppgc::MakeGarbageCollected<V8CppObserver>(allocation));
+    setV8CppObserver(allocation, *observer, destroyed, visits);
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(destroyed, 0);
+    EXPECT_GE(visits, 2);
+
+    observer->keepFirst = false;
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(destroyed, 1);
+    EXPECT_FALSE(observer->first);
+
+    observer->entries.front().strong.Clear();
+    collectV8WeakObjects(isolate());
+    EXPECT_EQ(destroyed, 2);
+    EXPECT_FALSE(observer->entries.front().weak);
+    observer.Clear();
+    isolate()->DetachCppHeap();
+}
+
 TEST_F(V8CompatSafety, CppHeapCreatedWithIsolateIsReleasedExactlyOnce)
 {
     int destroyed = 0;
