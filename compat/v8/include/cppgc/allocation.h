@@ -12,6 +12,8 @@
 #include "custom-space.h"
 #include "name-provider.h"
 #include "visitor.h"
+#include <cstdint>
+#include <cstdlib>
 #include <new>
 #include <string_view>
 #include <type_traits>
@@ -21,11 +23,16 @@ namespace v8 {
 class CppHeap;
 }
 namespace cppgc {
+struct AdditionalBytes;
 
 class AllocationHandle {
     friend class v8::CppHeap;
+    template <typename T>
+    friend class MakeGarbageCollectedTraitBase;
     template <typename T, typename... Args>
     friend T* MakeGarbageCollected(AllocationHandle&, Args&&...);
+    template <typename T, typename... Args>
+    friend T* MakeGarbageCollected(AllocationHandle&, AdditionalBytes, Args&&...);
 
     explicit AllocationHandle(v8::CppHeap& heap)
         : m_heap(heap)
@@ -84,23 +91,96 @@ class AllocationHandle {
         void* recordStorage;
         size_t registrations;
     };
+    // A custom trait allocates and publishes in separate calls. Keep the
+    // in-progress allocation on its caller's stack, including through a
+    // nested construction or a throwing constructor.
+    struct Construction {
+        Construction();
+        Construction(const Construction&) = delete;
+        ~Construction();
+        static void* allocate(AllocationHandle& handle, size_t size, const TypeInfo& type);
+        static void publish(const void* object);
+
+        v8::Optional<Allocation> allocation;
+        v8::internal::Optional<Construction*> previous;
+        static thread_local v8::internal::Optional<Construction*> current;
+    };
     v8::CppHeap& m_heap;
+};
+
+struct AdditionalBytes {
+    constexpr explicit AdditionalBytes(size_t bytes)
+        : value(bytes)
+    {
+    }
+    const size_t value;
+};
+
+template <typename T>
+class MakeGarbageCollectedTraitBase {
+protected:
+    static void* Allocate(AllocationHandle& handle, size_t size)
+    {
+        static_assert(std::is_base_of_v<GarbageCollected<typename T::ParentMostGarbageCollectedType>, T>);
+        static_assert(alignof(T) <= alignof(std::max_align_t));
+        static constexpr AllocationHandle::TypeInfo type{
+            [](const void* instance, Visitor* visitor) { static_cast<const T*>(instance)->Trace(visitor); },
+            [](void* instance) { static_cast<T*>(instance)->~T(); },
+            AllocationHandle::typeName<T>,
+            AllocationHandle::customSpace<T>()
+        };
+        if (size < sizeof(T))
+            std::abort();
+        return AllocationHandle::Construction::allocate(handle, size, type);
+    }
+
+    static void MarkObjectAsFullyConstructed(const void* object)
+    {
+        AllocationHandle::Construction::publish(object);
+    }
+};
+
+template <typename T>
+class MakeGarbageCollectedTrait : public MakeGarbageCollectedTraitBase<T> {
+public:
+    template <typename... Args>
+    static T* Call(AllocationHandle& handle, Args&&... args)
+    {
+        return Call(handle, AdditionalBytes(0), std::forward<Args>(args)...);
+    }
+
+    template <typename... Args>
+    static T* Call(AllocationHandle& handle, AdditionalBytes trailing, Args&&... args)
+    {
+        if (trailing.value > SIZE_MAX - sizeof(T))
+            std::abort();
+        void* memory = MakeGarbageCollectedTraitBase<T>::Allocate(handle, sizeof(T) + trailing.value);
+        auto* object = ::new (memory) T(std::forward<Args>(args)...);
+        MakeGarbageCollectedTraitBase<T>::MarkObjectAsFullyConstructed(object);
+        return object;
+    }
+};
+
+template <typename T, typename = void>
+struct PostConstructionCallbackTrait {
+    static void Call(T*) {}
 };
 
 template <typename T, typename... Args>
 T* MakeGarbageCollected(AllocationHandle& handle, Args&&... args)
 {
-    static_assert(std::is_base_of_v<GarbageCollected<typename T::ParentMostGarbageCollectedType>, T>);
-    static_assert(alignof(T) <= alignof(std::max_align_t));
-    static constexpr AllocationHandle::TypeInfo type{
-        [](const void* instance, Visitor* visitor) { static_cast<const T*>(instance)->Trace(visitor); },
-        [](void* instance) { static_cast<T*>(instance)->~T(); },
-        AllocationHandle::typeName<T>,
-        AllocationHandle::customSpace<T>()
-    };
-    AllocationHandle::Allocation allocation(handle, sizeof(T), type);
-    auto* object = ::new (allocation.object) T(std::forward<Args>(args)...);
-    allocation.publish();
+    AllocationHandle::Construction construction;
+    auto* object = MakeGarbageCollectedTrait<T>::Call(handle, std::forward<Args>(args)...);
+    PostConstructionCallbackTrait<T>::Call(object);
+    return object;
+}
+
+template <typename T, typename... Args>
+T* MakeGarbageCollected(AllocationHandle& handle, AdditionalBytes trailing, Args&&... args)
+{
+    AllocationHandle::Construction construction;
+    auto* object = MakeGarbageCollectedTrait<T>::Call(handle, trailing, std::forward<Args>(args)...);
+    PostConstructionCallbackTrait<T>::Call(object);
     return object;
 }
 

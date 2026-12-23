@@ -503,6 +503,38 @@ void CppHeap::Impl::trace(Escargot::Memory::GCMarkingContext& context)
 } // namespace v8
 
 namespace cppgc {
+thread_local v8::internal::Optional<AllocationHandle::Construction*> AllocationHandle::Construction::current;
+
+AllocationHandle::Construction::Construction()
+    : previous(current)
+{
+    current = v8::internal::Optional<Construction*>(this);
+}
+
+AllocationHandle::Construction::~Construction()
+{
+    current = previous;
+}
+
+void* AllocationHandle::Construction::allocate(AllocationHandle& handle, size_t size, const TypeInfo& type)
+{
+    if (auto* frame = current.unwrap(); frame && !frame->allocation)
+        return frame->allocation.emplace(handle, size, type).object;
+    v8::detail::Failure::api("MakeGarbageCollected", "Expected one allocation per construction");
+    std::abort();
+}
+
+void AllocationHandle::Construction::publish(const void* object)
+{
+    if (auto* frame = current.unwrap(); frame && frame->allocation && frame->allocation->object == object) {
+        frame->allocation->publish();
+        frame->allocation.reset();
+        return;
+    }
+    v8::detail::Failure::api("MarkObjectAsFullyConstructed", "Expected the pending allocation");
+    std::abort();
+}
+
 AllocationHandle::Allocation::Allocation(AllocationHandle& handle, size_t size, const TypeInfo& type)
     : handle(handle)
 {

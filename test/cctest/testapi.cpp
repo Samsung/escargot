@@ -7491,6 +7491,47 @@ struct cppgc::SpaceTrait<V8CppPayload<Index>> {
     using Space = V8CppSpace<Index>;
 };
 
+struct V8CppTrailing final : cppgc::GarbageCollected<V8CppTrailing> {
+    V8CppTrailing(v8::CppHeap& heap, size_t length)
+        : heap(heap)
+        , length(length)
+    {
+    }
+    uint8_t* bytes() { return reinterpret_cast<uint8_t*>(this + 1); }
+    void Trace(cppgc::Visitor*) const {}
+    v8::CppHeap& heap;
+    size_t length;
+    int initialized = 0;
+};
+
+template <>
+struct cppgc::PostConstructionCallbackTrait<V8CppTrailing> {
+    static void Call(V8CppTrailing* object)
+    {
+        auto stats = object->heap.CollectStatistics(cppgc::HeapStatistics::kBrief);
+        EXPECT_EQ(stats.used_size_bytes, sizeof(V8CppTrailing) + object->length);
+        ++object->initialized;
+        std::memset(object->bytes(), 73, object->length);
+    }
+};
+
+struct V8CppContainer final : cppgc::GarbageCollected<V8CppContainer> {
+    cppgc::Member<V8CppTrailing> item;
+    void Trace(cppgc::Visitor* visitor) const { visitor->Trace(item); }
+};
+
+template <>
+class cppgc::MakeGarbageCollectedTrait<V8CppContainer> : public cppgc::MakeGarbageCollectedTraitBase<V8CppContainer> {
+public:
+    static V8CppContainer* Call(cppgc::AllocationHandle& handle, v8::CppHeap& heap, size_t length)
+    {
+        auto* object = ::new (Allocate(handle, sizeof(V8CppContainer))) V8CppContainer();
+        object->item = cppgc::MakeGarbageCollected<V8CppTrailing>(handle, cppgc::AdditionalBytes(length), heap, length);
+        MarkObjectAsFullyConstructed(object);
+        return object;
+    }
+};
+
 namespace {
 
 class V8Compat : public testing::Test {
@@ -14679,6 +14720,24 @@ static void
 makeV8SpaceRoot(cppgc::AllocationHandle& allocation, cppgc::Persistent<T>& root)
 {
     root = cppgc::MakeGarbageCollected<T>(allocation);
+}
+
+TEST_F(V8CompatSafety, CppHeapPublishesNestedAllocationsBeforePostConstruction)
+{
+    auto platform = v8::platform::NewDefaultPlatform(1);
+    auto heap = v8::CppHeap::Create(platform.get(), v8::CppHeapCreateParams{ {} });
+    ASSERT_TRUE(heap);
+    isolate()->AttachCppHeap(heap.get());
+    constexpr size_t length = 32769;
+    cppgc::Persistent<V8CppContainer> owner(cppgc::MakeGarbageCollected<V8CppContainer>(heap->GetAllocationHandle(), *heap, length));
+    collectV8WeakObjects(isolate());
+    ASSERT_TRUE(owner->item);
+    EXPECT_EQ(owner->item->initialized, 1);
+    EXPECT_EQ(owner->item->bytes()[0], 73);
+    EXPECT_EQ(owner->item->bytes()[length - 1], 73);
+    auto stats = heap->CollectStatistics(cppgc::HeapStatistics::kBrief);
+    EXPECT_EQ(stats.used_size_bytes, sizeof(V8CppContainer) + sizeof(V8CppTrailing) + length);
+    isolate()->DetachCppHeap();
 }
 
 TEST_F(V8CompatSafety, CppHeapCustomSpacesReportTheLastCompletedCollection)
