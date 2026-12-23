@@ -14750,6 +14750,20 @@ holdV8CppMixin(v8::CppHeap& heap, cppgc::WeakPersistent<V8CppMixin>& weak, cppgc
     root = weak;
 }
 
+// Keep the temporary pointer returned by the weak handle out of the
+// frame that collects the object after its last strong handle is cleared.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void
+checkV8CppMixin(const cppgc::WeakPersistent<V8CppMixin>& weak)
+{
+    ASSERT_TRUE(weak);
+    EXPECT_EQ(weak->payload, 73);
+}
+
 TEST_F(V8CompatSafety, CppHeapPersistentRootsPreserveMixinOffsetsAndExpire)
 {
     int destroyed = 0;
@@ -14762,8 +14776,7 @@ TEST_F(V8CompatSafety, CppHeapPersistentRootsPreserveMixinOffsetsAndExpire)
     holdV8CppMixin(*heap, weak, root, destroyed);
     collectV8WeakObjects(isolate());
     EXPECT_EQ(destroyed, 0);
-    ASSERT_TRUE(weak);
-    EXPECT_EQ(weak->payload, 73);
+    checkV8CppMixin(weak);
     root.Clear();
     collectV8WeakObjects(isolate());
     EXPECT_EQ(destroyed, 1);

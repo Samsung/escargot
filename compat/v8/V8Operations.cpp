@@ -62,6 +62,7 @@
 #include "runtime/ErrorObject.h"
 #include "api/internal/ValueAdapter.h"
 
+#include <gc/gc_mark.h>
 #include <simdutf.h>
 #include <atomic>
 #include <cmath>
@@ -3563,12 +3564,23 @@ std::vector<V8Operations::AllocationFrame> V8Operations::allocationStack(Executi
 
 OptionalRef<uint8_t> V8Operations::allocationBase(const void* address)
 {
-    return static_cast<uint8_t*>(GC_base(const_cast<void*>(address)));
+    OptionalRef<uint8_t> base = static_cast<uint8_t*>(GC_base(const_cast<void*>(address)));
+#if defined(GC_DEBUG)
+    // CppHeap records are keyed by the payload, past the debug header.
+    if (base)
+        return static_cast<uint8_t*>(GC_USR_PTR_FROM_BASE(base.value()));
+#endif
+    return base;
 }
 
-size_t V8Operations::allocationSize(const void* base)
+size_t V8Operations::allocationSize(const void* object)
 {
-    return GC_size(base);
+#if defined(GC_DEBUG)
+    // GC_size expects the allocation including its header.
+    return GC_size(GC_base_C(object));
+#else
+    return GC_size(object);
+#endif
 }
 
 size_t V8Operations::shallowSize(ValueRef* value)

@@ -59,7 +59,7 @@ public:
     static void visitObjectEdges(ObjectRef* object, HeapVisitor& visitor);
     static size_t shallowSize(ValueRef* value);
     static OptionalRef<uint8_t> allocationBase(const void* address);
-    static size_t allocationSize(const void* base);
+    static size_t allocationSize(const void* object);
     static void setAllocationSampler(VMInstanceRef* vm, OptionalRef<V8AllocationSampler> sampler);
     struct AllocationFrame {
         std::string name;
