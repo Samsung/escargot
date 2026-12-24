@@ -291,9 +291,16 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
                     // handle `arguments` object
                     bool needToCaptureArguments = false;
                     InterpretedCodeBlock* argumentsObjectHolder = codeBlock;
+                    LexicalBlockIndex argumentsBlockIndex = blockIndex;
                     while (argumentsObjectHolder && !argumentsObjectHolder->isGlobalCodeBlock()) {
                         if (UNLIKELY(argumentsObjectHolder->isParameterName(arguments))) {
                             // no need to create arguments object since it has a parameter of which name is `arguments`
+                            break;
+                        }
+                        if (argumentsObjectHolder != codeBlock
+                            && ((argumentsBlockIndex != LEXICAL_BLOCK_INDEX_MAX && std::get<0>(argumentsObjectHolder->findNameWithinBlock(argumentsBlockIndex, arguments)))
+                                || (argumentsObjectHolder->isArrowFunctionExpression() && argumentsObjectHolder->findVarName(arguments) != SIZE_MAX))) {
+                            // a binding of an outer code block hides the arguments object; eval code has no block in its caller
                             break;
                         }
                         if (argumentsObjectHolder->isKindOfFunction() && !argumentsObjectHolder->isArrowFunctionExpression()) {
@@ -301,6 +308,7 @@ InterpretedCodeBlock* ScriptParser::generateCodeBlockTreeFromASTWalker(Context* 
                             needToCaptureArguments = true;
                             break;
                         }
+                        argumentsBlockIndex = argumentsObjectHolder->lexicalBlockIndexFunctionLocatedIn();
                         argumentsObjectHolder = argumentsObjectHolder->parent();
                     }
 
