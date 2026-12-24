@@ -2133,8 +2133,8 @@ static Value builtinUint8ArrayFromBase64(ExecutionState& state, Value thisValue,
         }
 
         ObjectGetResult optionValueGetResult = optionsValue.asObject()->get(state, ObjectPropertyName(state.context()->staticStrings().alphabet));
-        if (optionValueGetResult.hasValue()) {
-            Value optionValue = optionValueGetResult.value(state, optionsValue);
+        Value optionValue = optionValueGetResult.value(state, optionsValue);
+        if (!optionValue.isUndefined()) {
             if (!optionValue.isString()) {
                 ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Uint8Array.fromBase64 options value requires string");
             }
@@ -2147,8 +2147,8 @@ static Value builtinUint8ArrayFromBase64(ExecutionState& state, Value thisValue,
         }
 
         optionValueGetResult = optionsValue.asObject()->get(state, ObjectPropertyName(state.context()->staticStrings().lastChunkHandling));
-        if (optionValueGetResult.hasValue()) {
-            Value optionValue = optionValueGetResult.value(state, optionsValue);
+        optionValue = optionValueGetResult.value(state, optionsValue);
+        if (!optionValue.isUndefined()) {
             if (!optionValue.isString()) {
                 ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Uint8Array.fromBase64 options value requires string");
             }
@@ -2265,8 +2265,8 @@ static Value builtinUint8ArraySetFromBase64(ExecutionState& state, Value thisVal
         }
 
         ObjectGetResult optionValueGetResult = optionsValue.asObject()->get(state, ObjectPropertyName(state.context()->staticStrings().alphabet));
-        if (optionValueGetResult.hasValue()) {
-            Value optionValue = optionValueGetResult.value(state, optionsValue);
+        Value optionValue = optionValueGetResult.value(state, optionsValue);
+        if (!optionValue.isUndefined()) {
             if (!optionValue.isString()) {
                 ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Uint8Array.protype.setFromBase64 options value requires string");
             }
@@ -2279,8 +2279,8 @@ static Value builtinUint8ArraySetFromBase64(ExecutionState& state, Value thisVal
         }
 
         optionValueGetResult = optionsValue.asObject()->get(state, ObjectPropertyName(state.context()->staticStrings().lastChunkHandling));
-        if (optionValueGetResult.hasValue()) {
-            Value optionValue = optionValueGetResult.value(state, optionsValue);
+        optionValue = optionValueGetResult.value(state, optionsValue);
+        if (!optionValue.isUndefined()) {
             if (!optionValue.isString()) {
                 ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Uint8Array.protype.setFromBase64 options value requires string");
             }
@@ -2325,8 +2325,8 @@ static Value builtinUint8ArrayToBase64(ExecutionState& state, Value thisValue, s
         }
 
         ObjectGetResult optionValueGetResult = optionsValue.asObject()->get(state, ObjectPropertyName(state.context()->staticStrings().alphabet));
-        if (optionValueGetResult.hasValue()) {
-            Value optionValue = optionValueGetResult.value(state, optionsValue);
+        Value optionValue = optionValueGetResult.value(state, optionsValue);
+        if (!optionValue.isUndefined()) {
             if (!optionValue.isString()) {
                 ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Uint8Array.prototype.toBase64 options value requires string");
             }
@@ -2339,11 +2339,9 @@ static Value builtinUint8ArrayToBase64(ExecutionState& state, Value thisValue, s
         }
 
         optionValueGetResult = optionsValue.asObject()->get(state, ObjectPropertyName(state.context()->staticStrings().omitPadding));
-        if (optionValueGetResult.hasValue()) {
-            Value optionValue = optionValueGetResult.value(state, optionsValue);
-            if (optionValue.toBoolean()) {
-                option = (Base64EncodeOption)((int)option | (int)Base64EncodeOption::OmitPadding);
-            }
+        optionValue = optionValueGetResult.value(state, optionsValue);
+        if (optionValue.toBoolean()) {
+            option = (Base64EncodeOption)((int)option | (int)Base64EncodeOption::OmitPadding);
         }
     }
 

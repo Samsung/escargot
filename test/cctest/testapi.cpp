@@ -849,6 +849,52 @@ TEST(TypedArray, NormalizesFloatReadsAndPreservesCopyBytes)
     EXPECT_EQ("true", evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("float-buffer-reads.js"), false));
 }
 
+TEST(TypedArray, Base64OptionsTreatUndefinedAsDefault)
+{
+    const char source[] = R"JS(
+(() => {
+    function check(actual, expected, name) {
+        if (actual !== expected) throw Error(name + ": " + actual);
+    }
+    function checkTypeError(fn, name) {
+        try {
+            fn();
+        } catch (e) {
+            if (e instanceof TypeError) return;
+            throw e;
+        }
+        throw Error(name + " did not throw");
+    }
+
+    check(Uint8Array.fromBase64("+/+/", { alphabet: undefined }).length, 3, "fromBase64 alphabet");
+    check(Uint8Array.fromBase64("Zg", { lastChunkHandling: undefined }).length, 1, "fromBase64 lastChunkHandling");
+    check(new Uint8Array(4).setFromBase64("+/+/", { alphabet: undefined }).written, 3, "setFromBase64 alphabet");
+    check(new Uint8Array(4).setFromBase64("Zg", { lastChunkHandling: undefined }).written, 1, "setFromBase64 lastChunkHandling");
+    check(new Uint8Array([251, 255]).toBase64({ alphabet: undefined }), "+/8=", "toBase64 alphabet");
+
+    // Each option is read once, in order.
+    const log = [];
+    const options = {
+        get alphabet() { log.push("alphabet"); return undefined; },
+        get lastChunkHandling() { log.push("lastChunkHandling"); return undefined; }
+    };
+    Uint8Array.fromBase64("Zm9v", options);
+    check(log.join(), "alphabet,lastChunkHandling", "option reads");
+
+    // Any other value that is not a string is still rejected.
+    for (const value of [null, 0, false, {}, Object("base64"), Object("loose")]) {
+        for (const name of ["alphabet", "lastChunkHandling"]) {
+            checkTypeError(() => Uint8Array.fromBase64("Zm9v", { [name]: value }), "fromBase64 " + name);
+            checkTypeError(() => new Uint8Array(4).setFromBase64("Zm9v", { [name]: value }), "setFromBase64 " + name);
+        }
+        checkTypeError(() => new Uint8Array(1).toBase64({ alphabet: value }), "toBase64 alphabet");
+    }
+    return true;
+})()
+)JS";
+    EXPECT_EQ("true", evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("base64-undefined-options.js"), false));
+}
+
 TEST(ValueRef, Basic2)
 {
     Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {
