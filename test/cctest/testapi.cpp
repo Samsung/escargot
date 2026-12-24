@@ -3210,6 +3210,76 @@ TEST(RegExp, Basic2)
     });
 }
 
+
+TEST(RegExp, ConstructorCopiesOriginalFlagsWithoutReadingFlagGetters)
+{
+    const char source[] = R"JS(
+(() => {
+    function check(actual, expected, name) {
+        if (actual !== expected) throw Error(name + ": " + actual);
+    }
+
+    // new RegExp(re) without flags copies [[OriginalFlags]] from the
+    // internal slot, so own flag/source getters must not run.
+    const log = [];
+    const re = /a/g;
+    Object.defineProperty(re, "global", {
+        get() { log.push("global"); return false; }
+    });
+    Object.defineProperty(re, "source", {
+        get() { log.push("source"); return "b"; }
+    });
+    const copy = new RegExp(re);
+    check(log.join(), "", "constructor getters");
+    check(copy.flags, "g", "copy flags");
+    check(copy.source, "a", "copy source");
+    check(copy.global, true, "copy global");
+
+    // The flags getter itself still reads the flag properties.
+    check(re.flags, "", "flags getter is generic");
+    check(log.join(), "global", "flags getter log");
+    log.length = 0;
+
+    // Explicit flags replace the original ones, still without getters.
+    check(new RegExp(re, "i").flags, "i", "explicit flags");
+    check(log.join(), "", "explicit flags getters");
+
+    // The same holds for a RegExp subclass with flag getters.
+    class MyRegExp extends RegExp {
+        get global() { log.push("subclass global"); return false; }
+        get ignoreCase() { log.push("subclass ignoreCase"); return true; }
+    }
+    const sub = new MyRegExp("a", "g");
+    log.length = 0;
+    check(new RegExp(sub).flags, "g", "subclass copy flags");
+    check(log.join(), "", "subclass copy getters");
+    check(sub.flags, "i", "subclass flags getter is generic");
+    log.length = 0;
+
+    // Plain copies keep the canonical flag order and reset lastIndex.
+    check(new RegExp(/a/dgimsy).flags, "dgimsy", "canonical flags");
+    const original = new RegExp("a", "yig");
+    original.lastIndex = 1;
+    const plainCopy = new RegExp(original);
+    check(plainCopy.flags, "giy", "plain copy flags");
+    check(plainCopy.lastIndex, 0, "plain copy lastIndex");
+
+    // An IsRegExp object without a [[RegExpMatcher]] slot still has its
+    // source and flags properties read.
+    const fake = {
+        [Symbol.match]: true,
+        get source() { log.push("source"); return "a"; },
+        get flags() { log.push("flags"); return "gi"; }
+    };
+    check(new RegExp(fake).flags, "gi", "fake RegExp flags");
+    check(log.join(), "source,flags", "fake RegExp getters");
+
+    return true;
+})()
+)JS";
+    EXPECT_EQ("true", evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("regexp-constructor-original-flags.js"), false));
+}
+
 TEST(EnumerateObjectOwnProperties, Basic1)
 {
     Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {

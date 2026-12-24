@@ -93,7 +93,7 @@ static Value builtinRegExpConstructor(ExecutionState& state, Value thisValue, si
         source = patternRegExp->source();
         // If flags is undefined, let F be the value of pattern’s [[OriginalFlags]] internal slot.
         // Else, let F be flags.
-        option = flags.isUndefined() ? RegExpObject::computeRegExpOptionString(state, patternRegExp) : flags.toString(state);
+        option = flags.isUndefined() ? RegExpObject::computeRegExpOptionString(state, patternRegExp->option()) : flags.toString(state);
     } else if (patternIsRegExp) {
         Value P = pattern.asObject()->get(state, ObjectPropertyName(state, state.context()->staticStrings().source)).value(state, pattern);
         source = P.isUndefined() ? String::emptyString() : P.toString(state);
