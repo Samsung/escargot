@@ -330,6 +330,9 @@ public:
     void pushBackToRegExpMatchedArray(ExecutionState& state, ArrayObject* array, size_t& index, const size_t limit, const RegexMatchResult& result, String* str);
 
     static String* computeRegExpOptionString(ExecutionState& state, Object* obj);
+    // Builds the flags string from the internal option bits alone (the
+    // [[OriginalFlags]] value), without reading any object properties.
+    static String* computeRegExpOptionString(ExecutionState& state, Option option);
     static String* regexpSourceValue(ExecutionState& state, Object* obj);
     static Value regexpFlagsValue(ExecutionState& state, Object* obj);
     static String* regexpToString(ExecutionState& state, Object* obj);

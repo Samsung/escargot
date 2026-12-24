@@ -981,93 +981,50 @@ uint32_t RegExpObject::getOptions(ExecutionState& state)
     return options;
 }
 
-String* RegExpObject::computeRegExpOptionString(ExecutionState& state, Object* obj)
+String* RegExpObject::computeRegExpOptionString(ExecutionState& state, Option option)
 {
     char flags[8] = { 0 };
     size_t flagsIdx = 0;
     size_t cacheIndex = 0;
 
-    if (!hasOwnRegExpProperty(state, obj)) {
-        auto opt = obj->asRegExpObject()->option();
-        if (opt & RegExpObject::Option::HasIndices) {
-            flags[flagsIdx++] = 'd';
-            cacheIndex |= 1 << 0;
-        }
+    if (option & RegExpObject::Option::HasIndices) {
+        flags[flagsIdx++] = 'd';
+        cacheIndex |= 1 << 0;
+    }
 
-        if (opt & RegExpObject::Option::Global) {
-            flags[flagsIdx++] = 'g';
-            cacheIndex |= 1 << 1;
-        }
+    if (option & RegExpObject::Option::Global) {
+        flags[flagsIdx++] = 'g';
+        cacheIndex |= 1 << 1;
+    }
 
-        if (opt & RegExpObject::Option::IgnoreCase) {
-            flags[flagsIdx++] = 'i';
-            cacheIndex |= 1 << 2;
-        }
+    if (option & RegExpObject::Option::IgnoreCase) {
+        flags[flagsIdx++] = 'i';
+        cacheIndex |= 1 << 2;
+    }
 
-        if (opt & RegExpObject::Option::MultiLine) {
-            flags[flagsIdx++] = 'm';
-            cacheIndex |= 1 << 3;
-        }
+    if (option & RegExpObject::Option::MultiLine) {
+        flags[flagsIdx++] = 'm';
+        cacheIndex |= 1 << 3;
+    }
 
-        if (opt & RegExpObject::Option::DotAll) {
-            flags[flagsIdx++] = 's';
-            cacheIndex |= 1 << 4;
-        }
+    if (option & RegExpObject::Option::DotAll) {
+        flags[flagsIdx++] = 's';
+        cacheIndex |= 1 << 4;
+    }
 
-        if (opt & RegExpObject::Option::Unicode) {
-            flags[flagsIdx++] = 'u';
-            cacheIndex |= 1 << 5;
-        }
+    if (option & RegExpObject::Option::Unicode) {
+        flags[flagsIdx++] = 'u';
+        cacheIndex |= 1 << 5;
+    }
 
-        if (opt & RegExpObject::Option::UnicodeSets) {
-            flags[flagsIdx++] = 'v';
-            cacheIndex |= 1 << 6;
-        }
+    if (option & RegExpObject::Option::UnicodeSets) {
+        flags[flagsIdx++] = 'v';
+        cacheIndex |= 1 << 6;
+    }
 
-        if (opt & RegExpObject::Option::Sticky) {
-            flags[flagsIdx++] = 'y';
-            cacheIndex |= 1 << 7;
-        }
-    } else {
-        if (obj->get(state, ObjectPropertyName(state, state.context()->staticStrings().hasIndices)).value(state, obj).toBoolean()) {
-            flags[flagsIdx++] = 'd';
-            cacheIndex |= 1 << 0;
-        }
-
-        if (obj->get(state, ObjectPropertyName(state, state.context()->staticStrings().global)).value(state, obj).toBoolean()) {
-            flags[flagsIdx++] = 'g';
-            cacheIndex |= 1 << 1;
-        }
-
-        if (obj->get(state, ObjectPropertyName(state, state.context()->staticStrings().ignoreCase)).value(state, obj).toBoolean()) {
-            flags[flagsIdx++] = 'i';
-            cacheIndex |= 1 << 2;
-        }
-
-        if (obj->get(state, ObjectPropertyName(state, state.context()->staticStrings().multiline)).value(state, obj).toBoolean()) {
-            flags[flagsIdx++] = 'm';
-            cacheIndex |= 1 << 3;
-        }
-
-        if (obj->get(state, ObjectPropertyName(state, state.context()->staticStrings().dotAll)).value(state, obj).toBoolean()) {
-            flags[flagsIdx++] = 's';
-            cacheIndex |= 1 << 4;
-        }
-
-        if (obj->get(state, ObjectPropertyName(state, state.context()->staticStrings().unicode)).value(state, obj).toBoolean()) {
-            flags[flagsIdx++] = 'u';
-            cacheIndex |= 1 << 5;
-        }
-
-        if (obj->get(state, ObjectPropertyName(state, state.context()->staticStrings().unicodeSets)).value(state, obj).toBoolean()) {
-            flags[flagsIdx++] = 'v';
-            cacheIndex |= 1 << 6;
-        }
-
-        if (obj->get(state, ObjectPropertyName(state, state.context()->staticStrings().sticky)).value(state, obj).toBoolean()) {
-            flags[flagsIdx++] = 'y';
-            cacheIndex |= 1 << 7;
-        }
+    if (option & RegExpObject::Option::Sticky) {
+        flags[flagsIdx++] = 'y';
+        cacheIndex |= 1 << 7;
     }
 
     ASCIIString* result;
@@ -1079,6 +1036,52 @@ String* RegExpObject::computeRegExpOptionString(ExecutionState& state, Object* o
     }
 
     return result;
+}
+
+String* RegExpObject::computeRegExpOptionString(ExecutionState& state, Object* obj)
+{
+    if (!hasOwnRegExpProperty(state, obj)) {
+        return computeRegExpOptionString(state, obj->asRegExpObject()->option());
+    }
+
+    // Generic path (e.g. the RegExp.prototype.flags getter): each flag
+    // property is read from the object, in spec order, so user-defined
+    // getters run.
+    unsigned int option = RegExpObject::Option::None;
+
+    if (obj->get(state, ObjectPropertyName(state, state.context()->staticStrings().hasIndices)).value(state, obj).toBoolean()) {
+        option |= RegExpObject::Option::HasIndices;
+    }
+
+    if (obj->get(state, ObjectPropertyName(state, state.context()->staticStrings().global)).value(state, obj).toBoolean()) {
+        option |= RegExpObject::Option::Global;
+    }
+
+    if (obj->get(state, ObjectPropertyName(state, state.context()->staticStrings().ignoreCase)).value(state, obj).toBoolean()) {
+        option |= RegExpObject::Option::IgnoreCase;
+    }
+
+    if (obj->get(state, ObjectPropertyName(state, state.context()->staticStrings().multiline)).value(state, obj).toBoolean()) {
+        option |= RegExpObject::Option::MultiLine;
+    }
+
+    if (obj->get(state, ObjectPropertyName(state, state.context()->staticStrings().dotAll)).value(state, obj).toBoolean()) {
+        option |= RegExpObject::Option::DotAll;
+    }
+
+    if (obj->get(state, ObjectPropertyName(state, state.context()->staticStrings().unicode)).value(state, obj).toBoolean()) {
+        option |= RegExpObject::Option::Unicode;
+    }
+
+    if (obj->get(state, ObjectPropertyName(state, state.context()->staticStrings().unicodeSets)).value(state, obj).toBoolean()) {
+        option |= RegExpObject::Option::UnicodeSets;
+    }
+
+    if (obj->get(state, ObjectPropertyName(state, state.context()->staticStrings().sticky)).value(state, obj).toBoolean()) {
+        option |= RegExpObject::Option::Sticky;
+    }
+
+    return computeRegExpOptionString(state, static_cast<Option>(option));
 }
 
 String* RegExpObject::regexpToString(ExecutionState& state, Object* obj)
