@@ -362,11 +362,8 @@ bool V8HostHooks::interceptWasmConstructor(ExecutionState& state, bool module, c
     auto callback = module ? data->wasmModule : data->wasmInstance;
     if (!callback)
         return false;
-    std::vector<ValueRef*> arguments;
-    arguments.reserve(argc);
-    for (size_t i = 0; i < argc; ++i)
-        arguments.push_back(toRef(argv[i]));
-    auto intercepted = callback.value()(toRef(&state), module, toRef(receiver), arguments,
+    ASSERT(argc == state.argc() && (!argc || argv == state.argv()));
+    auto intercepted = callback.value()(toRef(&state), module, toRef(receiver), argc,
                                         newTarget ? OptionalRef<ObjectRef>(toRef(newTarget.value())) : OptionalRef<ObjectRef>());
     if (!intercepted.hasValue())
         return false;
@@ -1763,6 +1760,18 @@ private:
     V8Operations::ObjectCall m_callback;
     void* m_data;
 };
+
+void V8Operations::setFrameCallback(FunctionTemplateRef* target, FrameCallback callback)
+{
+    toImpl(target)->m_frameCallback = callback;
+}
+
+ValueRef* V8Operations::callbackArgument(ExecutionStateRef* state, size_t index)
+{
+    auto* frame = toImpl(state);
+    ASSERT(index < frame->argc());
+    return toRef(frame->argv()[index]);
+}
 
 ObjectTemplateRef* V8Operations::newObjectTemplate(FunctionTemplateRef* constructor)
 {

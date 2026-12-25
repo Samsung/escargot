@@ -40,6 +40,56 @@
 
 namespace v8 {
 
+detail::CallbackArguments::CallbackArguments(Isolate* isolate, Escargot::ExecutionStateRef* state, size_t count, Values values,
+                                             Escargot::ObjectRef* receiver, Escargot::ValueRef* data)
+    : m_isolate(isolate)
+    , m_state(state)
+    , m_count(count)
+    , m_values(values)
+    , m_overflow(count > inlineCapacity ? new Local<Value>[count] : nullptr)
+    , m_slots(m_overflow ? m_overflow.get() : m_inline)
+    , m_receiver(receiver)
+    , m_data(data)
+{
+}
+
+Local<Value> detail::CallbackArguments::load(size_t index) const
+{
+    auto* value = m_values.unwrap() ? m_values.unwrap()[index]
+                                    : Escargot::V8Operations::callbackArgument(m_state, index);
+    return m_slots[index] = m_isolate->wrapValue(value);
+}
+
+Local<Object> detail::CallbackArguments::receiver() const
+{
+    if (m_wrappedReceiver.IsEmpty())
+        m_wrappedReceiver = m_isolate->wrapValue(m_receiver).As<Object>();
+    return m_wrappedReceiver;
+}
+
+Local<Value> detail::CallbackArguments::data() const
+{
+    if (m_wrappedData.IsEmpty())
+        m_wrappedData = m_data->isUndefined() ? undefined() : m_isolate->wrapValue(m_data);
+    return m_wrappedData;
+}
+
+Local<Value> detail::CallbackArguments::undefined() const
+{
+    if (m_undefined.IsEmpty())
+        m_undefined = Undefined(m_isolate);
+    return m_undefined;
+}
+
+void detail::CallbackArguments::materialize() const
+{
+    receiver();
+    data();
+    undefined();
+    for (size_t i = 0; i < m_count; ++i)
+        (*this)[i];
+}
+
 class ExecutionContextScope {
 public:
     ExecutionContextScope(Isolate* isolate, Local<Context> context);
@@ -246,6 +296,7 @@ struct ApiExceptionScope {
     Isolate* isolate;
     ExceptionContext context;
     Optional<CallbackData*> function;
+    Optional<const detail::CallbackArguments*> pendingArguments;
     size_t lastEscape = SIZE_MAX;
     std::unique_ptr<Data> returnedHandle;
     Optional<Escargot::ObjectRef*> holder;
@@ -503,9 +554,14 @@ void checkReceiver(Escargot::ExecutionStateRef* state, Escargot::FunctionTemplat
     }
 }
 
+Escargot::ObjectRef* globalReceiver(Escargot::ContextRef* context)
+{
+    return Escargot::V8Operations::isGlobalAttached(context) ? context->globalObjectProxy() : context->globalObject();
+}
+
 Escargot::ValueRef* runFunctionCallback(Escargot::ExecutionStateRef* state,
                                         Escargot::ValueRef* thisValue, size_t argc,
-                                        Escargot::ValueRef** argv,
+                                        detail::CallbackArguments::Values argv,
                                         Escargot::OptionalRef<Escargot::ObjectRef> newTarget, CallbackData* callbackData)
 {
     Isolate* isolate = callbackData->isolate;
@@ -517,27 +573,22 @@ Escargot::ValueRef* runFunctionCallback(Escargot::ExecutionStateRef* state,
     ExecutionContextScope contextScope(isolate, context);
     CallbackStateScope callbackScope(state);
 
-    std::vector<Local<Value>> arguments;
-    arguments.reserve(argc);
-    for (size_t i = 0; i < argc; ++i) {
-        arguments.push_back(isolate->wrapValue(argv[i]));
-    }
-    Local<Object> receiver = thisValue->isUndefined() || thisValue->isNull()
-        ? context->Global()
-        : isolate->wrapValue(thisValue->toObject(state)).As<Object>();
+    auto* receiver = thisValue->isUndefined() || thisValue->isNull()
+        ? globalReceiver(context->escargotContext())
+        : thisValue->toObject(state);
     if (!callbackData->acceptAnyReceiver)
-        Escargot::V8Operations::checkAccess(state, receiver->escargotValue()->asObject());
-    if (callbackData->receiver.has_value())
+        Escargot::V8Operations::checkAccess(state, receiver);
+    if (callbackData->receiver)
         checkReceiver(state, callbackData->receiver.value(), thisValue);
-    auto undefined = isolate->wrapValue(Escargot::ValueRef::createUndefined());
-    auto data = callbackData->data->isUndefined() ? undefined : isolate->wrapValue(callbackData->data);
+    detail::CallbackArguments arguments(isolate, state, argc, argv, receiver, callbackData->data);
     auto target = newTarget.hasValue() ? isolate->wrapValue(newTarget.value()) : Local<Value>();
-    FunctionCallbackInfo<Value> info(isolate, std::move(arguments), receiver, data, undefined, target);
+    FunctionCallbackInfo<Value> info(isolate, arguments, target);
     if (callbackData->callback.has_value()) {
         ApiExceptionScope active(callbackData, newTarget.hasValue());
+        active.pendingArguments = &arguments;
         callbackData->callback.value()(info);
     } else {
-        info.GetReturnValue().Set(receiver);
+        info.GetReturnValue().Set(arguments.receiver());
     }
     auto exception = isolate->takeException();
     if (exception.has_value()) {
@@ -559,7 +610,7 @@ Escargot::ValueRef* runFunctionTemplateCallback(
             thisValue->asObject()->setExtraData(instanceTemplate->instanceExtraData());
         }
     }
-    auto* result = runFunctionCallback(state, thisValue, argc, argv, newTarget, callbackData);
+    auto* result = runFunctionCallback(state, thisValue, argc, detail::CallbackArguments::Values(argv), newTarget, callbackData);
     return newTarget.hasValue() && !result->isObject() ? thisValue : result;
 }
 
@@ -1403,7 +1454,7 @@ Value::Value(Escargot::ValueRef* value)
 {
 }
 
-void Value::Root::setLocal(Escargot::OptionalRef<Escargot::ValueRef> value)
+inline void Value::Root::setLocal(Escargot::OptionalRef<Escargot::ValueRef> value)
 {
     // Only clones may become weak. A reusable local owns its strong slot
     // for the whole time it spends in the isolate's cache.
@@ -3533,7 +3584,7 @@ void ObjectTemplate::SetCallAsFunctionHandler(FunctionCallback callback, Local<V
             Escargot::OptionalRef<Escargot::ObjectRef> target;
             if (construct)
                 target = receiver;
-            return runFunctionCallback(state, receiver, argc, argv, target, static_cast<CallbackData*>(payload)); }, makeCallbackData(owner(), callback, data));
+            return runFunctionCallback(state, receiver, argc, detail::CallbackArguments::Values(argv), target, static_cast<CallbackData*>(payload)); }, makeCallbackData(owner(), callback, data));
 }
 
 void ObjectTemplate::SetInternalFieldCount(int count)
@@ -3612,6 +3663,9 @@ Local<FunctionTemplate> FunctionTemplate::New(Isolate* isolate,
     }
     callbackData->functionTemplate = reference;
     reference->setInstanceExtraData(callbackData);
+    Escargot::V8Operations::setFrameCallback(reference, [](Escargot::ExecutionStateRef* state, Escargot::ValueRef* receiver, size_t argc, void* data) {
+        return runFunctionCallback(state, receiver, argc, {}, {}, static_cast<CallbackData*>(data));
+    });
     return isolate->makeLocal<FunctionTemplate>(reference);
 }
 
@@ -5456,7 +5510,7 @@ void Isolate::registerContext(Escargot::ContextRef* context)
 #if defined(ENABLE_WASM)
 Escargot::OptionalRef<Escargot::ValueRef> Isolate::interceptWasmConstructor(
     Escargot::ExecutionStateRef* state, bool module, Escargot::ValueRef* receiver,
-    const std::vector<Escargot::ValueRef*>& arguments, Escargot::OptionalRef<Escargot::ObjectRef> newTarget)
+    size_t argc, Escargot::OptionalRef<Escargot::ObjectRef> newTarget)
 {
     if (!g_currentIsolate || g_currentIsolate.value()->escargotVM() != state->context()->vmInstance())
         return {};
@@ -5468,14 +5522,11 @@ Escargot::OptionalRef<Escargot::ValueRef> Isolate::interceptWasmConstructor(
     CallbackStateScope callbackState(state);
     auto context = isolate->makeLocal<Context>(isolate, state->context());
     ExecutionContextScope entered(isolate, context);
-    std::vector<Local<Value>> args;
-    args.reserve(arguments.size());
-    for (auto* value : arguments)
-        args.push_back(isolate->wrapValue(value));
-    auto object = receiver->isObject() ? isolate->wrapValue(receiver).As<Object>() : context->Global();
+    auto* object = receiver->isObject() ? receiver->asObject() : globalReceiver(context->escargotContext());
+    detail::CallbackArguments args(isolate, state, argc, {}, object, Escargot::ValueRef::createUndefined());
+    args.materialize();
     auto target = newTarget.hasValue() ? isolate->wrapValue(newTarget.get()) : Local<Value>();
-    auto undefined = Undefined(isolate);
-    FunctionCallbackInfo<Value> info(isolate, std::move(args), object, undefined, undefined, target);
+    FunctionCallbackInfo<Value> info(isolate, args, target);
     bool handled = callback.value()(info);
     if (auto exception = isolate->takeException())
         state->throwException(exception.value());
@@ -6582,7 +6633,7 @@ void Isolate::track(Data* value)
     m_impl->handles.emplace_back(value);
 }
 
-Optional<Value*> Isolate::reuseLocalValue(size_t kind, Escargot::ValueRef* value)
+Local<Value> Isolate::reuseLocalValue(size_t kind, Escargot::ValueRef* value)
 {
     auto& slots = m_impl->localValues[kind];
     auto& depth = m_impl->localDepths[kind];
@@ -6590,7 +6641,7 @@ Optional<Value*> Isolate::reuseLocalValue(size_t kind, Escargot::ValueRef* value
         return {};
     auto* handle = slots[depth++].get();
     handle->m_value.setLocal(value);
-    return handle;
+    return Local<Value>(handle);
 }
 
 void Isolate::trackLocalValue(size_t kind, Value* value)
@@ -6610,6 +6661,16 @@ void Isolate::trackLocalValue(size_t kind, Value* value)
 
 size_t Isolate::openHandleScope()
 {
+    // Arguments belong to the callback scope even if first read inside a
+    // nested scope. Finish wrapping them before recording its boundary.
+    if (g_apiExceptionScope) {
+        auto* active = g_apiExceptionScope.value();
+        if (active->isolate == this && active->pendingArguments) {
+            auto* arguments = active->pendingArguments.value();
+            active->pendingArguments.reset();
+            arguments->materialize();
+        }
+    }
     m_impl->localScopes.push_back(m_impl->localDepths);
     return m_impl->handles.size();
 }
@@ -6966,10 +7027,10 @@ Optional<Escargot::ValueRef*> Isolate::peekException() const
 
 Optional<Escargot::ValueRef*> Isolate::takeException()
 {
+    if (!m_impl->exception.get())
+        return {};
     m_impl->exceptionInfo = {};
-    if (auto* value = m_impl->exception.release())
-        return value;
-    return {};
+    return m_impl->exception.release();
 }
 
 Local<Message> Isolate::exceptionMessage()
@@ -7317,8 +7378,7 @@ Maybe<void> Context::DeepFreeze(DeepFreezeDelegate* delegate)
 
 Local<Object> Context::Global()
 {
-    auto* ctx = escargotContext();
-    return m_isolate->makeLocal<Object>(Escargot::V8Operations::isGlobalAttached(ctx) ? ctx->globalObjectProxy() : ctx->globalObject());
+    return m_isolate->makeLocal<Object>(globalReceiver(escargotContext()));
 }
 
 namespace {

@@ -221,6 +221,9 @@ public:
                               CodeLike,
                               NamedInterceptor,
                               IndexedInterceptor };
+    using FrameCallback = ValueRef* (*)(ExecutionStateRef*, ValueRef*, size_t, void*);
+    static void setFrameCallback(FunctionTemplateRef* target, FrameCallback callback);
+    static ValueRef* callbackArgument(ExecutionStateRef* state, size_t index);
     static ObjectTemplateRef* newObjectTemplate(FunctionTemplateRef* constructor);
     using ObjectCall = ValueRef* (*)(ExecutionStateRef*, ObjectRef*, size_t, ValueRef**, bool, void*);
     static void setInterceptor(ObjectTemplateRef* target, const ObjectTemplatePropertyHandlerConfiguration& data, bool indexed);
@@ -324,8 +327,7 @@ public:
     using WasmPolicy = bool (*)(ExecutionStateRef*, bool);
     using WasmResolve = bool (*)(ExecutionStateRef*, PromiseObjectRef*, ValueRef*, bool);
     static void setWasmResolver(VMInstanceRef* vm, WasmResolve callback);
-    using WasmConstructor = OptionalRef<ValueRef> (*)(ExecutionStateRef*, bool, ValueRef*,
-                                                      const std::vector<ValueRef*>&, OptionalRef<ObjectRef>);
+    using WasmConstructor = OptionalRef<ValueRef> (*)(ExecutionStateRef*, bool, ValueRef*, size_t, OptionalRef<ObjectRef>);
     static void setWasmConstructor(VMInstanceRef* vm, bool module, WasmConstructor callback);
     enum class WasmError { Compile,
                            Link,

@@ -551,7 +551,7 @@ private:
     class Root final : public Escargot::PersistentRefHolder<Escargot::ValueRef> {
     public:
         using PersistentRefHolder::PersistentRefHolder;
-        void setLocal(Escargot::OptionalRef<Escargot::ValueRef> value);
+        inline void setLocal(Escargot::OptionalRef<Escargot::ValueRef> value);
     };
     mutable Root m_value;
 };
@@ -1551,18 +1551,52 @@ private:
     Optional<Escargot::ValueRef*>* m_slot;
 };
 
+namespace detail {
+class CallbackArguments {
+public:
+    // Template constructors and callable objects supply encoded values.
+    // Other callbacks read arguments directly from the active native frame.
+    using Values = internal::Optional<Escargot::ValueRef* const*>;
+    CallbackArguments(Isolate* isolate, Escargot::ExecutionStateRef* state, size_t count, Values values,
+                      Escargot::ObjectRef* receiver, Escargot::ValueRef* data);
+    CallbackArguments(const CallbackArguments&) = delete;
+    CallbackArguments& operator=(const CallbackArguments&) = delete;
+    Local<Object> receiver() const;
+    Local<Value> data() const;
+    Local<Value> undefined() const;
+    size_t size() const { return m_count; }
+    Local<Value> operator[](size_t index) const
+    {
+        auto& slot = m_slots[index];
+        return slot.IsEmpty() ? load(index) : slot;
+    }
+    void materialize() const;
+
+private:
+    Local<Value> load(size_t index) const;
+    static constexpr size_t inlineCapacity = 6;
+    Isolate* m_isolate;
+    Escargot::ExecutionStateRef* m_state;
+    size_t m_count;
+    Values m_values;
+    Local<Value> m_inline[inlineCapacity];
+    std::unique_ptr<Local<Value>[]> m_overflow;
+    Local<Value>* m_slots;
+    Escargot::ObjectRef* m_receiver;
+    Escargot::ValueRef* m_data;
+    mutable Local<Object> m_wrappedReceiver;
+    mutable Local<Value> m_wrappedData;
+    mutable Local<Value> m_undefined;
+};
+} // namespace detail
+
 template <typename T>
 class FunctionCallbackInfo {
 public:
-    FunctionCallbackInfo(Isolate* isolate, std::vector<Local<Value>> arguments,
-                         Local<Object> receiver, Local<Value> data,
-                         Local<Value> undefinedValue, Local<Value> newTarget)
+    FunctionCallbackInfo(Isolate* isolate, const detail::CallbackArguments& arguments,
+                         Local<Value> newTarget)
         : m_isolate(isolate)
-        , m_arguments(std::move(arguments))
-        , m_receiver(receiver)
-        , m_data(data)
-        , m_undefined(undefinedValue)
-        , m_constructCall(!newTarget.IsEmpty())
+        , m_arguments(arguments)
         , m_newTarget(newTarget)
     {
     }
@@ -1572,24 +1606,20 @@ public:
     {
         return index >= 0 && static_cast<size_t>(index) < m_arguments.size()
             ? m_arguments[index]
-            : m_undefined;
+            : m_arguments.undefined();
     }
     Isolate* GetIsolate() const { return m_isolate; }
-    Local<Object> This() const { return m_receiver; }
-    Local<Object> Holder() const { return m_receiver; }
-    Local<Value> Data() const { return m_data; }
-    Local<Value> NewTarget() const { return m_constructCall ? m_newTarget : m_undefined; }
-    bool IsConstructCall() const { return m_constructCall; }
+    Local<Object> This() const { return m_arguments.receiver(); }
+    Local<Object> Holder() const { return m_arguments.receiver(); }
+    Local<Value> Data() const { return m_arguments.data(); }
+    Local<Value> NewTarget() const { return m_newTarget.IsEmpty() ? m_arguments.undefined() : m_newTarget; }
+    bool IsConstructCall() const { return !m_newTarget.IsEmpty(); }
     ReturnValue<T> GetReturnValue() const { return ReturnValue<T>(m_isolate, &m_returnValue); }
     Optional<Escargot::ValueRef*> result() const { return m_returnValue; }
 
 private:
     Isolate* m_isolate;
-    std::vector<Local<Value>> m_arguments;
-    Local<Object> m_receiver;
-    Local<Value> m_data;
-    Local<Value> m_undefined;
-    bool m_constructCall;
+    const detail::CallbackArguments& m_arguments;
     mutable Optional<Escargot::ValueRef*> m_returnValue;
     Local<Value> m_newTarget;
 };
@@ -2996,8 +3026,8 @@ public:
         constexpr size_t kind = LocalValues::index<T>();
         if constexpr (kind < LocalValues::count) {
             static_assert(sizeof(T) == sizeof(Value));
-            if (auto slot = reuseLocalValue(kind, args...))
-                return Local<T>(static_cast<T*>(slot.value()));
+            if (auto slot = reuseLocalValue(kind, args...); !slot.IsEmpty())
+                return Local<T>(static_cast<T*>(slot.get()));
         }
         T* value = new T(std::forward<Args>(args)...);
         if constexpr (kind < LocalValues::count)
@@ -3039,7 +3069,7 @@ public:
     static bool checkWasmCodeGeneration(Escargot::ExecutionStateRef* state, bool raise);
     static Escargot::OptionalRef<Escargot::ValueRef> interceptWasmConstructor(
         Escargot::ExecutionStateRef* state, bool module, Escargot::ValueRef* receiver,
-        const std::vector<Escargot::ValueRef*>& arguments, Escargot::OptionalRef<Escargot::ObjectRef> newTarget);
+        size_t argc, Escargot::OptionalRef<Escargot::ObjectRef> newTarget);
     static Escargot::ValueRef* checkGeneratedSource(Escargot::ExecutionStateRef* state, Escargot::ValueRef* input, bool function, bool codeLike);
 
 private:
@@ -3102,7 +3132,7 @@ private:
         }
     };
     using LocalValues = LocalValueTypes<Int32, Uint32, Number, Boolean, Primitive, Object, String, Array, Function, BigInt>;
-    Optional<Value*> reuseLocalValue(size_t kind, Escargot::ValueRef* value);
+    Local<Value> reuseLocalValue(size_t kind, Escargot::ValueRef* value);
     void trackLocalValue(size_t kind, Value* value);
     size_t openHandleScope();
     size_t handleCount() const;

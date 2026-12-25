@@ -130,6 +130,10 @@ protected:
         SymbolRef* key;
         OptionalRef<ValueRef> (*lookup)(ExecutionStateRef*, ObjectRef*, SymbolRef*);
     };
+    // The adapter can read the current native frame on demand instead of
+    // encoding every argument into an intermediate ValueRef array.
+    using FrameCallback = ValueRef* (*)(ExecutionStateRef*, ValueRef*, size_t, void*);
+    Optional<FrameCallback> m_frameCallback;
     Optional<GetterCache*> m_getterCache;
     Optional<FunctionTemplate*> m_prototypeProvider;
 #endif

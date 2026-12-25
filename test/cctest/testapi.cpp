@@ -9195,6 +9195,47 @@ TEST_F(V8Compat, CallbackWrapsMixedArgumentsAndPreservesObjectIdentity)
     EXPECT_TRUE(result->IsTrue());
 }
 
+TEST_F(V8Compat, CallbackHandlesBelongToTheCallingScope)
+{
+    auto check = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        auto* isolate = info.GetIsolate();
+        auto current = isolate->GetCurrentContext();
+        int last = info.Length() - 1;
+        ASSERT_GT(last, 0);
+        int before = v8::HandleScope::NumberOfHandles(isolate);
+        auto first = info[0];
+        EXPECT_EQ(v8::HandleScope::NumberOfHandles(isolate), before + 1);
+        EXPECT_EQ(*first, *info[0]);
+        EXPECT_EQ(v8::HandleScope::NumberOfHandles(isolate), before + 1);
+        {
+            v8::HandleScope nested(isolate);
+            EXPECT_EQ(info[last]->Int32Value(current).FromJust(), 42);
+            EXPECT_TRUE(info[-1]->IsUndefined());
+            EXPECT_TRUE(info.This()->IsObject());
+            EXPECT_TRUE(info.Data()->IsObject());
+        }
+        // Reuse the nested scope's slots before reading the same handles.
+        v8::Integer::New(isolate, 9);
+        v8::Object::New(isolate);
+        v8::Object::New(isolate);
+        isolate->LowMemoryNotification();
+        EXPECT_EQ(info[last]->Int32Value(current).FromJust(), 42);
+        EXPECT_TRUE(info[info.Length()]->IsUndefined());
+        EXPECT_TRUE(info.NewTarget()->IsUndefined());
+        EXPECT_TRUE(info.Holder() == info.This());
+        EXPECT_TRUE(info.Data() == info[0]);
+        info.GetReturnValue().Set(info.This());
+    };
+    auto data = v8::Object::New(isolate());
+    auto receiver = v8::Object::New(isolate());
+    auto function = v8::Function::New(context, check, data).ToLocalChecked();
+    for (int count : { 2, 16 }) {
+        std::vector<v8::Local<v8::Value>> args(count, data);
+        args.back() = v8::Integer::New(isolate(), 42);
+        EXPECT_TRUE(function->Call(context, receiver, count, args.data()).ToLocalChecked() == receiver);
+    }
+}
+
 TEST_F(V8Compat, FunctionCallbackArgumentsReceiverDataAndDefaultReturn)
 {
     auto data = v8::Object::New(isolate());
@@ -12384,6 +12425,25 @@ TEST_F(V8CompatSafety, BrowserConstructorsAndByteCopies)
 }
 
 #if defined(ENABLE_WASM)
+TEST_F(V8CompatSafety, WasmConstructorCallbacksKeepArgumentsAcrossCollection)
+{
+    auto intercept = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        EXPECT_TRUE(info.IsConstructCall());
+        EXPECT_EQ(2, info.Length());
+        info.GetIsolate()->LowMemoryNotification();
+        EXPECT_TRUE(info[0]->IsNumber());
+        EXPECT_DOUBLE_EQ(3.25, info[0].As<v8::Number>()->Value());
+        info.GetReturnValue().Set(info[1]);
+        return true;
+    };
+    isolate()->SetWasmModuleCallback(intercept);
+    isolate()->SetWasmInstanceCallback(intercept);
+    EXPECT_TRUE(eval("const token = {}; new WebAssembly.Module(3.25, token) === token")->IsTrue());
+    EXPECT_TRUE(eval("new WebAssembly.Instance(3.25, token) === token")->IsTrue());
+    isolate()->SetWasmModuleCallback(nullptr);
+    isolate()->SetWasmInstanceCallback(nullptr);
+}
+
 TEST_F(V8CompatSafety, WasmMetricsRecordSyncAsyncAndStreamingOperations)
 {
     namespace metrics = v8::metrics;
