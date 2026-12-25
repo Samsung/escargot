@@ -43,6 +43,7 @@ public:
         ObjectStructureTransitionStorage,
         ObjectStructureRetiredBuffer,
         GetObjectInlineCacheSimpleCaseData,
+        NativeCodeBlock,
         Object,
         SymbolObject,
         BigIntObject,

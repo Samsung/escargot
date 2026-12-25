@@ -28,24 +28,43 @@ namespace Escargot {
 class ExecutionState;
 class FinalizationRegistryObject;
 
+#if defined(ESCARGOT_V8_COMPAT)
+struct V8ContinuationData;
+#endif
+
 class Job : public gc {
 public:
     virtual ~Job() {}
 
     virtual SandBox::SandBoxResult run() = 0;
+#if defined(ESCARGOT_V8_COMPAT)
+    virtual bool isMicrotask() const { return true; }
+#endif
     Context* relatedContext() const
     {
         return m_relatedContext;
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    Optional<V8ContinuationData*> continuationData() const { return m_continuationData; }
+    void setContinuationData(Optional<V8ContinuationData*> data) { m_continuationData = data; }
+#endif
+
 protected:
-    Job(Context* relatedContext)
+    explicit Job(Context* relatedContext)
         : m_relatedContext(relatedContext)
+#if defined(ESCARGOT_V8_COMPAT)
+        , m_continuationData(captureContinuation(relatedContext))
+#endif
     {
     }
 
 private:
     Context* m_relatedContext;
+#if defined(ESCARGOT_V8_COMPAT)
+    static Optional<V8ContinuationData*> captureContinuation(Context* context);
+    Optional<V8ContinuationData*> m_continuationData;
+#endif
 };
 
 // https://www.ecma-international.org/ecma-262/10.0/#sec-promisereactionjob
@@ -93,6 +112,9 @@ public:
     {
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    bool isMicrotask() const override { return false; }
+#endif
     SandBox::SandBoxResult run();
 
 private:
@@ -115,6 +137,9 @@ public:
     {
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    bool isMicrotask() const override { return false; }
+#endif
     SandBox::SandBoxResult run();
 
 private:

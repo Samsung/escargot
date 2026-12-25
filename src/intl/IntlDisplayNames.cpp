@@ -52,7 +52,7 @@ void* IntlDisplayNamesObject::operator new(size_t size)
     }
     return Heap::mallocCompressedFinalized(Heap::CompressedType::IntlDisplayNamesObject, size, intlDisplayNamesClear);
 #else
-    constexpr static GC_finalizer_closure data = { intlDisplayNamesClear, nullptr };
+    constexpr static GC_finalizer_closure data = { intlDisplayNamesClear };
     return GC_finalized_malloc(size, &data);
 #endif
 }

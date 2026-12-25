@@ -26,6 +26,9 @@
 #include "runtime/CompressibleHeapPointer.h"
 #include "util/Vector.h"
 #include "util/TightVector.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "../../compat/v8/V8PropertyFilter.h"
+#endif
 
 namespace Escargot {
 
@@ -169,6 +172,15 @@ struct ObjectExtendedExtraData : public gc {
 #endif
     Optional<ObjectPrivateMemberDataChain*> m_privateMemberChain;
     Optional<FunctionObject*> m_meaningfulConstructor;
+#if defined(ESCARGOT_V8_COMPAT)
+    Value m_arrayBufferDetachKey;
+    Optional<struct StackTraceData*> m_capturedStack;
+    size_t m_detachedMaxByteLength = 0;
+    bool m_isExternalArrayBuffer = false;
+#if defined(ENABLE_WASM)
+    bool m_isWasmMemoryBuffer = false;
+#endif
+#endif
     ObjectExtendedExtraData(Optional<void*> e)
         : m_extraData(e)
         , m_removedFinalizerCount(0)
@@ -186,6 +198,14 @@ struct ObjectRareData : public PointerValue {
     bool m_isInlineCacheable : 1;
     bool m_hasExtendedExtraData : 1;
     bool m_isHTMLDDA : 1;
+#if defined(ESCARGOT_V8_COMPAT)
+    bool m_isImmutablePrototype : 1;
+    bool m_isCodeLike : 1;
+    bool m_hasNamedInterceptor : 1;
+    bool m_hasIndexedInterceptor : 1;
+    bool m_isTemplateLiteral : 1;
+    bool m_keepApiWrapper : 1;
+#endif
     uint8_t m_arrayObjectFastModeBufferExpandCount : 8;
     union {
         Optional<void*> m_extraData;
@@ -873,6 +893,9 @@ enum class ElementTypes : uint8_t {
 
 class Object : public PointerValue {
     friend class ObjectRef;
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+#endif
     friend class Global;
     friend class GlobalObject;
     friend class Interpreter;
@@ -892,6 +915,7 @@ public:
     static Object* createWithStructure(ExecutionState& state, ObjectStructure* structure, ObjectPropertyValueVector&& values);
     explicit Object(ExecutionState& state, Object* proto);
     enum PrototypeIsNullTag { PrototypeIsNull };
+    explicit Object(ObjectStructure* structure, PrototypeIsNullTag);
     explicit Object(ExecutionState& state, PrototypeIsNullTag); // I added new function for reducing checking null for prototype
     // create huge object
     explicit Object(ExecutionState& state, size_t propertyCount,
@@ -1059,6 +1083,40 @@ public:
     typedef VectorWithInlineStorage<32, Value, GCUtil::gc_malloc_allocator<Value>> OwnPropertyKeyVector;
     typedef VectorWithInlineStorage<32, std::pair<Value, ObjectStructurePropertyDescriptor>, CompressiblePointerAllocator<std::pair<Value, ObjectStructurePropertyDescriptor>>> OwnPropertyKeyAndDescVector;
     virtual OwnPropertyKeyVector ownPropertyKeys(ExecutionState& state);
+#if defined(ESCARGOT_V8_COMPAT)
+    virtual bool hasPropertyInterceptors() const { return false; }
+    OwnPropertyKeyVector interceptorKeys(ExecutionState& state, InterceptorKeyFilter filter);
+#endif
+    bool requiresDynamicEnumeration() const
+    {
+#if defined(ESCARGOT_V8_COMPAT)
+        if (hasPropertyInterceptors())
+            return true;
+#endif
+        return isProxyObject();
+    }
+    enum class EnumerationLookup { Descriptor,
+                                   Attributes,
+                                   ForIn };
+    ObjectGetResult getOwnPropertyForEnumeration(ExecutionState& state, const ObjectPropertyName& name, EnumerationLookup lookup = EnumerationLookup::Descriptor)
+    {
+#if defined(ESCARGOT_V8_COMPAT)
+        if (hasPropertyInterceptors())
+            return interceptorProperty(state, name, lookup);
+#endif
+        return getOwnProperty(state, name);
+    }
+    OwnPropertyKeyVector forInKeys(ExecutionState& state)
+    {
+#if defined(ESCARGOT_V8_COMPAT)
+        if (hasPropertyInterceptors()) {
+            InterceptorKeyFilter filter;
+            filter.enumerableOnly = filter.skipSymbols = true;
+            return interceptorKeys(state, filter);
+        }
+#endif
+        return ownPropertyKeys(state);
+    }
     virtual bool canUseOwnPropertyKeysFastPath()
     {
         return true;
@@ -1070,6 +1128,8 @@ public:
         return get(state, P, Value(this));
     }
     virtual ObjectGetResult get(ExecutionState& state, const ObjectPropertyName& P, const Value& receiver);
+    template <bool skipInterceptors>
+    ObjectGetResult ordinaryGet(ExecutionState& state, const ObjectPropertyName& name, const Value& receiver);
     virtual bool set(ExecutionState& state, const ObjectPropertyName& P, const Value& v, const Value& receiver);
     bool isRegExp(ExecutionState& state);
 
@@ -1218,6 +1278,16 @@ public:
         return isArrayObject() && rareData()->m_isSpreadArrayObject;
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    // A host may discard a pristine wrapper and recreate it later. Changes
+    // to the initial shape or observation of the object's identity forbid it.
+    void retainApiWrapper()
+    {
+        if (UNLIKELY(hasRareData()))
+            rareData()->m_keepApiWrapper = true;
+    }
+#endif
+
     void* extraData()
     {
         if (hasRareData()) {
@@ -1289,6 +1359,15 @@ public:
     // the default implementations below simply throw the "not callable" / "not a constructor"
     // TypeError, so an uncallable Object needs no check at the call site
     virtual Value call(ExecutionState& state, const Value& thisValue, const size_t argc, Value* argv);
+#if defined(ESCARGOT_V8_COMPAT)
+    ObjectGetResult interceptorProperty(ExecutionState& state, const ObjectPropertyName& name, EnumerationLookup lookup);
+    virtual Optional<class ObjectTemplateAccess*> deniedAccess(ExecutionState&) { return {}; }
+    virtual bool isCallableTemplateObject() const { return false; }
+    virtual Value callAsGetter(ExecutionState& state, const Value& receiver)
+    {
+        return call(state, receiver, 0, nullptr);
+    }
+#endif
     virtual Value construct(ExecutionState& state, const size_t argc, Value* argv, Object* newTarget);
     virtual void callConstructor(ExecutionState& state, Object* receiver, const size_t argc, Value* argv, Object* newTarget);
 
@@ -1324,7 +1403,7 @@ public:
     // getter but no setter) - both are strict-mode ASSIGNMENT failures, never
     // Object.defineProperty/TypedArray-index failures (those keep DefineProperty_NotWritable).
     static void throwCannotWriteError(ExecutionState& state, Object* object, const ObjectStructurePropertyName& P, bool isGetterOnlyAccessor = false);
-    static void throwCannotDeleteError(ExecutionState& state, const ObjectStructurePropertyName& P);
+    void throwCannotDeleteError(ExecutionState& state, const ObjectStructurePropertyName& P);
     // Checks stored descriptors for an accessor without invoking internal methods on proxies.
     static bool isGetterOnlyAccessorProperty(ExecutionState& state, Object* object, const ObjectPropertyName& P);
     static ArrayObject* createArrayFromList(ExecutionState& state, const uint64_t& size, const Value* buffer);
@@ -1334,7 +1413,7 @@ public:
 
     // this function differ with defineOwnProperty.
     // !hasOwnProperty(state, P) is needed for success
-    bool defineNativeDataAccessorProperty(ExecutionState& state, const ObjectPropertyName& P, ObjectPropertyNativeGetterSetterData* data, const Value& objectInternalData);
+    bool defineNativeDataAccessorProperty(ExecutionState& state, const ObjectPropertyName& P, ObjectPropertyNativeGetterSetterData* data, const Value& objectInternalData, bool replaceExisting = false);
 
     IteratorObject* values(ExecutionState& state);
     IteratorObject* keys(ExecutionState& state);
@@ -1440,6 +1519,11 @@ public:
     }
 
 protected:
+    // A declined setter must not receive the same store again via
+    // [[DefineOwnProperty]] on the receiver.
+    template <bool bypassInterceptor>
+    bool ordinarySet(ExecutionState& state, const ObjectPropertyName& name, const Value& value, const Value& receiver);
+
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
     static inline void fillCompressedGCDescriptor(GC_word* desc)
     {
@@ -1584,13 +1668,22 @@ protected:
             m_values[idx] = newValue;
             return true;
         } else {
+            auto* native = descriptor.nativeGetterSetterData();
+            if (UNLIKELY(native->m_replaceOnWrite)) {
+                // A native getter may supply an initial value until this
+                // instance receives its own ordinary data property.
+                auto attributes = static_cast<ObjectStructurePropertyDescriptor::PresentAttribute>(native->m_presentAttributes);
+                m_structure = m_structure->replacePropertyDescriptor(idx, ObjectStructurePropertyDescriptor::createDataDescriptor(attributes));
+                m_values[idx] = newValue;
+                return true;
+            }
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
             EncodedValue t = m_values[idx];
-            bool ret = descriptor.nativeGetterSetterData()->m_setter(state, this, receiver, t, newValue);
+            bool ret = native->m_setter(state, this, receiver, t, newValue);
             m_values[idx] = t;
             return ret;
 #else
-            return descriptor.nativeGetterSetterData()->m_setter(state, this, receiver, m_values[idx], newValue);
+            return native->m_setter(state, this, receiver, m_values[idx], newValue);
 #endif
         }
     }

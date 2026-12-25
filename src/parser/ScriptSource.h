@@ -110,6 +110,7 @@ public:
     static ScriptSource* createFromASCII(const char* data, size_t length);
     // invalid UTF-8 sequences are replaced by U+FFFD, like String::fromUTF8 does
     static ScriptSource* createFromUTF8(const char* data, size_t length);
+    static ScriptSource* createFromOwnedUTF8(VMInstance* instance, std::string&& utf8);
     static void* allocateUTF8Buffer(size_t byteLength);
     static void deallocateUTF8Buffer(void* buffer, size_t byteLength);
     static ScriptSource* createFromAlreadyAllocatedUTF8Buffer(VMInstance* instance, void* buffer, size_t byteLength);
@@ -118,6 +119,10 @@ public:
     static ScriptSource* createFromUTF16(const char16_t* data, size_t length);
     // keeps `string` as is, without copying it
     static ScriptSource* createFromString(String* string);
+
+#if defined(ESCARGOT_V8_COMPAT)
+    uint32_t hostParameterEnd() const { return m_hostParameterEnd; }
+#endif
 
     SourceEncoding encoding() const
     {
@@ -162,7 +167,7 @@ public:
 
     // Decode a bounded run for the parser's sliding window. The caller owns the
     // buffer; no String containing the whole source is created.
-    void copyUTF16(size_t start, size_t count, char16_t* buffer, uint32_t* byteOffsets = nullptr) const;
+    void copyUTF16(size_t start, size_t count, char16_t* buffer, Optional<uint32_t*> byteOffsets = nullptr) const;
 
     // A source window with one byte per UTF-16 unit can be read directly.
     Optional<const char*> asciiBytes(size_t start, size_t count) const;
@@ -256,7 +261,8 @@ private:
 
     // one entry of m_utf8Index per this many UTF-16 code units
     static const size_t utf8IndexGranularity = 512;
-    static const size_t minimumCompressibleUTF8Length = 8 * 1024 * 1024;
+    // Match the VM's threshold for compressing ordinary source strings.
+    static const size_t minimumCompressibleUTF8Length = 128 * 1024;
     // the byte offset an entry holds is packed with the flag below, which caps the
     // size of a raw UTF-8 storage. a bigger source falls back to flat storage
     static const size_t maxUTF8StorageLength = 0x7fffffff;
@@ -306,6 +312,10 @@ private:
     bool m_hasHashValue;
     bool m_isReloadableUTF8;
     bool m_utf8BufferIsOSAllocated;
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+    uint32_t m_hostParameterEnd = 0;
+#endif
     size_t m_storageLength;
     size_t m_length;
     size_t m_hashValue;
@@ -350,8 +360,25 @@ inline StringView SourceRange::toStringView() const
     return StringView(decoded, 0, decoded->length());
 }
 
+#if defined(ESCARGOT_V8_COMPAT)
+// Only recognized // directives allocate storage. Keep offsets into
+// the original source so UTF-8 and UTF-16 inputs use the same positions.
+struct V8CompileHintComment : public gc {
+    V8CompileHintComment(size_t offset, Optional<V8CompileHintComment*> previous)
+        : offset(offset)
+        , previous(previous)
+    {
+    }
+    size_t offset;
+    Optional<V8CompileHintComment*> previous;
+};
+#endif
+
 class ClassSourceText : public gc {
 public:
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class Script;
+#endif
     explicit ClassSourceText(SourceRange range)
         : m_range(range)
         , m_string(nullptr)

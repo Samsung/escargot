@@ -329,10 +329,8 @@ void ByteCodeGenerator::collectByteCodeLOCData(Context* context, InterpretedCode
             bool allowSC = parentCodeBlock ? parentCodeBlock->allowSuperCall() : false;
             bool allowSP = parentCodeBlock ? parentCodeBlock->allowSuperProperty() : false;
             SourceRange sourceRange = codeBlock->src();
-            bool stream = !sourceRange.source->hasFlatString();
-            ast = esprima::parseProgram(context, stream ? StringView(String::emptyString()) : sourceRange.toStringView(), esprima::generateClassInfoFrom(context, codeBlock->parent()),
-                                        codeBlock->script()->isModule(), codeBlock->isStrict(), codeBlock->inWith(), allowSC, allowSP, false, true,
-                                        stream ? Optional<SourceRange>(sourceRange) : Optional<SourceRange>());
+            ast = esprima::parseProgram(context, sourceRange, esprima::generateClassInfoFrom(context, codeBlock->parent()),
+                                        codeBlock->script()->isModule(), codeBlock->isStrict(), codeBlock->inWith(), allowSC, allowSP, false, true);
         } else {
             ast = esprima::parseSingleFunction(context, codeBlock);
         }

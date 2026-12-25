@@ -82,7 +82,40 @@ ENDIF()
 FILE (GLOB_RECURSE ESCARGOT_SRC ${ESCARGOT_ROOT}/src/*.cpp)
 FILE (GLOB YARR_SRC ${ESCARGOT_THIRD_PARTY_ROOT}/yarr/*.cpp)
 FILE (GLOB DOUBLE_CONVERSION_SRC ${ESCARGOT_THIRD_PARTY_ROOT}/double_conversion/*.cc)
+IF (ESCARGOT_V8_COMPAT)
+    LIST(APPEND ESCARGOT_DEFINITIONS -DESCARGOT_V8_COMPAT)
+    # Keep runtime-only operations out of the public embedding API.
+    LIST(APPEND ESCARGOT_SRC ${ESCARGOT_ROOT}/compat/v8/V8Operations.cpp)
+    # Cobalt includes a different copy of double-conversion. Keep Escargot's
+    # implementation private so linking both does not merge their symbols.
+    SET_PROPERTY (SOURCE ${DOUBLE_CONVERSION_SRC}
+        ${ESCARGOT_ROOT}/src/parser/Lexer.cpp
+        ${ESCARGOT_ROOT}/src/builtins/BuiltinNumber.cpp
+        ${ESCARGOT_ROOT}/src/runtime/GlobalObject.cpp
+        ${ESCARGOT_ROOT}/src/runtime/String.cpp
+        ${ESCARGOT_ROOT}/src/runtime/Value.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS double_conversion=escargot_double_conversion)
+ENDIF()
 FILE (GLOB LZ4_SRC ${ESCARGOT_THIRD_PARTY_ROOT}/lz4/*.cpp)
+
+# Compressed chunks stay inside CompressibleString; this does not change the
+# script cache format or public API. Keep the bundled LZ4 codec as the default.
+IF (ESCARGOT_STRING_COMPRESSION_ZSTD)
+    IF (DEFINED ESCARGOT_COMPRESSIBLE_STRING AND NOT ESCARGOT_COMPRESSIBLE_STRING)
+        MESSAGE(FATAL_ERROR "ESCARGOT_STRING_COMPRESSION_ZSTD requires compressible strings")
+    ENDIF()
+    FIND_PATH(ESCARGOT_ZSTD_INCLUDE_DIR zstd.h)
+    FIND_LIBRARY(ESCARGOT_ZSTD_LIBRARY NAMES zstd)
+    IF (NOT ESCARGOT_ZSTD_INCLUDE_DIR OR NOT ESCARGOT_ZSTD_LIBRARY)
+        MESSAGE(FATAL_ERROR "ESCARGOT_STRING_COMPRESSION_ZSTD requires the libzstd headers and library")
+    ENDIF()
+    SET_PROPERTY(SOURCE ${ESCARGOT_ROOT}/src/runtime/CompressibleString.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS ESCARGOT_STRING_COMPRESSION_ZSTD)
+    SET_PROPERTY(SOURCE ${ESCARGOT_ROOT}/src/runtime/CompressibleString.cpp
+        APPEND PROPERTY INCLUDE_DIRECTORIES ${ESCARGOT_ZSTD_INCLUDE_DIR})
+    SET(ESCARGOT_LIBRARIES ${ESCARGOT_LIBRARIES} ${ESCARGOT_ZSTD_LIBRARY})
+ENDIF()
+
 FILE (GLOB XSUM_SRC ${ESCARGOT_THIRD_PARTY_ROOT}/xsum/*.cpp)
 
 # Shell.cpp is executable entry point, always remove from core library source list
@@ -479,6 +512,12 @@ IF(ESCARGOT_BUILD_CCTEST)
 
     TARGET_LINK_LIBRARIES (${ESCARGOT_CCTEST_TARGET} PRIVATE ${ESCARGOT_TARGET} gtest gtest_main)
     TARGET_INCLUDE_DIRECTORIES (${ESCARGOT_CCTEST_TARGET} PRIVATE ${ESCARGOT_INCDIRS})
+    IF (ESCARGOT_BUILD_SHARED_LIBS AND NOT GCUTIL_BUILD_SHARED_LIBS)
+        # Tests call the collector embedded in the shared engine directly.
+        # Import its headers without linking a second copy into the host.
+        TARGET_INCLUDE_DIRECTORIES (${ESCARGOT_CCTEST_TARGET} PRIVATE
+            $<TARGET_PROPERTY:gc-lib,INTERFACE_INCLUDE_DIRECTORIES>)
+    ENDIF()
     TARGET_COMPILE_DEFINITIONS (${ESCARGOT_CCTEST_TARGET} PRIVATE ${ESCARGOT_DEFINITIONS} ${ESCARGOT_CONFIG_DEFINITIONS})
     TARGET_COMPILE_OPTIONS (${ESCARGOT_CCTEST_TARGET} PRIVATE ${ESCARGOT_CONFIG_CXXFLAGS} ${ESCARGOT_CXXFLAGS} ${CXXFLAGS_FROM_ENV})
 

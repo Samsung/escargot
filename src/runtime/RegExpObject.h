@@ -253,6 +253,9 @@ public:
     Optional<const char16_t*> literalMatchCharacters(ExecutionState& state, size_t& length);
     void collectLiteralMatches(ExecutionState& state, String* str, const StringBufferAccessData& literal, LiteralMatchIndices& matches);
 #endif
+#if defined(ESCARGOT_V8_COMPAT)
+    void setBacktrackLimit(uint32_t limit) { m_backtrackLimit = limit; }
+#endif
     bool match(ExecutionState& state, String* str, RegexMatchResult& result, bool testOnly = false, size_t startIndex = 0, bool updateLastIndex = true);
     bool matchNonGlobally(ExecutionState& state, String* str, RegexMatchResult& result, bool testOnly = false, size_t startIndex = 0, bool updateLastIndex = true);
     uint32_t getOptions(ExecutionState& state);
@@ -409,6 +412,9 @@ private:
     HeapEncodedValue m_lastIndex;
 
     CompressibleHeapPointer<const String> m_lastExecutedString;
+#if defined(ESCARGOT_V8_COMPAT)
+    uint32_t m_backtrackLimit = 0;
+#endif
 };
 
 class RegExpStringIteratorObject : public IteratorObject {

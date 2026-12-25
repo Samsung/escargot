@@ -37,7 +37,7 @@ namespace Escargot {
 
 String* StackTraceDataOnStack::materializedSourceCode() const
 {
-    return scriptSource ? scriptSource->string() : sourceCode;
+    return script ? script->source()->string() : sourceCode;
 }
 
 SandBox::SandBox(Context* s)
@@ -45,7 +45,22 @@ SandBox::SandBox(Context* s)
 {
     m_oldSandBox = m_context->vmInstance()->m_currentSandBox;
     m_context->vmInstance()->m_currentSandBox = this;
+#if defined(ESCARGOT_V8_COMPAT)
+    // Capture the policy of the embedder entry, not the callee's realm.
+    m_blocksScriptEntry = m_context->scriptAbortCallback().hasValue();
+#endif
 }
+
+#if defined(ESCARGOT_V8_COMPAT)
+void SandBox::abortScriptEntry(ExecutionState& state)
+{
+    auto callback = m_context->scriptAbortCallback();
+    if (callback) {
+        callback.value()(reinterpret_cast<ContextRef*>(m_context));
+        state.throwException(Value(String::fromASCII("illegal access")));
+    }
+}
+#endif
 
 SandBox::~SandBox()
 {
@@ -138,6 +153,13 @@ SandBox::SandBoxResult SandBox::run(Value (*scriptRunner)(ExecutionState&, void*
         result.result = runWithDependencyErrors(state, scriptRunner, data);
     } catch (const Value& err) {
         processCatch(err, result);
+#if defined(ESCARGOT_V8_COMPAT)
+    } catch (const VMInstance::ExecutionTerminated&) {
+        if (m_oldSandBox)
+            throw;
+        result.result = Value();
+        result.error = Value(Value::Null);
+#endif
     }
     return result;
 }
@@ -150,6 +172,13 @@ SandBox::SandBoxResult SandBox::run(ExecutionState& parentState, Value (*runner)
         result.result = runWithDependencyErrors(state, runner, data);
     } catch (const Value& err) {
         processCatch(err, result);
+#if defined(ESCARGOT_V8_COMPAT)
+    } catch (const VMInstance::ExecutionTerminated&) {
+        if (m_oldSandBox)
+            throw;
+        result.result = Value();
+        result.error = Value(Value::Null);
+#endif
     }
     return result;
 }
@@ -230,7 +259,7 @@ bool SandBox::createStackTrace(StackTraceDataOnStackVector& stackTraceDataVector
             StackTraceDataOnStack data;
             data.loc = loc;
             data.srcName = cb->script()->srcName();
-            data.scriptSource = cb->script()->source();
+            data.script = cb->script();
             data.isEval = true;
             data.isFunction = false;
             data.isAssociatedWithJavaScriptCode = true;
@@ -273,14 +302,20 @@ bool SandBox::createStackTrace(StackTraceDataOnStackVector& stackTraceDataVector
             StackTraceDataOnStack data;
             data.loc = loc;
             data.srcName = cb->script()->srcName();
-            data.scriptSource = cb->script()->source();
+            data.script = cb->script();
 
             data.functionName = cb->functionName().string();
             data.isEval = false;
             data.isFunction = isFunction;
+#if defined(ESCARGOT_V8_COMPAT)
+            if (isFunction && pState->m_stackReceiver)
+                data.receiver = *pState->m_stackReceiver.value();
+            else if (!isFunction && record->isGlobalEnvironmentRecord())
+                data.receiver = Value(pState->context()->globalObjectProxy());
+#endif
             data.callee = isFunction ? record->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord()->functionObject() : nullptr;
             data.isAssociatedWithJavaScriptCode = true;
-            data.isConstructor = isFunction ? record->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord()->functionObject()->isConstructor() : false;
+            data.isConstructor = isFunction && record->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord()->newTarget();
 #ifdef ESCARGOT_DEBUGGER
             data.executionStateDepth = executionStateDepthIndex;
             data.executionState = pState;
@@ -498,6 +533,18 @@ void StackTraceData::buildStackTrace(Context* context, StringBuilder& builder, b
 void SandBox::fillStackDataIntoErrorObject(const Value& e)
 {
     if (e.isObject() && e.asObject()->isErrorObject()) {
+#if defined(ESCARGOT_V8_COMPAT)
+        // A V8 Message describes the throw, but an Error retains the trace
+        // from its construction. The sandbox already records the throw site
+        // separately in m_stackTraceDataVector.
+        if (m_context->vmInstance()->v8Data() || m_context->vmInstance()->preserveErrorStack()) {
+            auto trace = e.asObject()->asErrorObject()->stackTraceData();
+            if (trace && (trace->v8Details || (m_context->vmInstance()->preserveErrorStack() && trace->gcValues.size()))) {
+                trace->exception = e;
+                return;
+            }
+        }
+#endif
         if (!materializedStackTraceData(e)) {
             m_materializedStackTraceData = StackTraceData::create(this, e);
         }

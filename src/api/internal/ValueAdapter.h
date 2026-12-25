@@ -62,6 +62,10 @@ inline Value toImpl(const ValueRef* v)
     }
 
 ESCARGOT_REF_LIST(DEFINE_REF_CAST);
+#if defined(ESCARGOT_V8_COMPAT)
+class JobQueueRef;
+DEFINE_REF_CAST(JobQueue)
+#endif
 #undef DEFINE_REF_CAST
 
 } // namespace Escargot

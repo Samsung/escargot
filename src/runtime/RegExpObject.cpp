@@ -186,76 +186,59 @@ void RegExpObject::initRegExpObject(ExecutionState& state, bool hasLastIndex)
     }
 }
 
-static String* escapePattern(ExecutionState& state, String* patternStr)
+static String* escapePattern(ExecutionState& state, String* patternStr, RegExpObject::Option options)
 {
-    if (patternStr->length() == 0) {
-        return patternStr;
-    }
-
-    // replace \n into \\n
-    if (patternStr->contains("\n")) {
-        StringBuilder builder;
-        auto accessData = patternStr->bufferAccessData();
-        for (size_t i = 0; i < accessData.length; i++) {
-            if (accessData.charAt(i) == '\n' && (i == 0 || accessData.charAt(i - 1) != '\\')) {
-                builder.appendChar('\\', &state);
-                builder.appendChar('n', &state);
-            } else {
-                builder.appendChar(accessData.charAt(i), &state);
-            }
-        }
-        patternStr = builder.finalize();
-    }
-
-    auto accessData = patternStr->bufferAccessData();
-
-    const size_t& len = accessData.length;
-    bool slashFlag = false;
-    size_t i, start = 0;
+    // EscapeRegExpPattern must produce a pattern that can appear between
+    // literal delimiters. Slashes in a character class are already safe.
+    auto pattern = patternStr->bufferAccessData();
     StringBuilder builder;
-    while (true) {
-        for (i = 0; start + i < len; i++) {
-            if (UNLIKELY(accessData.charAt(start + i) == '/') && (i > 0 || len == 1)) {
-                size_t backSlashCount = 0;
-                if (i > 0) {
-                    size_t s = start + i - 1;
-                    while (true) {
-                        if (accessData.charAt(s) == '\\') {
-                            backSlashCount++;
-                            if (s == 0) {
-                                break;
-                            }
-                            s--;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                if (backSlashCount % 2 == 0) {
-                    slashFlag = true;
-                    builder.appendSubString(patternStr, start, start + i, &state);
-                    builder.appendChar('\\', &state);
-                    builder.appendChar('/', &state);
-
-                    start = start + i + 1;
-                    i = 0;
-                    backSlashCount = 0;
-                    break;
-                }
+    bool inClass = false;
+    bool escaped = false;
+    size_t start = 0;
+    for (size_t i = 0; i < pattern.length; ++i) {
+        char16_t c = pattern.charAt(i);
+        if (c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029) {
+            if (escaped && (options & (RegExpObject::Unicode | RegExpObject::UnicodeSets))) {
+                // An escaped line terminator is an invalid Unicode identity
+                // escape. Let the regexp parser report the original syntax.
+                return patternStr;
             }
-        }
-        if (start + i >= len) {
-            if (UNLIKELY(slashFlag)) {
-                builder.appendSubString(patternStr, start, start + i, &state);
+            // A backslash directly preceding a line terminator can serve
+            // as the escape prefix. Preserve earlier pairs of backslashes.
+            builder.appendSubString(patternStr, start, i, &state);
+            if (!escaped) {
+                builder.appendChar('\\', &state);
             }
-            break;
+            if (c == '\n') {
+                builder.appendChar('n', &state);
+            } else if (c == '\r') {
+                builder.appendChar('r', &state);
+            } else if (c == 0x2028) {
+                builder.appendString("u2028", &state);
+            } else {
+                builder.appendString("u2029", &state);
+            }
+            start = i + 1;
+            escaped = false;
+        } else if (escaped) {
+            escaped = false;
+        } else if (c == '\\') {
+            escaped = true;
+        } else if (c == '[') {
+            inClass = true;
+        } else if (c == ']') {
+            inClass = false;
+        } else if (c == '/' && !inClass) {
+            builder.appendSubString(patternStr, start, i, &state);
+            builder.appendString("\\/", &state);
+            start = i + 1;
         }
     }
-    if (!slashFlag) {
+    if (start == 0) {
         return patternStr;
-    } else {
-        return builder.finalize(&state);
     }
+    builder.appendSubString(patternStr, start, pattern.length, &state);
+    return builder.finalize(&state);
 }
 
 void RegExpObject::internalInit(ExecutionState& state, String* source, Option option)
@@ -267,7 +250,7 @@ void RegExpObject::internalInit(ExecutionState& state, String* source, Option op
 
     setOptionValueForGC(option);
     m_source = source->length() ? source : defaultRegExpString;
-    m_source = escapePattern(state, m_source);
+    m_source = escapePattern(state, m_source, option);
     m_toStringCache.reset();
 
     auto& entry = state.context()->regexpCache()->getCacheEntryAndCompileIfNeeded(state, m_source, this->option());
@@ -639,10 +622,20 @@ bool RegExpObject::match(ExecutionState& state, String* str, RegexMatchResult& m
         if (start > length) {
             break;
         }
-        if (LIKELY(strAccessData.has8BitContent))
-            result = JSC::Yarr::interpret(bytecodePatternSlot(), (const LChar*)strAccessData.bufferAs8Bit, length, start, outputBuf);
-        else
-            result = JSC::Yarr::interpret(bytecodePatternSlot(), (const UChar*)strAccessData.bufferAs16Bit, length, start, outputBuf);
+#if defined(ESCARGOT_V8_COMPAT)
+        if (UNLIKELY(m_backtrackLimit)) {
+            if (strAccessData.has8BitContent)
+                result = JSC::Yarr::interpret(bytecodePatternSlot(), (const LChar*)strAccessData.bufferAs8Bit, length, start, outputBuf, m_backtrackLimit);
+            else
+                result = JSC::Yarr::interpret(bytecodePatternSlot(), (const UChar*)strAccessData.bufferAs16Bit, length, start, outputBuf, m_backtrackLimit);
+        } else
+#endif
+        {
+            if (LIKELY(strAccessData.has8BitContent))
+                result = JSC::Yarr::interpret(bytecodePatternSlot(), (const LChar*)strAccessData.bufferAs8Bit, length, start, outputBuf);
+            else
+                result = JSC::Yarr::interpret(bytecodePatternSlot(), (const UChar*)strAccessData.bufferAs16Bit, length, start, outputBuf);
+        }
 
         if (result != JSC::Yarr::offsetNoMatch) {
             gotResult = true;

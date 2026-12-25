@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -211,6 +212,7 @@ static Value builtinMapIteratorNext(ExecutionState& state, Value thisValue, size
 // https://tc39.es/ecma262/multipage/keyed-collections.html#sec-map.groupby
 static Value builtinMapGroupBy(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kArrayGroup);
     // Let groups be ? GroupBy(items, callbackfn, COLLECTION).
     auto groups = IteratorObject::groupBy(state, argv[0], argv[1], IteratorObject::GroupByKeyCoercion::Collection);
     // Let map be ! Construct(%Map%).

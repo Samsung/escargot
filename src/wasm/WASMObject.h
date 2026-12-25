@@ -22,6 +22,8 @@
 #ifndef __EscargotWASMObject__
 #define __EscargotWASMObject__
 
+#include <memory>
+
 struct wasm_module_t;
 struct wasm_instance_t;
 struct wasm_memory_t;
@@ -34,6 +36,7 @@ struct wasm_ref_t;
 #define WASMEmptyBlockAddress (void*)0x2u
 
 namespace Escargot {
+struct WASMModuleData;
 
 struct WASMHostFunctionEnvironment : public gc {
     WASMHostFunctionEnvironment(Context* r, Object* f, wasm_functype_t* ft);
@@ -63,6 +66,8 @@ public:
         ASSERT(!!m_module);
         return m_module;
     }
+
+    std::shared_ptr<const WASMModuleData> source;
 
 private:
     wasm_module_t* m_module;

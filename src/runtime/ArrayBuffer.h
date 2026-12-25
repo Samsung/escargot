@@ -107,6 +107,55 @@ public:
         return m_isResizable;
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    bool isExternal() { return hasExtendedExtraData() && extendedExtraData()->m_isExternalArrayBuffer; }
+    void markExternal() { ensureExtendedExtraData()->m_isExternalArrayBuffer = true; }
+
+#if defined(ENABLE_WASM)
+    bool isWasmMemoryBuffer() { return hasExtendedExtraData() && extendedExtraData()->m_isWasmMemoryBuffer; }
+
+    void setWasmMemoryOwner(Object* owner)
+    {
+        // A reachable buffer keeps the Walrus memory alive. A non-undefined
+        // detach key also prevents transfers through JavaScript.
+        auto* data = ensureExtendedExtraData();
+        data->m_isWasmMemoryBuffer = true;
+        data->m_arrayBufferDetachKey = owner;
+    }
+#endif
+
+    size_t maxByteLengthForEmbedder()
+    {
+        if (isDetachedBuffer()) {
+            return hasExtendedExtraData() ? extendedExtraData()->m_detachedMaxByteLength : 0;
+        }
+        return isResizableArrayBuffer() ? maxByteLength() : byteLength();
+    }
+
+    void setDetachKey(const Value& key)
+    {
+        if (!key.isUndefined() || hasExtendedExtraData()) {
+            ensureExtendedExtraData()->m_arrayBufferDetachKey = key;
+        }
+    }
+
+    void checkDetachKey(ExecutionState& state, const Value& key)
+    {
+        const Value expected = hasExtendedExtraData() ? extendedExtraData()->m_arrayBufferDetachKey : Value();
+        if (UNLIKELY(!expected.equalsTo(state, key))) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "ArrayBuffer detach key mismatch");
+        }
+    }
+#endif
+
+    void checkTransfer(ExecutionState& state)
+    {
+        throwTypeErrorIfDetached(state);
+#if defined(ESCARGOT_V8_COMPAT)
+        checkDetachKey(state, Value());
+#endif
+    }
+
     ALWAYS_INLINE void throwTypeErrorIfDetached(ExecutionState& state)
     {
         if (UNLIKELY(isDetachedBuffer())) {
@@ -151,6 +200,10 @@ protected:
 };
 
 class ArrayBufferView : public DerivedObject {
+    enum class LengthMode : uint8_t { Fixed,
+                                      Tracking,
+                                      SharedTracking };
+
 public:
     explicit ArrayBufferView(ExecutionState& state, Object* proto)
         : DerivedObject(state, proto, ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER)
@@ -161,7 +214,7 @@ public:
         , m_arrayLength(0)
         , m_originalByteLength(0)
         , m_originalByteOffset(0)
-        , m_auto(false)
+        , m_lengthMode(LengthMode::Fixed)
         , m_wasResetByInvalidByteLength(false)
     {
     }
@@ -176,16 +229,33 @@ protected:
         , m_arrayLength(0)
         , m_originalByteLength(0)
         , m_originalByteOffset(0)
-        , m_auto(false)
+        , m_lengthMode(LengthMode::Fixed)
         , m_wasResetByInvalidByteLength(false)
     {
     }
 
 public:
     ALWAYS_INLINE ArrayBuffer* buffer() { return m_buffer; }
-    ALWAYS_INLINE size_t byteLength() { return m_byteLength; }
+    ALWAYS_INLINE size_t byteLength()
+    {
+#if defined(ENABLE_THREADING)
+        if (UNLIKELY(m_lengthMode == LengthMode::SharedTracking)) {
+            size_t size = elementSize();
+            return sharedElementCount(size) * size;
+        }
+#endif
+        return m_byteLength;
+    }
     ALWAYS_INLINE size_t byteOffset() { return m_byteOffset; }
-    ALWAYS_INLINE size_t arrayLength() { return m_arrayLength; }
+    ALWAYS_INLINE size_t arrayLength()
+    {
+#if defined(ENABLE_THREADING)
+        if (UNLIKELY(m_lengthMode == LengthMode::SharedTracking)) {
+            return sharedElementCount(elementSize());
+        }
+#endif
+        return m_arrayLength;
+    }
     ALWAYS_INLINE uint8_t* rawBuffer()
     {
         return m_cachedRawBufferAddress;
@@ -194,20 +264,30 @@ public:
     {
         return m_wasResetByInvalidByteLength;
     }
+    ALWAYS_INLINE bool isOutOfBounds()
+    {
+        return !m_buffer || m_buffer->isDetachedBuffer() || m_wasResetByInvalidByteLength;
+    }
     ALWAYS_INLINE size_t originalByteLength() { return m_originalByteLength; }
     ALWAYS_INLINE size_t originalByteOffset() { return m_originalByteOffset; }
 
-    ALWAYS_INLINE void setBuffer(ArrayBuffer* bo, size_t byteOffset, size_t byteLength, size_t arrayLength, bool isAuto = false)
+    ALWAYS_INLINE void setBuffer(Optional<ArrayBuffer*> bo, size_t byteOffset, size_t byteLength, size_t arrayLength, bool isAuto = false)
     {
         if (m_buffer) {
             m_buffer->removeObserver(this, arrayBufferObserver);
         }
 
         m_buffer = bo;
+        m_wasResetByInvalidByteLength = false;
         m_originalByteOffset = m_byteOffset = byteOffset;
         m_originalByteLength = m_byteLength = byteLength;
         m_arrayLength = arrayLength;
-        m_auto = isAuto;
+        m_lengthMode = isAuto ? LengthMode::Tracking : LengthMode::Fixed;
+#if defined(ENABLE_THREADING)
+        if (isAuto && bo && bo->isSharedArrayBufferObject()) {
+            m_lengthMode = LengthMode::SharedTracking;
+        }
+#endif
 
         updateBufferCallback((m_buffer && m_buffer->data()) ? m_buffer->data() : nullptr);
 
@@ -228,7 +308,7 @@ public:
 
     bool isAuto() const
     {
-        return m_auto;
+        return m_lengthMode != LengthMode::Fixed;
     }
 
     void* operator new(size_t size)
@@ -264,19 +344,29 @@ protected:
     }
 
 private:
+#if defined(ENABLE_THREADING)
+    // Each wrapper observes its own backing store, but another wrapper can
+    // grow the same shared data block without notifying this view.
+    size_t sharedElementCount(size_t size)
+    {
+        size_t length = m_buffer->byteLength();
+        return length > m_byteOffset ? (length - m_byteOffset) / size : 0;
+    }
+#endif
+
     static void arrayBufferObserver(Object* from, void* newAddress, size_t newByteLength)
     {
         ArrayBufferView* self = reinterpret_cast<ArrayBufferView*>(from);
 
         self->m_wasResetByInvalidByteLength = false;
 
-        bool reset = self->m_auto ? newByteLength < self->m_originalByteOffset : self->m_originalByteOffset + self->m_originalByteLength > newByteLength;
+        bool reset = self->isAuto() ? newByteLength < self->m_originalByteOffset : self->m_originalByteOffset + self->m_originalByteLength > newByteLength;
         if (reset) {
             // reset to 0
             self->m_arrayLength = self->m_byteLength = self->m_byteOffset = 0;
             newAddress = nullptr;
             self->m_wasResetByInvalidByteLength = true;
-        } else if (self->m_auto) {
+        } else if (self->isAuto()) {
             // auto mode within boundary
             self->m_byteOffset = self->m_originalByteOffset;
             if (newByteLength > self->m_byteOffset) {
@@ -308,7 +398,7 @@ private:
     size_t m_arrayLength;
     size_t m_originalByteLength;
     size_t m_originalByteOffset;
-    bool m_auto;
+    LengthMode m_lengthMode;
     bool m_wasResetByInvalidByteLength;
 };
 

@@ -19,6 +19,7 @@
 
 #include "Escargot.h"
 #include "EscargotPublic.h"
+#include "internal/PlatformLifecycle.h"
 #include "parser/ast/Node.h"
 #include "parser/Script.h"
 #include "parser/ScriptParser.h"
@@ -71,6 +72,9 @@
 #include "runtime/serialization/Serializer.h"
 #include "interpreter/ByteCode.h"
 #include "api/internal/ValueAdapter.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "api/internal/JobQueueRef.h"
+#endif
 #if defined(ENABLE_CODE_CACHE)
 #include "codecache/CodeCache.h"
 #endif
@@ -308,6 +312,23 @@ thread_local bool g_globalsInited;
 static thread_local bool g_globalsFinalized;
 #endif
 static bool g_runtimeDestroyedForSharedLibraryUnload;
+
+bool PlatformLifecycle::initializeIfNeeded(PlatformRef* (*createPlatform)())
+{
+    RELEASE_ASSERT(!g_runtimeDestroyedForSharedLibraryUnload);
+    if (Global::isInitialized()) {
+        return false;
+    }
+    Global::initialize(new PlatformBridge(createPlatform()));
+    return true;
+}
+
+void PlatformLifecycle::finalize()
+{
+    RELEASE_ASSERT(!g_globalsInited);
+    Global::finalize();
+}
+
 void Globals::initialize(PlatformRef* platform, InitializeOption option)
 {
     // initialize global value or context including thread-local variables
@@ -331,6 +352,7 @@ void Globals::finalize()
 
     // Global::finalize should be called at the end of program
     // because it holds Platform which could be used in other Object's finalizer
+    Global::finalizeGC();
     Global::finalize();
     g_globalsFinalized = true;
 }
@@ -461,7 +483,7 @@ void Memory::gcUnregisterFinalizer(void* ptr, Memory::GCAllocatedMemoryFinalizer
         FinalizerData* d = reinterpret_cast<FinalizerData*>(ocd);
         size_t i = 0;
         for (auto item : *d) {
-            if (item.first == callback || item.second == data) {
+            if (item.first == callback && item.second == data) {
                 d->erase(i);
                 break;
             }
@@ -502,7 +524,7 @@ bool Memory::gcHasFinalizer(void* ptr, GCAllocatedMemoryFinalizer callback, void
         bool ret = false;
 
         for (auto item : *d) {
-            if (item.first == callback || item.second == data) {
+            if (item.first == callback && item.second == data) {
                 ret = true;
                 break;
             }
@@ -629,6 +651,10 @@ bool Memory::gcHasFinalizer(SymbolRef* ptr, GCAllocatedMemoryFinalizer callback,
 
 void Memory::gc()
 {
+    // The collector scans its own stack frames conservatively. Clear space
+    // below the caller first so unused slots in those frames don't retain
+    // wrappers from a completed script or embedder tracing pass.
+    clearStack<2048>();
     GC_gcollect_and_unmap();
 }
 
@@ -674,6 +700,11 @@ void* Memory::stackBottom()
 size_t Memory::heapSize()
 {
     return GC_get_heap_size();
+}
+
+size_t Memory::allocatedHeapSize()
+{
+    return GC_get_heap_size() - GC_get_free_bytes();
 }
 
 size_t Memory::totalSize()
@@ -746,7 +777,91 @@ bool Memory::removeGCEventListener(GCEventType type, OnGCEventListener l, void* 
     return false;
 }
 
+namespace {
+class PublicGCMarkingContext final : public Memory::GCMarkingContext {
+public:
+    PublicGCMarkingContext(GC_ms_entry* top, GC_ms_entry* limit)
+        : m_top(top)
+        , m_limit(limit)
+    {
+    }
+
+    bool isMarked(ValueRef* value) const override
+    {
+        auto encoded = EncodedValue::fromPayload(value);
+        return !encoded.isStoredInHeap()
+            || isMarkedHeapObject(untagPointer(static_cast<uintptr_t>(encoded.payload())));
+    }
+
+    void mark(ValueRef* value) override
+    {
+        auto encoded = EncodedValue::fromPayload(value);
+        if (encoded.isStoredInHeap()) {
+            auto* pointer = reinterpret_cast<GC_word*>(untagPointer(static_cast<uintptr_t>(encoded.payload())));
+            markAllocation(pointer);
+        }
+    }
+
+    bool isMarkedAllocation(const void* object) const override
+    {
+        return isMarkedHeapObject(object);
+    }
+
+    void markAllocation(void* object) override
+    {
+        GC_mark_pair pair{ nullptr, static_cast<GC_word*>(object) };
+        m_top = GC_mark_and_push_ptrs(m_top, m_limit, &pair, 1);
+    }
+
+    GC_ms_entry* top() const { return m_top; }
+
+private:
+    GC_ms_entry* m_top;
+    GC_ms_entry* m_limit;
+};
+
+GC_ms_entry* tracePublicHeap(GC_ms_entry* top, GC_ms_entry* limit, void* data)
+{
+    PublicGCMarkingContext context(top, limit);
+    static_cast<Memory::GCMarkingListener*>(data)->trace(context);
+    return context.top();
+}
+
+GC_ms_entry* retainPublicFinalizers(GC_ms_entry* top, GC_ms_entry* limit, void* data)
+{
+    PublicGCMarkingContext context(top, limit);
+    static_cast<Memory::GCMarkingListener*>(data)->retainFinalizers(context);
+    return context.top();
+}
+} // namespace
+
+void Memory::addGCMarkingListener(GCMarkingListener* listener)
+{
+    ThreadLocal::gcEventListenerSet().addMarkStackEmptyListener(tracePublicHeap, listener);
+    ThreadLocal::gcEventListenerSet().addMarkStackEmptyListener(retainPublicFinalizers, listener, GCEventListenerSet::RetainFinalizers);
+}
+
+void Memory::removeGCMarkingListener(GCMarkingListener* listener)
+{
+    ThreadLocal::gcEventListenerSet().removeMarkStackEmptyListener(tracePublicHeap, listener);
+    ThreadLocal::gcEventListenerSet().removeMarkStackEmptyListener(retainPublicFinalizers, listener, GCEventListenerSet::RetainFinalizers);
+}
+
 #define GC_ATOMIC_UNCOLLECTABLE_KIND 3 // see mark.c
+
+void PersistentRefHolderBase::destroyHolderSpace()
+{
+    if (!m_holder) {
+        return;
+    }
+    // Dropping a weak handle only requires unlinking its slot. Promoting it
+    // first would allocate a strong slot and could run GC during teardown.
+    if (isWeak()) {
+        GC_unregister_disappearing_link(m_holder);
+    }
+    GC_FREE(m_holder);
+    m_holder = nullptr;
+}
 
 void PersistentRefHolderBase::setWeak()
 {
@@ -758,7 +873,12 @@ void PersistentRefHolderBase::setWeak()
     void* target = *oldHolder;
     void** newHolder = reinterpret_cast<void**>(GC_MALLOC_ATOMIC_UNCOLLECTABLE(sizeof(void*)));
     *newHolder = target;
-    GC_GENERAL_REGISTER_DISAPPEARING_LINK_SAFE(newHolder, target);
+    // Immortal values such as the static empty string have no GC allocation
+    // to watch. Registering a null base makes the collector query its mark bit.
+    Optional<void*> base = GC_base(target);
+    if (base) {
+        GC_general_register_disappearing_link(newHolder, base.value());
+    }
 
     m_holder = newHolder;
     GC_FREE(oldHolder);
@@ -1411,7 +1531,16 @@ StringRef* Evaluator::EvaluatorResult::resultOrErrorToString(ContextRef* ctx) co
     }
 }
 
-static Evaluator::EvaluatorResult toEvaluatorResultRef(SandBox::SandBoxResult& result)
+static void setFrameSource(Evaluator::StackTraceData& frame, StackTraceDataOnStack& data, Evaluator::StackTraceSource source)
+{
+    if (source == Evaluator::StackTraceSource::Deferred && data.script) {
+        frame.script = toRef(data.script.value());
+    } else {
+        frame.sourceCode = toRef(data.materializedSourceCode());
+    }
+}
+
+static Evaluator::EvaluatorResult toEvaluatorResultRef(SandBox::SandBoxResult& result, Evaluator::StackTraceSource source = Evaluator::StackTraceSource::Full)
 {
     Evaluator::EvaluatorResult r;
     r.error = toOptionalValue(result.error);
@@ -1422,7 +1551,7 @@ static Evaluator::EvaluatorResult toEvaluatorResultRef(SandBox::SandBoxResult& r
         for (size_t i = 0; i < result.stackTrace.size(); i++) {
             Evaluator::StackTraceData t;
             t.srcName = toRef(result.stackTrace[i].srcName);
-            t.sourceCode = toRef(result.stackTrace[i].materializedSourceCode());
+            setFrameSource(t, result.stackTrace[i], source);
             t.loc.index = result.stackTrace[i].loc.index;
             t.loc.line = result.stackTrace[i].loc.line;
             t.loc.column = result.stackTrace[i].loc.column;
@@ -1464,6 +1593,11 @@ Evaluator::EvaluatorResult Evaluator::executeFunction(ContextRef* ctx, ValueRef*
 
 Evaluator::EvaluatorResult Evaluator::executeFunction(ContextRef* ctx, ValueRef* (*runner)(ExecutionStateRef* state, void* passedData, void* passedData2), void* data, void* data2)
 {
+    return executeFunction(ctx, StackTraceSource::Full, runner, data, data2);
+}
+
+Evaluator::EvaluatorResult Evaluator::executeFunction(ContextRef* ctx, StackTraceSource source, ValueRef* (*runner)(ExecutionStateRef* state, void* passedData, void* passedData2), void* data, void* data2)
+{
     SandBox sb(toImpl(ctx));
 
     struct DataSender {
@@ -1482,7 +1616,7 @@ Evaluator::EvaluatorResult Evaluator::executeFunction(ContextRef* ctx, ValueRef*
         return toImpl(runner(toRef(&state), sender->data, sender->data2));
     },
                          &sender);
-    return toEvaluatorResultRef(result);
+    return toEvaluatorResultRef(result, source);
 }
 
 Evaluator::EvaluatorResult Evaluator::executeFunction(ContextRef* ctx, ExecutionStateRef* parentState, ValueRef* (*runner)(ExecutionStateRef* state, void* passedData, void* passedData2), void* data, void* data2)
@@ -1607,6 +1741,16 @@ void VMInstanceRef::setConfig(size_t s)
     toImpl(this)->setConfig(s);
 }
 
+void VMInstanceRef::collectGarbageForArrayBufferAllocation(size_t byteLength)
+{
+    toImpl(this)->collectGarbageForExternalAllocation(byteLength);
+}
+
+void VMInstanceRef::accountArrayBufferAllocation(size_t byteLength)
+{
+    toImpl(this)->accountExternalAllocation(byteLength);
+}
+
 void VMInstanceRef::enterIdleMode()
 {
     toImpl(this)->enterIdleMode();
@@ -1632,15 +1776,21 @@ bool VMInstanceRef::hasPendingJob()
 
 Evaluator::EvaluatorResult VMInstanceRef::executePendingJob()
 {
-    auto result = toImpl(this)->executePendingJob();
-    return toEvaluatorResultRef(result);
+    return executePendingJob(Evaluator::StackTraceSource::Full);
 }
 
-void VMInstanceRef::enqueueEvaluateJob(ContextRef* relalatedContext, EvaluateJobCallback callback, void* data)
+Evaluator::EvaluatorResult VMInstanceRef::executePendingJob(Evaluator::StackTraceSource source)
 {
+    auto result = toImpl(this)->executePendingJob();
+    return toEvaluatorResultRef(result, source);
+}
+
+static EvaluateJob* makeEvaluateJob(ContextRef* context, VMInstanceRef::EvaluateJobCallback callback, void* data)
+{
+    using EvaluateJobCallback = VMInstanceRef::EvaluateJobCallback;
     struct Holder : public gc {
         EvaluateJobCallback callback;
-        void* data;
+        Optional<void*> data;
         Holder(EvaluateJobCallback callback, void* data)
             : callback(callback)
             , data(data)
@@ -1648,12 +1798,54 @@ void VMInstanceRef::enqueueEvaluateJob(ContextRef* relalatedContext, EvaluateJob
         }
     };
 
-    auto job = new EvaluateJob(toImpl(relalatedContext), [](ExecutionState& state, void* data) -> Value {
+    return new EvaluateJob(toImpl(context), [](ExecutionState& state, void* data) -> Value {
         Holder* holder = reinterpret_cast<Holder*>(data);
-        return toImpl(holder->callback(toRef(&state), holder->data)); }, new Holder(callback, data));
-
-    toImpl(this)->enqueueJob(job);
+        return toImpl(holder->callback(toRef(&state), holder->data.unwrap())); }, new Holder(callback, data));
 }
+
+void VMInstanceRef::enqueueEvaluateJob(ContextRef* context, EvaluateJobCallback callback, void* data)
+{
+    toImpl(this)->enqueueJob(makeEvaluateJob(context, callback, data));
+}
+
+#if defined(ESCARGOT_V8_COMPAT)
+JobQueueRef* JobQueueRef::create()
+{
+    return toRef(new JobQueue());
+}
+
+JobQueueRef* JobQueueRef::defaultQueue(VMInstanceRef* vm)
+{
+    return toRef(toImpl(vm)->jobQueue());
+}
+
+void JobQueueRef::setContextQueue(ContextRef* context, OptionalRef<JobQueueRef> queue)
+{
+    toImpl(context)->m_microtaskQueue = queue ? Optional<JobQueue*>(toImpl(queue.value())) : Optional<JobQueue*>();
+}
+
+void JobQueueRef::enqueue(ContextRef* context, VMInstanceRef::EvaluateJobCallback callback, void* data)
+{
+    toImpl(this)->enqueueJob(makeEvaluateJob(context, callback, data));
+    Global::platform()->markJSJobEnqueued(toImpl(context));
+}
+
+bool JobQueueRef::hasNextJob()
+{
+    return toImpl(this)->hasNextJob();
+}
+
+Evaluator::EvaluatorResult JobQueueRef::executeNext(VMInstanceRef* vm)
+{
+    auto result = toImpl(vm)->executePendingJob(toImpl(this));
+    return toEvaluatorResultRef(result, Evaluator::StackTraceSource::Deferred);
+}
+
+void JobQueueRef::discardMicrotasks()
+{
+    toImpl(this)->discardMicrotasks();
+}
+#endif
 
 bool VMInstanceRef::hasPendingJobFromAnotherThread()
 {
@@ -2323,7 +2515,7 @@ PersistentRefHolder<ContextRef> ContextRef::create(VMInstanceRef* vminstanceref)
 void ContextRef::clearRelatedQueuedJobs()
 {
     Context* imp = toImpl(this);
-    imp->vmInstance()->jobQueue()->clearJobRelatedWithSpecificContext(imp);
+    imp->vmInstance()->jobQueueFor(imp)->clearJobRelatedWithSpecificContext(imp);
 }
 
 ContextRef* ExecutionStateRef::context()
@@ -2341,6 +2533,12 @@ AtomicStringRef* AtomicStringRef::create(ContextRef* c, StringRef* src)
 {
     AtomicString a(toImpl(c), toImpl(src));
     return toRef(a);
+}
+
+AtomicStringRef* AtomicStringRef::create(VMInstanceRef* vm, StringRef* src)
+{
+    AtomicString atom(toImpl(vm)->atomicStringMap(), toImpl(src));
+    return toRef(atom);
 }
 
 AtomicStringRef* AtomicStringRef::emptyAtomicString()
@@ -2527,6 +2725,11 @@ bool ObjectPropertyDescriptorRef::hasWritable() const
     return ((ObjectPropertyDescriptor*)m_privateData)->isWritablePresent();
 }
 
+ObjectRef* VMInstanceRef::createObjectWithNullPrototype()
+{
+    return toRef(new Object(toImpl(this)->m_defaultStructureForObject, Object::PrototypeIsNull));
+}
+
 ObjectRef* ObjectRef::create(ExecutionStateRef* state)
 {
 #if defined(ESCARGOT_SMALL_CONFIG)
@@ -2681,8 +2884,21 @@ ValueRef* ObjectRef::getOwnProperty(ExecutionStateRef* state, ValueRef* property
 
 ValueRef* ObjectRef::getOwnPropertyDescriptor(ExecutionStateRef* state, ValueRef* propertyName)
 {
-    Value name = toImpl(propertyName).toString(*toImpl(state));
-    return toRef(toImpl(this)->getOwnPropertyDescriptor(*toImpl(state), ObjectPropertyName(*toImpl(state), name)));
+    return toRef(toImpl(this)->getOwnPropertyDescriptor(*toImpl(state), ObjectPropertyName(*toImpl(state), toImpl(propertyName))));
+}
+
+ObjectRef::PresentAttribute ObjectRef::getOwnPropertyAttributes(ExecutionStateRef* state, ValueRef* propertyName)
+{
+    auto result = toImpl(this)->getOwnProperty(*toImpl(state), ObjectPropertyName(*toImpl(state), toImpl(propertyName)));
+    if (!result.hasValue()) {
+        return NotPresent;
+    }
+    int attributes = result.isEnumerable() ? EnumerablePresent : NonEnumerablePresent;
+    attributes |= result.isConfigurable() ? ConfigurablePresent : NonConfigurablePresent;
+    if (result.isDataProperty()) {
+        attributes |= result.isWritable() ? WritablePresent : NonWritablePresent;
+    }
+    return static_cast<PresentAttribute>(attributes);
 }
 
 void* ObjectRef::NativeDataAccessorPropertyData::operator new(size_t size)
@@ -2742,6 +2958,10 @@ bool ObjectRef::defineNativeDataAccessorProperty(ExecutionStateRef* state, Value
         NativeDataAccessorPropertyData* publicData = reinterpret_cast<NativeDataAccessorPropertyData*>(privateDataFromObjectPrivateArea.toValue().asOpaquePointer());
         return toImpl(publicData->m_getter(toRef(&state), toRef(self), toRef(receiver), publicData)); }, nullptr, actsLikeJSGetterSetter);
 
+    innerData->m_replaceOnWrite = publicData->m_replaceOnWrite && !publicData->m_setter && !actsLikeJSGetterSetter;
+#if defined(ESCARGOT_V8_COMPAT)
+    innerData->m_isEmbedderAccessor = true;
+#endif
     if (!publicData->m_isWritable) {
         innerData->m_setter = nullptr;
     } else if (publicData->m_isWritable && !publicData->m_setter) {
@@ -2755,7 +2975,7 @@ bool ObjectRef::defineNativeDataAccessorProperty(ExecutionStateRef* state, Value
         };
     }
 
-    return toImpl(this)->defineNativeDataAccessorProperty(*toImpl(state), ObjectPropertyName(*toImpl(state), toImpl(propertyName)), innerData, Value(Value::FromPayload, (intptr_t)publicData));
+    return toImpl(this)->defineNativeDataAccessorProperty(*toImpl(state), ObjectPropertyName(*toImpl(state), toImpl(propertyName)), innerData, Value(Value::FromPayload, (intptr_t)publicData), publicData->m_replaceExisting);
 }
 
 bool ObjectRef::set(ExecutionStateRef* state, ValueRef* propertyName, ValueRef* value)
@@ -3411,7 +3631,7 @@ GlobalObjectProxyObjectRef* GlobalObjectProxyObjectRef::createWithSecurityCheckR
 
 GlobalObjectRef* GlobalObjectProxyObjectRef::target()
 {
-    return toRef(toImpl(this)->target());
+    return toRef(toImpl(this)->target().unwrap());
 }
 
 void GlobalObjectProxyObjectRef::setTarget(GlobalObjectRef* target)
@@ -3829,6 +4049,11 @@ void ExecutionStateRef::checkStackOverflow()
 
 GCManagedVector<Evaluator::StackTraceData> ExecutionStateRef::computeStackTrace()
 {
+    return computeStackTrace(Evaluator::StackTraceSource::Full);
+}
+
+GCManagedVector<Evaluator::StackTraceData> ExecutionStateRef::computeStackTrace(Evaluator::StackTraceSource source)
+{
     ExecutionState* state = toImpl(this);
 
     StackTraceDataOnStackVector stackTraceDataVector;
@@ -3854,12 +4079,12 @@ GCManagedVector<Evaluator::StackTraceData> ExecutionStateRef::computeStackTrace(
             stackTraceDataVector[i].loc = byteCodeBlock->computeNodeLOCFromByteCode(state->context(), byteCodePosition, byteCodeBlock->m_codeBlock, locData);
 
             stackTraceDataVector[i].srcName = codeBlock->script()->srcName();
-            stackTraceDataVector[i].scriptSource = codeBlock->script()->source();
+            stackTraceDataVector[i].script = codeBlock->script();
         }
 
         Evaluator::StackTraceData t;
         t.srcName = toRef(stackTraceDataVector[i].srcName);
-        t.sourceCode = toRef(stackTraceDataVector[i].materializedSourceCode());
+        setFrameSource(t, stackTraceDataVector[i], source);
         t.loc.index = stackTraceDataVector[i].loc.index;
         t.loc.line = stackTraceDataVector[i].loc.line;
         t.loc.column = stackTraceDataVector[i].loc.column;
@@ -4641,6 +4866,9 @@ void BackingStoreRef::reallocate(size_t newByteLength)
     toImpl(this)->reallocate(newByteLength);
 }
 
+static_assert(ArrayBufferRef::MaxByteLength + 1 == ArrayBuffer::maxArrayBufferSize,
+              "ArrayBufferRef must expose the inclusive allocation limit");
+
 OptionalRef<BackingStoreRef> ArrayBufferRef::backingStore()
 {
     if (toImpl(this)->backingStore()) {
@@ -4749,8 +4977,7 @@ bool ArrayBufferViewRef::isLengthTracking()
 
 bool ArrayBufferViewRef::isOutOfBounds()
 {
-    auto* view = toImpl(this);
-    return view->buffer()->isDetachedBuffer() || view->wasResetByInvalidByteLength();
+    return toImpl(this)->isOutOfBounds();
 }
 
 uint8_t* ArrayBufferViewRef::rawBuffer()
@@ -4902,6 +5129,44 @@ void PromiseObjectRef::reject(ExecutionStateRef* state, ValueRef* reason)
         toImpl(state)->context()->vmInstance()->triggerPromiseHook(*toImpl(state), VMInstance::PromiseHookType::Resolve, toImpl(this));
     }
     toImpl(this)->reject(*toImpl(state), toImpl(reason));
+}
+
+OptionalRef<ValueRef> PromiseObjectRef::resolve(ExecutionStateRef* state, ValueRef* value)
+{
+    if (UNLIKELY(toImpl(state)->context()->vmInstance()->isPromiseHookRegistered())) {
+        toImpl(state)->context()->vmInstance()->triggerPromiseHook(*toImpl(state), VMInstance::PromiseHookType::Resolve, toImpl(this));
+    }
+    auto exception = toImpl(this)->resolve(*toImpl(state), toImpl(value));
+    return exception.hasValue() ? OptionalRef<ValueRef>(toRef(exception.value())) : OptionalRef<ValueRef>();
+}
+
+OptionalRef<ValueRef> PromiseObjectRef::resolveWithCheckpoint(ExecutionStateRef* state, ValueRef* value, JobCheckpointCallback checkpoint)
+{
+    if (UNLIKELY(toImpl(state)->context()->vmInstance()->isPromiseHookRegistered())) {
+        toImpl(state)->context()->vmInstance()->triggerPromiseHook(*toImpl(state), VMInstance::PromiseHookType::Resolve, toImpl(this));
+    }
+    PromiseObject::JobCheckpoint callback{
+        [](ExecutionState& state, void* data) {
+            (*static_cast<JobCheckpointCallback*>(data))(toRef(&state));
+        },
+        &checkpoint
+    };
+    auto exception = toImpl(this)->resolve(*toImpl(state), toImpl(value), &callback);
+    return exception.hasValue() ? OptionalRef<ValueRef>(toRef(exception.value())) : OptionalRef<ValueRef>();
+}
+
+void PromiseObjectRef::rejectWithCheckpoint(ExecutionStateRef* state, ValueRef* reason, JobCheckpointCallback checkpoint)
+{
+    if (UNLIKELY(toImpl(state)->context()->vmInstance()->isPromiseHookRegistered())) {
+        toImpl(state)->context()->vmInstance()->triggerPromiseHook(*toImpl(state), VMInstance::PromiseHookType::Resolve, toImpl(this));
+    }
+    PromiseObject::JobCheckpoint callback{
+        [](ExecutionState& state, void* data) {
+            (*static_cast<JobCheckpointCallback*>(data))(toRef(&state));
+        },
+        &checkpoint
+    };
+    toImpl(this)->reject(*toImpl(state), toImpl(reason), &callback);
 }
 
 bool PromiseObjectRef::hasResolveHandlers()
@@ -5149,6 +5414,10 @@ void TemplateRef::setNativeDataAccessorProperty(ValueRef* propertyName, ObjectRe
                                                                                                    ObjectRef::NativeDataAccessorPropertyData* publicData = reinterpret_cast<ObjectRef::NativeDataAccessorPropertyData*>(privateDataFromObjectPrivateArea.toValue().asOpaquePointer());
                                                                                                    return toImpl(publicData->m_getter(toRef(&state), toRef(self), toRef(receiver), publicData)); }, nullptr);
     innerData->m_actsLikeJSGetterSetter = actsLikeJSGetterSetter;
+    innerData->m_replaceOnWrite = publicData->m_replaceOnWrite && !publicData->m_setter && !actsLikeJSGetterSetter;
+#if defined(ESCARGOT_V8_COMPAT)
+    innerData->m_isEmbedderAccessor = true;
+#endif
     if (!publicData->m_isWritable) {
         innerData->m_setter = nullptr;
     } else if (publicData->m_isWritable && !publicData->m_setter) {
@@ -5162,7 +5431,7 @@ void TemplateRef::setNativeDataAccessorProperty(ValueRef* propertyName, ObjectRe
         };
     }
 
-    toImpl(this)->setNativeDataAccessorProperty(toImpl(propertyName), innerData, publicData);
+    toImpl(this)->setNativeDataAccessorProperty(toImpl(propertyName), innerData, publicData, publicData->m_prependToTemplate);
 }
 
 bool TemplateRef::has(ValueRef* propertyName)
@@ -5260,6 +5529,11 @@ void FunctionTemplateRef::setName(AtomicStringRef* name)
     toImpl(this)->setName(toImpl(name));
 }
 
+void FunctionTemplateRef::setInferredName(AtomicStringRef* name)
+{
+    toImpl(this)->setInferredName(toImpl(name));
+}
+
 void FunctionTemplateRef::setLength(size_t length)
 {
     toImpl(this)->setLength(length);
@@ -5283,6 +5557,21 @@ ObjectTemplateRef* FunctionTemplateRef::instanceTemplate()
 void FunctionTemplateRef::inherit(OptionalRef<FunctionTemplateRef> parent)
 {
     toImpl(this)->inherit(toImpl(parent.value()));
+}
+
+void FunctionTemplateRef::useIntrinsicErrorPrototype()
+{
+    toImpl(this)->useIntrinsicErrorPrototype();
+}
+
+void FunctionTemplateRef::removePrototype()
+{
+    toImpl(this)->removePrototype();
+}
+
+void FunctionTemplateRef::readOnlyPrototype()
+{
+    toImpl(this)->readOnlyPrototype();
 }
 
 OptionalRef<FunctionTemplateRef> FunctionTemplateRef::parent()
@@ -5344,6 +5633,11 @@ void ScriptSourceRef::deallocateUTF8Buffer(void* buffer, size_t byteLength)
     ScriptSource::deallocateUTF8Buffer(buffer, byteLength);
 }
 
+ScriptSourceRef* ScriptSourceRef::createFromOwnedUTF8(VMInstanceRef* instance, std::string utf8)
+{
+    return toRef(ScriptSource::createFromOwnedUTF8(toImpl(instance), std::move(utf8)));
+}
+
 ScriptSourceRef* ScriptSourceRef::createFromAlreadyAllocatedUTF8Buffer(VMInstanceRef* instance, void* buffer, size_t byteLength)
 {
     return toRef(ScriptSource::createFromAlreadyAllocatedUTF8Buffer(toImpl(instance), buffer, byteLength));
@@ -5385,6 +5679,60 @@ StringRef* ScriptSourceRef::string()
     return toRef(toImpl(this)->string());
 }
 
+size_t ScriptSourceRef::lineStart(size_t index)
+{
+    ScriptSource* source = toImpl(this);
+    if (index > source->length()) {
+        return SIZE_MAX;
+    }
+    // Scan outwards from the throwing instruction. UTF-8 sources have a
+    // sparse offset index, so decode a window at a time, not once per unit.
+    auto isEnd = [](char16_t c) {
+        return c == '\r' || c == '\n' || c == 0x2028 || c == 0x2029;
+    };
+    char16_t window[256];
+    size_t begin = index;
+    while (begin) {
+        size_t count = std::min(begin, sizeof(window) / sizeof(window[0]));
+        source->copyUTF16(begin - count, count, window);
+        size_t i = count;
+        while (i && !isEnd(window[i - 1])) {
+            --i;
+        }
+        begin -= count - i;
+        if (i) {
+            break;
+        }
+    }
+    return begin;
+}
+
+StringRef* ScriptSourceRef::sourceLine(size_t index)
+{
+    size_t begin = lineStart(index);
+    if (begin == SIZE_MAX)
+        return StringRef::emptyString();
+    auto* source = toImpl(this);
+    auto isEnd = [](char16_t c) {
+        return c == '\r' || c == '\n' || c == 0x2028 || c == 0x2029;
+    };
+    char16_t window[256];
+    size_t end = index;
+    while (end < source->length()) {
+        size_t count = std::min(source->length() - end, sizeof(window) / sizeof(window[0]));
+        source->copyUTF16(end, count, window);
+        size_t i = 0;
+        while (i < count && !isEnd(window[i])) {
+            ++i;
+        }
+        end += i;
+        if (i < count) {
+            break;
+        }
+    }
+    return toRef(source->substring(begin, end));
+}
+
 ScriptParserRef::InitializeScriptResult ScriptParserRef::initializeScript(StringRef* source, StringRef* srcName, bool isModule)
 {
     auto internalResult = toImpl(this)->initializeScript(toImpl(source), toImpl(srcName), isModule);
@@ -5394,6 +5742,9 @@ ScriptParserRef::InitializeScriptResult ScriptParserRef::initializeScript(String
     } else {
         result.parseErrorMessage = toRef(internalResult.parseErrorMessage);
         result.parseErrorCode = (Escargot::ErrorObjectRef::Code)internalResult.parseErrorCode;
+        result.errorIndex = internalResult.errorIndex;
+        result.errorLength = internalResult.errorLength;
+        result.errorLine = internalResult.errorLine;
     }
 
     return result;
@@ -5408,6 +5759,9 @@ ScriptParserRef::InitializeScriptResult ScriptParserRef::initializeScript(Script
     } else {
         result.parseErrorMessage = toRef(internalResult.parseErrorMessage);
         result.parseErrorCode = (Escargot::ErrorObjectRef::Code)internalResult.parseErrorCode;
+        result.errorIndex = internalResult.errorIndex;
+        result.errorLength = internalResult.errorLength;
+        result.errorLine = internalResult.errorLine;
     }
     return result;
 }
@@ -5492,7 +5846,7 @@ void ScriptRef::setHostDefinedData(void* data)
 
 void* ScriptRef::hostDefinedData()
 {
-    return toImpl(this)->hostDefinedData();
+    return toImpl(this)->hostDefinedData().unwrap();
 }
 
 ContextRef* ScriptRef::context()

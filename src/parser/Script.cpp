@@ -46,9 +46,14 @@ void* Script::operator new(size_t size)
     static MAY_THREAD_LOCAL GC_descr descr;
     if (!typeInited) {
         GC_word obj_bitmap[GC_BITMAP_SIZE(Script)] = { 0 };
+#if defined(ESCARGOT_V8_COMPAT)
+        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_embedderMetadata));
+#endif
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_srcName));
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_source));
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_topCodeBlock));
+        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_packedFunctionBodies));
+        GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_scopeSharingCache));
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_moduleData));
         GC_set_bit(obj_bitmap, GC_WORD_OFFSET(Script, m_hostDefinedData));
         descr = GC_make_descriptor(obj_bitmap, GC_WORD_LEN(Script));
@@ -85,6 +90,17 @@ Context* Script::context()
 
 Script* Script::loadModuleFromScript(ExecutionState& state, ModuleRequest& request)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    // V8 resolves module requests per graph. A process-wide platform can
+    // belong to a different embedder, including a filesystem-based shell.
+    if (hasEmbedderOrigin()) {
+        for (auto& entry : m_moduleData->m_requestedModules) {
+            if (entry.m_resolvedModule && entry.m_type == request.m_type && entry.m_specifier->equals(request.m_specifier))
+                return entry.m_resolvedModule.value();
+        }
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Unresolved module request");
+    }
+#endif
     Platform::LoadModuleResult result = Global::platform()->onLoadModule(context(), this, request.m_specifier, request.m_type);
     if (!result.script) {
         ErrorObject::throwBuiltinError(state, (ErrorCode)result.errorCode, result.errorMessage->toNonGCUTF8StringData().data());
@@ -349,6 +365,13 @@ static void testDeclareGlobalFunctions(ExecutionState& state, InterpretedCodeBlo
 
 Value Script::execute(ExecutionState& state, bool isExecuteOnEvalFunction, bool inStrictMode)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    return executeWithBindings(state, isExecuteOnEvalFunction, inStrictMode, {});
+}
+
+Value Script::executeWithBindings(ExecutionState& state, bool isExecuteOnEvalFunction, bool inStrictMode, Optional<Object*> bindings)
+{
+#endif
     if (UNLIKELY(isExecuted())) {
         if (!m_canExecuteAgain) {
             ESCARGOT_LOG_ERROR("You cannot re-execute this type of Script object");
@@ -391,7 +414,14 @@ Value Script::execute(ExecutionState& state, bool isExecuteOnEvalFunction, bool 
     codeExecutionState->setParent(&state);
 
     EnvironmentRecord* globalRecord = new GlobalEnvironmentRecord(state, m_topCodeBlock, context()->globalObject(), context()->globalDeclarativeRecord(), context()->globalDeclarativeStorage());
-    LexicalEnvironment* globalLexicalEnvironment = new LexicalEnvironment(globalRecord, nullptr);
+    // Global let and const initialization targets the innermost record.
+    // Use an outer environment for the extension's private lookup names.
+    Optional<LexicalEnvironment*> outer;
+#if defined(ESCARGOT_V8_COMPAT)
+    if (bindings)
+        outer = new LexicalEnvironment(new ObjectEnvironmentRecord(bindings.value()), nullptr);
+#endif
+    LexicalEnvironment* globalLexicalEnvironment = new LexicalEnvironment(globalRecord, outer.unwrap());
     newState->setLexicalEnvironment(globalLexicalEnvironment, m_topCodeBlock->isStrict());
 
     EnvironmentRecord* globalVariableRecord = globalRecord;
@@ -504,7 +534,7 @@ Value Script::execute(ExecutionState& state, bool isExecuteOnEvalFunction, bool 
         clearStack<512>();
 
         // we give up program bytecodeblock after first excution for reducing memory usage
-        m_topCodeBlock->setByteCodeBlock(nullptr);
+        m_topCodeBlock->discardByteCode();
     } else {
         ScriptAsyncFunctionObject* fakeFunctionObject = new ScriptAsyncFunctionObject(state, state.context()->globalObject()->asyncFunctionPrototype(), m_topCodeBlock, nullptr);
         auto ep = new ExecutionPauser(state, fakeFunctionObject, newState, registerFile, m_topCodeBlock->byteCodeBlock());
@@ -753,6 +783,10 @@ Script::ModuleExecutionResult Script::innerModuleLinking(ExecutionState& state, 
     ASSERT(md->m_status == ModuleData::Unlinked);
     // Set module.[[Status]] to "linking".
     md->m_status = ModuleData::Linking;
+    // Cyclic imports can refer back to this record before its bindings
+    // are initialized. Allocate it before visiting dependencies.
+    ASSERT(!md->m_moduleRecord);
+    md->m_moduleRecord = new ModuleEnvironmentRecord(this);
     // Set module.[[DFSIndex]] to index.
     md->m_dfsIndex = index;
     // Set module.[[DFSAncestorIndex]] to index.
@@ -863,7 +897,7 @@ Script::ModuleExecutionResult Script::moduleEvaluation(ExecutionState& state)
         // Perform ! Call(capability.[[Reject]], undefined, « result.[[Value]] »).
         // The host reports this error or rejects the public import() promise.
         // The internal module evaluation promise does not enter host tracking.
-        capability.m_promise->asPromiseObject()->reject(state, result.value, false);
+        capability.m_promise->asPromiseObject()->reject(state, result.value, {}, false);
     } else {
         // Otherwise,
         // Assert: module.[[Status]] is "evaluated" and module.[[EvaluationError]] is undefined.
@@ -893,8 +927,8 @@ Script::ModuleExecutionResult Script::innerModuleEvaluation(ExecutionState& stat
 
     // If module.[[Status]] is "evaluated", then
     if (md->m_status == ModuleData::Evaluated) {
-        // If module.[[EvaluationError]] is undefined, return index.
-        if (!md->m_evaluationError.hasValue() || Value(md->m_evaluationError.value()).isUndefined()) {
+        // A throw of undefined still counts as an evaluation error.
+        if (!md->m_evaluationError.hasValue()) {
             return Script::ModuleExecutionResult(false, Value(index));
         }
         // Otherwise return module.[[EvaluationError]].
@@ -975,7 +1009,14 @@ Script::ModuleExecutionResult Script::innerModuleEvaluation(ExecutionState& stat
         }
     }
 
-    if (m_topCodeBlock == nullptr) {
+#if defined(ESCARGOT_V8_COMPAT)
+    if (!m_topCodeBlock && md->m_type == Platform::ModuleES) {
+        auto result = evaluateSyntheticModule(state);
+        if (result.gotException)
+            return result;
+    } else
+#endif
+        if (m_topCodeBlock == nullptr) {
         // Synthetic module evaluation
         ModuleEnvironmentRecord* moduleRecord = md->m_moduleRecord;
         moduleRecord->createBinding(state, state.context()->staticStrings().stringStarDefaultStar, false, false, false);
@@ -1033,7 +1074,7 @@ Script::ModuleExecutionResult Script::innerModuleEvaluation(ExecutionState& stat
 
 Value Script::moduleInitializeEnvironment(ExecutionState& state)
 {
-    ASSERT(m_moduleData->m_moduleRecord == nullptr);
+    ASSERT(m_moduleData->m_moduleRecord);
 
     // For each ExportEntry Record e in module.[[IndirectExportEntries]], do
     auto& indirectExportEntries = m_moduleData->m_indirectExportEntries;
@@ -1058,8 +1099,16 @@ Value Script::moduleInitializeEnvironment(ExecutionState& state)
         // Assert: resolution is a ResolvedBinding Record.
     }
 
-    ModuleEnvironmentRecord* moduleRecord = new ModuleEnvironmentRecord(this);
-    m_moduleData->m_moduleRecord = moduleRecord;
+    ModuleEnvironmentRecord* moduleRecord = m_moduleData->m_moduleRecord;
+#if defined(ESCARGOT_V8_COMPAT)
+    if (!m_topCodeBlock) {
+        for (auto& entry : m_moduleData->m_localExportEntries) {
+            if (entry.m_localName)
+                moduleRecord->createBinding(state, entry.m_localName.value(), false, true, true);
+        }
+        return Value(Value::EmptyValue);
+    }
+#endif
 
     const InterpretedCodeBlock::IdentifierInfoVector& vec = m_topCodeBlock->identifierInfos();
     size_t len = vec.size();
@@ -1186,7 +1235,7 @@ Script::ModuleExecutionResult Script::moduleExecute(ExecutionState& state, Optio
         clearStack<512>();
 
         // we give up program bytecodeblock after first excution for reducing memory usage
-        m_topCodeBlock->setByteCodeBlock(nullptr);
+        m_topCodeBlock->discardByteCode();
     } else {
         ASSERT(capability);
         ScriptAsyncFunctionObject* fakeFunctionObject = new ScriptAsyncFunctionObject(state, state.context()->globalObject()->asyncFunctionPrototype(), m_topCodeBlock, nullptr);
@@ -1220,9 +1269,11 @@ void Script::asyncModuleFulfilled(ExecutionState& state, Script* module)
     for (size_t i = 0; i < module->moduleData()->m_asyncParentModules.size(); i++) {
         auto m = module->moduleData()->m_asyncParentModules[i];
         // Decrement m.[[PendingAsyncDependencies]] by 1.
-        m->moduleData()->m_pendingAsyncDependencies = m->moduleData()->m_pendingAsyncDependencies.value() - 1;
+        auto& pending = m->moduleData()->m_pendingAsyncDependencies;
+        ASSERT(pending.hasValue() && pending.value() > 0);
+        pending = pending.value() - 1;
         // If m.[[PendingAsyncDependencies]] is 0 and m.[[EvaluationError]] is empty, then
-        if (m->moduleData()->m_pendingAsyncDependencies && !m->moduleData()->m_evaluationError.hasValue()) {
+        if (!pending.value() && !m->moduleData()->m_evaluationError.hasValue()) {
             // Assert: m.[[AsyncEvaluating]] is true.
             ASSERT(m->moduleData()->m_asyncEvaluating);
             // If m.[[CycleRoot]].[[EvaluationError]] is not empty, return undefined.
@@ -1248,6 +1299,12 @@ void Script::asyncModuleFulfilled(ExecutionState& state, Script* module)
                 }
             }
         }
+    }
+
+    auto& capability = module->moduleData()->m_topLevelCapability;
+    if (capability.hasValue()) {
+        Value result;
+        Object::call(state, capability.value().m_resolveFunction, Value(), 1, &result);
     }
 
     for (size_t i = 0; i < module->moduleData()->m_asyncPendingPromises.size(); i++) {
@@ -1373,9 +1430,16 @@ Object* Script::importMetaProperty(ExecutionState& state)
         // For each Record { [[Key]], [[Value]] } p that is an element of importMetaValues, do
         //     Perform ! CreateDataPropertyOrThrow(importMeta, p.[[Key]], p.[[Value]]).
         // Perform ! HostFinalizeImportMeta(importMeta, module).
-        importMeta->defineOwnProperty(state, state.context()->staticStrings().lazyURL(),
-                                      ObjectPropertyDescriptor(Value(srcName()), ObjectPropertyDescriptor::AllPresent));
-        Global::platform()->finalizeImportMeta(state, this, importMeta);
+#if defined(ESCARGOT_V8_COMPAT)
+        if (hasEmbedderOrigin()) {
+            initializeEmbedderImportMeta(state, importMeta);
+        } else
+#endif
+        {
+            importMeta->defineOwnProperty(state, state.context()->staticStrings().lazyURL(),
+                                          ObjectPropertyDescriptor(Value(srcName()), ObjectPropertyDescriptor::AllPresent));
+            Global::platform()->finalizeImportMeta(state, this, importMeta);
+        }
 
         // Set module.[[ImportMeta]] to importMeta.
         moduleData()->m_importMeta = importMeta;

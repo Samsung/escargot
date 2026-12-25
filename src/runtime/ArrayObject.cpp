@@ -43,6 +43,9 @@ ArrayObject::ArrayObject(ExecutionState& state, ForSpreadArray)
     // SpreadArray should be fast mode
     // it does not affect or be affected by indexed property in other prototype objects
     ensureRareData();
+#if defined(ESCARGOT_V8_COMPAT)
+    state.context()->vmInstance()->sampleObjectAllocation(state, this);
+#endif
 }
 
 ArrayObject::ArrayObject(ExecutionState& state)
@@ -51,6 +54,16 @@ ArrayObject::ArrayObject(ExecutionState& state)
 }
 
 ArrayObject::ArrayObject(ExecutionState& state, Object* proto)
+    : ArrayObject(state, proto, uint64_t{ 0 }, false)
+{
+}
+
+ArrayObject::ArrayObject(ExecutionState& state, const uint64_t& size, bool shouldConsiderHole)
+    : ArrayObject(state, state.context()->globalObject()->arrayPrototype(), size, shouldConsiderHole)
+{
+}
+
+ArrayObject::ArrayObject(ExecutionState& state, Object* proto, const uint64_t& size, bool shouldConsiderHole)
     : DerivedObject(state.context()->vmInstance()->arrayObjectStructure(), proto, ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER)
     , m_arrayLength(0)
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
@@ -70,16 +83,7 @@ ArrayObject::ArrayObject(ExecutionState& state, Object* proto)
         m_fastModeData = &ArrayObject::DummyArrayElement;
 #endif
     }
-}
 
-ArrayObject::ArrayObject(ExecutionState& state, const uint64_t& size, bool shouldConsiderHole)
-    : ArrayObject(state, state.context()->globalObject()->arrayPrototype(), size, shouldConsiderHole)
-{
-}
-
-ArrayObject::ArrayObject(ExecutionState& state, Object* proto, const uint64_t& size, bool shouldConsiderHole)
-    : ArrayObject(state, proto)
-{
     if (UNLIKELY(size > ((1LL << 32LL) - 1LL))) {
         if (UNLIKELY(!isFastModeArray())) {
             // m_fastModeData has the initial value `DummyArrayElement`
@@ -93,7 +97,11 @@ ArrayObject::ArrayObject(ExecutionState& state, Object* proto, const uint64_t& s
         ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, ErrorObject::Messages::GlobalObject_InvalidArrayLength);
     }
 
-    setArrayLength(state, size, true, shouldConsiderHole);
+    if (size)
+        setArrayLength(state, size, true, shouldConsiderHole);
+#if defined(ESCARGOT_V8_COMPAT)
+    state.context()->vmInstance()->sampleObjectAllocation(state, this);
+#endif
 }
 
 ArrayObject::ArrayObject(ExecutionState& state, const Value* src, const uint64_t& size)
@@ -173,9 +181,7 @@ ArrayObject::ArrayObject(ExecutionState& state, Object* proto, ObjectStructure* 
         m_fastModeData = &ArrayObject::DummyArrayElement;
 #endif
         setArrayLength(state, length, true, false);
-        return;
-    }
-    if (length) {
+    } else if (length) {
         // the fitted-storage allocation of setArrayLength() for a fresh array,
         // without its writable-length and hole checks
         m_arrayLength = length;
@@ -187,6 +193,9 @@ ArrayObject::ArrayObject(ExecutionState& state, Object* proto, ObjectStructure* 
         memset(static_cast<void*>(m_fastModeData), 0, sizeof(ObjectPropertyValue) * length);
 #endif
     }
+#if defined(ESCARGOT_V8_COMPAT)
+    state.context()->vmInstance()->sampleObjectAllocation(state, this);
+#endif
 }
 
 ArrayObject* ArrayObject::createRegExpResult(ExecutionState& state, uint64_t size, unsigned index, String* input, bool hasIndices)

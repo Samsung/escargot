@@ -289,6 +289,12 @@ struct ASTClassInfo {
 // context for function or program
 struct ASTScopeContext {
     bool m_isStrict : 1;
+#if defined(ESCARGOT_V8_COMPAT)
+    bool m_v8EagerFunction : 1;
+    bool m_v8ContainsClass : 1;
+    bool m_v8ArrowExpressionBody : 1;
+    bool m_v8ArrowParameter : 1;
+#endif
     bool m_hasEval : 1;
     bool m_hasEvalInParameter : 1;
     bool m_hasWith : 1;
@@ -691,6 +697,12 @@ struct ASTScopeContext {
 
     explicit ASTScopeContext(ASTAllocator &allocator, bool isStrict = false)
         : m_isStrict(isStrict)
+#if defined(ESCARGOT_V8_COMPAT)
+        , m_v8EagerFunction(false)
+        , m_v8ContainsClass(false)
+        , m_v8ArrowExpressionBody(false)
+        , m_v8ArrowParameter(false)
+#endif
         , m_hasEval(false)
         , m_hasEvalInParameter(false)
         , m_hasWith(false)

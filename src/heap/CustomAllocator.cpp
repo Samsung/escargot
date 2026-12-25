@@ -291,17 +291,19 @@ constexpr const T& clamp(const T& v, const T& lo, const T& hi)
                                     : v;
 }
 
-static ByteCodeBlock* byteCodeBlockToTrace(InterpretedCodeBlock* codeBlock)
+static Optional<ByteCodeBlock*> byteCodeBlockToTrace(InterpretedCodeBlock* codeBlock)
 {
-    ByteCodeBlock* block = codeBlock->byteCodeBlock();
+    Optional<ByteCodeBlock*> block = codeBlock->byteCodeBlock();
     if (block && codeBlock->parent() && ThreadLocal::pruningCompiledByteCodesVMCount() > 0 && codeBlock->context()->vmInstance()->isPruningCompiledByteCodes()) {
         if (!codeBlock->context()->vmInstance()->inIdleMode()) {
             size_t bytecodeSize = block->currentCodeSize();
             uint32_t pruningCount = codeBlock->pruningCount();
-            uint32_t survivalCount = codeBlock->survivalCount();
+            uint32_t survivalCount = block->survivalCount();
             size_t currentEpoch = ThreadLocal::gcEpoch();
             size_t age = currentEpoch - block->m_lastUsedGcEpoch;
-            size_t longLiveAge = 128;
+            // Calls refresh the epoch, so frequently used code stays cached.
+            // Bound retention of code whose past use no longer reflects demand.
+            const size_t longLiveAge = codeBlock->context()->vmInstance()->optimizeForSize() ? 2 : 128;
             size_t allowedAge;
 
             if (pruningCount >= 1 || survivalCount >= 5) {
@@ -325,7 +327,7 @@ static ByteCodeBlock* byteCodeBlockToTrace(InterpretedCodeBlock* codeBlock)
 
             if (age <= allowedAge) {
                 if (age == 0) {
-                    codeBlock->incrementSurvivalCount();
+                    block->incrementSurvivalCount();
                 }
                 return block;
             }
@@ -340,49 +342,65 @@ static ByteCodeBlock* byteCodeBlockToTrace(InterpretedCodeBlock* codeBlock)
     return block;
 }
 
+int InterpretedCodeBlock::Body::getPointers(void* pointer, GC_mark_pair* pairs)
+{
+    auto* body = static_cast<Body*>(pointer);
+    pairs[0].from = (GC_word*)&body->m_parameterNames;
+    pairs[0].to = (GC_word*)body->m_parameterNames.allocatedBuffer().unwrap();
+    pairs[1].from = (GC_word*)&body->m_identifierInfos;
+    pairs[1].to = (GC_word*)body->m_identifierInfos.allocatedBuffer().unwrap();
+    pairs[2].from = (GC_word*)&body->m_blockInfos;
+    pairs[2].to = (GC_word*)body->m_blockInfos.allocatedBuffer().unwrap();
+    return 0;
+}
+
+void* InterpretedCodeBlock::Body::operator new(size_t size)
+{
+    static MAY_THREAD_LOCAL int kind = -1;
+    if (kind < 0) {
+        // Scope vectors hold compressed/tagged storage, not native pointers.
+        // Decode each owning reference and leave numeric source positions out.
+        kind = GC_new_kind(GC_new_free_list(),
+                           GC_MAKE_PROC(GC_new_proc(markAndPushCustom<Body::getPointers, 3>), 0), FALSE, TRUE);
+    }
+    return GC_GENERIC_MALLOC(size, kind);
+}
+
 int getValidValueInInterpretedCodeBlock(void* ptr, GC_mark_pair* arr)
 {
     InterpretedCodeBlock* current = (InterpretedCodeBlock*)ptr;
-    arr[0].from = (GC_word*)&current->m_context;
-    arr[0].to = (GC_word*)current->m_context;
-    arr[1].from = (GC_word*)&current->m_script;
-    arr[1].to = (GC_word*)current->m_script.get().unwrap();
-    arr[2].from = (GC_word*)&current->m_byteCodeBlock;
-    arr[2].to = (GC_word*)byteCodeBlockToTrace(current);
-    arr[3].from = (GC_word*)&current->m_parent;
-    arr[3].to = (GC_word*)current->m_parent.get().unwrap();
-    arr[4].from = (GC_word*)&current->m_children;
-    arr[4].to = (GC_word*)current->m_children.get().unwrap();
-    arr[5].from = (GC_word*)&current->m_parameterNames;
-    arr[5].to = (GC_word*)current->m_parameterNames.data();
-    arr[6].from = (GC_word*)&current->m_identifierInfos;
-    arr[6].to = (GC_word*)current->m_identifierInfos.data();
-    arr[7].from = (GC_word*)&current->m_blockInfos;
-    arr[7].to = (GC_word*)current->m_blockInfos.unwrap();
+    arr[0].from = (GC_word*)&current->m_script;
+    arr[0].to = (GC_word*)current->m_script.get().unwrap();
+    arr[1].from = (GC_word*)&current->m_byteCodeBlock;
+    arr[1].to = (GC_word*)byteCodeBlockToTrace(current).unwrap();
+    arr[2].from = (GC_word*)&current->m_parentOrContext;
+    arr[2].to = (GC_word*)current->m_parentOrContext.get().unwrap();
+    arr[3].from = (GC_word*)&current->m_children;
+    arr[3].to = (GC_word*)current->m_children.get().unwrap();
+    arr[4].from = (GC_word*)&current->m_bodyStorage;
+    arr[4].to = (GC_word*)current->materializedBody().unwrap();
+    arr[5].from = (GC_word*)&current->m_metadata;
+    arr[5].to = (GC_word*)current->m_metadata.get().unwrap();
     return 0;
 }
 
 int getValidValueInInterpretedCodeBlockWithRareData(void* ptr, GC_mark_pair* arr)
 {
     InterpretedCodeBlockWithRareData* current = (InterpretedCodeBlockWithRareData*)ptr;
-    arr[0].from = (GC_word*)&current->m_context;
-    arr[0].to = (GC_word*)current->m_context;
-    arr[1].from = (GC_word*)&current->m_script;
-    arr[1].to = (GC_word*)current->m_script.get().unwrap();
-    arr[2].from = (GC_word*)&current->m_byteCodeBlock;
-    arr[2].to = (GC_word*)byteCodeBlockToTrace(current);
-    arr[3].from = (GC_word*)&current->m_parent;
-    arr[3].to = (GC_word*)current->m_parent.get().unwrap();
-    arr[4].from = (GC_word*)&current->m_children;
-    arr[4].to = (GC_word*)current->m_children.get().unwrap();
-    arr[5].from = (GC_word*)&current->m_parameterNames;
-    arr[5].to = (GC_word*)current->m_parameterNames.data();
-    arr[6].from = (GC_word*)&current->m_identifierInfos;
-    arr[6].to = (GC_word*)current->m_identifierInfos.data();
-    arr[7].from = (GC_word*)&current->m_blockInfos;
-    arr[7].to = (GC_word*)current->m_blockInfos.unwrap();
-    arr[8].from = (GC_word*)&current->m_rareData;
-    arr[8].to = (GC_word*)current->m_rareData.get().unwrap();
+    arr[0].from = (GC_word*)&current->m_script;
+    arr[0].to = (GC_word*)current->m_script.get().unwrap();
+    arr[1].from = (GC_word*)&current->m_byteCodeBlock;
+    arr[1].to = (GC_word*)byteCodeBlockToTrace(current).unwrap();
+    arr[2].from = (GC_word*)&current->m_parentOrContext;
+    arr[2].to = (GC_word*)current->m_parentOrContext.get().unwrap();
+    arr[3].from = (GC_word*)&current->m_children;
+    arr[3].to = (GC_word*)current->m_children.get().unwrap();
+    arr[4].from = (GC_word*)&current->m_bodyStorage;
+    arr[4].to = (GC_word*)current->materializedBody().unwrap();
+    arr[5].from = (GC_word*)&current->m_metadata;
+    arr[5].to = (GC_word*)current->m_metadata.get().unwrap();
+    arr[6].from = (GC_word*)&current->m_rareData;
+    arr[6].to = (GC_word*)current->m_rareData.get().unwrap();
     return 0;
 }
 
@@ -617,54 +635,25 @@ void initializeCustomAllocators()
                                                                            TRUE);
 #endif
 
-    s_interpreCodeBlockProcDescriptor[0] = GC_MAKE_PROC(GC_new_proc(markAndPushCustom<getValidValueInInterpretedCodeBlock, 8>), 0);
-    {
-#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
-        // Decode compressed slots alongside the native static block-array pointer.
-        s_interpreCodeBlockTypedDescriptor[0] = s_interpreCodeBlockProcDescriptor[0];
-#else
-        // add + 1 for headerwords w/debug mode
-        GC_word objBitmap[GC_BITMAP_SIZE(InterpretedCodeBlock) + 1] = { 0 };
-        GC_set_bit(objBitmap, headerWords + GC_WORD_OFFSET(InterpretedCodeBlock, m_context));
-        GC_set_bit(objBitmap, headerWords + GC_WORD_OFFSET(InterpretedCodeBlock, m_script));
-        GC_set_bit(objBitmap, headerWords + GC_WORD_OFFSET(InterpretedCodeBlock, m_byteCodeBlock));
-        GC_set_bit(objBitmap, headerWords + GC_WORD_OFFSET(InterpretedCodeBlock, m_parent));
-        GC_set_bit(objBitmap, headerWords + GC_WORD_OFFSET(InterpretedCodeBlock, m_children));
-        GC_set_bit(objBitmap, headerWords + GC_WORD_OFFSET(InterpretedCodeBlock, m_parameterNames));
-        GC_set_bit(objBitmap, headerWords + GC_WORD_OFFSET(InterpretedCodeBlock, m_identifierInfos));
-        GC_set_bit(objBitmap, headerWords + GC_WORD_OFFSET(InterpretedCodeBlock, m_blockInfos));
-        s_interpreCodeBlockTypedDescriptor[0] = GC_make_descriptor(objBitmap, headerWords + GC_WORD_LEN(InterpretedCodeBlock));
-#endif
-    }
-    s_gcKinds[HeapObjectKind::InterpretedCodeBlockKind] = GC_new_kind(GC_new_free_list(),
-                                                                      s_interpreCodeBlockTypedDescriptor[0],
-                                                                      FALSE,
-                                                                      TRUE);
+    s_interpreCodeBlockProcDescriptor[0] = GC_MAKE_PROC(GC_new_proc(markAndPushCustom<getValidValueInInterpretedCodeBlock, 6>), 0);
+    // Packed body offsets must never be interpreted as GC pointers.
+    s_interpreCodeBlockTypedDescriptor[0] = s_interpreCodeBlockProcDescriptor[0];
+    // The mark procedure consults the owning Context/VM when pruning bytecode.
+    // Reclaim dead CodeBlocks in the same collection as their Contexts: lazy
+    // sweep can otherwise leave stale edges that a later conservative root
+    // revives after the Context's storage has already been cleared or reused.
+    s_gcKinds[HeapObjectKind::InterpretedCodeBlockKind] = GC_new_kind_enumerable(GC_new_free_list(),
+                                                                                 s_interpreCodeBlockTypedDescriptor[0],
+                                                                                 FALSE,
+                                                                                 TRUE);
 
-    s_interpreCodeBlockProcDescriptor[1] = GC_MAKE_PROC(GC_new_proc(markAndPushCustom<getValidValueInInterpretedCodeBlockWithRareData, 9>), 0);
-    {
-#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
-        // Decode compressed slots alongside the native static block-array pointer.
-        s_interpreCodeBlockTypedDescriptor[1] = s_interpreCodeBlockProcDescriptor[1];
-#else
-        // add + 1 for headerwords w/debug mode
-        GC_word objBitmap[GC_BITMAP_SIZE(InterpretedCodeBlockWithRareData) + 1] = { 0 };
-        GC_set_bit(objBitmap, headerWords + GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_context));
-        GC_set_bit(objBitmap, headerWords + GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_script));
-        GC_set_bit(objBitmap, headerWords + GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_byteCodeBlock));
-        GC_set_bit(objBitmap, headerWords + GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_parent));
-        GC_set_bit(objBitmap, headerWords + GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_children));
-        GC_set_bit(objBitmap, headerWords + GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_parameterNames));
-        GC_set_bit(objBitmap, headerWords + GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_identifierInfos));
-        GC_set_bit(objBitmap, headerWords + GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_blockInfos));
-        GC_set_bit(objBitmap, headerWords + GC_WORD_OFFSET(InterpretedCodeBlockWithRareData, m_rareData));
-        s_interpreCodeBlockTypedDescriptor[1] = GC_make_descriptor(objBitmap, headerWords + GC_WORD_LEN(InterpretedCodeBlockWithRareData));
-#endif
-    }
-    s_gcKinds[HeapObjectKind::InterpretedCodeBlockWithRareDataKind] = GC_new_kind(GC_new_free_list(),
-                                                                                  s_interpreCodeBlockTypedDescriptor[1],
-                                                                                  FALSE,
-                                                                                  TRUE);
+    s_interpreCodeBlockProcDescriptor[1] = GC_MAKE_PROC(GC_new_proc(markAndPushCustom<getValidValueInInterpretedCodeBlockWithRareData, 7>), 0);
+    // Packed body offsets must never be interpreted as GC pointers.
+    s_interpreCodeBlockTypedDescriptor[1] = s_interpreCodeBlockProcDescriptor[1];
+    s_gcKinds[HeapObjectKind::InterpretedCodeBlockWithRareDataKind] = GC_new_kind_enumerable(GC_new_free_list(),
+                                                                                             s_interpreCodeBlockTypedDescriptor[1],
+                                                                                             FALSE,
+                                                                                             TRUE);
     {
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
         const size_t headerSlots = headerWords * sizeof(GC_word) / 4;

@@ -45,6 +45,8 @@ enum class ErrorCode : uint8_t {
 };
 
 
+void installErrorCause(ExecutionState& state, Object* object, const Value& options);
+
 class ErrorObject : public DerivedObject {
 public:
     class Messages {

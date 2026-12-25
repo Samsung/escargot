@@ -46,6 +46,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/Context.h"
 #include "runtime/ExecutionState.h"
 #include "runtime/Value.h"
@@ -446,6 +447,7 @@ void IntlNumberFormat::initialize(ExecutionState& state, Object* numberFormat, V
 
     // If style is "unit", then
     if (style.equalsTo(state, state.context()->staticStrings().lazyUnit().string())) {
+        ESCARGOT_COUNT_FEATURE(state, kNumberFormatStyleUnit);
         // Set intlObj.[[Unit]] to unit.
         numberFormat->internalSlot()->set(state, ObjectPropertyName(state.context()->staticStrings().lazyUnit()), unit.asString(), numberFormat->internalSlot());
         // Set intlObj.[[UnitDisplay]] to unitDisplay.

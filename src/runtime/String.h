@@ -121,7 +121,10 @@ struct StringBufferAccessData {
     // should be allocated on the stack
     MAKE_STACK_ALLOCATED();
 
-    bool has8BitContent;
+    // A one-byte flag leaves the rest of this stack word indeterminate.
+    // A stale address in that padding can retain an unrelated weak target
+    // when the conservative collector scans the interpreter's frame.
+    uintptr_t has8BitContent;
     size_t length;
     union {
         const void* buffer;
@@ -414,6 +417,26 @@ public:
         return false;
     }
 
+    // Only flat strings with private storage can switch to an embedder's
+    // immutable buffer. Views, interned strings and storage with its own
+    // lifetime protocol must keep their original representation.
+    bool canReplaceBuffer()
+    {
+        return length() && !hasSpecialImpl() && !hasExternalMemory()
+            && !isStringView() && !isRopeString() && !isAtomicStringSource()
+            && !isCompressibleString() && !isReloadableString();
+    }
+
+    bool replaceBuffer(const void* data, size_t size, bool oneByte)
+    {
+        if (!canReplaceBuffer() || has8BitContent() != oneByte || size != length()
+            || !data || memcmp(data, rawBuffer(), size * (oneByte ? 1 : sizeof(char16_t)))) {
+            return false;
+        }
+        m_bufferData.buffer = data;
+        return true;
+    }
+
     // initialize String::emptyString() value
     // its called only once by VMInstance constructor
     static String* emptyString()
@@ -618,7 +641,8 @@ public:
         }
         size_t hash;
         if (LIKELY(data.has8BitContent)) {
-            auto ptr = data.bufferAs8Bit;
+            // Hash Latin-1 code units without sign extension so UTF-16 strings with the same text match.
+            auto ptr = reinterpret_cast<const LChar*>(data.bufferAs8Bit);
             hash = stringHash(ptr, ptr + len);
         } else {
             auto ptr = data.bufferAs16Bit;

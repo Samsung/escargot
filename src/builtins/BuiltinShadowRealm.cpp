@@ -29,6 +29,9 @@
 #include "runtime/ExtendedNativeFunctionObject.h"
 #include "runtime/VMInstance.h"
 #include "runtime/ShadowRealmObject.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8HostHooks.h"
+#endif
 #include "runtime/NativeFunctionObject.h"
 #include "runtime/ScriptFunctionObject.h"
 #include "parser/Script.h"
@@ -53,7 +56,11 @@ static Value builtinShadowRealmConstructor(ExecutionState& state, Value thisValu
     // Let callerContext be the running execution context.
     // Perform ? InitializeHostDefinedRealm().
     // Let innerContext be the running execution context.
+#if defined(ESCARGOT_V8_COMPAT)
+    Context* innerContext = V8HostHooks::createShadowRealm(state);
+#else
     Context* innerContext = new Context(state.context()->vmInstance());
+#endif
     // Remove innerContext from the execution context stack and restore callerContext as the running execution context.
     // Let realmRec be the Realm of innerContext.
     // Set O.[[ShadowRealm]] to realmRec.

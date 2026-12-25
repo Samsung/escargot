@@ -23,6 +23,9 @@
 #include "ByteCodeInterpreter.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8HostHooks.h"
+#endif
 #include "parser/Lexer.h"
 #include "parser/ScriptParser.h"
 #include "parser/ast/AST.h"
@@ -312,14 +315,16 @@ void ByteCodeBlock::clearByteCodeBlock(void* obj, void* cd)
             // clear the field if it really still points at us
             if (codeBlock->byteCodeBlock() == self) {
                 codeBlock->incrementPruningCount();
-                codeBlock->resetSurvivalCount();
-                codeBlock->setByteCodeBlock(nullptr);
+                codeBlock->discardByteCode();
             }
         }
 
         const size_t accountedByteCodeSize = self->m_isAccounted ? self->m_code.size() : 0;
         ASSERT(vm->compiledByteCodeSize() >= accountedByteCodeSize);
         vm->compiledByteCodeSize() -= accountedByteCodeSize;
+        const size_t accountedNativeSize = self->m_isAccounted ? self->nativeStorageSize() : 0;
+        ASSERT(vm->compiledByteCodeMemorySize() >= accountedNativeSize);
+        vm->compiledByteCodeMemorySize() -= accountedNativeSize;
     }
 
     if (self->m_locData) {
@@ -367,6 +372,17 @@ ByteCodeBlock::ByteCodeBlock(InterpretedCodeBlock* codeBlock)
 #endif
 }
 
+size_t ByteCodeBlock::nativeStorageSize() const
+{
+    size_t size = m_code.capacity()
+        + m_numeralLiteralData.capacity() * sizeof(Value)
+        + m_jumpFlowRecordData.capacity() * sizeof(JumpFlowRecord);
+    if (m_locData) {
+        size += sizeof(ByteCodeCompressedLOCData) + m_locData->deltas.capacity();
+    }
+    return size;
+}
+
 void ByteCodeBlock::accountCompiledByteCodeSize()
 {
     ASSERT(!m_isAccounted);
@@ -376,16 +392,19 @@ void ByteCodeBlock::accountCompiledByteCodeSize()
     auto& currentCodeSizeTotal = m_vm->compiledByteCodeSize();
     ASSERT(currentCodeSizeTotal < std::numeric_limits<size_t>::max() - m_code.size());
     currentCodeSizeTotal += m_code.size();
-    // Pruning of compiled bytecode only happens as part of a GC cycle, and GC is
-    // triggered by heap allocation pressure which does not account for this size.
-    // On a workload that compiles a lot of code but allocates few objects, the
-    // total can therefore stay above SCRIPT_FUNCTION_OBJECT_BYTECODE_SIZE_MAX
-    // until the next natural GC. If that ever becomes a real problem, consider
-    // starting a collection here (e.g. GC_start_incremental_collection() when
-    // incremental GC is enabled) once the total exceeds the limit — but it needs
-    // hysteresis (skip if a collection is already running, back off if the last
-    // one failed to get below the limit) to avoid thrashing when the live
-    // bytecode legitimately exceeds the limit.
+    const size_t nativeSize = nativeStorageSize();
+    auto& currentNativeSizeTotal = m_vm->compiledByteCodeMemorySize();
+    ASSERT(currentNativeSizeTotal <= std::numeric_limits<size_t>::max() - nativeSize);
+    currentNativeSizeTotal += nativeSize;
+    // Generation and cache loading disable GC while their AST and temporary
+    // data are live. Charge native storage now; a later compilation or external
+    // allocation can collect after these temporary references are released.
+    if (m_vm->optimizeForSize()) {
+        m_vm->accountExternalAllocation(nativeSize);
+    }
+#if defined(ESCARGOT_V8_COMPAT)
+    V8HostHooks::byteCodeCompiled(this);
+#endif
 }
 
 void* ByteCodeBlock::operator new(size_t size)
@@ -513,6 +532,17 @@ ExtendedNodeLOC ByteCodeBlock::computeNodeLOCFromByteCode(Context* c, size_t cod
             lastSource = curSource;
         }
         m_locData = compressed;
+        if (m_isAccounted) {
+            const size_t locationSize = sizeof(ByteCodeCompressedLOCData) + compressed->deltas.capacity();
+            ASSERT(m_vm && !m_vm->isFinalized());
+            auto& currentNativeSizeTotal = m_vm->compiledByteCodeMemorySize();
+            ASSERT(currentNativeSizeTotal <= std::numeric_limits<size_t>::max() - locationSize);
+            currentNativeSizeTotal += locationSize;
+            // Record pressure without collecting while the location is in use.
+            if (m_vm->optimizeForSize()) {
+                m_vm->accountExternalAllocation(locationSize);
+            }
+        }
     }
 
     size_t index = SIZE_MAX;

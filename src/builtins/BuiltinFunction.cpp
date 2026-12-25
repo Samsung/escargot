@@ -22,6 +22,9 @@
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
 #include "runtime/NativeFunctionObject.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8HostHooks.h"
+#endif
 #include "runtime/BoundFunctionObject.h"
 #include "runtime/ScriptFunctionObject.h"
 #include "runtime/ScriptClassConstructorFunctionObject.h"
@@ -36,7 +39,7 @@ static Value builtinFunctionEmptyFunction(ExecutionState& state, Value thisValue
 
 static Value builtinFunctionConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
-    if (newTarget.hasValue() && UNLIKELY((bool)state.context()->securityPolicyCheckCallback())) {
+    if (UNLIKELY((bool)state.context()->securityPolicyCheckCallback())) {
         Value checkMSG = state.context()->securityPolicyCheckCallback()(state, false);
         if (!checkMSG.isEmpty()) {
             ASSERT(checkMSG.isString());
@@ -46,7 +49,7 @@ static Value builtinFunctionConstructor(ExecutionState& state, Value thisValue, 
     }
 
     size_t argumentVectorCount = argc > 1 ? argc - 1 : 0;
-    Value sourceValue = argc >= 1 ? argv[argc - 1] : Value(String::emptyString());
+    Value sourceValue = argc >= 1 ? argv[argc - 1] : Value(Value::EmptyValue);
     auto functionSource = FunctionObject::createDynamicFunctionScript(state, state.context()->staticStrings().anonymous, argumentVectorCount, argv, sourceValue, false, false, false, false);
 
     // Let proto be ? GetPrototypeFromConstructor(newTarget, fallbackProto).
@@ -64,6 +67,11 @@ static Value builtinFunctionConstructor(ExecutionState& state, Value thisValue, 
 
 // https://www.ecma-international.org/ecma-262/10.0/index.html#sec-function.prototype.tostring
 static Value builtinFunctionToString(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
+{
+    return FunctionObject::functionToString(state, thisValue);
+}
+
+Value FunctionObject::functionToString(ExecutionState& state, Value thisValue)
 {
     if (LIKELY(thisValue.isObject())) {
         Object* func = thisValue.asObject();
@@ -84,6 +92,10 @@ static Value builtinFunctionToString(ExecutionState& state, Value thisValue, siz
                     builder.appendString(src.subrange(0, length).toString(), &state);
                 } else {
                     ASSERT(fn->isNativeFunctionObject());
+#if defined(ESCARGOT_V8_COMPAT)
+                    if (auto source = V8HostHooks::boundScriptSource(fn))
+                        return source.value();
+#endif
                     builder.appendString("function ");
                     builder.appendString(fn->codeBlock()->functionName().string());
                     builder.appendString("() { [native code] }");

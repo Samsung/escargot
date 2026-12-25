@@ -157,6 +157,21 @@ public:
     Scanner::ScannerResult lookahead;
 
     Script::ModuleData* moduleData;
+#if defined(ESCARGOT_V8_COMPAT)
+    int moduleSpecifierOffset = -1;
+    int moduleAttributeOffset = -1;
+    // V8 accounts for a function at the start of a grouping expression
+    // (or after "!") in the enclosing parse rather than the first call.
+    size_t eagerFunctionStart = SIZE_MAX;
+    size_t hostParameterEnd = 0;
+    void setHostParameterRange(SourceRange range)
+    {
+        auto end = range.source->hostParameterEnd();
+        if (range.start < end)
+            hostParameterEnd = end - range.start;
+    }
+    Optional<std::vector<NativeDeclaration>*> nativeDeclarations;
+#endif
 
     ParserContext contextInstance;
     ParserContext* context;
@@ -652,7 +667,15 @@ public:
         }
     }
 
-    // Throw an exception because of an unexpected token.
+    // Highlight the keyword when its continuation is missing or illegal.
+    void throwKeywordError(const MetaNode& node, const char* description)
+    {
+        size_t start = node.index - this->baseMarker.index;
+        ErrorHandler::throwError(start, node.line, node.column + 1,
+                                 String::fromASCII(description, strlen(description)), ErrorCode::SyntaxError,
+                                 this->lastMarker.index - start);
+    }
+
     void throwUnexpectedToken(const Scanner::SmallScannerResult& token, const char* message = nullptr)
     {
         ASSERT(token);
@@ -697,7 +720,7 @@ public:
             const size_t index = token.start;
             const size_t line = token.lineNumber;
             const size_t column = token.start - this->lastMarker.lineStart + 1;
-            ErrorHandler::throwError(index, line, column, new UTF16String(msgData.data(), msgData.length()), ErrorCode::SyntaxError);
+            ErrorHandler::throwError(index, line, column, new UTF16String(msgData.data(), msgData.length()), ErrorCode::SyntaxError, token.end - token.start);
         } else {
             const size_t index = this->lastMarker.index;
             const size_t line = this->lastMarker.lineNumber;
@@ -863,6 +886,34 @@ public:
         if (token->type != Token::PunctuatorToken || token->valuePunctuatorKind != value) {
             this->throwUnexpectedToken(*token);
         }
+    }
+
+    void expectParameterSeparator(PunctuatorKind separator)
+    {
+#if defined(ESCARGOT_V8_COMPAT)
+        // The API validates each name before joining the list. Read it
+        // literally, including any backslashes, without reclassifying it
+        // as a keyword. Only the outer parameter list has this range.
+        if (UNLIKELY(scanner->index < hostParameterEnd)) {
+            if (!match(separator))
+                throwUnexpectedToken(lookahead);
+            lastMarker.index = scanner->index;
+            lastMarker.lineNumber = scanner->lineNumber;
+            lastMarker.lineStart = scanner->lineStart;
+            if (scanner->sourceCharAt(scanner->index) == ' ')
+                ++scanner->index;
+            startMarker = lastMarker;
+            startMarker.index = scanner->index;
+            while (scanner->index < hostParameterEnd && scanner->sourceCharAt(scanner->index) != ',')
+                ++scanner->index;
+            lookahead.resetResult();
+            lookahead.setResult(Token::IdentifierToken, startMarker.index, scanner->index,
+                                scanner->lineNumber, scanner->lineStart, startMarker.index, scanner->index);
+            hasLineTerminator = false;
+            return;
+        }
+#endif
+        expect(separator);
     }
 
     void expectCommaSeparator()
@@ -1336,6 +1387,12 @@ public:
     void validateParam(ParseFormalParametersResult& options, const Scanner::SmallScannerResult& param, ParserStringView name)
     {
         ASSERT(param);
+#if defined(ESCARGOT_V8_COMPAT)
+        if (UNLIKELY(param.start < hostParameterEnd)) {
+            options.paramSet.push_back(name);
+            return;
+        }
+#endif
         if (UNLIKELY(this->currentScopeContext->m_isGenerator && param.equalsToKeyword(YieldKeyword))) {
             this->throwUnexpectedToken(param, Messages::UnexpectedToken);
         } else if (UNLIKELY(this->currentScopeContext->m_isAsync && param.equalsToKeyword(AwaitKeyword))) {
@@ -1608,7 +1665,7 @@ public:
                 if (this->match(RightParenthesis)) {
                     break;
                 }
-                this->expect(Comma);
+                this->expectParameterSeparator(Comma);
                 if (allowTrailingComma && this->match(RightParenthesis)) {
                     break;
                 }
@@ -2301,7 +2358,14 @@ public:
             } else {
                 bool arrow = false;
                 this->context->isBindingElement = true;
+#if defined(ESCARGOT_V8_COMPAT)
+                size_t previousStart = eagerFunctionStart;
+                eagerFunctionStart = this->createNode().index;
+#endif
                 exprNode = this->inheritCoverGrammar(builder, &Parser::parseAssignmentExpression<ASTBuilder, false>);
+#if defined(ESCARGOT_V8_COMPAT)
+                eagerFunctionStart = previousStart;
+#endif
 
                 if (this->match(Comma)) {
                     ASTNodeList expressions;
@@ -2455,6 +2519,7 @@ public:
     template <class ASTBuilder>
     ASTNode parseNewExpression(ASTBuilder& builder)
     {
+        MetaNode node = this->createNode();
         if (this->lookahead.end - this->lookahead.start != 3) {
             this->throwUnexpectedToken(this->lookahead, Messages::KeywordMustNotContainEscapedCharacters);
         }
@@ -2465,14 +2530,16 @@ public:
             if (this->lookahead.type == Token::IdentifierToken && this->context->allowNewTarget && this->lookahead.relatedSource(this->scanner) == "target") {
                 this->nextToken();
                 this->currentScopeContext->m_hasSuperOrNewTarget = true;
-                MetaNode node = this->createNode();
+                if (!escargotContext->useV8SourcePositions())
+                    node = this->createNode();
                 return this->finalize(node, builder.createMetaPropertyNode(MetaPropertyNode::NewTarget));
             } else {
                 this->throwUnexpectedToken(this->lookahead);
             }
         }
 
-        MetaNode node = this->createNode();
+        if (!escargotContext->useV8SourcePositions())
+            node = this->createNode();
         bool seenLeftParenthesis = this->match(LeftParenthesis);
         ASTNode callee = this->isolateCoverGrammar(builder, &Parser::parseLeftHandSideExpression<ASTBuilder>);
 
@@ -2600,6 +2667,7 @@ public:
         }
 
         bool hasOptional = false;
+        size_t methodIndex = SIZE_MAX;
         while (true) {
             // If the just-parsed base carries a pending CoverInitializedName (e.g. `{ a = 0 }`)
             // and we are about to apply a member access / call / computed access / tagged
@@ -2644,6 +2712,15 @@ public:
                 bool asyncArrow = maybeAsync && (startToken->lineNumber == this->lookahead.lineNumber);
                 this->context->isBindingElement = false;
                 this->context->isAssignmentTarget = false;
+                auto callStart = this->startNode(startToken);
+                if (escargotContext->useV8SourcePositions()) {
+                    // V8 points at the property for obj.f(), and the opening
+                    // parenthesis for computed and optional calls.
+                    if (!optional && methodIndex != SIZE_MAX)
+                        callStart.index = methodIndex;
+                    else if (optional || !exprNode->isIdentifier())
+                        callStart = this->createNode();
+                }
                 ASTNodeList args = asyncArrow ? this->parseAsyncArguments(builder) : this->parseArguments(builder);
                 // check callee of CallExpressionNode
                 if (exprNode->isIdentifier() && exprNode->asIdentifier()->name() == escargotContext->staticStrings().eval) {
@@ -2652,7 +2729,7 @@ public:
                         this->currentScopeContext->m_hasEvalInParameter = true;
                     }
                 }
-                exprNode = this->finalize(this->startNode(startToken), builder.createCallExpressionNode(exprNode, args, optional));
+                exprNode = this->finalize(callStart, builder.createCallExpressionNode(exprNode, args, optional));
                 if (asyncArrow && this->match(Arrow)) {
                     for (ASTSentinelNode arg = args.begin(); arg != args.end(); arg = arg->next()) {
                         arg->setASTNode(builder.reinterpretExpressionAsPattern(arg->astNode()));
@@ -2685,14 +2762,19 @@ public:
                 this->context->isBindingElement = false;
                 this->context->isAssignmentTarget = !hasOptional;
                 this->nextToken();
+                methodIndex = this->createNode().index;
                 exprNode = parseMemberExpressionPreComputedCase<ASTBuilder>(builder, this->startNode(startToken), exprNode, optional);
+                continue;
             } else if (optional) {
                 this->context->isBindingElement = false;
                 this->context->isAssignmentTarget = !hasOptional;
+                methodIndex = this->createNode().index;
                 exprNode = parseMemberExpressionPreComputedCase<ASTBuilder>(builder, this->startNode(startToken), exprNode, optional);
+                continue;
             } else {
                 break;
             }
+            methodIndex = SIZE_MAX;
         }
 
         this->context->allowIn = previousAllowIn;
@@ -2906,7 +2988,15 @@ public:
             if (punctuatorsKind == Plus || punctuatorsKind == Minus || punctuatorsKind == Wave || punctuatorsKind == ExclamationMark) {
                 this->nextToken();
                 MetaNode node = this->startNode(&this->lookahead);
+#if defined(ESCARGOT_V8_COMPAT)
+                size_t previousStart = eagerFunctionStart;
+                if (punctuatorsKind == ExclamationMark)
+                    eagerFunctionStart = node.index;
+#endif
                 ASTNode subExpr = this->inheritCoverGrammar(builder, &Parser::parseUnaryExpression<ASTBuilder>);
+#if defined(ESCARGOT_V8_COMPAT)
+                eagerFunctionStart = previousStart;
+#endif
                 this->context->isAssignmentTarget = false;
                 this->context->isBindingElement = false;
 
@@ -3436,6 +3526,11 @@ public:
 
                 MetaNode node = this->startNode(startToken);
                 MetaNode bodyStart = this->createNode();
+#if defined(ESCARGOT_V8_COMPAT)
+                this->currentScopeContext->m_v8ArrowExpressionBody = !this->match(LeftBrace);
+                for (Optional<ASTScopeContext*> child = this->currentScopeContext->firstChild(); child; child = child->nextSibling())
+                    child->m_v8ArrowParameter = true;
+#endif
 
                 if (this->match(LeftBrace)) {
                     this->parseFunctionSourceElements(newBuilder);
@@ -3468,6 +3563,9 @@ public:
                     this->throwUnexpectedToken(list.stricted, list.message);
                 }
 
+#if defined(ESCARGOT_V8_COMPAT)
+                this->currentScopeContext->m_v8EagerFunction = eagerFunctionStart == startNode.index;
+#endif
                 this->currentScopeContext->m_isGenerator = false;
 
                 END_FUNCTION_SCANNING();
@@ -3745,10 +3843,42 @@ public:
 
     // ECMA-262 13.2 Block
 
+#if defined(ESCARGOT_V8_COMPAT)
+    bool startsNativeDeclaration()
+    {
+        if (lookahead.type != Token::IdentifierToken || lookahead.end - lookahead.start != 6 || !scanner->sourceSliceAsString(lookahead.start, lookahead.end)->equals("native"))
+            return false;
+        auto saved = scanner->saveState();
+        collectComments();
+        ALLOC_TOKEN(next);
+        scanner->lex(next);
+        scanner->restoreState(saved);
+        return next->type == Token::KeywordToken && next->valueKeywordKind == FunctionKeyword
+            && next->lineNumber == lookahead.lineNumber;
+    }
+#endif
+
     template <class ASTBuilder>
     ASTNode parseStatementListItem(ASTBuilder& builder)
     {
         checkRecursiveLimit();
+
+#if defined(ESCARGOT_V8_COMPAT)
+        if (UNLIKELY(nativeDeclarations) && startsNativeDeclaration()) {
+            size_t start = lookahead.start;
+            nextToken();
+            expectKeyword(FunctionKeyword);
+            if (lookahead.type != Token::IdentifierToken)
+                throwUnexpectedToken(lookahead);
+            size_t nameStart = lookahead.start;
+            size_t nameEnd = lookahead.end;
+            nextToken();
+            expect(LeftParenthesis);
+            expect(RightParenthesis);
+            nativeDeclarations->push_back({ start, lookahead.end, nameStart, nameEnd });
+            return parseEmptyStatement(builder);
+        }
+#endif
 
         ASTNode statement = nullptr;
         this->context->isAssignmentTarget = true;
@@ -4570,7 +4700,7 @@ public:
             if (type == statementTypeForIn) {
                 right = this->parseExpression(builder);
             } else {
-                right = this->parseAssignmentExpression<ASTBuilder, false>(builder);
+                right = this->isolateCoverGrammar(builder, &Parser::parseAssignmentExpression<ASTBuilder, false>);
             }
             if (isLexicalDeclaration) {
                 closeBlock(headRightBlockContext);
@@ -4911,12 +5041,16 @@ public:
     template <class ASTBuilder>
     ASTNode parseThrowStatement(ASTBuilder& builder)
     {
-        this->expectKeyword(ThrowKeyword);
         auto metaNode = this->createNode();
+        this->expectKeyword(ThrowKeyword);
 
         if (this->hasLineTerminator) {
+            if (escargotContext->useV8SourcePositions())
+                this->throwKeywordError(metaNode, Messages::NewlineAfterThrow);
             this->throwError(Messages::NewlineAfterThrow);
         }
+        if (!escargotContext->useV8SourcePositions())
+            metaNode = this->createNode();
 
         ASTNode argument = this->parseExpression(builder);
         this->consumeSemicolon();
@@ -5191,7 +5325,7 @@ public:
 
         this->context->inParameterParsing = true;
 
-        this->expect(LeftParenthesis);
+        this->expectParameterSeparator(LeftParenthesis);
         ParseFormalParametersResult options;
         MetaNode node = this->createNode();
 
@@ -5248,7 +5382,7 @@ public:
                 if (this->match(RightParenthesis)) {
                     break;
                 }
-                this->expect(Comma);
+                this->expectParameterSeparator(Comma);
                 if (this->match(RightParenthesis)) {
                     break;
                 }
@@ -5438,6 +5572,9 @@ public:
         ASTNode id = nullptr;
         Scanner::SmallScannerResult firstRestricted;
 
+        if (escargotContext->useV8SourcePositions() && !treatEmptyNameAsDefault && this->match(PunctuatorKind::LeftParenthesis)) {
+            this->throwKeywordError(node, Messages::MissingFunctionName);
+        }
         if (treatEmptyNameAsDefault && this->match(PunctuatorKind::LeftParenthesis)) {
             id = builder.createIdentifierNode(this->escargotContext->staticStrings().stringDefault);
         } else {
@@ -5706,9 +5843,12 @@ public:
         }
 
         // parameter list
-        this->expect(LeftParenthesis);
+        this->expectParameterSeparator(LeftParenthesis);
 
         BEGIN_FUNCTION_SCANNING(fnName);
+#if defined(ESCARGOT_V8_COMPAT)
+        this->currentScopeContext->m_v8EagerFunction = eagerFunctionStart == node.index;
+#endif
 
         if (id) {
             this->currentScopeContext->insertVarName(fnName, 0, false);
@@ -6528,6 +6668,9 @@ public:
     template <class ASTBuilder, typename ClassType>
     ASTNode classDeclaration(ASTBuilder& builder, bool isClassExpression)
     {
+#if defined(ESCARGOT_V8_COMPAT)
+        this->currentScopeContext->m_v8ContainsClass = true;
+#endif
         bool previousStrict = this->context->strict;
         this->context->strict = true;
         MetaNode startNode = this->createNode();
@@ -6607,13 +6750,22 @@ public:
             }
         }
 
-        this->moduleData->m_requestedModules.pushBack(Script::ModuleRequest(src, type));
+        Script::ModuleRequest request(src, type);
+#if defined(ESCARGOT_V8_COMPAT)
+        request.m_specifierOffset = moduleSpecifierOffset;
+        request.m_attributeOffset = moduleAttributeOffset;
+#endif
+        this->moduleData->m_requestedModules.pushBack(request);
     }
 
     template <class ASTBuilder>
     ASTNode parseModuleSpecifier(ASTBuilder& builder)
     {
         MetaNode node = this->createNode();
+#if defined(ESCARGOT_V8_COMPAT)
+        moduleSpecifierOffset = static_cast<int>(node.index);
+        moduleAttributeOffset = -1;
+#endif
 
         if (this->lookahead.type != Token::StringLiteralToken) {
             this->throwError(Messages::InvalidModuleSpecifier);
@@ -6639,6 +6791,9 @@ public:
         this->nextToken();
         expect(LeftBrace);
 
+#if defined(ESCARGOT_V8_COMPAT)
+        moduleAttributeOffset = static_cast<int>(this->lookahead.start);
+#endif
         if ((this->lookahead.type != IdentifierToken && this->lookahead.type != StringLiteralToken)
             || !this->lookahead.valueStringLiteral(this->scanner).equals("type")) {
             this->throwError("Unsupported key in assertion");
@@ -7207,6 +7362,9 @@ public:
         this->currentScopeContext->m_bodyEndLOC.column = endNode.column;
 #endif
         ProgramNode* programNode = builder.createProgramNode(container, this->currentScopeContext, this->moduleData, std::move(this->numeralLiteralVector));
+#if defined(ESCARGOT_V8_COMPAT)
+        programNode->compileHintComments = scanner->compileHintComments;
+#endif
 
         if (UNLIKELY(this->outerClassInfo != nullptr)) {
             testClassPrivateNameRules(this->outerClassInfo);
@@ -7423,16 +7581,50 @@ public:
     }
 };
 
-ProgramNode* parseProgram(::Escargot::Context* ctx, StringView source, ASTClassInfo* outerClassInfo, bool isModule, bool strictFromOutside,
-                          bool inWith, bool allowSuperCallFromOutside, bool allowSuperPropertyFromOutside, bool allowNewTargetFromOutside, bool allowArgumentsFromOutside,
-                          Optional<SourceRange> streamingSource)
+#if defined(ESCARGOT_V8_COMPAT)
+// Extensions alone admit native declarations. Collect ranges using the
+// statement grammar so literal text, comments and regexps stay untouched.
+bool collectNativeDeclarations(Context* ctx, StringView source, std::vector<NativeDeclaration>& declarations)
+{
+    struct ParsingScope {
+        Context* ctx;
+        explicit ParsingScope(Context* ctx)
+            : ctx(ctx)
+        {
+            GC_disable();
+        }
+        ~ParsingScope()
+        {
+            ctx->astAllocator().reset();
+            GC_enable();
+        }
+    } scope(ctx);
+    try {
+        Parser parser(ctx, source, nullptr, false);
+        parser.nativeDeclarations = &declarations;
+        NodeGenerator builder(ctx->astAllocator());
+        parser.parseProgram(builder);
+        return true;
+    } catch (Error* error) {
+        delete error;
+        return false;
+    }
+}
+#endif
+
+ProgramNode* parseProgram(::Escargot::Context* ctx, SourceRange source, ASTClassInfo* outerClassInfo, bool isModule, bool strictFromOutside,
+                          bool inWith, bool allowSuperCallFromOutside, bool allowSuperPropertyFromOutside, bool allowNewTargetFromOutside, bool allowArgumentsFromOutside)
 {
     // GC should be disabled during the parsing process
     ASSERT(GC_is_disabled());
 
-    Parser parser(ctx, source, outerClassInfo, isModule);
-    if (streamingSource) {
-        parser.scannerInstance.resetStreamingSource(streamingSource.value());
+    bool stream = !source.source->hasFlatString();
+    Parser parser(ctx, stream ? StringView(String::emptyString()) : source.toStringView(), outerClassInfo, isModule);
+#if defined(ESCARGOT_V8_COMPAT)
+    parser.setHostParameterRange(source);
+#endif
+    if (stream) {
+        parser.scannerInstance.resetStreamingSource(source);
         parser.setMarkers(ExtendedNodeLOC(1, 0, 0));
     }
     NodeGenerator builder(ctx->astAllocator());
@@ -7457,6 +7649,9 @@ FunctionNode* parseSingleFunction(::Escargot::Context* ctx, InterpretedCodeBlock
     SourceRange functionSource = codeBlock->src();
     bool stream = !functionSource.source->hasFlatString();
     Parser parser(ctx, stream ? StringView(String::emptyString()) : functionSource.toStringView(), nullptr, codeBlock->script()->isModule(), codeBlock->functionStart());
+#if defined(ESCARGOT_V8_COMPAT)
+    parser.setHostParameterRange(functionSource);
+#endif
     if (stream) {
         parser.scannerInstance.resetStreamingSource(functionSource);
         parser.setMarkers(codeBlock->functionStart());

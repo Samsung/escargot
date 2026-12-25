@@ -27,6 +27,9 @@
 #include "runtime/GlobalObject.h"
 #include "heap/Heap.h"
 #include "runtime/Context.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8SourcePolicy.h"
+#endif
 #include "runtime/ArrayObject.h"
 #include "runtime/ErrorObject.h"
 #include "runtime/StringObject.h"
@@ -420,7 +423,12 @@ void GlobalObject::enumeration(ExecutionState& state, bool (*callback)(Execution
 
 Value GlobalObject::eval(ExecutionState& state, const Value& arg)
 {
-    if (arg.isString()) {
+#if defined(ESCARGOT_V8_COMPAT)
+    Value source = V8SourcePolicy::check(state, arg, false);
+#else
+    const Value& source = arg;
+#endif
+    if (source.isString()) {
         if (UNLIKELY((bool)state.context()->securityPolicyCheckCallback())) {
             Value checkMSG = state.context()->securityPolicyCheckCallback()(state, true);
             if (!checkMSG.isEmpty()) {
@@ -432,21 +440,27 @@ Value GlobalObject::eval(ExecutionState& state, const Value& arg)
         ScriptParser parser(state.context());
         bool strictFromOutside = false;
         auto outer = state.resolveOuterScript();
-        auto* data = outer && outer->context() == m_context ? outer->hostDefinedData() : nullptr;
-        auto* sourceName = data ? outer->srcName() : state.context()->staticStrings().lazyEvalCode().string();
-        Script* script = parser.initializeScript(nullptr, 0, ScriptSource::createFromString(arg.asString()), sourceName, nullptr, false, true, false, false, strictFromOutside, false, false, false, true).scriptThrowsExceptionIfParseError(state);
-        script->setHostDefinedData(data);
+        bool inherit = outer && outer->context() == m_context;
+        auto* sourceName = inherit && outer->hostDefinedData() ? outer->srcName() : state.context()->staticStrings().lazyEvalCode().string();
+        Script* script = parser.initializeScript(nullptr, 0, ScriptSource::createFromString(source.asString()), sourceName, nullptr, false, true, false, false, strictFromOutside, false, false, false, true).scriptThrowsExceptionIfParseError(state);
+        if (inherit)
+            script->inheritHostDefinedData(outer.value());
         // In case of indirect call, use global execution context
         ExtendedExecutionState stateForNewGlobal(m_context);
         return script->execute(stateForNewGlobal, true, script->topCodeBlock()->isStrict());
     }
-    return arg;
+    return source;
 }
 
 Value GlobalObject::evalLocal(ExecutionState& state, const Value& arg, Value thisValue,
                               InterpretedCodeBlock* parentCodeBlock, bool inWithOperation, bool isInParameterScope)
 {
-    if (arg.isString()) {
+#if defined(ESCARGOT_V8_COMPAT)
+    Value source = V8SourcePolicy::check(state, arg, false);
+#else
+    const Value& source = arg;
+#endif
+    if (source.isString()) {
         if (UNLIKELY((bool)state.context()->securityPolicyCheckCallback())) {
             Value checkMSG = state.context()->securityPolicyCheckCallback()(state, true);
             if (!checkMSG.isEmpty()) {
@@ -476,13 +490,18 @@ Value GlobalObject::evalLocal(ExecutionState& state, const Value& arg, Value thi
             allowNewTarget = true;
         }
 
-        Script* script = parser.initializeScript(nullptr, 0, ScriptSource::createFromString(arg.asString()), state.context()->staticStrings().lazyEvalCode().string(), parentCodeBlock,
+        Script* script = parser.initializeScript(nullptr, 0, ScriptSource::createFromString(source.asString()), state.context()->staticStrings().lazyEvalCode().string(), parentCodeBlock,
                                                  false, true, isRunningEvalOnFunction, inWithOperation, strictFromOutside, parentCodeBlock->allowSuperCall(),
                                                  parentCodeBlock->allowSuperProperty(), allowNewTarget, true)
                              .scriptThrowsExceptionIfParseError(state);
         return script->executeLocal(state, thisValue, parentCodeBlock, script->topCodeBlock()->isStrict(), isRunningEvalOnFunction, isInParameterScope);
     }
-    return arg;
+#if defined(ESCARGOT_V8_COMPAT)
+    // A non-string result of direct eval falls back to the ordinary builtin.
+    if (state.context()->vmInstance()->v8Data())
+        return eval(state, source);
+#endif
+    return source;
 }
 
 // there is optimizer bug on arm64-gcc :(

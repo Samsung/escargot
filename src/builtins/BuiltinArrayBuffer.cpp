@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -40,16 +41,21 @@ static Value builtinArrayBufferConstructor(ExecutionState& state, Value thisValu
         return Value();
     }
 
-    Optional<uint64_t> maxByteLength;
     // Let requestedMaxByteLength be ? GetArrayBufferMaxByteLengthOption(options).
+    Value maxLengthValue;
     if (UNLIKELY((argc > 1) && argv[1].isObject())) {
         Object* options = argv[1].asObject();
-        Value maxLengthValue = options->get(state, ObjectPropertyName(state.context()->staticStrings().maxByteLength)).value(state, options);
-        if (!maxLengthValue.isUndefined()) {
-            maxByteLength = maxLengthValue.toIndex(state);
-            if (UNLIKELY((maxByteLength.value() == Value::InvalidIndexValue) || (byteLength > maxByteLength.value()))) {
-                ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().ArrayBuffer.string(), false, String::emptyString(), ErrorObject::Messages::GlobalObject_FirstArgumentInvalidLength);
-            }
+        maxLengthValue = options->get(state, ObjectPropertyName(state.context()->staticStrings().maxByteLength)).value(state, options);
+    }
+#if defined(ESCARGOT_V8_COMPAT)
+    if (!maxLengthValue.isUndefined())
+        ESCARGOT_COUNT_FEATURE(state, kResizableArrayBuffer);
+#endif
+    Optional<uint64_t> maxByteLength;
+    if (!maxLengthValue.isUndefined()) {
+        maxByteLength = maxLengthValue.toIndex(state);
+        if (UNLIKELY((maxByteLength.value() == Value::InvalidIndexValue) || (byteLength > maxByteLength.value()))) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().ArrayBuffer.string(), false, String::emptyString(), ErrorObject::Messages::GlobalObject_FirstArgumentInvalidLength);
         }
     }
 
@@ -140,6 +146,7 @@ static Value builtinArrayBufferResize(ExecutionState& state, Value thisValue, si
 
 static Value builtinArrayBufferTransfer(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kArrayBufferTransfer);
     RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, "transfer");
     obj->throwTypeErrorIfDetached(state);
 
@@ -151,7 +158,7 @@ static Value builtinArrayBufferTransfer(ExecutionState& state, Value thisValue, 
         }
     }
 
-    obj->throwTypeErrorIfDetached(state);
+    obj->checkTransfer(state);
     Optional<uint64_t> maxLength;
     if (obj->isResizableArrayBuffer()) {
         maxLength = obj->maxByteLength();
@@ -175,6 +182,7 @@ static Value builtinArrayBufferTransfer(ExecutionState& state, Value thisValue, 
 
 static Value builtinArrayBufferTransferToFixedLength(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kArrayBufferTransfer);
     RESOLVE_THIS_BINDING_TO_ARRAYBUFFER(obj, ArrayBuffer, "transferToFixedLength");
     obj->throwTypeErrorIfDetached(state);
 
@@ -186,7 +194,7 @@ static Value builtinArrayBufferTransferToFixedLength(ExecutionState& state, Valu
         }
     }
 
-    obj->throwTypeErrorIfDetached(state);
+    obj->checkTransfer(state);
     ArrayBuffer* newValue = ArrayBufferObject::allocateArrayBuffer(state, state.context()->globalObject()->arrayBuffer(), newByteLength, newByteLength, false);
     // Let copyLength be min(newByteLength, O.[[ArrayBufferByteLength]]).
     // Perform CopyDataBlockBytes(toBlock, 0, fromBlock, 0, copyLength).

@@ -3,6 +3,7 @@
 
 // This host deliberately links neither Escargot nor the embedding DSO.
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -201,7 +202,17 @@ int main(int argc, char** argv)
         require(!mapped(embeddingCode), "embedding shared library remained mapped");
         require(!mapped(engineCode), "Escargot remained mapped after embedding DSO unload");
         require(syscall(SYS_gettid) == tid, "host thread changed");
-        require(entries("/proc/self/task") == initialThreads, "unload leaked a thread");
+        // A successful pthread_join can precede removal of the exiting
+        // task from procfs. Only retry if the directory still differs.
+        auto threads = entries("/proc/self/task");
+        if (threads != initialThreads) {
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+            do {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                threads = entries("/proc/self/task");
+            } while (threads != initialThreads && std::chrono::steady_clock::now() < deadline);
+        }
+        require(threads == initialThreads, "unload leaked a thread");
         auto finalFDs = entries("/proc/self/fd");
         if (finalFDs != initialFDs) {
             for (const auto& fd : finalFDs) {

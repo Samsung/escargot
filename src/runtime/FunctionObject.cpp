@@ -22,6 +22,10 @@
 #include "heap/Heap.h"
 #include "runtime/VMInstance.h"
 #include "runtime/Context.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8SourcePolicy.h"
+#include "runtime/V8UseCounter.h"
+#endif
 #include "runtime/ReloadableString.h"
 #include "interpreter/ByteCode.h"
 #include "parser/Script.h"
@@ -245,29 +249,54 @@ static String* createFunctionSource(ExecutionState& state, AtomicString function
 
 FunctionObject::FunctionSource FunctionObject::createDynamicFunctionScript(ExecutionState& state, AtomicString functionName, size_t argCount, Value* argArray, Value bodyValue, bool useStrict, bool isGenerator, bool isAsync, bool allowSuperCall, bool isInternalSource, String* sourceName)
 {
-    String* scriptSource = createFunctionSource(state, functionName, argCount, argArray, bodyValue, useStrict, isGenerator, isAsync, isInternalSource);
+    String* scriptSource = createFunctionSource(state, functionName, argCount, argArray,
+                                                bodyValue.isEmpty() ? Value(String::emptyString()) : bodyValue, useStrict, isGenerator, isAsync, isInternalSource);
+#if defined(ESCARGOT_V8_COMPAT)
+    auto* original = scriptSource;
+    if (!isInternalSource && state.context()->vmInstance()->v8Data()) {
+        bool codeLike = bodyValue.isEmpty() || V8SourcePolicy::isCodeLike(bodyValue);
+        for (size_t i = 0; codeLike && i < argCount; ++i)
+            codeLike = V8SourcePolicy::isCodeLike(argArray[i]);
+        scriptSource = V8SourcePolicy::check(state, Value(original), true, codeLike).asString();
+    }
+#endif
 
     ScriptParser parser(state.context());
     String* srcName = sourceName;
 
-    void* hostDefinedData = nullptr;
+    Optional<Script*> referringScript;
     // The invoking script supplies the source name and same-realm host data.
     if (!isInternalSource && !srcName->length()) {
         auto outer = state.resolveOuterScript();
         if (outer) {
             srcName = outer->srcName();
             if (outer->context() == state.context()) {
-                hostDefinedData = outer->hostDefinedData();
+                referringScript = outer;
             }
         }
     }
 
     Script* script = parser.initializeScript(nullptr, 0, ScriptSource::createFromString(scriptSource), srcName, nullptr, false, false, false, false, false, allowSuperCall, false, true, false).scriptThrowsExceptionIfParseError(state);
-    script->setHostDefinedData(hostDefinedData);
+    if (referringScript)
+        script->inheritHostDefinedData(referringScript.value());
 
+#if defined(ESCARGOT_V8_COMPAT)
+    if (original != scriptSource) {
+        auto* top = script->topCodeBlock();
+        if (!top->hasChildren() || top->children().size() != 1)
+            ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, "Expected a single function");
+        auto* function = top->childBlockAt(0);
+        if ((!function->isFunctionExpression() && !function->isFunctionDeclaration()) || function->isAsync() != isAsync || function->isGenerator() != isGenerator)
+            ErrorObject::throwBuiltinError(state, ErrorCode::SyntaxError, "Unexpected function kind");
+    }
+#endif
     InterpretedCodeBlock* cb = script->topCodeBlock()->childBlockAt(0);
     // mark it as dynamic code
     cb->setDynamicSourceCode();
+#if defined(ESCARGOT_V8_COMPAT)
+    if (!isInternalSource)
+        V8UseCounter::countParse(state.context(), cb);
+#endif
     LexicalEnvironment* globalEnvironment = new LexicalEnvironment(new GlobalEnvironmentRecord(state, script->topCodeBlock(), state.context()->globalObject(), state.context()->globalDeclarativeRecord(), state.context()->globalDeclarativeStorage()), nullptr);
 
     FunctionObject::FunctionSource fs;
@@ -278,16 +307,15 @@ FunctionObject::FunctionSource FunctionObject::createDynamicFunctionScript(Execu
     return fs;
 }
 
-ScriptParser::InitializeScriptResult FunctionObject::createFunctionScript(ExecutionState& state, String* sourceName, AtomicString functionName, size_t argCount, Value* argArray, Value bodyString, bool useStrict)
+ScriptParser::InitializeScriptResult FunctionObject::createFunctionScript(ExecutionState& state, String* sourceName, AtomicString functionName, size_t argCount, Value* argArray, Value bodyString, bool useStrict, bool inWithOperation)
 {
     String* sourceBodyString = bodyString.toString(state);
-    ASSERT(sourceBodyString->length());
 
     String* scriptSource = createFunctionSource(state, functionName, argCount, argArray, bodyString, useStrict, false, false, false);
 
     ScriptParser parser(state.context());
     // originLineOffset is set to 2 because `createFunctionSource` adds 2 lines at start
-    auto result = parser.initializeScript(sourceBodyString, 2, ScriptSource::createFromString(scriptSource), sourceName, nullptr, false, false, false, false, false, false, false, true
+    auto result = parser.initializeScript(sourceBodyString, 2, ScriptSource::createFromString(scriptSource), sourceName, nullptr, false, false, false, inWithOperation, false, false, false, true
 #ifdef ESCARGOT_DEBUGGER
                                           // in debugger mode, all bytecodes should be compiled at once
                                           ,

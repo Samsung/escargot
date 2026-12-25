@@ -119,8 +119,22 @@ void NonSharedBackingStore::reallocate(size_t newByteLength)
         return;
     }
 
+    // A resizable store owns maxByteLength bytes throughout its lifetime.
+    // Its logical length cannot be passed to the platform as the allocation
+    // size, and changing the allocation would invalidate its maximum.
+    if (m_isResizable) {
+        if (newByteLength <= m_maxByteLength) {
+            resize(newByteLength);
+        }
+        return;
+    }
+
     if (m_isAllocatedByPlatform) {
-        m_data = Global::platform()->onReallocArrayBufferObjectDataBuffer(m_data, m_byteLength, newByteLength);
+        Optional<void*> replacement = Global::platform()->onReallocArrayBufferObjectDataBuffer(m_data, m_byteLength, newByteLength);
+        if (!replacement && newByteLength) {
+            return;
+        }
+        m_data = replacement.unwrap();
         m_byteLength = newByteLength;
     } else {
         // Note) even if BackingStore was previously allocated by other allocator,
@@ -168,7 +182,7 @@ void SharedDataBlockInfo::deref()
         if (isGrowable()) {
             m_deleter(m_data, maxByteLength(), nullptr);
         } else {
-            m_deleter(m_data, m_byteLength, nullptr);
+            m_deleter(m_data, m_byteLength, m_deleterData.unwrap());
         }
 
         m_data = nullptr;
@@ -205,15 +219,6 @@ int SharedBackingStore::clearSharedBackingStore(void* obj)
     // mark cleaned
     self->m_sharedDataBlockInfo = nullptr;
     return 0;
-}
-
-void SharedBackingStore::resize(size_t newByteLength)
-{
-    ASSERT(m_sharedDataBlockInfo->hasValidReference());
-    ASSERT(isResizable() && newByteLength <= maxByteLength());
-
-    m_sharedDataBlockInfo->grow(newByteLength);
-    bufferUpdated(m_sharedDataBlockInfo->data(), m_sharedDataBlockInfo->byteLength());
 }
 
 void* SharedBackingStore::operator new(size_t size)

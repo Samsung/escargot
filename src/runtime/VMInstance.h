@@ -27,12 +27,20 @@
 #include "runtime/ToStringRecursionPreventer.h"
 #include "runtime/SetAssociativeCache.h"
 #include "runtime/ExecutionState.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include <atomic>
+#endif
 
 namespace Escargot {
 
 class Context;
 class CodeBlock;
 class JobQueue;
+#if defined(ESCARGOT_V8_COMPAT)
+struct V8ContinuationData;
+struct V8VMData;
+class V8AllocationSampler;
+#endif
 class Job;
 class FinalizationRegistryCleanupJob;
 class Symbol;
@@ -83,6 +91,9 @@ typedef Vector<GlobalSymbolRegistryItem, GCUtil::gc_malloc_allocator<GlobalSymbo
 class VMInstance : public gc {
     friend class Context;
     friend class VMInstanceRef;
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+#endif
     friend class ScriptParser;
     friend class SandBox;
     friend class String;
@@ -111,6 +122,7 @@ public:
         CompressCompressibleStringsEnterIdle = 1 << 3,
         PruneCompiledByteCodesEnterIdle = 1 << 4,
         UnloadReloadableStringsEnterIdle = 1 << 5,
+        OptimizeForSize = 1 << 6,
 
         Default = CompressCompressibleStringsWhileGC | PruneCompiledByteCodesWhileGC | CompressCompressibleStringsEnterIdle | PruneCompiledByteCodesEnterIdle | UnloadReloadableStringsEnterIdle
     };
@@ -152,6 +164,11 @@ public:
     void setConfig(size_t s)
     {
         m_config = s;
+    }
+
+    bool optimizeForSize() const
+    {
+        return m_config & static_cast<size_t>(ConfigFlag::OptimizeForSize);
     }
 
     void enterIdleMode();
@@ -253,8 +270,8 @@ public:
         return m_inIdleMode;
     }
 
-    void collectGarbageForArrayBufferAllocation(size_t byteLength);
-    void accountArrayBufferAllocation(size_t byteLength);
+    void collectGarbageForExternalAllocation(size_t byteLength);
+    void accountExternalAllocation(size_t byteLength);
 
     // whether any object in the heap is dirty as a prototype. a pure
     // short-circuit: while it is false no prototype chain can answer an array
@@ -305,12 +322,46 @@ public:
     {
         return m_jobQueue;
     }
+    JobQueue* jobQueueFor(Context* context);
 
+#if defined(ESCARGOT_V8_COMPAT)
+    struct ExecutionTerminated {};
+    using InterruptHandler = bool (*)(void*, ExecutionState&);
+    void installInterruptHandler(InterruptHandler handler, void* data)
+    {
+        m_interruptHandler = handler;
+        m_interruptData = data;
+    }
+    void removeInterruptHandler()
+    {
+        m_interruptPending.store(false, std::memory_order_relaxed);
+        m_interruptHandler = nullptr;
+        m_interruptData = nullptr;
+    }
+    void requestInterrupt() { m_interruptPending.store(true, std::memory_order_release); }
+    bool interruptPending() const { return m_interruptPending.load(std::memory_order_relaxed); }
+    void handleInterrupt(ExecutionState& state);
+    bool preserveErrorStack() const { return m_preserveErrorStack; }
+    void setPreserveErrorStack(bool preserve) { m_preserveErrorStack = preserve; }
+    Optional<V8ContinuationData*> continuationData() const { return m_continuationData; }
+    void setContinuationData(Optional<V8ContinuationData*> data) { m_continuationData = data; }
+    Optional<V8VMData*> v8Data() const { return m_v8Data; }
+    void setV8Data(Optional<V8VMData*> data) { m_v8Data = data; }
+    void trackArrayBuffer(ArrayBufferObject* buffer);
+    ALWAYS_INLINE void sampleObjectAllocation(ExecutionState& state, Object* object)
+    {
+        if (UNLIKELY(m_allocationSampler))
+            sampleObjectAllocationSlow(state, object);
+    }
+    void keepDuringJob(PointerValue* value);
+    bool allowAtomicsWait() const;
+#endif
     void enqueueJob(Job* job);
     // called from a GC finalizer: allocation-free; see JobQueue::enqueueJobFromFinalizer
     void enqueueFinalizationRegistryCleanupJob(FinalizationRegistryCleanupJob* job);
     bool hasPendingJob();
     SandBox::SandBoxResult executePendingJob();
+    SandBox::SandBoxResult executePendingJob(JobQueue* queue);
 
     bool hasPendingJobFromAnotherThread();
     // Non-blocking: true if a job from another thread (e.g. an Atomics.wait/waitAsync
@@ -325,6 +376,13 @@ public:
     size_t& compiledByteCodeSize()
     {
         return m_compiledByteCodeSize;
+    }
+
+    // Native capacity retained by compiled code, including auxiliary arrays
+    // and lazily generated source locations. GC-managed literals are separate.
+    size_t& compiledByteCodeMemorySize()
+    {
+        return m_compiledByteCodeMemorySize;
     }
 
     bool isPruningCompiledByteCodes() const
@@ -572,7 +630,7 @@ private:
 
     uint64_t m_lastGCMarkStartTickCount;
     // Native backing stores do not contribute to BDWGC's allocation counter.
-    size_t m_arrayBufferBytesSinceGC{ 0 };
+    size_t m_externalBytesSinceGC{ 0 };
 
     ObjectStructure* m_defaultStructureForObject;
     ObjectStructure* m_proxyObjectStructure;
@@ -602,6 +660,7 @@ private:
     // sum of the sizes registered by ByteCodeBlock::accountCompiledByteCodeSize();
     // each block's registered amount is subtracted back in its disclaim callback
     size_t m_compiledByteCodeSize;
+    size_t m_compiledByteCodeMemorySize;
     size_t m_maxCompiledByteCodeSize;
     // true while a bytecode pruning GC cycle is in progress.
     // the InterpretedCodeBlock mark procedure skips tracing m_byteCodeBlock
@@ -649,6 +708,7 @@ private:
 // date object data
 #ifdef ENABLE_ICU
     std::string m_locale;
+    void setLocale(Optional<const char*> locale);
 #if defined(ENABLE_RUNTIME_ICU_BINDER)
     bool m_localeNeedsICU{ false };
     void ensureLocale();
@@ -664,6 +724,16 @@ private:
 
     // job queue
     JobQueue* m_jobQueue;
+#if defined(ESCARGOT_V8_COMPAT)
+    std::atomic<bool> m_interruptPending{ false };
+    Optional<InterruptHandler> m_interruptHandler;
+    Optional<void*> m_interruptData;
+    bool m_preserveErrorStack = false;
+    Optional<V8ContinuationData*> m_continuationData;
+    Optional<V8VMData*> m_v8Data;
+    Optional<V8AllocationSampler*> m_allocationSampler;
+    void sampleObjectAllocationSlow(ExecutionState& state, Object* object);
+#endif
 
     ControlFlowRecordPool m_controlFlowRecordPool;
 

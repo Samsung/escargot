@@ -51,7 +51,7 @@ void* TemporalPlainDateObject::operator new(size_t size)
     }
     return Heap::mallocCompressedFinalized(Heap::CompressedType::TemporalPlainDateObject, size, temporalPlainDateClear);
 #else
-    constexpr static GC_finalizer_closure data = { temporalPlainDateClear, nullptr };
+    constexpr static GC_finalizer_closure data = { temporalPlainDateClear };
     return GC_finalized_malloc(size, &data);
 #endif
 }

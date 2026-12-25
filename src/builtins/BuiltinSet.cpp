@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -249,6 +250,7 @@ static size_t setDataSize(ExecutionState& state, const SetObject::SetObjectData&
 // https://tc39.es/ecma262/#sec-set.prototype.union
 static Value builtinSetUnion(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kSetMethods);
     // 1. Let O be the this value.
     // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
     RESOLVE_THIS_BINDING_TO_SET(O, Set, "union");
@@ -287,6 +289,7 @@ static Value builtinSetUnion(ExecutionState& state, Value thisValue, size_t argc
 // https://tc39.es/ecma262/#sec-set.prototype.intersection
 static Value builtinSetIntersection(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kSetMethods);
     // 1. Let O be the this value.
     // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
     RESOLVE_THIS_BINDING_TO_SET(O, Set, "intersection");
@@ -365,6 +368,7 @@ static Value builtinSetIntersection(ExecutionState& state, Value thisValue, size
 // https://tc39.es/ecma262/#sec-set.prototype.isdisjointfrom
 static Value builtinSetIsDisjointFrom(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kSetMethods);
     // 1. Let O be the this value.
     // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
     RESOLVE_THIS_BINDING_TO_SET(O, Set, "isDisjointFrom");
@@ -426,6 +430,7 @@ static Value builtinSetIsDisjointFrom(ExecutionState& state, Value thisValue, si
 // https://tc39.es/ecma262/#sec-set.prototype.difference
 static Value builtinSetDifference(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kSetMethods);
     // 1. Let O be the this value.
     // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
     RESOLVE_THIS_BINDING_TO_SET(O, Set, "difference");
@@ -491,6 +496,7 @@ static Value builtinSetDifference(ExecutionState& state, Value thisValue, size_t
 // https://tc39.es/ecma262/#sec-set.prototype.issubsetof
 static Value builtinSetIsSubsetOf(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kSetMethods);
     // 1. Let O be the this value.
     // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
     RESOLVE_THIS_BINDING_TO_SET(O, Set, "isSubsetOf");
@@ -533,6 +539,7 @@ static Value builtinSetIsSubsetOf(ExecutionState& state, Value thisValue, size_t
 // https://tc39.es/ecma262/#sec-set.prototype.issupersetof
 static Value builtinSetIsSupersetOf(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kSetMethods);
     // 1. Let O be the this value.
     // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
     RESOLVE_THIS_BINDING_TO_SET(O, Set, "isSupersetOf");
@@ -568,6 +575,7 @@ static Value builtinSetIsSupersetOf(ExecutionState& state, Value thisValue, size
 
 static Value builtinSetSymmetricDifference(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kSetMethods);
     // 1. Let O be the this value.
     // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
     RESOLVE_THIS_BINDING_TO_SET(O, Set, "symmetricDifference");

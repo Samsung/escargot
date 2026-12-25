@@ -107,13 +107,13 @@ protected:
     Optional<EnumerateObject*> executeEnumeration(ExecutionState& state, EncodedValueTightVector& keys) override;
     virtual bool checkIfModified(ExecutionState& state) override;
 
-    // m_hiddenClass is left null only for a proxy (see executeEnumeration)
-    bool isProxyEnumeration() const
+    // m_hiddenClass is left null when keys must be rechecked (see executeEnumeration)
+    bool isDynamicEnumeration() const
     {
         return !m_hiddenClass;
     }
 
-    void fillRestElementFromProxy(ExecutionState& state, Object* result, const EncodedValueTightVector& excludedKeys);
+    void fillRestElementFromDynamicObject(ExecutionState& state, Object* result, const EncodedValueTightVector& excludedKeys);
 
     ObjectStructure* m_hiddenClass;
 };

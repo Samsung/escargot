@@ -93,6 +93,9 @@ ArrayBufferObject::ArrayBufferObject(ExecutionState& state)
 ArrayBufferObject::ArrayBufferObject(ExecutionState& state, Object* proto)
     : ArrayBuffer(state, proto)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    state.context()->vmInstance()->trackArrayBuffer(this);
+#endif
 }
 
 ArrayBufferObject::ArrayBufferObject(ExecutionState& state, BackingStore* backingStore)
@@ -111,10 +114,10 @@ void ArrayBufferObject::allocateBuffer(ExecutionState& state, size_t byteLength)
     ASSERT(byteLength < ArrayBuffer::maxArrayBufferSize);
 
     VMInstance* vm = state.context()->vmInstance();
-    vm->collectGarbageForArrayBufferAllocation(byteLength);
+    vm->collectGarbageForExternalAllocation(byteLength);
 
     BackingStore* backingStore = BackingStore::createDefaultNonSharedBackingStore(byteLength);
-    vm->accountArrayBufferAllocation(byteLength);
+    vm->accountExternalAllocation(byteLength);
     // Observer registration can collect; account before it resets pressure.
     updateBackingStore(backingStore);
 }
@@ -127,10 +130,10 @@ void ArrayBufferObject::allocateResizableBuffer(ExecutionState& state, size_t by
     ASSERT(maxByteLength < ArrayBuffer::maxArrayBufferSize);
 
     VMInstance* vm = state.context()->vmInstance();
-    vm->collectGarbageForArrayBufferAllocation(maxByteLength);
+    vm->collectGarbageForExternalAllocation(maxByteLength);
 
     BackingStore* backingStore = BackingStore::createDefaultResizableNonSharedBackingStore(byteLength, maxByteLength);
-    vm->accountArrayBufferAllocation(maxByteLength);
+    vm->accountExternalAllocation(maxByteLength);
     updateBackingStore(backingStore);
 }
 
@@ -145,6 +148,12 @@ void ArrayBufferObject::attachBuffer(BackingStore* backingStore)
 
 void ArrayBufferObject::detachArrayBuffer()
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    // The C++ API retains the maximum after detachment, unlike the JS getter.
+    if (!isDetachedBuffer() && maxByteLengthForEmbedder()) {
+        ensureExtendedExtraData()->m_detachedMaxByteLength = maxByteLengthForEmbedder();
+    }
+#endif
     updateBackingStore(nullptr);
 }
 
