@@ -3463,6 +3463,9 @@ public:
 
                 BEGIN_FUNCTION_SCANNING(AtomicString());
 
+                this->currentScopeContext->m_isArrowFunctionExpression = true;
+                this->currentScopeContext->m_nodeType = ASTNodeType::ArrowFunctionExpression;
+
                 bool previousAwait = this->context->await;
 
                 ParseFormalParametersResult list;
@@ -3560,8 +3563,6 @@ public:
                     this->throwUnexpectedToken(list.stricted, list.message);
                 }
 
-                this->currentScopeContext->m_isArrowFunctionExpression = true;
-                this->currentScopeContext->m_nodeType = ASTNodeType::ArrowFunctionExpression;
 #if defined(ESCARGOT_V8_COMPAT)
                 this->currentScopeContext->m_v8EagerFunction = eagerFunctionStart == startNode.index;
 #endif

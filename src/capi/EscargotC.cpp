@@ -6,6 +6,7 @@
 #include "api/internal/CBinding.h"
 #include <map>
 #include <new>
+#include <set>
 
 using namespace Escargot;
 
@@ -109,12 +110,62 @@ public:
 struct Callback {
     escargot_function_callback function;
     Optional<void*> data;
+    // Null until creation has succeeded, and again once data was released.
+    escargot_function_finalizer finalizer;
+    // Set only while tracked in pendingCallbacks, so it never outlives the VM's root.
+    Optional<VMInstanceRef*> trackingVM;
 };
+// Callbacks that escargot_vm_destroy has to release if GC did not do it before.
+// Entries are invisible to GC; the GC finalizer removes them before the block is freed.
+thread_local std::map<VMInstanceRef*, std::set<Callback*>> pendingCallbacks;
+
+// Reached from both the GC finalizer and escargot_vm_destroy. Clear all state
+// before calling out, so that whichever comes second has nothing left to do.
+void releaseCallback(Callback* stored)
+{
+    if (stored->trackingVM) {
+        pendingCallbacks[stored->trackingVM.value()].erase(stored);
+        stored->trackingVM = nullptr;
+    }
+    auto finalizer = stored->finalizer;
+    void* data = stored->data.unwrap();
+    stored->function = nullptr;
+    stored->finalizer = nullptr;
+    stored->data = nullptr;
+    if (finalizer)
+        finalizer(data);
+}
+
+Callback* createCallback(escargot_function_callback function, void* data)
+{
+    return new (Memory::gcMalloc(sizeof(Callback))) Callback{ function, data, nullptr, nullptr };
+}
+
+// Do everything that can fail up front. The caller sets Callback::finalizer
+// after the whole creation succeeded; until then releasing the block is a no-op
+// for the host, which still owns data.
+Callback* createReleasableCallback(ContextRef* context, escargot_function_callback function, void* data)
+{
+    auto* stored = createCallback(function, data);
+    Memory::gcRegisterFinalizer(static_cast<void*>(stored), [](void* self, void*) { releaseCallback(static_cast<Callback*>(self)); }, nullptr);
+    auto* instance = context->vmInstance();
+    // A VM owned by a C++ host is not destroyed through this API. GC alone
+    // releases its callbacks, at the latest when the host finalizes the runtime.
+    if (ownedVMs.count(instance)) {
+        pendingCallbacks[instance].insert(stored);
+        stored->trackingVM = instance;
+    }
+    return stored;
+}
+
 static ValueRef* invokeCallback(ExecutionStateRef* state, ValueRef* receiver, size_t argc, ValueRef** argv, OptionalRef<ObjectRef> newTarget)
 {
     CAPI::ExecutionScope scope(state);
     auto callee = state->resolveCallee();
     auto* stored = static_cast<Callback*>(callee.value()->extraData());
+    // An instance in another VM outlives the VM its template was created in.
+    if (!stored->function)
+        state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::TypeError, StringRef::createFromASCII("Native callback was released")));
     // These handles borrow the rooted interpreter arguments. The
     // copied array itself does not need to own any JS value.
     std::vector<escargot_value> args(argc);
@@ -149,6 +200,45 @@ escargot_status execute(escargot_context ctx, escargot_result* out, F function)
             ? Evaluator::executeFunction(context(ctx), parent.value(), runner, &function, nullptr)
             : Evaluator::executeFunction(context(ctx), runner, &function, nullptr);
         return storeResult(std::move(result), out);
+    });
+}
+
+// finalizer is null for the variants that leave data to the host.
+escargot_status createFunction(escargot_context ctx, const char* name, size_t length, uint32_t argumentCount, int constructible, escargot_function_callback callback, void* data, escargot_function_finalizer finalizer, escargot_result* out)
+{
+    if (out)
+        *out = nullptr;
+    if (!callback || (!name && length))
+        return ESCARGOT_INVALID_ARGUMENT;
+    Callback* stored = nullptr;
+    auto status = execute(ctx, out, [&](ExecutionStateRef* state) -> ValueRef* {
+        stored = finalizer ? createReleasableCallback(state->context(), callback, data) : createCallback(callback, data);
+        FunctionObjectRef::NativeFunctionInfo info(
+            AtomicStringRef::create(state->context(), StringRef::createFromUTF8(name ? name : "", length)),
+            invokeCallback, argumentCount, true, constructible != 0);
+        auto* function = FunctionObjectRef::create(state, info);
+        function->setExtraData(stored);
+        return function;
+    });
+    if (status == ESCARGOT_OK)
+        stored->finalizer = finalizer;
+    return status;
+}
+
+escargot_status createFunctionTemplate(escargot_context ctx, const char* name, size_t length, uint32_t argumentCount, int constructible, escargot_function_callback callback, void* data, escargot_function_finalizer finalizer, escargot_template* out)
+{
+    if (out)
+        *out = nullptr;
+    if (!ctx || !callback || !out || (!name && length))
+        return ESCARGOT_INVALID_ARGUMENT;
+    return guard([&]() -> escargot_status {
+        auto* stored = finalizer ? createReleasableCallback(context(ctx), callback, data) : createCallback(callback, data);
+        auto* target = FunctionTemplateRef::create(AtomicStringRef::create(context(ctx), StringRef::createFromUTF8(name ? name : "", length)), argumentCount, true, constructible != 0, invokeCallback);
+        target->setInstanceExtraData(stored);
+        *out = new escargot_template__(target);
+        ++liveTemplates;
+        stored->finalizer = finalizer;
+        return ESCARGOT_OK;
     });
 }
 } // namespace
@@ -218,6 +308,12 @@ escargot_status escargot_thread_finalize(void)
         return ESCARGOT_INVALID_STATE;
     return guard([]() -> escargot_status { Globals::finalizeThread(); ownsThread = false; return ESCARGOT_OK; });
 }
+escargot_status escargot_gc(void)
+{
+    if (!Globals::isInitialized())
+        return ESCARGOT_INVALID_STATE;
+    return guard([]() -> escargot_status { Memory::gc(); return ESCARGOT_OK; });
+}
 escargot_status escargot_vm_create(const char* locale, const char* timezone, escargot_vm* out)
 {
     if (out)
@@ -243,6 +339,17 @@ escargot_status escargot_vm_destroy(escargot_vm v)
         if (state->context()->vmInstance() == vm(v))
             return ESCARGOT_INVALID_STATE;
     ownedVMs.erase(vm(v));
+    // Do not leave these to GC. A callback whose data holds a strong reference
+    // back to its function is never collected, and that reference would make
+    // escargot_finalize fail.
+    auto pending = pendingCallbacks.find(vm(v));
+    if (pending != pendingCallbacks.end()) {
+        // releaseCallback removes the entry. Do not iterate over the set: a GC
+        // during a finalizer may release and remove other callbacks as well.
+        while (!pending->second.empty())
+            releaseCallback(*pending->second.begin());
+        pendingCallbacks.erase(pending);
+    }
     return ESCARGOT_OK;
 }
 escargot_status escargot_context_create(escargot_vm v, escargot_context* out)
@@ -629,19 +736,16 @@ escargot_status escargot_function_construct(escargot_context ctx, escargot_value
 }
 escargot_status escargot_function_create(escargot_context ctx, const char* name, size_t length, uint32_t argumentCount, int constructible, escargot_function_callback callback, void* data, escargot_result* out)
 {
-    if (out)
-        *out = nullptr;
-    if (!callback || (!name && length))
+    return createFunction(ctx, name, length, argumentCount, constructible, callback, data, nullptr, out);
+}
+escargot_status escargot_function_create_with_finalizer(escargot_context ctx, const char* name, size_t length, uint32_t argumentCount, int constructible, escargot_function_callback callback, void* data, escargot_function_finalizer finalizer, escargot_result* out)
+{
+    if (!finalizer) {
+        if (out)
+            *out = nullptr;
         return ESCARGOT_INVALID_ARGUMENT;
-    return execute(ctx, out, [&](ExecutionStateRef* state) -> ValueRef* {
-        auto* stored = new (Memory::gcMalloc(sizeof(Callback))) Callback{ callback, data };
-        FunctionObjectRef::NativeFunctionInfo info(
-            AtomicStringRef::create(state->context(), StringRef::createFromUTF8(name ? name : "", length)),
-            invokeCallback, argumentCount, true, constructible != 0);
-        auto* function = FunctionObjectRef::create(state, info);
-        function->setExtraData(stored);
-        return function;
-    });
+    }
+    return createFunction(ctx, name, length, argumentCount, constructible, callback, data, finalizer, out);
 }
 
 escargot_status escargot_object_template_create(escargot_template* out)
@@ -653,18 +757,16 @@ escargot_status escargot_object_template_create(escargot_template* out)
 }
 escargot_status escargot_function_template_create(escargot_context ctx, const char* name, size_t length, uint32_t argumentCount, int constructible, escargot_function_callback callback, void* data, escargot_template* out)
 {
-    if (out)
-        *out = nullptr;
-    if (!ctx || !callback || !out || (!name && length))
+    return createFunctionTemplate(ctx, name, length, argumentCount, constructible, callback, data, nullptr, out);
+}
+escargot_status escargot_function_template_create_with_finalizer(escargot_context ctx, const char* name, size_t length, uint32_t argumentCount, int constructible, escargot_function_callback callback, void* data, escargot_function_finalizer finalizer, escargot_template* out)
+{
+    if (!finalizer) {
+        if (out)
+            *out = nullptr;
         return ESCARGOT_INVALID_ARGUMENT;
-    return guard([&]() -> escargot_status {
-        auto* stored = new (Memory::gcMalloc(sizeof(Callback))) Callback{ callback, data };
-        auto* target = FunctionTemplateRef::create(AtomicStringRef::create(context(ctx), StringRef::createFromUTF8(name ? name : "", length)), argumentCount, true, constructible != 0, invokeCallback);
-        target->setInstanceExtraData(stored);
-        *out = new escargot_template__(target);
-        ++liveTemplates;
-        return ESCARGOT_OK;
-    });
+    }
+    return createFunctionTemplate(ctx, name, length, argumentCount, constructible, callback, data, finalizer, out);
 }
 escargot_status escargot_template_set(escargot_template target, escargot_value key, escargot_value v, int writable, int enumerable, int configurable)
 {

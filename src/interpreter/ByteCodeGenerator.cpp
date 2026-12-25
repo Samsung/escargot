@@ -49,6 +49,7 @@ ByteCodeGenerateContext::ByteCodeGenerateContext(InterpretedCodeBlock* codeBlock
     , m_keepNumberalLiteralsInRegisterFile(numeralLiteralData)
     , m_inCallingExpressionScope(false)
     , m_inParameterInitialization(false)
+    , m_inParameterExpression(false)
     , m_isHeadOfMemberExpression(false)
     , m_forInOfVarBinding(false)
     , m_isLeftBindingAffectedByRightExpression(false)
