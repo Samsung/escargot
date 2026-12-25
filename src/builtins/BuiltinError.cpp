@@ -59,11 +59,7 @@ static Value builtinErrorConstructor(ExecutionState& state, Value thisValue, siz
         return constructorRealm->globalObject()->errorPrototype();
     });
 
-#if defined(ENABLE_EXTENDED_API)
-    ErrorObject* obj = new ErrorObject(state, proto, String::emptyString(), true, state.context()->vmInstance()->isErrorCreationCallbackRegistered());
-#else
-    ErrorObject* obj = new ErrorObject(state, proto, String::emptyString());
-#endif
+    ErrorObject* obj = new ErrorObject(state, proto, String::emptyString(), true, true);
 
     Value message = argv[0];
     if (!message.isUndefined()) {
@@ -77,7 +73,6 @@ static Value builtinErrorConstructor(ExecutionState& state, Value thisValue, siz
     return obj;
 }
 
-#if defined(ENABLE_EXTENDED_API)
 #define DEFINE_ERROR_CTOR(errorName, lowerCaseErrorName)                                                                                                                                                                                                \
     static Value builtin##errorName##ErrorConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)                                                                                                    \
     {                                                                                                                                                                                                                                                   \
@@ -87,7 +82,7 @@ static Value builtinErrorConstructor(ExecutionState& state, Value thisValue, siz
         Object* proto = Object::getPrototypeFromConstructor(state, newTarget.value(), [](ExecutionState& state, Context* constructorRealm) -> Object* {                                                                                                 \
             return constructorRealm->globalObject()->lowerCaseErrorName##ErrorPrototype();                                                                                                                                                              \
         });                                                                                                                                                                                                                                             \
-        ErrorObject* obj = new errorName##ErrorObject(state, proto, String::emptyString(), true, state.context()->vmInstance()->isErrorCreationCallbackRegistered());                                                                                   \
+        ErrorObject* obj = new errorName##ErrorObject(state, proto, String::emptyString(), true, true);                                                                                                                                                 \
         Value message = argv[0];                                                                                                                                                                                                                        \
         if (!message.isUndefined()) {                                                                                                                                                                                                                   \
             obj->defineOwnPropertyThrowsException(state, state.context()->staticStrings().message,                                                                                                                                                      \
@@ -97,27 +92,6 @@ static Value builtinErrorConstructor(ExecutionState& state, Value thisValue, siz
         installErrorCause(state, obj, options);                                                                                                                                                                                                         \
         return obj;                                                                                                                                                                                                                                     \
     }
-#else
-#define DEFINE_ERROR_CTOR(errorName, lowerCaseErrorName)                                                                                                                                                                                                \
-    static Value builtin##errorName##ErrorConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)                                                                                                    \
-    {                                                                                                                                                                                                                                                   \
-        if (!newTarget.hasValue()) {                                                                                                                                                                                                                    \
-            newTarget = state.resolveCallee();                                                                                                                                                                                                          \
-        }                                                                                                                                                                                                                                               \
-        Object* proto = Object::getPrototypeFromConstructor(state, newTarget.value(), [](ExecutionState& state, Context* constructorRealm) -> Object* {                                                                                                 \
-            return constructorRealm->globalObject()->lowerCaseErrorName##ErrorPrototype();                                                                                                                                                              \
-        });                                                                                                                                                                                                                                             \
-        ErrorObject* obj = new errorName##ErrorObject(state, proto, String::emptyString());                                                                                                                                                             \
-        Value message = argv[0];                                                                                                                                                                                                                        \
-        if (!message.isUndefined()) {                                                                                                                                                                                                                   \
-            obj->defineOwnPropertyThrowsException(state, state.context()->staticStrings().message,                                                                                                                                                      \
-                                                  ObjectPropertyDescriptor(message.toString(state), (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectStructurePropertyDescriptor::ConfigurablePresent))); \
-        }                                                                                                                                                                                                                                               \
-        Value options = argc > 1 ? argv[1] : Value();                                                                                                                                                                                                   \
-        installErrorCause(state, obj, options);                                                                                                                                                                                                         \
-        return obj;                                                                                                                                                                                                                                     \
-    }
-#endif
 
 DEFINE_ERROR_CTOR(Reference, reference);
 DEFINE_ERROR_CTOR(Type, type);
@@ -137,11 +111,7 @@ static Value builtinAggregateErrorConstructor(ExecutionState& state, Value thisV
         return constructorRealm->globalObject()->aggregateErrorPrototype();
     });
 
-#if defined(ENABLE_EXTENDED_API)
-    ErrorObject* O = new AggregateErrorObject(state, proto, String::emptyString(), true, state.context()->vmInstance()->isErrorCreationCallbackRegistered());
-#else
-    ErrorObject* O = new AggregateErrorObject(state, proto, String::emptyString());
-#endif
+    ErrorObject* O = new AggregateErrorObject(state, proto, String::emptyString(), true, true);
 
     Value message = argv[1];
     // If message is not undefined, then
@@ -181,11 +151,7 @@ static Value builtinSuppressedErrorConstructor(ExecutionState& state, Value this
         message = argv[2].toString(state);
     }
 
-#if defined(ENABLE_EXTENDED_API)
-    ErrorObject* O = new SuppressedErrorObject(state, proto, message, true, state.context()->vmInstance()->isErrorCreationCallbackRegistered(), argv[0], argv[1]);
-#else
-    ErrorObject* O = new SuppressedErrorObject(state, proto, message, true, false, argv[0], argv[1]);
-#endif
+    ErrorObject* O = new SuppressedErrorObject(state, proto, message, true, true, argv[0], argv[1]);
 
     // test/built-ins/NativeErrors/SuppressedError/message-undefined-no-prop.js
     if (argv[2].isUndefined()) {

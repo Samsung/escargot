@@ -3491,6 +3491,32 @@ TEST(ErrorObject, NativeStackSkipsScriptAccessors)
     EXPECT_EQ(eval(context.get(), StringRef::createFromASCII("getterCalls"))->asInt32(), 0);
 }
 
+TEST(ErrorCallback, SuppressedErrorDuringDisposal)
+{
+    auto context = createEscargotContext(g_instance.get());
+    auto run = [&]() {
+        return evalScript(context.get(), StringRef::createFromASCII(R"(
+            (function () {
+                try {
+                    using resource = { [Symbol.dispose]() { throw 1; } };
+                    throw 2;
+                } catch (e) {
+                    return [e instanceof SuppressedError, e.error, e.suppressed, e.stack === 42].join();
+                }
+            })()
+        )"),
+                          StringRef::createFromASCII("dispose.js"), false);
+    };
+
+    EXPECT_EQ("true,1,2,false", run());
+    g_instance.get()->registerErrorCreationCallback([](ExecutionStateRef* state, ErrorObjectRef* error) {
+        error->defineDataProperty(state, StringRef::createFromASCII("stack"), ValueRef::create(42), true, false, true);
+    });
+    EXPECT_EQ("true,1,2,true", run());
+    g_instance.get()->unregisterErrorCreationCallback();
+    EXPECT_EQ("true,1,2,false", run());
+}
+
 TEST(ErrorCallback, Basic1)
 {
     Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {
