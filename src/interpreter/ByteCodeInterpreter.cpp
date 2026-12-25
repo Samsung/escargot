@@ -6579,6 +6579,13 @@ NEVER_INLINE void InterpreterSlowPath::executionPauseOperation(ExecutionState& s
             dstStateStore = &registerFile[code->m_awaitData.m_dstStateIndex];
         }
 
+        // The GC scans the whole register file while the function is suspended.
+        // Drop stale references without touching live operands or loop state.
+        if (code->m_firstUnusedOperand < code->m_operandEnd) {
+            ASSERT(code->m_operandEnd <= executionPauser->m_byteCodeBlock->m_requiredOperandRegisterNumber);
+            ASSERT(code->m_awaitData.m_awaitIndex < code->m_firstUnusedOperand || code->m_awaitData.m_awaitIndex >= code->m_operandEnd);
+            std::fill(registerFile + code->m_firstUnusedOperand, registerFile + code->m_operandEnd, Value());
+        }
         ScriptAsyncFunctionObject::awaitOperationBeforePause(state, executionPauser, awaitValue, executionPauser->sourceObject());
         ExecutionPauser::pause(state, awaitValue, tailDataPosition, tailDataLength, nextProgramCounter,
                                dstStore, dstStateStore, ExecutionPauser::PauseReason::Await);

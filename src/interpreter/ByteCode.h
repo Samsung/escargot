@@ -3062,6 +3062,8 @@ public:
     }
 
     Reason m_reason;
+    ByteCodeRegisterIndex m_firstUnusedOperand = 0;
+    ByteCodeRegisterIndex m_operandEnd = 0;
     union {
         ExecutionPauseYieldData m_yieldData;
         ExecutionPauseAwaitData m_awaitData;

@@ -8263,6 +8263,42 @@ static void collectV8WeakObjects(v8::Isolate* isolate)
     }
 }
 
+TEST_F(V8Compat, AwaitReleasesTemporaryBuffersAndPreservesLoopState)
+{
+    auto makeBuffer = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        info.GetReturnValue().Set(v8::ArrayBuffer::New(info.GetIsolate(), 16));
+    };
+    expose("makeBuffer", v8::Function::New(context, makeBuffer).ToLocalChecked());
+    auto pending = eval(R"(
+        const gate = new Promise(resolve => globalThis.resume = resolve);
+        function read(buffer) { return buffer.byteLength; }
+        async function run() {
+            const keep = makeBuffer();
+            let total = 0;
+            for (const n of [1, 2]) {
+                read(makeBuffer());
+                await gate;
+                total += read(keep) + n;
+            }
+            return total;
+        }
+        Promise.all(Array.from({ length: 8 }, run)).then(values => values.reduce((a, b) => a + b))
+    )");
+    ASSERT_TRUE(pending->IsPromise());
+    auto result = pending.As<v8::Promise>();
+    ASSERT_EQ(result->State(), v8::Promise::kPending);
+    ASSERT_EQ(m_allocator->allocations, 16u);
+    collectV8WeakObjects(isolate());
+    // Conservative stack roots can delay some of the temporary buffers.
+    EXPECT_GT(m_allocator->frees, 0u);
+    EXPECT_LE(m_allocator->frees, 8u);
+
+    eval("resume()");
+    isolate()->PerformMicrotaskCheckpoint();
+    ASSERT_EQ(result->State(), v8::Promise::kFulfilled);
+    EXPECT_EQ(result->Result()->Int32Value(context).FromJust(), 8 * 35);
+}
+
 TEST_F(V8Compat, WeakGlobalCallbackRunsOnceAndResets)
 {
     v8::Global<v8::Object> weak;

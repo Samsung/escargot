@@ -44,7 +44,13 @@ public:
         data.m_dstIndex = dstRegister;
         data.m_dstStateIndex = REGISTER_LIMIT;
         data.m_tailDataLength = tailDataLength;
-        codeBlock->pushCode(ExecutionPause(ByteCodeLOC(m_loc.index), data), context, this->m_loc.index);
+        ExecutionPause pause(ByteCodeLOC(m_loc.index), data);
+        // Only clear temporaries allocated so far in this region. For-in/of
+        // assigns live iterator registers above the head and body operands
+        // after emitting both, so the final frame size is not a safe bound.
+        pause.m_firstUnusedOperand = context->m_baseRegisterCount;
+        pause.m_operandEnd = codeBlock->m_requiredOperandRegisterNumber;
+        codeBlock->pushCode(pause, context, this->m_loc.index);
     }
 
     virtual void iterateChildrenIdentifier(const std::function<void(AtomicString name, bool isAssignment)>& fn) override
