@@ -467,10 +467,37 @@ Optional<ObjectFieldsData*> ensureObjectFields(Escargot::ObjectRef* object)
     return fields;
 }
 
-void checkReceiver(Escargot::ExecutionStateRef* state, Escargot::FunctionTemplateRef* expected, Local<Value> receiver)
+Optional<Escargot::FunctionTemplateRef*> apiObjectConstructor(Escargot::ValueRef* value)
 {
-    FunctionTemplate signature(expected);
-    if (!receiver->IsObject() || !signature.HasInstance(receiver)) {
+    if (value->isObject()) {
+        if (auto* data = value->asObject()->extraData()) {
+            auto magic = extraDataMagic(data);
+            if (magic == kTemplateFieldsMagic)
+                return static_cast<TemplateFieldsData*>(data)->constructor;
+            if (magic == kObjectFieldsMagic)
+                return static_cast<ObjectFieldsData*>(data)->constructor;
+        }
+    }
+    return {};
+}
+
+bool hasInstance(Escargot::FunctionTemplateRef* expected, Escargot::ValueRef* value)
+{
+    auto constructor = apiObjectConstructor(value);
+    while (constructor) {
+        if (constructor.value() == expected)
+            return true;
+        auto parent = constructor.value()->parent();
+        if (!parent.hasValue())
+            break;
+        constructor = parent.value();
+    }
+    return false;
+}
+
+void checkReceiver(Escargot::ExecutionStateRef* state, Escargot::FunctionTemplateRef* expected, Escargot::ValueRef* receiver)
+{
+    if (!hasInstance(expected, receiver)) {
         state->throwException(Escargot::ErrorObjectRef::create(state, Escargot::ErrorObjectRef::Code::TypeError,
                                                                Escargot::StringRef::createFromASCII("Illegal invocation")));
     }
@@ -501,7 +528,7 @@ Escargot::ValueRef* runFunctionCallback(Escargot::ExecutionStateRef* state,
     if (!callbackData->acceptAnyReceiver)
         Escargot::V8Operations::checkAccess(state, receiver->escargotValue()->asObject());
     if (callbackData->receiver.has_value())
-        checkReceiver(state, callbackData->receiver.value(), isolate->wrapValue(thisValue));
+        checkReceiver(state, callbackData->receiver.value(), thisValue);
     auto undefined = isolate->wrapValue(Escargot::ValueRef::createUndefined());
     auto data = callbackData->data->isUndefined() ? undefined : isolate->wrapValue(callbackData->data);
     auto target = newTarget.hasValue() ? isolate->wrapValue(newTarget.value()) : Local<Value>();
@@ -2425,16 +2452,14 @@ void Object::SetAlignedPointerInInternalField(int index, void* value)
 
 void* Object::GetAlignedPointerFromInternalField(int index) const
 {
-    auto* object = escargotValue()->asObject();
-    if (index < 0 || index >= internalFieldCount(object)) {
-        return nullptr;
+    if (auto* data = escargotValue()->asObject()->extraData()) {
+        if (extraDataMagic(data) == kObjectFieldsMagic) {
+            auto* fields = static_cast<ObjectFieldsData*>(data);
+            if (index >= 0 && index < fields->count)
+                return fields->slots()[index].alignedPointer().value_or(nullptr);
+        }
     }
-    void* data = object->extraData();
-    if (extraDataMagic(data) != kObjectFieldsMagic) {
-        return nullptr;
-    }
-    InternalSlot& slot = static_cast<ObjectFieldsData*>(data)->slots()[index];
-    return slot.alignedPointer().value_or(nullptr);
+    return nullptr;
 }
 
 bool detail::hasNativeWrapper(Escargot::ObjectRef* object)
@@ -3114,10 +3139,8 @@ struct AccessorData : Escargot::ObjectRef::NativeDataAccessorPropertyData {
                                     NativeDataAccessorPropertyData* raw)
     {
         auto* record = static_cast<AccessorData*>(raw);
-        if (record->receiverTemplate) {
-            HandleScope scope(record->isolate);
-            checkReceiver(state, record->receiverTemplate.value(), record->isolate->wrapValue(receiver));
-        }
+        if (record->receiverTemplate)
+            checkReceiver(state, record->receiverTemplate.value(), receiver);
         auto result = invokePropertyCallback<Value>(record->isolate, state, self, receiver, record->data, ExceptionContext::kAttributeGet, record->name, [&](const auto& info) {
             record->getter(record->isolate->wrapValue(record->name).template As<Key>(), info);
         });
@@ -3132,10 +3155,8 @@ struct AccessorData : Escargot::ObjectRef::NativeDataAccessorPropertyData {
                       Escargot::ValueRef* input)
     {
         auto* record = static_cast<AccessorData*>(raw);
-        if (record->receiverTemplate) {
-            HandleScope scope(record->isolate);
-            checkReceiver(state, record->receiverTemplate.value(), record->isolate->wrapValue(receiver));
-        }
+        if (record->receiverTemplate)
+            checkReceiver(state, record->receiverTemplate.value(), receiver);
         if (!record->setter)
             return false;
         invokePropertyCallback<void>(record->isolate, state, self, receiver, record->data, ExceptionContext::kAttributeSet, record->name, [&](const auto& info) { record->setter.value()(record->isolate->wrapValue(record->name).template As<Key>(),
@@ -3763,38 +3784,14 @@ void Template::SetPrivate(Local<Private> key, Local<Data> value, PropertyAttribu
                                        });
 }
 
-static Optional<Escargot::FunctionTemplateRef*> apiObjectConstructor(Local<Value> value)
-{
-    if (value.IsEmpty() || !value->IsObject())
-        return {};
-    Optional<void*> data;
-    if (auto* record = value->escargotValue()->asObject()->extraData())
-        data = record;
-    if (!data)
-        return {};
-    if (extraDataMagic(data.value()) == kTemplateFieldsMagic)
-        return static_cast<TemplateFieldsData*>(data.value())->constructor;
-    if (extraDataMagic(data.value()) == kObjectFieldsMagic)
-        return static_cast<ObjectFieldsData*>(data.value())->constructor;
-    return {};
-}
-
 bool FunctionTemplate::IsLeafTemplateForApiObject(Local<Value> value) const
 {
-    return apiObjectConstructor(value) == escargotFunctionTemplate();
+    return !value.IsEmpty() && apiObjectConstructor(value->escargotValue()) == escargotFunctionTemplate();
 }
 
 bool FunctionTemplate::HasInstance(Local<Value> value)
 {
-    auto constructor = apiObjectConstructor(value);
-    while (constructor.has_value()) {
-        if (constructor.value() == escargotFunctionTemplate()) {
-            return true;
-        }
-        auto parent = constructor.value()->parent();
-        constructor = parent.hasValue() ? Optional<Escargot::FunctionTemplateRef*>(parent.value()) : Optional<Escargot::FunctionTemplateRef*>();
-    }
-    return false;
+    return !value.IsEmpty() && hasInstance(escargotFunctionTemplate(), value->escargotValue());
 }
 
 Isolate::Isolate() = default;
