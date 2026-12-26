@@ -16,6 +16,9 @@
 //! # Ok::<(), escargot::Error>(())
 //! ```
 //!
+//! Rust closures become JavaScript functions with [`Context::function`]. Read its
+//! notes on captured values: a captured handle can keep the whole VM alive.
+//!
 //! Handles cannot be sent to another thread:
 //! ```compile_fail
 //! let runtime = escargot::Runtime::new().unwrap();
@@ -32,6 +35,10 @@
 //! platform's runtime library search path. `escargot-sys` exposes the complete
 //! unsafe ABI, including callbacks, templates, scopes, and backing stores.
 
+mod callback;
+
+pub use callback::Arguments;
+use callback::Released;
 pub use escargot_sys as sys;
 use std::cell::RefCell;
 use std::ffi::CString;
@@ -72,6 +79,17 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl Error {
+    /// An error that throws `value` when a callback returns it. The engine
+    /// records the stack at the call, so this one has no frames.
+    pub fn thrown(value: Value) -> Self {
+        Self::JavaScript(Box::new(Exception {
+            value,
+            stack: Vec::new(),
+        }))
+    }
+}
 
 #[derive(Debug)]
 pub struct Exception {
@@ -137,6 +155,7 @@ thread_local! {
 
 struct RuntimeInner {
     guard: Option<MutexGuard<'static, ()>>,
+    released: Rc<Released>,
 }
 
 impl Drop for RuntimeInner {
@@ -168,7 +187,10 @@ impl Runtime {
                 return Err(Error::IncompatibleApiVersion(version));
             }
             check(unsafe { ffi::escargot_initialize() })?;
-            let runtime = Rc::new(RuntimeInner { guard: Some(guard) });
+            let runtime = Rc::new(RuntimeInner {
+                guard: Some(guard),
+                released: Rc::default(),
+            });
             *current.borrow_mut() = Rc::downgrade(&runtime);
             Ok(Self(runtime))
         })
@@ -195,23 +217,39 @@ impl Runtime {
                 &mut raw,
             )
         })?;
-        Ok(Vm(Rc::new(VmInner {
+        let vm = Vm(Rc::new(VmInner {
             raw: nonnull(raw)?,
-            _runtime: self.0.clone(),
-        })))
+            runtime: self.0.clone(),
+        }));
+        self.0.released.drain();
+        Ok(vm)
+    }
+
+    /// Collect the garbage of all VMs on this thread, and drop the closures of
+    /// functions found unreachable. The native stack is scanned conservatively,
+    /// so an unreachable object can survive a collection.
+    pub fn gc(&self) -> Result<()> {
+        check(unsafe { ffi::escargot_gc() })?;
+        self.0.released.drain();
+        Ok(())
     }
 }
 
 struct VmInner {
     raw: NonNull<ffi::escargot_vm__>,
-    _runtime: Rc<RuntimeInner>,
+    runtime: Rc<RuntimeInner>,
 }
 
 impl Drop for VmInner {
     fn drop(&mut self) {
+        let released = &self.runtime.released;
+        // The VM cannot be destroyed before its contexts.
+        released.retry_contexts();
         unsafe {
             ffi::escargot_vm_destroy(self.raw.as_ptr());
         }
+        // Destroying the VM released its remaining callbacks.
+        released.drain();
     }
 }
 
@@ -228,10 +266,13 @@ impl Vm {
     pub fn context(&self) -> Result<Context> {
         let mut raw = ptr::null_mut();
         check(unsafe { ffi::escargot_context_create(self.0.raw.as_ptr(), &mut raw) })?;
-        Ok(Context(Rc::new(ContextInner {
+        let context = Context(Rc::new(ContextInner {
             raw: nonnull(raw)?,
+            borrowed_global: None,
             vm: self.0.clone(),
-        })))
+        }));
+        self.0.runtime.released.drain();
+        Ok(context)
     }
 
     pub fn has_pending_job(&self) -> bool {
@@ -241,14 +282,20 @@ impl Vm {
 
 struct ContextInner {
     raw: NonNull<ffi::escargot_context__>,
+    // Set if the owning handle is already gone: this root of the global object
+    // keeps the context alive instead, and the context must not be destroyed.
+    borrowed_global: Option<NonNull<ffi::escargot_reference__>>,
     vm: Rc<VmInner>,
 }
 
 impl Drop for ContextInner {
     fn drop(&mut self) {
-        unsafe {
-            ffi::escargot_context_destroy(self.raw.as_ptr());
+        let released = &self.vm.runtime.released;
+        match self.borrowed_global {
+            Some(global) => unsafe { ffi::escargot_reference_release(global.as_ptr()) },
+            None => released.destroy_context(self.raw.as_ptr()),
         }
+        released.drain();
     }
 }
 
@@ -301,10 +348,16 @@ impl Context {
     fn root(&self, raw: ffi::escargot_value) -> Result<Value> {
         let mut reference = ptr::null_mut();
         check(unsafe { ffi::escargot_reference_create(raw, &mut reference) })?;
-        Ok(Value(Rc::new(ValueInner {
+        let value = Value(Rc::new(ValueInner {
             reference: nonnull(reference)?,
             context: self.0.clone(),
-        })))
+        }));
+        self.drain_released();
+        Ok(value)
+    }
+
+    fn drain_released(&self) {
+        self.0.vm.runtime.released.drain();
     }
 
     fn execute(&self, call: impl FnOnce(*mut ffi::escargot_result) -> i32) -> Result<Value> {
@@ -313,6 +366,7 @@ impl Context {
         // Even unexpected error statuses must release a returned result.
         let result = NonNull::new(raw).map(OwnedResult);
         if status != ffi::ESCARGOT_OK && status != ffi::ESCARGOT_PENDING_EXCEPTION {
+            self.drain_released();
             return Err(Error::Api(status));
         }
         let result = result.ok_or(Error::Api(ffi::ESCARGOT_INTERNAL_ERROR))?;
@@ -562,6 +616,11 @@ impl Value {
         self.raw()
     }
 
+    // Copying a string can flatten it first, which allocates.
+    fn drain_released(&self) {
+        self.0.context.vm.runtime.released.drain();
+    }
+
     pub fn value_type(&self) -> Result<ValueType> {
         let mut kind = 0;
         check(unsafe { ffi::escargot_value_get_type(self.raw(), &mut kind) })?;
@@ -602,6 +661,7 @@ impl Value {
                 &mut length,
             )
         })?;
+        self.drain_released();
         String::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)
     }
     /// Preserve every UTF-16 code unit, including unpaired surrogates and NUL.
@@ -619,24 +679,25 @@ impl Value {
                 &mut length,
             )
         })?;
+        self.drain_released();
         Ok(units)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // Test threads share the process-wide native platform. The public API
     // rejects concurrent owners rather than blocking or racing initialization.
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-    fn session() -> (MutexGuard<'static, ()>, Runtime, Context) {
+    pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) fn session() -> (MutexGuard<'static, ()>, Runtime, Context) {
         let lock = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let runtime = Runtime::new().unwrap();
         let context = runtime.vm().unwrap().context().unwrap();
         (lock, runtime, context)
     }
-    fn exception(error: Error) -> Exception {
+    pub(crate) fn exception(error: Error) -> Exception {
         match error {
             Error::JavaScript(exception) => *exception,
             other => panic!("{other:?}"),
