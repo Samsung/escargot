@@ -90,25 +90,21 @@ static std::pair<Value, bool> iteratorConcatClosure(ExecutionState& state, Itera
         // Repeat, while innerAlive is true,
         while (iterData->innerAlive) {
             // Let innerValue be ? IteratorStepValue(iteratorRecord).
-            try {
-                auto innerValue = IteratorObject::iteratorStepValue(state, iterData->iteratorRecord.value());
-                // If innerValue is done, then
-                if (!innerValue) {
-                    // Set innerAlive to false.
-                    iterData->innerAlive = false;
-                    iterData->iteratorRecord = nullptr;
-                    iterData->counter = StorePositiveNumberAsOddNumber(iterData->counter + 1);
-                } else {
-                    // Else,
-                    // Let completion be Completion(Yield(innerValue)).
-                    return std::make_pair(innerValue.value(), false);
-                }
-            } catch (const Value& error) {
-                // If completion is an abrupt completion, then
-                // Return ? IteratorClose(iteratorRecord, completion).
-                Value value = IteratorObject::iteratorClose(state, iterData->iteratorRecord.value(), error, true);
+            // An abrupt completion here returns directly, without closing
+            // the inner iterator. IteratorClose is only for an abrupt
+            // completion of Yield(innerValue), which is handled through
+            // the underlying iterators when the helper itself is closed.
+            auto innerValue = IteratorObject::iteratorStepValue(state, iterData->iteratorRecord.value());
+            // If innerValue is done, then
+            if (!innerValue) {
+                // Set innerAlive to false.
+                iterData->innerAlive = false;
                 iterData->iteratorRecord = nullptr;
-                return std::make_pair(value, false);
+                iterData->counter = StorePositiveNumberAsOddNumber(iterData->counter + 1);
+            } else {
+                // Else,
+                // Let completion be Completion(Yield(innerValue)).
+                return std::make_pair(innerValue.value(), false);
             }
         }
     }
