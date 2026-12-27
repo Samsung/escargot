@@ -177,19 +177,9 @@ public:
         }
 
         bool prevInCallingExpressionScope = context->m_inCallingExpressionScope;
+        // An identifier call inside `with` resolves the callee (and its
+        // receiver) before evaluating arguments, like an optional call.
         bool useWithObjectAsReceiver = context->m_isWithScope && m_callee->isIdentifier();
-        if (UNLIKELY(useWithObjectAsReceiver && !m_isOptional)) {
-            // Call should check whether receiver is global obj or with obj.
-            ASSERT(m_callee->isIdentifier());
-            AtomicString calleeName = m_callee->asIdentifier()->name();
-            auto args = generateArguments(codeBlock, context);
-            ByteCodeRegisterIndex startIndex = args.first;
-            context->m_inCallingExpressionScope = prevInCallingExpressionScope;
-            codeBlock->pushCode(CallComplexCase(ByteCodeLOC(m_loc.index), args.second, m_isOptional,
-                                                calleeName, startIndex, dstRegister, m_arguments.size()),
-                                context, this->m_loc.index);
-            return;
-        }
 
         bool isCalleeHasReceiver = useWithObjectAsReceiver;
         bool isSuperCall = m_callee->isSuperExpression() && ((SuperExpressionNode*)m_callee)->isCall();
@@ -348,19 +338,9 @@ public:
         }
 
         bool prevInCallingExpressionScope = context->m_inCallingExpressionScope;
+        // An identifier call inside `with` resolves the callee (and its
+        // receiver) before evaluating arguments, like an optional call.
         bool useWithObjectAsReceiver = context->m_isWithScope && m_callee->isIdentifier();
-        if (UNLIKELY(useWithObjectAsReceiver && !m_isOptional)) {
-            // Call should check whether receiver is global obj or with obj.
-            ASSERT(m_callee->isIdentifier());
-            AtomicString calleeName = m_callee->asIdentifier()->name();
-            auto args = generateArguments(codeBlock, context);
-            ByteCodeRegisterIndex startIndex = args.first;
-            context->m_inCallingExpressionScope = prevInCallingExpressionScope;
-            codeBlock->pushCode(CallComplexCase(ByteCodeLOC(m_loc.index), args.second, m_isOptional,
-                                                calleeName, startIndex, dstRegister, m_arguments.size()),
-                                context, this->m_loc.index);
-            return;
-        }
 
         bool isCalleeHasReceiver = useWithObjectAsReceiver;
         bool isSuperCall = m_callee->isSuperExpression() && ((SuperExpressionNode*)m_callee)->isCall();
