@@ -115,16 +115,20 @@ ALWAYS_INLINE void DebuggerDevtools::clearDebuggerObjectLists()
 void DebuggerDevtools::addObjectProperties(ExecutionState* state, PropertyNameValueMap* values, Object* object, const bool addIndexedProperties = true, const uint32_t indexedItemLimit = m_arrayListingMaxSize)
 {
     Object::OwnPropertyKeyVector keys = object->ownPropertyKeys(*state);
+    uint32_t addedIndexedProperties = 0;
     for (const auto key : keys) {
         ObjectPropertyName propertyName(*state, key);
         AtomicString name(*state, (key.isSymbol() ? key.asSymbol()->symbolDescriptiveString() : key.toStringWithoutException(*state)));
 
-        if (!addIndexedProperties && isIndexString(name.string())) {
-            continue;
-        }
-
-        if (addIndexedProperties && isIndexString(name.string()) && name.string()->tryToUseAsIndex() > indexedItemLimit) {
-            continue;
+        if (isIndexString(name.string())) {
+            if (addIndexedProperties) {
+                if (addedIndexedProperties > indexedItemLimit) {
+                    continue;
+                }
+                addedIndexedProperties++;
+            } else {
+                continue;
+            }
         }
 
         try {
