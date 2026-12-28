@@ -171,6 +171,8 @@ issue-1895-matchall-species-object.js
 issue-1896-shorthand-default-capture.js
 issue-1911-parameter-assignment-tdz.js
 issue-1921-arrow-arguments-bindings.js
+issue-1926-class-field-await.js
+issue-1926-class-field-await.mjs
 issue-225.js
 issue-235.js
 issue-236.js

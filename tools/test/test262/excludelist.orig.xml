@@ -889,8 +889,6 @@
     <test id="staging/sm/extensions/set-property-non-extensible"><reason>TODO</reason></test>
     <test id="staging/sm/extensions/typedarray-copyWithin-arguments-detaching"><reason>TODO</reason></test>
     <test id="staging/sm/extensions/typedarray-set-detach"><reason>TODO</reason></test>
-    <test id="staging/sm/fields/await-identifier-module-3"><reason>TODO</reason></test>
-    <test id="staging/sm/fields/await-identifier-script"><reason>TODO</reason></test>
     <test id="staging/sm/fields/numeric-fields"><reason>TODO</reason></test>
     <test id="staging/sm/generators/syntax"><reason>TODO</reason></test>
     <test id="staging/sm/global/adding-global-var-nonextensible-error"><reason>TODO</reason></test>
