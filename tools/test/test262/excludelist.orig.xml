@@ -299,7 +299,6 @@
     <test id="language/expressions/assignment/target-super-computed-reference-null"><reason>TODO</reason></test>
     <test id="language/expressions/assignment/target-super-identifier-reference-null"><reason>TODO</reason></test>
     <test id="language/expressions/assignmenttargettype/direct-callexpression-as-for-in-lhs"><reason>TODO</reason></test>
-    <test id="language/expressions/async-arrow-function/await-as-param-nested-arrow-body-position"><reason>TODO</reason></test>
     <test id="language/expressions/async-arrow-function/eval-var-scope-syntax-err"><reason>TODO</reason></test>
     <test id="language/expressions/async-function/named-eval-var-scope-syntax-err"><reason>TODO</reason></test>
     <test id="language/expressions/async-function/nameless-eval-var-scope-syntax-err"><reason>TODO</reason></test>
@@ -839,8 +838,6 @@
     <test id="staging/sm/TypedArray/sort-negative-nan"><reason>TODO</reason></test>
     <test id="staging/sm/async-functions/async-contains-unicode-escape"><reason>TODO</reason></test>
     <test id="staging/sm/async-functions/async-property-name-error"><reason>TODO</reason></test>
-    <test id="staging/sm/async-functions/await-in-arrow-parameters"><reason>TODO</reason></test>
-    <test id="staging/sm/async-functions/await-in-parameters-of-async-func"><reason>TODO</reason></test>
     <test id="staging/sm/async-functions/property"><reason>TODO</reason></test>
     <test id="staging/sm/class/superCallOrder"><reason>TODO</reason></test>
     <test id="staging/sm/class/superElemDelete"><reason>TODO</reason></test>
