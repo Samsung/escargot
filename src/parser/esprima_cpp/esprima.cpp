@@ -1891,6 +1891,7 @@ public:
         this->context->allowArguments = true;
         this->context->allowSuperProperty = true;
         this->context->allowYield = false;
+        this->context->await = false;
         this->context->inArrowFunction = false;
 
         if (allowSuperCall) {
@@ -2894,6 +2895,10 @@ public:
     template <class ASTBuilder>
     ASTNode parseAwaitExpression(ASTBuilder& builder)
     {
+        if (this->context->inParameterParsing) {
+            this->throwError("Cannot use await expression within parameters");
+        }
+
         MetaNode node = this->createNode();
         this->nextToken();
         ASTNode argument = this->parseUnaryExpression(builder);
@@ -3424,6 +3429,7 @@ public:
                 bool previousAllowStrictDirective = this->context->allowStrictDirective;
 
                 this->context->allowYield = false;
+                this->context->await = this->currentScopeContext->m_isAsync;
                 this->context->inArrowFunction = true;
 
                 this->currentScopeContext->m_allowSuperCall = this->context->allowSuperCall;
@@ -5598,6 +5604,7 @@ public:
         this->context->allowNewTarget = true;
         this->context->allowArguments = true;
         this->context->allowYield = false;
+        this->context->await = false;
 
         ParseFormalParametersResult formalParameters;
         this->parseFormalParameters(newBuilder, formalParameters, &firstRestricted);
@@ -5726,6 +5733,7 @@ public:
         this->currentScopeContext->m_functionStartLOC.column = node.column;
         this->currentScopeContext->m_functionStartLOC.line = node.line;
         this->context->allowYield = false;
+        this->context->await = false;
 
         ParseFormalParametersResult formalParameters;
         this->parseFormalParameters(newBuilder, formalParameters, &firstRestricted);
@@ -5875,12 +5883,14 @@ public:
         }
 
         const bool previousAllowYield = this->context->allowYield;
+        const bool previousAwait = this->context->await;
         const bool previousInArrowFunction = this->context->inArrowFunction;
         const bool previousAllowSuperProperty = this->context->allowSuperProperty;
         const bool previousAllowNewTarget = this->context->allowNewTarget;
         const bool previousAllowArguments = this->context->allowArguments;
 
         this->context->allowYield = false;
+        this->context->await = false;
         this->context->inArrowFunction = false;
         this->context->allowSuperProperty = true;
         this->context->allowNewTarget = true;
@@ -5905,6 +5915,7 @@ public:
         this->parsePropertyMethod(newBuilder, params);
 
         this->context->allowYield = previousAllowYield;
+        this->context->await = previousAwait;
         this->context->inArrowFunction = previousInArrowFunction;
         this->context->allowSuperProperty = previousAllowSuperProperty;
         this->context->allowNewTarget = previousAllowNewTarget;
@@ -5926,12 +5937,14 @@ public:
         }
 
         const bool previousAllowYield = this->context->allowYield;
+        const bool previousAwait = this->context->await;
         const bool previousInArrowFunction = this->context->inArrowFunction;
         const bool previousAllowSuperProperty = this->context->allowSuperProperty;
         const bool previousAllowNewTarget = this->context->allowNewTarget;
         const bool previousAllowArguments = this->context->allowArguments;
 
         this->context->allowYield = false;
+        this->context->await = false;
         this->context->allowSuperProperty = true;
         this->context->inArrowFunction = false;
         this->context->allowNewTarget = true;
@@ -5961,6 +5974,7 @@ public:
         this->parsePropertyMethod(newBuilder, formalParameters);
 
         this->context->allowYield = previousAllowYield;
+        this->context->await = previousAwait;
         this->context->allowSuperProperty = previousAllowSuperProperty;
         this->context->inArrowFunction = previousInArrowFunction;
         this->context->allowNewTarget = previousAllowNewTarget;
@@ -5980,11 +5994,13 @@ public:
         }
 
         const bool previousAllowYield = this->context->allowYield;
+        const bool previousAwait = this->context->await;
         const bool previousInArrowFunction = this->context->inArrowFunction;
         const bool previousAllowSuperProperty = this->context->allowSuperProperty;
         const bool previousAllowNewTarget = this->context->allowNewTarget;
         const bool previousAllowArguments = this->context->allowArguments;
 
+        this->context->await = false;
         this->context->allowSuperProperty = true;
         this->context->inArrowFunction = false;
         this->context->allowNewTarget = true;
@@ -6013,6 +6029,7 @@ public:
         this->parsePropertyMethod(newBuilder, formalParameters);
 
         this->context->allowYield = previousAllowYield;
+        this->context->await = previousAwait;
         this->context->allowSuperProperty = previousAllowSuperProperty;
         this->context->inArrowFunction = previousInArrowFunction;
         this->context->allowNewTarget = previousAllowNewTarget;
@@ -7359,7 +7376,7 @@ public:
 
                 bool previousStrict = this->context->strict;
                 bool previousAllowYield = this->context->allowYield;
-                this->context->allowYield = true;
+                this->context->allowYield = false;
 
                 Node* expr = this->isolateCoverGrammar(builder, &Parser::parseAssignmentExpression<NodeGenerator, false>);
 
