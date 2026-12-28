@@ -1759,19 +1759,25 @@ public:
     {
         ASSERT(this->match(Substitution));
 
-        this->nextToken();
-
         const bool previousAllowArguments = this->context->allowArguments;
         const bool previousAllowSuperProperty = this->context->allowSuperProperty;
+        const bool previousAllowYield = this->context->allowYield;
+        const bool previousAwait = this->context->await;
 
         this->context->allowArguments = false;
         this->context->allowSuperProperty = true;
+        this->context->allowYield = false;
+        this->context->await = false;
+
+        this->nextToken();
 
         ASTNode expr = this->parseAssignmentExpressionAndWrapIntoArrowFunction(builder, className, fieldName, debuggerLineStart);
         this->consumeSemicolon();
 
         this->context->allowArguments = previousAllowArguments;
         this->context->allowSuperProperty = previousAllowSuperProperty;
+        this->context->allowYield = previousAllowYield;
+        this->context->await = previousAwait;
 
         return expr;
     }
@@ -3644,6 +3650,9 @@ public:
         if (!this->isParsingSingleFunction) {
             BEGIN_FUNCTION_SCANNING(AtomicString());
             auto startNode = this->createNode();
+            this->currentScopeContext->m_isArrowFunctionExpression = true;
+            this->currentScopeContext->m_isOneExpressionOnlyVirtualArrowFunctionExpression = true;
+            this->currentScopeContext->m_nodeType = ASTNodeType::ArrowFunctionExpression;
 
             if (paramName.string()->length()) {
                 // insert optional paramter name
@@ -3679,10 +3688,6 @@ public:
                 // Pass the evaluated key as an unnamed initializer parameter.
                 this->currentScopeContext->m_parameterCount++;
             }
-
-            this->currentScopeContext->m_isArrowFunctionExpression = true;
-            this->currentScopeContext->m_isOneExpressionOnlyVirtualArrowFunctionExpression = true;
-            this->currentScopeContext->m_nodeType = ASTNodeType::ArrowFunctionExpression;
 
             this->currentScopeContext->m_bodyEndLOC.index = this->lastMarker.index;
 #if !(defined NDEBUG) || defined ESCARGOT_DEBUGGER
