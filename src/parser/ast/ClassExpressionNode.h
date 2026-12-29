@@ -106,16 +106,10 @@ public:
         if (m_inferNameFromClassField) {
             codeBlock->pushCode(InitializeClass(ByteCodeLOC(m_loc.index), dstIndex, InitializeClass::SetFieldFunctionName), context, m_loc.index);
         }
-        m_class.classBody()->generateClassInitializer(codeBlock, context, dstIndex);
+        bool hasClassBlock = m_class.classBodyLexicalBlockIndex() != LEXICAL_BLOCK_INDEX_MAX;
+        m_class.classBody()->generateClassInitializer(codeBlock, context, dstIndex, hasClassBlock ? classIdent : nullptr);
 
-        if (m_class.classBodyLexicalBlockIndex() != LEXICAL_BLOCK_INDEX_MAX) {
-            // Initialize class name
-            if (classIdent) {
-                context->m_isLexicallyDeclaredBindingInitialization = true;
-                classIdent->generateStoreByteCode(codeBlock, context, dstIndex, true);
-                ASSERT(!context->m_isLexicallyDeclaredBindingInitialization);
-            }
-
+        if (hasClassBlock) {
             codeBlock->finalizeLexicalBlock(context, blockContext);
             context->m_lexicalBlockIndex = lexicalBlockIndexBefore;
         }

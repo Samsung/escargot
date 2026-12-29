@@ -35,11 +35,6 @@ public:
 Value ScriptVirtualArrowFunctionObject::callInitializer(ExecutionState& state, const Value& thisValue, Optional<Object*> homeObject)
 {
     ASSERT(!interpretedCodeBlock()->needsClassFieldKey());
-    if (interpretedCodeBlock()->parameterNamesCount()) {
-        // A named static initializer binds its class constructor.
-        Value classBinding = thisValue;
-        return invokeInitializer(state, thisValue, homeObject, 1, &classBinding);
-    }
     return invokeInitializer(state, thisValue, homeObject, 0, nullptr);
 }
 
@@ -47,10 +42,6 @@ Value ScriptVirtualArrowFunctionObject::callFieldInitializer(ExecutionState& sta
 {
     if (!interpretedCodeBlock()->needsClassFieldKey()) {
         return callInitializer(state, thisValue, homeObject);
-    }
-    if (interpretedCodeBlock()->parameterNamesCount()) {
-        Value args[] = { thisValue, fieldKey };
-        return invokeInitializer(state, thisValue, homeObject, 2, args);
     }
     return invokeInitializer(state, thisValue, homeObject, 1, &fieldKey);
 }
