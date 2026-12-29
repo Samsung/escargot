@@ -666,7 +666,7 @@ static Value builtinTemporalPlainDateSubtract(ExecutionState& state, Value thisV
 static Value builtinTemporalPlainDateWith(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     RESOLVE_THIS_BINDING_TO_PLAINDATE2(plainDate, with);
-    return plainDate->with(state, argv[0], argc > 1 ? argv[1] : argv[0]);
+    return plainDate->with(state, argv[0], argc > 1 ? argv[1] : Value());
 }
 
 static Value builtinTemporalPlainDateWithCalendar(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
@@ -1021,7 +1021,7 @@ static Value builtinTemporalPlainYearMonthToString(ExecutionState& state, Value 
 static Value builtinTemporalPlainYearMonthWith(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
     RESOLVE_THIS_BINDING_TO_PLAINYEARMONTH2(plainYearMonth, with);
-    return plainYearMonth->with(state, argv[0], argc > 1 ? argv[1] : argv[0]);
+    return plainYearMonth->with(state, argv[0], argc > 1 ? argv[1] : Value());
 }
 
 static Value builtinTemporalPlainYearMonthToPlainDate(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
