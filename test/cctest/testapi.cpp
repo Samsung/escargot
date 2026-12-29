@@ -1069,6 +1069,34 @@ TEST(Temporal, DistinctCanonicalTimeZones)
     )JS";
     EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("temporal-distinct-time-zones.js"), false), "true");
 }
+
+TEST(Temporal, WithReadsOverflowOnlyFromOptions)
+{
+    const char source[] = R"JS(
+        (() => {
+            const cases = [
+                [Temporal.PlainDate.from('2026-01-31'), { month: 2 }, '2026-02-28'],
+                [Temporal.PlainYearMonth.from('2026-01'), { month: 13 }, '2026-12'],
+            ];
+            for (const [value, fields, constrained] of cases) {
+                for (const overflow of ['reject', 'invalid']) {
+                    const result = value.with({ ...fields, overflow }).toString();
+                    if (result !== constrained) throw new Error('Expected ' + constrained + ', got ' + result);
+                }
+                let rejected = false;
+                try {
+                    value.with(fields, { overflow: 'reject' });
+                } catch (error) {
+                    if (!(error instanceof RangeError)) throw error;
+                    rejected = true;
+                }
+                if (!rejected) throw new Error('Ignored the overflow option for ' + value.toString());
+            }
+            return true;
+        })()
+    )JS";
+    EXPECT_EQ(evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("temporal-with-overflow.js"), false), "true");
+}
 #endif
 
 #if defined(ENABLE_THREADING)
