@@ -197,7 +197,8 @@ public:
         }
     }
 
-    void generateClassInitializer(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex classIndex)
+    // classIdent is the class name declared in the class block, if there is one
+    void generateClassInitializer(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex classIndex, Node* classIdent)
     {
         size_t fieldSize = 0;
         size_t staticFieldSize = 0;
@@ -285,6 +286,14 @@ public:
         }
 
         generateClassFieldValueInitializer(codeBlock, context, true);
+
+        if (classIdent) {
+            // Initialize class name before running static fields and static blocks
+            context->m_isLexicallyDeclaredBindingInitialization = true;
+            classIdent->generateStoreByteCode(codeBlock, context, classIndex, true);
+            ASSERT(!context->m_isLexicallyDeclaredBindingInitialization);
+        }
+
         generateClassFieldValueInitializer(codeBlock, context, false);
 
         if (staticFieldSize) {

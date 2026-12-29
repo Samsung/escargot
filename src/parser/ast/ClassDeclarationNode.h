@@ -99,14 +99,10 @@ public:
                                 context, this->m_loc.index);
         }
 
-        m_class.classBody()->generateClassInitializer(codeBlock, context, classIndex);
+        bool hasClassBlock = m_class.classBodyLexicalBlockIndex() != LEXICAL_BLOCK_INDEX_MAX;
+        m_class.classBody()->generateClassInitializer(codeBlock, context, classIndex, hasClassBlock ? classIdent : nullptr);
 
-        if (m_class.classBodyLexicalBlockIndex() != LEXICAL_BLOCK_INDEX_MAX) {
-            // Initialize class name
-            context->m_isLexicallyDeclaredBindingInitialization = true;
-            classIdent->generateStoreByteCode(codeBlock, context, classIndex, true);
-            ASSERT(!context->m_isLexicallyDeclaredBindingInitialization);
-
+        if (hasClassBlock) {
             codeBlock->finalizeLexicalBlock(context, blockContext);
             context->m_lexicalBlockIndex = lexicalBlockIndexBefore;
         }
