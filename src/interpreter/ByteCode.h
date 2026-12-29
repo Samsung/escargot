@@ -2290,6 +2290,13 @@ public:
     {
     }
 
+    // Another thread may redirect a jump that closes a loop meanwhile, see
+    // VMInstance::requestTermination().
+    ALWAYS_INLINE size_t loadJumpPosition() const
+    {
+        return reinterpret_cast<const std::atomic<size_t>*>(&m_jumpPosition)->load(std::memory_order_relaxed);
+    }
+
     size_t m_jumpPosition;
 
 #ifndef NDEBUG

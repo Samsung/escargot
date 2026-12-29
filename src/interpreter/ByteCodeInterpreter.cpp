@@ -436,6 +436,13 @@ public:
     // store plus a reload after every call. The copy is refreshed at the entry of each
     // out-of-line slow path instead, and in interpret() itself only before the few inline
     // operations that can throw or call out.
+    static ALWAYS_INLINE void throwIfTerminationRequested(ExecutionState& state)
+    {
+        if (UNLIKELY(state.context()->vmInstance()->isTerminationRequested())) {
+            throw TerminateExecution();
+        }
+    }
+
     static ALWAYS_INLINE void publishProgramCounter(ExecutionState& state, size_t programCounter)
     {
         state.m_programCounter = programCounter;
@@ -1781,8 +1788,8 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             :
         {
             Jump* code = (Jump*)programCounter;
-            ASSERT(code->m_jumpPosition != SIZE_MAX);
-            programCounter = code->m_jumpPosition;
+            ASSERT(code->loadJumpPosition() != SIZE_MAX);
+            programCounter = code->loadJumpPosition();
             NEXT_INSTRUCTION();
         }
 
@@ -1846,11 +1853,11 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             :
         {
             JumpIfBoolean* code = (JumpIfBoolean*)programCounter;
-            ASSERT(code->m_jumpPosition != SIZE_MAX);
+            ASSERT(code->loadJumpPosition() != SIZE_MAX);
             bool result = registerFile[code->m_registerIndex].toBoolean();
 
             if (result ^ code->m_shouldNegate) {
-                programCounter = code->m_jumpPosition;
+                programCounter = code->loadJumpPosition();
             } else {
                 ADD_PROGRAM_COUNTER(JumpIfBoolean);
             }
@@ -2481,6 +2488,11 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             :
         {
             ThrowOperation* code = (ThrowOperation*)programCounter;
+            if (UNLIKELY(state->context()->vmInstance()->isTerminationTarget(code))) {
+                // A redirected jump. It is no part of the ByteCodeBlock, whose
+                // registers may not be initialized yet.
+                throw TerminateExecution();
+            }
             PUBLISH_PROGRAM_COUNTER();
             state->context()->throwException(*state, registerFile[code->m_registerIndex]);
         }
@@ -3022,6 +3034,9 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
         {
             TailRecursion* code = (TailRecursion*)programCounter;
             const Value& callee = registerFile[code->m_calleeIndex];
+            PUBLISH_PROGRAM_COUNTER();
+            // The callee reuses the frame, so no call checks the stack.
+            CHECK_STACK_OVERFLOW(*state);
 
             if (UNLIKELY(callee != Value(state->lexicalEnvironment()->record()->asDeclarativeEnvironmentRecord()->asFunctionEnvironmentRecord()->functionObject()))) {
                 // goto slow path
@@ -5445,6 +5460,8 @@ NEVER_INLINE InterpreterSlowPath::Continuation InterpreterSlowPath::tryOperation
 
     if (record) {
         if (record->reason() == ControlFlowRecord::NeedsJump) {
+            // may close a loop without a Jump
+            throwIfTerminationRequested(*state);
             size_t pos = record->wordValue();
             record->m_count--;
             if (record->count() && (record->outerLimitCount() < record->count())) {
@@ -5483,6 +5500,7 @@ NEVER_INLINE InterpreterSlowPath::Continuation InterpreterSlowPath::tryOperation
             }
 #endif
 
+            throwIfTerminationRequested(*state);
             Value callee = record->m_value;
             size_t argCount = record->m_count;
             size_t argStartIndex = record->m_outerLimitCount;
@@ -5800,6 +5818,8 @@ NEVER_INLINE InterpreterSlowPath::Continuation InterpreterSlowPath::openLexicalE
 
     if (record) {
         if (record->reason() == ControlFlowRecord::NeedsJump) {
+            // may close a loop without a Jump
+            throwIfTerminationRequested(*state);
             size_t pos = record->wordValue();
             record->m_count--;
             if (record->count() && (record->outerLimitCount() < record->count())) {
@@ -5951,6 +5971,8 @@ interpretBlock:
 
     if (record) {
         if (record->reason() == ControlFlowRecord::NeedsJump) {
+            // may close a loop without a Jump
+            throwIfTerminationRequested(*state);
             size_t pos = record->wordValue();
             record->m_count--;
             // When the destination falls inside this block's range, handle it
@@ -7605,6 +7627,8 @@ NEVER_INLINE InterpreterSlowPath::TailCallPreparation InterpreterSlowPath::prepa
 {
     ASSERT(!callee->isScriptArrowFunctionObject() && !!callerByteBlock);
     publishProgramCounter(*state, programCounter);
+    // The callee reuses the frame, so no call checks the stack.
+    CHECK_STACK_OVERFLOW(*state);
     ASSERT(ThreadLocal::tcoBuffer());
     ASSERT(code->m_argumentCount <= TCO_ARGUMENT_COUNT_LIMIT);
 

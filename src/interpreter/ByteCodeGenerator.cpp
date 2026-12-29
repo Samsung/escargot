@@ -393,6 +393,17 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
     size_t codeBase = (size_t)code;
     uint8_t* end = code + block->m_code.size();
 
+    VMInstance* vmInstance = codeBlock->context()->vmInstance();
+    const bool isTerminationEnabled = vmInstance->isTerminationEnabled();
+    std::vector<VMInstance::LoopJump> loopJumps;
+    auto recordLoopJump = [&](Jump* jump) {
+        size_t position = reinterpret_cast<size_t>(jump) - codeBase;
+        if (UNLIKELY(isTerminationEnabled) && jump->m_jumpPosition <= position) {
+            size_t operandOffset = reinterpret_cast<size_t>(&jump->m_jumpPosition) - codeBase;
+            loopJumps.push_back({ static_cast<uint32_t>(operandOffset), static_cast<uint32_t>(jump->m_jumpPosition) });
+        }
+    };
+
     while (code < end) {
         ByteCode* currentCode = (ByteCode*)code;
 #if defined(ESCARGOT_COMPUTED_GOTO_INTERPRETER)
@@ -713,23 +724,27 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
         }
         case JumpOpcode: {
             Jump* cd = (Jump*)currentCode;
+            recordLoopJump(cd);
             cd->m_jumpPosition = cd->m_jumpPosition + codeBase;
             break;
         }
         case JumpIfBooleanOpcode: {
             JumpIfBoolean* cd = (JumpIfBoolean*)currentCode;
+            recordLoopJump(cd);
             cd->m_jumpPosition = cd->m_jumpPosition + codeBase;
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_registerIndex, stackBase, stackBaseWillBe, stackVariableSize);
             break;
         }
         case JumpIfUndefinedOrNullOpcode: {
             JumpIfUndefinedOrNull* cd = (JumpIfUndefinedOrNull*)currentCode;
+            ASSERT(cd->m_jumpPosition > static_cast<size_t>(code - block->m_code.data()));
             cd->m_jumpPosition = cd->m_jumpPosition + codeBase;
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_registerIndex, stackBase, stackBaseWillBe, stackVariableSize);
             break;
         }
         case JumpIfNotFulfilledOpcode: {
             JumpIfNotFulfilled* cd = (JumpIfNotFulfilled*)currentCode;
+            ASSERT(cd->m_jumpPosition > static_cast<size_t>(code - block->m_code.data()));
             cd->m_jumpPosition = cd->m_jumpPosition + codeBase;
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_leftIndex, stackBase, stackBaseWillBe, stackVariableSize);
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_rightIndex, stackBase, stackBaseWillBe, stackVariableSize);
@@ -743,6 +758,7 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
         }
         case JumpIfEqualOpcode: {
             JumpIfEqual* cd = (JumpIfEqual*)currentCode;
+            ASSERT(cd->m_jumpPosition > static_cast<size_t>(code - block->m_code.data()));
             cd->m_jumpPosition = cd->m_jumpPosition + codeBase;
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_registerIndex0, stackBase, stackBaseWillBe, stackVariableSize);
             ASSIGN_STACKINDEX_IF_NEEDED(cd->m_registerIndex1, stackBase, stackBaseWillBe, stackVariableSize);
@@ -1006,6 +1022,10 @@ void ByteCodeGenerator::relocateByteCode(ByteCodeBlock* block)
         ASSERT(opcode <= EndOpcode);
 #endif
         code += byteCodeLengths[opcode];
+    }
+
+    if (loopJumps.size()) {
+        vmInstance->registerLoopJumps(block, std::move(loopJumps));
     }
 }
 

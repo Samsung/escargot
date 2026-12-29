@@ -76,6 +76,8 @@ String* Value::toStringWithoutException(ExecutionState& ec) const
         result = toStringSlowCase(ec);
     } catch (const Value&) {
         result = String::fromASCII("Error while converting to string, but do not throw an exception");
+    } catch (const TerminateExecution&) {
+        result = String::fromASCII("Terminated while converting to string");
     }
     return result;
 }

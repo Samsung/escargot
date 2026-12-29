@@ -352,9 +352,9 @@ struct ByteCodeGenerateContext {
     static ALWAYS_INLINE void checkStack()
     {
 #ifdef STACK_GROWS_DOWN
-        if (UNLIKELY(ThreadLocal::stackLimit() > (size_t)currentStackPointer())) {
+        if (UNLIKELY(ThreadLocal::stackLimit() > (size_t)currentStackPointer() && ThreadLocal::isStackOverflow())) {
 #else
-        if (UNLIKELY(ThreadLocal::stackLimit() < (size_t)currentStackPointer())) {
+        if (UNLIKELY(ThreadLocal::stackLimit() < (size_t)currentStackPointer() && ThreadLocal::isStackOverflow())) {
 #endif
             throw "native stack limit exceed while generate byte code";
         }

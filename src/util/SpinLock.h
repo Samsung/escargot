@@ -17,8 +17,6 @@
  *  USA
  */
 
-#if defined(ENABLE_THREADING)
-
 #ifndef __EscargotSpinLock__
 #define __EscargotSpinLock__
 
@@ -51,7 +49,5 @@ public:
 };
 
 } // namespace Escargot
-
-#endif
 
 #endif

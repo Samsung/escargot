@@ -317,6 +317,10 @@ void ByteCodeBlock::clearByteCodeBlock(void* obj, void* cd)
             }
         }
 
+        if (UNLIKELY(vm->isTerminationEnabled())) {
+            vm->unregisterLoopJumps(self);
+        }
+
         const size_t accountedByteCodeSize = self->m_isAccounted ? self->m_code.size() : 0;
         ASSERT(vm->compiledByteCodeSize() >= accountedByteCodeSize);
         vm->compiledByteCodeSize() -= accountedByteCodeSize;
