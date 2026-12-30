@@ -39,6 +39,11 @@
  *  USA
  */
 
+/*!
+ * \file Base64.cpp
+ * \copyright GNU Lesser General Public License version 2.1 of the License, or (at your option) any later version.
+ */
+
 #include "Escargot.h"
 #include "Base64.h"
 #include "runtime/ErrorObject.h"
