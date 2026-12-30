@@ -54,21 +54,15 @@ public:
     // function from ever being collected.
     Object* instantiate(Context* ctx, bool addToContextCache);
 
-    ObjectTemplate* prototypeTemplate() const
-    {
-        return m_prototypeTemplate;
-    }
+    ObjectTemplate* prototypeTemplate();
 
     // ObjectTemplate for new'ed instance of this functionTemplate
-    ObjectTemplate* instanceTemplate() const
-    {
-        return m_instanceTemplate;
-    }
+    ObjectTemplate* instanceTemplate();
 
     void inherit(Optional<FunctionTemplate*> parent)
     {
         ASSERT(!m_cachedObjectStructure.m_objectStructure);
-        ASSERT(parent->m_isConstructor);
+        ASSERT(parent->isConstructor());
         m_parent = parent;
     }
 
@@ -84,12 +78,34 @@ public:
 
     bool isConstructor() const
     {
-        return m_isConstructor;
+        return m_isConstructor && (!m_removePrototype || m_useIntrinsicErrorPrototype);
     }
 
     // setName and setLength should be called before instantiate
     void setName(AtomicString name);
+    void setInferredName(AtomicString name)
+    {
+        if (!m_cachedObjectStructure.m_objectStructure && !m_hasInferredName) {
+            m_name = name;
+            m_hasInferredName = true;
+        }
+    }
     void setLength(size_t length);
+    void removePrototype()
+    {
+        ASSERT(!m_cachedObjectStructure.m_objectStructure);
+        m_removePrototype = true;
+    }
+    void readOnlyPrototype()
+    {
+        ASSERT(!m_cachedObjectStructure.m_objectStructure);
+        m_readOnlyPrototype = true;
+    }
+    void useIntrinsicErrorPrototype()
+    {
+        ASSERT(!m_cachedObjectStructure.m_objectStructure);
+        m_useIntrinsicErrorPrototype = true;
+    }
 
     void* operator new(size_t size);
     void* operator new[](size_t size) = delete;
@@ -99,10 +115,28 @@ protected:
     size_t m_argumentCount;
     bool m_isStrict;
     bool m_isConstructor;
+    bool m_removePrototype = false;
+    bool m_useIntrinsicErrorPrototype = false;
+    bool m_readOnlyPrototype = false;
+    bool m_hasInferredName = false;
     CallTemplateFunctionData* m_nativeFunctionData;
-    ObjectTemplate* m_prototypeTemplate;
-    ObjectTemplate* m_instanceTemplate;
+    Optional<ObjectTemplate*> m_prototypeTemplate;
+    Optional<ObjectTemplate*> m_instanceTemplate;
     Optional<FunctionTemplate*> m_parent;
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+    friend class FunctionTemplateNativeFunctionObject;
+    struct GetterCache : public gc {
+        SymbolRef* key;
+        OptionalRef<ValueRef> (*lookup)(ExecutionStateRef*, ObjectRef*, SymbolRef*);
+    };
+    // The adapter can read the current native frame on demand instead of
+    // encoding every argument into an intermediate ValueRef array.
+    using FrameCallback = ValueRef* (*)(ExecutionStateRef*, ValueRef*, size_t, void*);
+    Optional<FrameCallback> m_frameCallback;
+    Optional<GetterCache*> m_getterCache;
+    Optional<FunctionTemplate*> m_prototypeProvider;
+#endif
 };
 } // namespace Escargot
 

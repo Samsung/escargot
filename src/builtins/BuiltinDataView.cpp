@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -123,13 +124,16 @@ static Value builtinDataViewConstructor(ExecutionState& state, Value thisValue, 
     // Set O.[[ByteLength]] to viewByteLength.
     // Set O.[[ByteOffset]] to offset.
     // Return O.
-    O->setBuffer(buffer, offset, viewByteLength ? viewByteLength.value() : bufferByteLegnth - offset, 0, argc < 3);
+    O->setBuffer(buffer, offset, viewByteLength ? viewByteLength.value() : bufferByteLegnth - offset, 0, !viewByteLength.hasValue());
     return O;
 }
 
 #define DECLARE_DATAVIEW_GETTER(Name)                                                                                                    \
     static Value builtinDataViewGet##Name(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget) \
     {                                                                                                                                    \
+        if (TypedArrayType::Name == TypedArrayType::Float16) {                                                                           \
+            ESCARGOT_COUNT_FEATURE(state, kFloat16Array);                                                                                \
+        }                                                                                                                                \
         Object* thisObject = thisValue.toObject(state);                                                                                  \
         if (!(thisObject->isDataViewObject())) {                                                                                         \
             ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().DataView.string(),              \
@@ -146,6 +150,9 @@ static Value builtinDataViewConstructor(ExecutionState& state, Value thisValue, 
 #define DECLARE_DATAVIEW_SETTER(Name)                                                                                                    \
     static Value builtinDataViewSet##Name(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget) \
     {                                                                                                                                    \
+        if (TypedArrayType::Name == TypedArrayType::Float16) {                                                                           \
+            ESCARGOT_COUNT_FEATURE(state, kFloat16Array);                                                                                \
+        }                                                                                                                                \
         Object* thisObject = thisValue.toObject(state);                                                                                  \
         if (!(thisObject->isDataViewObject())) {                                                                                         \
             ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().DataView.string(),              \

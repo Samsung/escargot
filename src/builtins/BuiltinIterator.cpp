@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -1190,6 +1191,7 @@ static void validateIteratorCallback(ExecutionState& state, Object* iterator, co
 // https://tc39.es/proposal-iterator-helpers/#sec-iteratorprototype.map
 static Value builtinIteratorMap(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kIteratorMethods);
     // Let O be the this value.
     const Value& O = thisValue;
     // If O is not an Object, throw a TypeError exception.
@@ -1320,6 +1322,7 @@ static std::pair<Value, bool> iteratorFilterClosure(ExecutionState& state, Itera
 // https://tc39.es/proposal-iterator-helpers/#sec-iteratorprototype.filter
 static Value builtinIteratorFilter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kIteratorMethods);
     // Let O be the this value.
     const Value& O = thisValue;
     // If O is not an Object, throw a TypeError exception.
@@ -1342,6 +1345,7 @@ static Value builtinIteratorFilter(ExecutionState& state, Value thisValue, size_
 // https://tc39.es/ecma262/#sec-iterator.prototype.every
 static Value builtinIteratorEvery(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kIteratorMethods);
     // Let O be the this value.
     const Value& O = thisValue;
     // If O is not an Object, throw a TypeError exception.
@@ -1397,6 +1401,7 @@ static Value builtinIteratorEvery(ExecutionState& state, Value thisValue, size_t
 // https://tc39.es/proposal-iterator-helpers/#sec-iteratorprototype.reduce
 static Value builtinIteratorReduce(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kIteratorMethods);
     // Let O be the this value.
     const Value& O = thisValue;
     // If O is not an Object, throw a TypeError exception.
@@ -1465,6 +1470,7 @@ static Value builtinIteratorReduce(ExecutionState& state, Value thisValue, size_
 // https://tc39.es/proposal-iterator-helpers/#sec-iteratorprototype.find
 static Value builtinIteratorFind(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kIteratorMethods);
     // Let O be the this value.
     const Value& O = thisValue;
 
@@ -1516,6 +1522,7 @@ static Value builtinIteratorFind(ExecutionState& state, Value thisValue, size_t 
 
 static Value builtinIteratorSome(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kIteratorMethods);
     // Let O be the this value.
     const Value& O = thisValue;
 
@@ -1607,6 +1614,7 @@ static std::pair<Value, bool> iteratorTakeClosure(ExecutionState& state, Iterato
 // https://tc39.es/ecma262/#sec-iterator.prototype.take
 static Value builtinIteratorTake(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kIteratorMethods);
     // Let O be the this value.
     const Value& O = thisValue;
     // If O is not an Object, throw a TypeError exception.
@@ -1655,6 +1663,7 @@ static Value builtinIteratorTake(ExecutionState& state, Value thisValue, size_t 
 
 static Value builtinIteratorForEach(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kIteratorMethods);
     // Let O be the this value.
     const Value& O = thisValue;
 
@@ -1748,6 +1757,7 @@ static std::pair<Value, bool> iteratorDropClosure(ExecutionState& state, Iterato
 
 static Value builtinIteratorDrop(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kIteratorMethods);
     // Let O be the this value.
     const Value& O = thisValue;
 
@@ -1809,6 +1819,7 @@ static Value builtinIteratorDrop(ExecutionState& state, Value thisValue, size_t 
 // https://tc39.es/ecma262/#sec-iterator.prototype.toarray
 static Value builtinIteratorToArray(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kIteratorMethods);
     // Let O be the this value.
     const Value& O = thisValue;
     // If O is not an Object, throw a TypeError exception.
@@ -1921,6 +1932,7 @@ static std::pair<Value, bool> iteratorFlatMapClosure(ExecutionState& state, Iter
 
 static Value builtinIteratorFlatMap(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kIteratorMethods);
     // Let O be the this value.
     const Value& O = thisValue;
 

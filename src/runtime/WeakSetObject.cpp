@@ -145,6 +145,10 @@ bool WeakSetObject::deleteOperation(ExecutionState& state, PointerValue* key)
 
 void WeakSetObject::add(ExecutionState& state, PointerValue* key)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    if (key->isObject())
+        key->asObject()->retainApiWrapper();
+#endif
     ASSERT(key->isObject() || key->isSymbol());
     if (findKeyIndex(key) != SIZE_MAX) {
         return;

@@ -25,12 +25,12 @@
 namespace Escargot {
 
 struct ExtendedNodeLOC;
-class ScriptSource;
+class Script;
 
 struct StackTraceDataOnStack : public gc {
     String* srcName;
     String* sourceCode;
-    Optional<ScriptSource*> scriptSource;
+    Optional<Script*> script;
     ExtendedNodeLOC loc;
     String* functionName;
 
@@ -40,6 +40,9 @@ struct StackTraceDataOnStack : public gc {
     LexicalEnvironment* lexicalEnvironment;
 #endif /* ESCARGOT_DEBUGGER */
     Optional<FunctionObject*> callee;
+#if defined(ESCARGOT_V8_COMPAT)
+    Value receiver;
+#endif
     bool isFunction;
     bool isConstructor;
     bool isAssociatedWithJavaScriptCode;
@@ -48,7 +51,7 @@ struct StackTraceDataOnStack : public gc {
     StackTraceDataOnStack()
         : srcName(String::emptyString())
         , sourceCode(String::emptyString())
-        , scriptSource(nullptr)
+        , script(nullptr)
         , loc(SIZE_MAX, SIZE_MAX, SIZE_MAX)
         , functionName(String::emptyString())
 #ifdef ESCARGOT_DEBUGGER
@@ -84,6 +87,10 @@ struct StackTraceData : public gc {
     TightVector<StackTraceGCData, GCUtil::gc_malloc_allocator<StackTraceGCData>> gcValues;
     TightVector<StackTraceNonGCData, GCUtil::gc_malloc_atomic_allocator<StackTraceNonGCData>> nonGCValues;
     Value exception;
+#if defined(ESCARGOT_V8_COMPAT)
+    int embedderTraceId = 0;
+    Optional<struct V8StackDetails*> v8Details;
+#endif
 
     void buildStackTrace(Context* context, StringBuilder& builder, bool includeException = true);
     static StackTraceData* create(SandBox* sandBox, const Value& exception);
@@ -96,10 +103,18 @@ private:
 class SandBox : public gc {
     friend class InterpreterSlowPath;
     friend class ErrorObject;
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8ErrorStack;
+#endif
 
 public:
     explicit SandBox(Context* s);
     ~SandBox();
+
+#if defined(ESCARGOT_V8_COMPAT)
+    bool blocksScriptEntry() const { return m_blocksScriptEntry; }
+    void abortScriptEntry(ExecutionState& state);
+#endif
 
     struct SandBoxResult {
         Value result;
@@ -151,6 +166,9 @@ protected:
 private:
     Context* m_context;
     SandBox* m_oldSandBox;
+#if defined(ESCARGOT_V8_COMPAT)
+    bool m_blocksScriptEntry;
+#endif
     StackTraceDataOnStackVector m_stackTraceDataVector;
     // The StackTraceData most recently built from m_stackTraceDataVector and attached to the
     // ErrorObject it names. An exception unwinding through nested try/finally blocks is caught

@@ -48,7 +48,7 @@ void* IntlSegmenterObject::operator new(size_t size)
     }
     return Heap::mallocCompressedFinalized(Heap::CompressedType::IntlSegmenterObject, size, intlSegmenterClear);
 #else
-    constexpr static GC_finalizer_closure data = { intlSegmenterClear, nullptr };
+    constexpr static GC_finalizer_closure data = { intlSegmenterClear };
     return GC_finalized_malloc(size, &data);
 #endif
 }

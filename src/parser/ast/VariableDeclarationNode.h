@@ -61,10 +61,15 @@ public:
         context->m_isAwaitUsingBindingInitialization = false;
     }
 
-    virtual void generateStoreByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex src, bool needToReferenceSelf) override
+    Node* bindingForIteration()
     {
         ASSERT(m_declarations.size() == 1);
-        m_declarations.begin()->astNode()->asVariableDeclarator()->id()->generateStoreByteCode(codeBlock, context, src, true);
+        return m_declarations.begin()->astNode()->asVariableDeclarator()->id();
+    }
+
+    virtual void generateStoreByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context, ByteCodeRegisterIndex src, bool needToReferenceSelf) override
+    {
+        bindingForIteration()->generateStoreByteCode(codeBlock, context, src, true);
     }
 
     virtual void generateReferenceResolvedAddressByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context) override

@@ -49,6 +49,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "heap/ScopedGCBuffer.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
@@ -172,6 +173,7 @@ static Value builtinStringLastIndexOf(ExecutionState& state, Value thisValue, si
 
 static Value builtinStringLocaleCompare(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kStringLocaleCompare);
     RESOLVE_THIS_BINDING_TO_STRING(S, String, "localeCompare");
 #if defined(ENABLE_ICU) && defined(ENABLE_INTL)
     String* That = argv[0].toString(state);
@@ -293,6 +295,7 @@ static Value builtinStringMatchAll(ExecutionState& state, Value thisValue, size_
 #if defined(ENABLE_ICU)
 static Value builtinStringNormalize(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kStringNormalize);
     enum NormalizationForm {
         NFC,
         NFD,
@@ -1067,6 +1070,7 @@ static Value builtinStringReplace(ExecutionState& state, Value thisValue, size_t
 
 static Value builtinStringReplaceAll(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kStringReplaceAll);
     if (thisValue.isUndefinedOrNull()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().object.string(), true, state.context()->staticStrings().replaceAll.string(), ErrorObject::Messages::GlobalObject_ThisUndefinedOrNull);
     }
@@ -2094,6 +2098,7 @@ static Value builtinStringIncludes(ExecutionState& state, Value thisValue, size_
 // https://tc39.es/ecma262/multipage/text-processing.html#sec-string.prototype.iswellformed
 static Value builtinStringIsWellFormed(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kStringWellFormed);
     // Let O be ? RequireObjectCoercible(this value).
     // Let S be ? ToString(O).
     RESOLVE_THIS_BINDING_TO_STRING(S, String, "isWellFormed");
@@ -2104,6 +2109,7 @@ static Value builtinStringIsWellFormed(ExecutionState& state, Value thisValue, s
 // https://tc39.es/ecma262/multipage/text-processing.html#sec-string.prototype.towellformed
 static Value builtinStringToWellFormed(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kStringWellFormed);
     // Let O be ? RequireObjectCoercible(this value).
     // Let S be ? ToString(O).
     RESOLVE_THIS_BINDING_TO_STRING(S, String, "toWellFormed");

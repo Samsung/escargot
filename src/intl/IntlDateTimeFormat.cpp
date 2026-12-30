@@ -45,6 +45,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/Context.h"
 #include "runtime/ExecutionState.h"
 #include "runtime/VMInstance.h"
@@ -549,7 +550,7 @@ void* IntlDateTimeFormatObject::operator new(size_t size)
     }
     return Heap::mallocCompressedFinalized(Heap::CompressedType::IntlDateTimeFormatObject, size, intlDateTimeFormatClear);
 #else
-    constexpr static GC_finalizer_closure data = { intlDateTimeFormatClear, nullptr };
+    constexpr static GC_finalizer_closure data = { intlDateTimeFormatClear };
     return GC_finalized_malloc(size, &data);
 #endif
 }
@@ -772,6 +773,10 @@ IntlDateTimeFormatObject::IntlDateTimeFormatObject(ExecutionState& state, Object
     // supplies the default date fields. Keep m_wasThereNoFormatOption true:
     // Temporal formatting uses it to distinguish these implicit Date defaults
     // from fields explicitly requested by the caller.
+#if defined(ESCARGOT_V8_COMPAT)
+    if (!dateStyle.isUndefined() || !timeStyle.isUndefined())
+        V8UseCounter::count(state, V8UseCounter::kDateTimeFormatDateTimeStyle);
+#endif
     if (m_wasThereNoFormatOption && dateStyle.isUndefined() && timeStyle.isUndefined()) {
         String* numeric = state.context()->staticStrings().lazyNumeric().string();
         opt.insert(std::make_pair("year", numeric));

@@ -138,11 +138,11 @@ static bool isExcludedKey(const EncodedValueTightVector& excludedKeys, const Val
     return false;
 }
 
-// CopyDataProperties(result, m_object, excludedKeys) for a proxy, whose traps are observable
+// CopyDataProperties(result, m_object, excludedKeys) with observable key and descriptor callbacks
 // https://tc39.es/ecma262/#sec-copydataproperties
-void EnumerateObjectWithDestruction::fillRestElementFromProxy(ExecutionState& state, Object* result, const EncodedValueTightVector& excludedKeys)
+void EnumerateObjectWithDestruction::fillRestElementFromDynamicObject(ExecutionState& state, Object* result, const EncodedValueTightVector& excludedKeys)
 {
-    ASSERT(m_object->isProxyObject());
+    ASSERT(m_object->requiresDynamicEnumeration());
     Object::OwnPropertyKeyVector keys = m_object->ownPropertyKeys(state);
     for (size_t i = 0; i < keys.size(); i++) {
         const Value& key = keys[i];
@@ -151,7 +151,7 @@ void EnumerateObjectWithDestruction::fillRestElementFromProxy(ExecutionState& st
         }
 
         ObjectPropertyName name(state, key);
-        ObjectGetResult desc = m_object->getOwnProperty(state, name);
+        ObjectGetResult desc = m_object->getOwnPropertyForEnumeration(state, name);
         if (desc.hasValue() && desc.isEnumerable()) {
             Value value = m_object->get(state, name).value(state, m_object);
             result->defineOwnPropertyThrowsException(state, name, ObjectPropertyDescriptor(value, ObjectPropertyDescriptor::AllPresent));
@@ -163,8 +163,8 @@ void EnumerateObjectWithDestruction::fillRestElement(ExecutionState& state, Obje
 {
     // m_keys holds the keys excluded by the pattern; the own keys are read only now
     EncodedValueTightVector excludedKeys(std::move(m_keys));
-    if (UNLIKELY(m_object->isProxyObject())) {
-        fillRestElementFromProxy(state, result, excludedKeys);
+    if (UNLIKELY(m_object->requiresDynamicEnumeration())) {
+        fillRestElementFromDynamicObject(state, result, excludedKeys);
         return;
     }
 
@@ -190,8 +190,8 @@ Optional<EnumerateObject*> EnumerateObjectWithDestruction::executeEnumeration(Ex
 {
     ASSERT(!!m_object);
 
-    if (UNLIKELY(m_object->isProxyObject())) {
-        // [[OwnPropertyKeys]] of a proxy calls its ownKeys trap; enumerability is checked
+    if (UNLIKELY(m_object->requiresDynamicEnumeration())) {
+        // Snapshot keys from the ownKeys trap or enumerator; enumerability is checked
         // right before each key is read (see checkIfModified), so m_hiddenClass stays null
         Object::OwnPropertyKeyVector ownKeys = m_object->ownPropertyKeys(state);
         keys.resizeWithUninitializedValues(ownKeys.size());
@@ -259,12 +259,12 @@ Optional<EnumerateObject*> EnumerateObjectWithDestruction::executeEnumeration(Ex
 
 bool EnumerateObjectWithDestruction::checkIfModified(ExecutionState& state)
 {
-    if (UNLIKELY(isProxyEnumeration())) {
-        ASSERT(m_object->isProxyObject());
-        // CopyDataProperties reads [[GetOwnProperty]] of each proxy key right before its value,
+    if (UNLIKELY(isDynamicEnumeration())) {
+        ASSERT(m_object->requiresDynamicEnumeration());
+        // CopyDataProperties reads [[GetOwnProperty]] of each key right before its value,
         // and skips the key if it is missing or not enumerable
         while (m_index < m_keys.size()) {
-            ObjectGetResult desc = m_object->getOwnProperty(state, ObjectPropertyName(state, m_keys[m_index]));
+            ObjectGetResult desc = m_object->getOwnPropertyForEnumeration(state, ObjectPropertyName(state, m_keys[m_index]));
             if (desc.hasValue() && desc.isEnumerable()) {
                 break;
             }
@@ -318,6 +318,9 @@ public:
 private:
     Object::OwnPropertyKeyVector m_ownKeys;
     ForInVisitedKeys m_visited;
+#if defined(ESCARGOT_V8_COMPAT)
+    Optional<Object*> m_firstInterceptor;
+#endif
     size_t m_nextKey;
     size_t m_depth;
 };
@@ -329,24 +332,35 @@ EnumerateObject* EnumerateObjectWithProxyIteration::prepareNextKey(ExecutionStat
     }
 
     if (!m_depth) {
-        m_ownKeys = m_object->ownPropertyKeys(state);
+        m_ownKeys = m_object->forInKeys(state);
         m_depth = 1;
     }
 
     // Read each descriptor just before visiting its key so deletions and traps
     // occurring between iterations are visible.
     while (m_object) {
+#if defined(ESCARGOT_V8_COMPAT)
+        if (!m_firstInterceptor && m_object->hasPropertyInterceptors())
+            m_firstInterceptor = m_object;
+#endif
         while (m_nextKey < m_ownKeys.size()) {
             Value key = m_ownKeys[m_nextKey++];
             if (!key.isString() || m_visited.count(key.asString())) {
                 continue;
             }
-            auto desc = m_object->getOwnProperty(state, ObjectPropertyName(state, key));
+            ObjectPropertyName name(state, key);
+            auto desc = m_object->getOwnPropertyForEnumeration(state, name, Object::EnumerationLookup::ForIn);
             if (!desc.hasValue()) {
+                m_ownKeys[m_nextKey - 1] = Value();
                 continue;
             }
-            m_visited.insert(key.asString());
             if (desc.isEnumerable()) {
+#if defined(ESCARGOT_V8_COMPAT)
+                // V8 rechecks each candidate from the first interceptor,
+                // including keys found on later prototypes.
+                if (m_firstInterceptor && m_firstInterceptor.value() != m_object && !m_firstInterceptor->hasProperty(state, name))
+                    continue;
+#endif
                 if (m_keys.empty()) {
                     m_keys.resizeWithUninitializedValues(1);
                 }
@@ -361,7 +375,13 @@ EnumerateObject* EnumerateObjectWithProxyIteration::prepareNextKey(ExecutionStat
             if (UNLIKELY(++m_depth > 1024 * 128)) {
                 ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Maximum call stack size exceeded");
             }
-            m_ownKeys = m_object->ownPropertyKeys(state);
+            // Shadow prototype keys only after finishing this holder. Its
+            // index and named interceptors can both yield the same spelling.
+            for (auto& key : m_ownKeys) {
+                if (key.isString())
+                    m_visited.insert(key.asString());
+            }
+            m_ownKeys = m_object->forInKeys(state);
             m_nextKey = 0;
         }
     }
@@ -370,7 +390,7 @@ EnumerateObject* EnumerateObjectWithProxyIteration::prepareNextKey(ExecutionStat
 
 EnumerateObject* EnumerateObjectWithIteration::create(ExecutionState& state, Object* object)
 {
-    if (UNLIKELY(object->isProxyObject())) {
+    if (UNLIKELY(object->requiresDynamicEnumeration())) {
         return new EnumerateObjectWithProxyIteration(object);
     }
 
@@ -398,7 +418,7 @@ Optional<EnumerateObject*> EnumerateObjectWithIteration::executeEnumeration(Exec
 
     Object* proto = m_object->getPrototypeObject(state);
     while (proto) {
-        if (UNLIKELY(proto->isProxyObject())) {
+        if (UNLIKELY(proto->requiresDynamicEnumeration())) {
             return new EnumerateObjectWithProxyIteration(m_object, m_keys, m_index);
         }
         if (!shouldSearchProto) {

@@ -50,7 +50,7 @@ void* TemporalZonedDateTimeObject::operator new(size_t size)
     }
     return Heap::mallocCompressedFinalized(Heap::CompressedType::TemporalZonedDateTimeObject, size, temporalZonedDateTimeClear);
 #else
-    constexpr static GC_finalizer_closure data = { temporalZonedDateTimeClear, nullptr };
+    constexpr static GC_finalizer_closure data = { temporalZonedDateTimeClear };
     return GC_finalized_malloc(size, &data);
 #endif
 }

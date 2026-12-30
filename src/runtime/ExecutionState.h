@@ -388,6 +388,11 @@ protected:
     size_t m_argc : 56;
 #endif
     Value* m_argv;
+#if defined(ESCARGOT_V8_COMPAT)
+    // Valid while interpreting this frame. The receiver slot follows the
+    // operand registers and can change in place during a tail call.
+    Optional<Value*> m_stackReceiver;
+#endif
 };
 
 class ExtendedExecutionState : public ExecutionState {

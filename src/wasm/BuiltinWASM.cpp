@@ -25,6 +25,9 @@
 #include "runtime/Context.h"
 #include "runtime/ThreadLocal.h"
 #include "runtime/VMInstance.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8HostHooks.h"
+#endif
 #include "runtime/ExtendedNativeFunctionObject.h"
 #include "runtime/ArrayObject.h"
 #include "runtime/ArrayBufferObject.h"
@@ -34,6 +37,7 @@
 #include "runtime/Job.h"
 #include "runtime/IteratorObject.h"
 #include "wasm/WASMObject.h"
+#include "wasm/WASMModuleData.h"
 #include "wasm/ExportedFunctionObject.h"
 #include "wasm/WASMValueConverter.h"
 #include "wasm/WASMOperations.h"
@@ -92,20 +96,34 @@ static Value builtinWASMValidate(ExecutionState& state, Value thisValue, size_t 
 
     ArrayBufferObject* srcBuffer = WASMOperations::copyStableBufferBytes(state, source).asPointerValue()->asArrayBufferObject();
     ASSERT(!srcBuffer->isDetachedBuffer());
-    size_t byteLength = srcBuffer->byteLength();
-
-    own wasm_byte_vec_t binary;
-    wasm_byte_vec_new_uninitialized(&binary, byteLength);
-    memcpy(binary.data, srcBuffer->data(), byteLength);
-
-    bool result = wasm_module_validate(ThreadLocal::wasmStore(), &binary);
-    wasm_byte_vec_delete(&binary);
-
-    return Value(result);
+    wasm_byte_vec_t binary{ srcBuffer->byteLength(), reinterpret_cast<char*>(srcBuffer->data()) };
+    return Value(wasm_module_validate(ThreadLocal::wasmStore(), &binary));
 }
+
+#if defined(ESCARGOT_V8_COMPAT)
+static Optional<Object*> rejectedWasmCompilation(ExecutionState& state)
+{
+    // The embedder decides when the API is called, before the compile job
+    // runs. Both asynchronous entry points return an already rejected promise.
+    try {
+        V8HostHooks::checkWasmCodeGeneration(state);
+    } catch (const Value& error) {
+        auto capability = PromiseObject::newPromiseCapability(state, state.context()->globalObject()->promise());
+        V8HostHooks::wrapWasmResolvers(state, capability);
+        Value reason = error;
+        Object::call(state, capability.m_rejectFunction, Value(), 1, &reason);
+        return capability.m_promise;
+    }
+    return nullptr;
+}
+#endif
 
 static Value builtinWASMCompile(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    if (auto rejected = rejectedWasmCompilation(state))
+        return rejected.value();
+#endif
     // Let stableBytes be a copy of the bytes held by the buffer bytes.
     Value source = WASMOperations::copyStableBufferBytes(state, argv[0]);
 
@@ -119,11 +137,15 @@ static Value builtinWASMInstantiate(ExecutionState& state, Value thisValue, size
     Value importObj = argc > 1 ? argv[1] : Value();
 
     if (firstArg.isObject() && (firstArg.asObject()->isArrayBufferObject() || firstArg.asObject()->isTypedArrayObject())) {
+#if defined(ESCARGOT_V8_COMPAT)
+        if (auto rejected = rejectedWasmCompilation(state))
+            return rejected.value();
+#endif
         // Let stableBytes be a copy of the bytes held by the buffer bytes.
         Value stableBytes = WASMOperations::copyStableBufferBytes(state, firstArg);
 
         // Asynchronously compile a WebAssembly module from stableBytes and let promiseOfModule be the result.
-        PromiseObject* promiseOfModule = WASMOperations::asyncCompileModule(state, stableBytes)->asPromiseObject();
+        PromiseObject* promiseOfModule = WASMOperations::asyncCompileModule(state, stableBytes, WASMOperations::ForInstantiation)->asPromiseObject();
 
         // Instantiate promiseOfModule with imports importObject and return the result.
         return WASMOperations::instantiatePromiseOfModuleWithImportObject(state, promiseOfModule, importObj);
@@ -131,6 +153,9 @@ static Value builtinWASMInstantiate(ExecutionState& state, Value thisValue, size
 
     // Asynchronously instantiate the WebAssembly module moduleObject importing importObject, and return the result.
     PromiseReaction::Capability capability = PromiseObject::newPromiseCapability(state, state.context()->globalObject()->promise());
+#if defined(ESCARGOT_V8_COMPAT)
+    V8HostHooks::wrapWasmResolvers(state, capability);
+#endif
 
     // Read the imports of module with imports importObject, and let imports be the result. If this operation throws an exception, catch it, reject promise with the exception, and return promise.
     own wasm_extern_vec_t imports;
@@ -168,11 +193,19 @@ static Value builtinWASMInstantiate(ExecutionState& state, Value thisValue, size
 // WebAssembly.Module
 static Value builtinWASMModuleConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    Value result;
+    if (V8HostHooks::interceptWasmConstructor(state, true, thisValue, argc, argv, newTarget, result))
+        return result;
+#endif
     // if NewTarget is undefined, throw a TypeError
     if (!newTarget.hasValue()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyWASMCapitalWebAssembly().string(), false, state.context()->staticStrings().Module.string(), ErrorObject::Messages::Not_Invoked_With_New);
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    V8HostHooks::checkWasmCodeGeneration(state);
+#endif
     Value source = WASMOperations::copyStableBufferBytes(state, argv[0]);
     Value arg[] = { source };
     return WASMOperations::compileModule(state, thisValue, 1, arg, newTarget);
@@ -191,24 +224,32 @@ static Value builtinWASMModuleCustomSections(ExecutionState& state, Value thisVa
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, strings->lazyWASMCapitalWebAssemblyDotModule().string(), false, strings->lazyWASMCustomSections().string(), ErrorObject::Messages::GlobalObject_IllegalFirstArgument);
     }
 
-    // TODO wasm-c-api do not support custom sections
-    // Let module be moduleObject.[[Module]].
-    // wasm_module_t* module = moduleValue.asObject()->asWASMModuleObject()->module();
-    // Let bytes be moduleObject.[[Bytes]].
-    // Let customSections be << >>
-    // For each custom section customSection of bytes, interpreted according to the module grammar,
-    // Let name be the name of customSection, decoded as UTF-8.
-    // Assert: name is not failure (moduleObject.[[Module]] is valid).
-    // If name equals sectionName as string values,
-    // Append a new ArrayBuffer containing a copy of the bytes in bytes for the range matched by this customsec production to customSections.
-    // Return customSections.
-
-    return Value();
+    const auto name = argv[1].toString(state)->toNonGCUTF8StringData();
+    const auto source = moduleValue.asObject()->asWASMModuleObject()->source;
+    ValueVector result;
+    if (source) {
+        using Span = WASMModuleData::Span;
+        source->visitCustomSections([&](Span key, Span payload, Span) {
+            if (key.size != name.size() || (key.size && memcmp(key.bytes, name.data(), key.size)))
+                return true;
+            auto* buffer = ArrayBufferObject::allocateArrayBuffer(state, state.context()->globalObject()->arrayBuffer(), payload.size);
+            if (payload.size)
+                memcpy(buffer->data(), payload.bytes, payload.size);
+            result.pushBack(buffer);
+            return true;
+        });
+    }
+    return new ArrayObject(state, result.data(), result.size());
 }
 
 // WebAssembly.Instance
 static Value builtinWASMInstanceConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    Value result;
+    if (V8HostHooks::interceptWasmConstructor(state, false, thisValue, argc, argv, newTarget, result))
+        return result;
+#endif
     // if NewTarget is undefined, throw a TypeError
     if (!newTarget.hasValue()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().lazyWASMCapitalWebAssembly().string(), false, state.context()->staticStrings().lazyWASMCapitalInstance().string(), ErrorObject::Messages::Not_Invoked_With_New);
@@ -227,46 +268,7 @@ static Value builtinWASMInstanceConstructor(ExecutionState& state, Value thisVal
     wasm_extern_vec_new_empty(&imports);
     WASMOperations::readImportsOfModule(state, module, importObject, &imports);
 
-    // Instantiate the core of a WebAssembly module module with imports, and let instance be the result.
-    own wasm_trap_t* trap = nullptr;
-    state.context()->wasmCache()->clearPendingHostFunctionError();
-    own wasm_instance_t* instance = wasm_instance_new(ThreadLocal::wasmStore(), module, &imports, &trap);
-    wasm_extern_vec_delete(&imports);
-    state.context()->wasmCache()->refreshGrownMemoryBuffers(state);
-
-    if (!instance) {
-        own wasm_name_t message;
-        wasm_trap_message(trap, &message);
-        ESCARGOT_LOG_ERROR("[WASM Message] %s\n", message.data);
-        wasm_name_delete(&message);
-        wasm_trap_delete(trap);
-
-        if (state.context()->wasmCache()->pendingHostFunctionError().hasValue()) {
-            Value hostError = state.context()->wasmCache()->pendingHostFunctionError().value();
-            state.context()->wasmCache()->clearPendingHostFunctionError();
-            state.context()->throwException(state, hostError);
-            return Value();
-        }
-
-        ErrorObject::throwBuiltinError(state, ErrorCode::WASMLinkError, ErrorObject::Messages::WASM_InstantiateModuleError);
-    }
-
-    // Initialize this from module and instance.
-    // Create an exports object from module and instance and let exportsObject be the result.
-    Object* exportsObject = WASMOperations::createExportsObject(state, module, instance);
-
-    // Let proto be ? GetPrototypeFromConstructor(newTarget, "%WebAssemblyInstancePrototype%").
-    Object* proto = Object::getPrototypeFromConstructor(state, newTarget.value(), [](ExecutionState& state, Context* constructorRealm) -> Object* {
-        return constructorRealm->globalObject()->wasmInstancePrototype();
-    });
-
-    // Let instanceObject be a new Instance.
-    // Set instanceObject.[[Instance]] to instance.
-    // Set instanceObject.[[Exports]] to exportsObject.
-    WASMInstanceObject* instanceObject = new WASMInstanceObject(state, proto, instance, exportsObject);
-
-    // Return instanceObject.
-    return instanceObject;
+    return WASMOperations::createInstance(state, module, imports, newTarget);
 }
 
 static Value builtinWASMInstanceExportsGetter(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)

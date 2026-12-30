@@ -85,7 +85,9 @@ public:
     void decompressRange(size_t start, size_t length);
 
 private:
-    CompressibleString(VMInstance* instance);
+    CompressibleString(VMInstance* instance, size_t byteLength);
+    CompressibleString(VMInstance* instance, std::string&& utf8);
+    void releaseBuffer();
     CompressibleString(VMInstance* instance, void* buffer, size_t stringLength, bool is8bit, bool bufferIsOSAllocated);
 
     void initBufferAccessData(void* data, size_t len, bool is8bit, bool bufferIsOSAllocated);
@@ -123,6 +125,10 @@ private:
 #endif
     uint64_t m_lastUsedTickcount;
     typedef std::vector<std::vector<char>> CompressedDataVector;
+    // Network scripts can borrow their initial buffer from an owned string.
+    // The first successful compression releases it. Later decodes use the
+    // ordinary allocator and support discarding individual pages.
+    Optional<std::string*> m_ownedUTF8;
     CompressedDataVector m_compressedData;
     std::vector<char> m_isChunkDecompressed;
     std::vector<uint64_t> m_chunkLastUsedTicks;

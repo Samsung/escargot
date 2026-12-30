@@ -564,7 +564,7 @@ public:
     static void createArrayOperation(ExecutionState& state, CreateArray* createArray, ByteCodeBlock* byteCodeBlock, Value* registerFile);
     static void createFunctionOperation(ExecutionState& state, CreateFunction* createFunction, ByteCodeBlock* byteCodeBlock, Value* registerFile);
     static ArrayObject* createRestElementOperation(ExecutionState& state, ByteCodeBlock* byteCodeBlock, size_t programCounter);
-    static void initializeClassOperation(ExecutionState& state, InitializeClass* code, Value* registerFile);
+    static void initializeClassOperation(ExecutionState& state, InitializeClass* code, Value* registerFile, ByteCodeBlock* byteCodeBlock);
     static void superOperation(ExecutionState& state, SuperReference* code, Value* registerFile);
     static void complexSetObjectOperation(ExecutionState& state, ComplexSetObjectOperation* code, Value* registerFile, ByteCodeBlock* byteCodeBlock);
     static void complexGetObjectOperation(ExecutionState& state, ComplexGetObjectOperation* code, Value* registerFile, ByteCodeBlock* byteCodeBlock);
@@ -917,6 +917,33 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
 // below that can throw or call out; the out-of-line slow paths publish on their own entry.
 #define PUBLISH_PROGRAM_COUNTER() InterpreterSlowPath::publishProgramCounter(*state, programCounter.code())
 
+#if defined(ESCARGOT_V8_COMPAT)
+#define CHECK_EXECUTION_INTERRUPT()                \
+    do {                                           \
+        auto* vm = state->context()->vmInstance(); \
+        if (UNLIKELY(vm->interruptPending())) {    \
+            PUBLISH_PROGRAM_COUNTER();             \
+            vm->handleInterrupt(*state);           \
+        }                                          \
+    } while (0)
+#define CHECK_LOOP_INTERRUPT(target)                         \
+    do {                                                     \
+        if ((target) <= static_cast<size_t>(programCounter)) \
+            CHECK_EXECUTION_INTERRUPT();                     \
+    } while (0)
+    if (byteCodeBlock) {
+        state->m_stackReceiver = registerFile + byteCodeBlock->m_requiredOperandRegisterNumber;
+        CHECK_EXECUTION_INTERRUPT();
+        Optional<SandBox*> entry = state->context()->vmInstance()->currentSandBox();
+        if (UNLIKELY(entry && entry->blocksScriptEntry())) {
+            PUBLISH_PROGRAM_COUNTER();
+            entry->abortScriptEntry(*state);
+        }
+    }
+#else
+#define CHECK_EXECUTION_INTERRUPT() ((void)0)
+#define CHECK_LOOP_INTERRUPT(target) ((void)0)
+#endif
     PUBLISH_PROGRAM_COUNTER();
 #ifdef ESCARGOT_DEBUGGER
     try {
@@ -1782,6 +1809,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
         {
             Jump* code = (Jump*)programCounter;
             ASSERT(code->m_jumpPosition != SIZE_MAX);
+            CHECK_LOOP_INTERRUPT(code->m_jumpPosition);
             programCounter = code->m_jumpPosition;
             NEXT_INSTRUCTION();
         }
@@ -1813,6 +1841,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             if (result) {
                 ADD_PROGRAM_COUNTER(JumpIfNotFulfilled);
             } else {
+                CHECK_LOOP_INTERRUPT(code->m_jumpPosition);
                 programCounter = code->m_jumpPosition;
             }
             NEXT_INSTRUCTION();
@@ -1835,6 +1864,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             }
 
             if (result ^ code->m_shouldNegate) {
+                CHECK_LOOP_INTERRUPT(code->m_jumpPosition);
                 programCounter = code->m_jumpPosition;
             } else {
                 ADD_PROGRAM_COUNTER(JumpIfEqual);
@@ -1850,6 +1880,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             bool result = registerFile[code->m_registerIndex].toBoolean();
 
             if (result ^ code->m_shouldNegate) {
+                CHECK_LOOP_INTERRUPT(code->m_jumpPosition);
                 programCounter = code->m_jumpPosition;
             } else {
                 ADD_PROGRAM_COUNTER(JumpIfBoolean);
@@ -1865,6 +1896,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             bool result = registerFile[code->m_registerIndex].isUndefinedOrNull();
 
             if (result ^ code->m_shouldNegate) {
+                CHECK_LOOP_INTERRUPT(code->m_jumpPosition);
                 programCounter = code->m_jumpPosition;
             } else {
                 ADD_PROGRAM_COUNTER(JumpIfUndefinedOrNull);
@@ -2409,7 +2441,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             :
         {
             InitializeClass* code = (InitializeClass*)programCounter;
-            InterpreterSlowPath::initializeClassOperation(*state, code, registerFile);
+            InterpreterSlowPath::initializeClassOperation(*state, code, registerFile, byteCodeBlock);
             ADVANCE_AND_DISPATCH(InitializeClass);
         }
 
@@ -2577,6 +2609,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             }
             if (UNLIKELY(done)) {
                 record->m_done = true;
+                CHECK_LOOP_INTERRUPT(code->m_jumpPosition);
                 programCounter = code->m_jumpPosition;
             } else {
                 ADD_PROGRAM_COUNTER(IteratorNextValue);
@@ -3008,6 +3041,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
         {
             JumpIfTypeof* code = (JumpIfTypeof*)programCounter;
             if (matchesTypeof(registerFile[code->m_srcIndex], code->m_kind) == code->m_jumpIfMatch) {
+                CHECK_LOOP_INTERRUPT(code->m_jumpPosition);
                 programCounter = code->m_jumpPosition;
                 NEXT_INSTRUCTION();
             }
@@ -3075,6 +3109,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
             }
 
             // set programCounter
+            CHECK_EXECUTION_INTERRUPT();
             programCounter = reinterpret_cast<size_t>(byteCodeBlock->m_code.data());
 
             NEXT_INSTRUCTION();
@@ -3096,6 +3131,7 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
                 if (!prepared.thisValue.isEmpty()) {
                     state = prepared.state;
                     byteCodeBlock = prepared.byteCodeBlock;
+                    CHECK_EXECUTION_INTERRUPT();
                     programCounter = reinterpret_cast<size_t>(byteCodeBlock->m_code.data());
                     ASSERT(byteCodeBlock == calleeValue.asObject()->asScriptFunctionObject()->interpretedCodeBlock()->byteCodeBlock());
 
@@ -3114,6 +3150,9 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
 
                     // set this value
                     registerFile[byteCodeBlock->m_requiredOperandRegisterNumber] = prepared.thisValue;
+#if defined(ESCARGOT_V8_COMPAT)
+                    state->m_stackReceiver = registerFile + byteCodeBlock->m_requiredOperandRegisterNumber;
+#endif
 
                     // directly jump to the first bytecode of callee
                     NEXT_INSTRUCTION();
@@ -3264,6 +3303,8 @@ ATTRIBUTE_NO_JUMP_TABLES Value Interpreter::interpret(ExecutionState* state, Byt
     ASSERT_NOT_REACHED();
 
     return Value();
+#undef CHECK_EXECUTION_INTERRUPT
+#undef CHECK_LOOP_INTERRUPT
 #undef PUBLISH_PROGRAM_COUNTER
 #undef ADVANCE_AND_DISPATCH
 }
@@ -3979,7 +4020,7 @@ NEVER_INLINE void InterpreterSlowPath::deleteOperation(ExecutionState& state, Le
 
         bool result = obj->deleteOwnProperty(state, name);
         if (!result && state.inStrictMode())
-            Object::throwCannotDeleteError(state, name.toObjectStructurePropertyName(state));
+            obj->throwCannotDeleteError(state, name.toObjectStructurePropertyName(state));
         registerFile[code->m_dstIndex] = Value(result);
     }
 }
@@ -5511,7 +5552,7 @@ NEVER_INLINE InterpreterSlowPath::Continuation InterpreterSlowPath::tryOperation
     }
 }
 
-NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& state, InitializeClass* code, Value* registerFile)
+NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& state, InitializeClass* code, Value* registerFile, ByteCodeBlock* byteCodeBlock)
 {
     publishProgramCounter(state, code);
     if (code->m_stage == InitializeClass::CreateClass) {
@@ -5592,6 +5633,11 @@ NEVER_INLINE void InterpreterSlowPath::initializeClassOperation(ExecutionState& 
             }
         }
 
+#if defined(ESCARGOT_V8_COMPAT)
+        if (!code->m_codeBlock) {
+            constructor->interpretedCodeBlock()->script()->inheritClassCompileHints(byteCodeBlock->m_codeBlock->script(), code->m_classSrc);
+        }
+#endif
         constructor->asFunctionObject()->setFunctionPrototype(state, proto);
 
         // Perform CreateMethodProperty(proto, "constructor", F).
@@ -6162,6 +6208,12 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
                     arg = argv[0];
                 }
 
+#if defined(ESCARGOT_V8_COMPAT)
+                if (!argc && state.context()->vmInstance()->v8Data()) {
+                    registerFile[code->m_resultIndex] = state.context()->globalObject()->eval(state, arg);
+                    break;
+                }
+#endif
                 registerFile[code->m_resultIndex] = state.context()->globalObject()->evalLocal(state, arg, registerFile[code->m_receiverOrThisIndex],
                                                                                                byteCodeBlock->m_codeBlock->asInterpretedCodeBlock(),
                                                                                                code->m_inWithScope, code->m_isDirectEvalInParameterScope);
@@ -6301,17 +6353,20 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
     case CallComplexCase::Import: {
         // https://www.ecma-international.org/ecma-262/#sec-import-calls
         // Let referencingScriptOrModule be ! GetActiveScriptOrModule().
-        Script* referencingScriptOrModule = byteCodeBlock->m_codeBlock->script();
-
-        while (referencingScriptOrModule
-               && (referencingScriptOrModule->topCodeBlock()->isEvalCode()
-                   || referencingScriptOrModule->topCodeBlock()->isEvalCodeInFunction())) {
-            // Indirect eval can carry host data from the script that compiled it.
-            auto parent = referencingScriptOrModule->topCodeBlock()->parent();
-            if (!parent && referencingScriptOrModule->hostDefinedData()) {
+        Script* sourceScript = byteCodeBlock->m_codeBlock->script();
+        Optional<Script*> referencingScriptOrModule = sourceScript;
+        while (sourceScript->topCodeBlock()->isEvalCode() || sourceScript->topCodeBlock()->isEvalCodeInFunction()) {
+            Optional<InterpretedCodeBlock*> parent = sourceScript->topCodeBlock()->parent();
+            if (!parent && sourceScript->hostDefinedData())
+                break;
+            if (!parent) {
+                // Indirect eval has no platform referrer, but the generated
+                // script may still carry the caller's host import options.
+                referencingScriptOrModule = nullptr;
                 break;
             }
-            referencingScriptOrModule = parent ? parent->script() : nullptr;
+            sourceScript = parent->script();
+            referencingScriptOrModule = sourceScript;
         }
 
         // Let argRef be the result of evaluating AssignmentExpression.
@@ -6340,6 +6395,16 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
             break;
         }
 
+#if defined(ESCARGOT_V8_COMPAT)
+        // A V8 host resolves the import itself and supplies the resulting
+        // promise. Other platforms load a script for Escargot to evaluate.
+        auto imported = sourceScript->importDynamically(state, specifierString, moduleType);
+        if (imported) {
+            registerFile[code->m_resultIndex] = imported.value();
+            break;
+        }
+#endif
+
         // Perform ! HostImportModuleDynamically(referencingScriptOrModule, specifierString, promiseCapability).
         // + https://tc39.es/proposal-top-level-await/#sec-finishdynamicimport
         // Let stepsFulfilled be the steps of a CallDynamicImportResolved function as specified below.
@@ -6358,7 +6423,7 @@ NEVER_INLINE void InterpreterSlowPath::callFunctionComplexCase(ExecutionState& s
         innerPromiseCapability.m_promise->asPromiseObject()->then(state, onFulfilled, onRejected);
 
         Global::platform()->hostImportModuleDynamically(byteCodeBlock->m_codeBlock->context(),
-                                                        referencingScriptOrModule, specifierString, moduleType, innerPromiseCapability.m_promise->asPromiseObject());
+                                                        referencingScriptOrModule.unwrap(), specifierString, moduleType, innerPromiseCapability.m_promise->asPromiseObject());
 
         // Return promiseCapability.[[Promise]].
         registerFile[code->m_resultIndex] = promiseCapability.m_promise;
@@ -6514,6 +6579,13 @@ NEVER_INLINE void InterpreterSlowPath::executionPauseOperation(ExecutionState& s
             dstStateStore = &registerFile[code->m_awaitData.m_dstStateIndex];
         }
 
+        // The GC scans the whole register file while the function is suspended.
+        // Drop stale references without touching live operands or loop state.
+        if (code->m_firstUnusedOperand < code->m_operandEnd) {
+            ASSERT(code->m_operandEnd <= executionPauser->m_byteCodeBlock->m_requiredOperandRegisterNumber);
+            ASSERT(code->m_awaitData.m_awaitIndex < code->m_firstUnusedOperand || code->m_awaitData.m_awaitIndex >= code->m_operandEnd);
+            std::fill(registerFile + code->m_firstUnusedOperand, registerFile + code->m_operandEnd, Value());
+        }
         ScriptAsyncFunctionObject::awaitOperationBeforePause(state, executionPauser, awaitValue, executionPauser->sourceObject());
         ExecutionPauser::pause(state, awaitValue, tailDataPosition, tailDataLength, nextProgramCounter,
                                dstStore, dstStateStore, ExecutionPauser::PauseReason::Await);
@@ -7412,7 +7484,11 @@ NEVER_INLINE size_t InterpreterSlowPath::taggedTemplateOperation(ExecutionState&
         if (cache.size() <= code->m_fillCacheOperationData.m_cacheIndex) {
             cache.resize(code->m_fillCacheOperationData.m_cacheIndex + 1);
         }
-        cache[code->m_fillCacheOperationData.m_cacheIndex] = registerFile[code->m_fillCacheOperationData.m_registerIndex].asPointerValue()->asArrayObject();
+        auto* site = registerFile[code->m_fillCacheOperationData.m_registerIndex].asPointerValue()->asArrayObject();
+#if defined(ESCARGOT_V8_COMPAT)
+        site->ensureRareData()->m_isTemplateLiteral = true;
+#endif
+        cache[code->m_fillCacheOperationData.m_cacheIndex] = site;
         return programCounter + sizeof(TaggedTemplateOperation);
     }
 }

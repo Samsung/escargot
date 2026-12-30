@@ -25,6 +25,9 @@
 namespace Escargot {
 
 class ScriptFunctionObject : public FunctionObject {
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+#endif
     friend class Script;
     friend class Interpreter;
     friend class InterpreterSlowPath;

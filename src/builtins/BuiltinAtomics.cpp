@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
 #include "runtime/NativeFunctionObject.h"
@@ -27,6 +28,9 @@
 #include "runtime/BigInt.h"
 #include "runtime/Platform.h"
 #include "runtime/PromiseObject.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8HostHooks.h"
+#endif
 
 #include "util/Yield.h"
 
@@ -393,14 +397,23 @@ static Value doWait(ExecutionState& state, bool isAsync, const Value& typedArray
     if (!isAsync) {
         // Let B be AgentCanSuspend().
         // If B is false, throw a TypeError exception.
+#if defined(ESCARGOT_V8_COMPAT)
+        if (!state.context()->vmInstance()->allowAtomicsWait()) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Cannot suspend this thread");
+        }
+#endif
         if (!Global::platform()->canBlockExecution(state.context())) {
             ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Cannot suspend this thread");
         }
     }
-    // Let block be buffer.[[ArrayBufferData]].
-    // Let offset be typedArray.[[ByteOffset]].
-    // Let indexedPosition be (i × 4) + offset.
-    void* indexedPosition = reinterpret_cast<int32_t*>(buffer->data()) + i;
+#if defined(ESCARGOT_V8_COMPAT)
+    if (!isAsync) {
+        if (auto data = state.context()->vmInstance()->v8Data())
+            return V8HostHooks::atomicsWait(state, *data.value(), buffer, i, v, t);
+    }
+#endif
+    // ValidateAtomicAccess already includes the view offset and element size.
+    void* indexedPosition = buffer->data() + i;
     // Let WL be GetWaiterList(block, indexedPosition).
     auto WL = Global::waiter(indexedPosition);
 
@@ -416,6 +429,9 @@ static Value doWait(ExecutionState& state, bool isAsync, const Value& typedArray
         resultObject = new Object(state);
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    auto completion = isAsync ? V8HostHooks::asyncWaitCompletion(state) : std::function<void()>();
+#endif
     // Perform EnterCriticalSection(WL).
     WL->m_mutex.lock();
     // Let w be ! AtomicLoad(typedArray, i).
@@ -423,7 +439,7 @@ static Value doWait(ExecutionState& state, bool isAsync, const Value& typedArray
     ASSERT(arrayTypeName == TypedArrayType::Int32 || arrayTypeName == TypedArrayType::BigInt64);
     w = buffer->getValueFromBuffer(state, i, arrayTypeName);
     // If v is not equal to w, then
-    if (!v.equalsTo(state, w)) {
+    if (arrayTypeName == TypedArrayType::BigInt64 ? v.asBigInt()->toInt64() != w.asBigInt()->toInt64() : !v.equalsTo(state, w)) {
         // Perform LeaveCriticalSection(WL).
         WL->m_mutex.unlock();
         // If mode is sync, then
@@ -466,15 +482,17 @@ static Value doWait(ExecutionState& state, bool isAsync, const Value& typedArray
         auto waiterItem = std::shared_ptr<Global::WaiterItem>(new Global::WaiterItem(state.context(), WL, promiseCapability.m_promise));
         WL->m_waiterList.push_back(waiterItem);
         {
-            auto worker = [](double t, std::shared_ptr<Global::Waiter> WL, std::shared_ptr<Global::WaiterItem> waiterItem, Context* context) {
+            auto worker = [=](double t, std::shared_ptr<Global::Waiter> WL, std::shared_ptr<Global::WaiterItem> waiterItem, Context* context) {
                 bool notified = true;
                 {
                     std::unique_lock<std::mutex> ul(WL->m_mutex);
-                    if (t == std::numeric_limits<double>::infinity()) {
-                        waiterItem->m_conditionVariable.wait(ul, [&] { return waiterItem->m_notified || waiterItem->m_cancelled; });
-                    } else {
-                        notified = waiterItem->m_conditionVariable.wait_for(ul, std::chrono::milliseconds((int64_t)t), [&] { return waiterItem->m_notified || waiterItem->m_cancelled; });
-                    }
+                    auto ready = [&] { return waiterItem->m_notified || waiterItem->m_cancelled; };
+                    auto timeout = std::chrono::duration<double, std::milli>(t);
+                    using Clock = std::chrono::steady_clock;
+                    if (timeout >= Clock::time_point::max() - Clock::now())
+                        waiterItem->m_conditionVariable.wait(ul, ready);
+                    else
+                        notified = waiterItem->m_conditionVariable.wait_for(ul, timeout, ready);
                     WL->m_waiterList.erase(std::remove(WL->m_waiterList.begin(), WL->m_waiterList.end(), waiterItem), WL->m_waiterList.end());
                     if (waiterItem->m_cancelled) {
                         return;
@@ -498,6 +516,10 @@ static Value doWait(ExecutionState& state, bool isAsync, const Value& typedArray
                     }
                 }
                 Global::platform()->markJSJobFromAnotherThreadExists(context);
+#if defined(ESCARGOT_V8_COMPAT)
+                if (completion)
+                    completion();
+#endif
             };
             std::unique_lock<std::mutex> ul(state.context()->vmInstance()->asyncWaiterDataMutex());
             state.context()->vmInstance()->asyncWaiterData().push_back(std::make_tuple(state.context(), promiseCapability.m_promise, waiterItem, false,
@@ -533,6 +555,7 @@ static Value builtinAtomicsWait(ExecutionState& state, Value thisValue, size_t a
 
 static Value builtinAtomicsWaitAsync(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kAtomicsWaitAsync);
     return doWait(state, true, argv[0], argv[1], argv[2], argv[3]);
 }
 
@@ -557,7 +580,7 @@ static Value builtinAtomicsNotify(ExecutionState& state, Value thisValue, size_t
         c = std::max(intCount, 0.0);
     }
     // 5. Let block be buffer.[[ArrayBufferData]].
-    void* blockAddress = reinterpret_cast<int32_t*>(buffer->data()) + indexedPosition;
+    void* blockAddress = buffer->data() + indexedPosition;
     // 6. Let arrayTypeName be typedArray.[[TypedArrayName]].
     // 7. If IsSharedArrayBuffer(buffer) is false, return +0𝔽.
     if (!buffer->isSharedArrayBufferObject()) {

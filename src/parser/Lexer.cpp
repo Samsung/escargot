@@ -232,6 +232,20 @@ static ALWAYS_INLINE bool isIdentifierStart(char32_t ch)
     return isIdentifierStartSlow(ch);
 }
 
+bool EscargotLexer::isIdentifierName(String* text)
+{
+    if (!text->length()) {
+        return false;
+    }
+    for (size_t index = 0; index < text->length(); ++index) {
+        char16_t ch = text->charAt(index);
+        if (!(index ? isIdentifierPart(ch) : isIdentifierStart(ch))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static ALWAYS_INLINE bool isDecimalDigit(char16_t ch)
 {
     return (ch >= '0' && ch <= '9');
@@ -421,7 +435,7 @@ AtomicString keywordToString(::Escargot::Context* ctx, KeywordKind keyword)
     }
 }
 
-void ErrorHandler::throwError(size_t index, size_t line, size_t col, String* description, ErrorCode code)
+void ErrorHandler::throwError(size_t index, size_t line, size_t col, String* description, ErrorCode code, size_t length)
 {
     UTF16StringDataNonGCStd msg = u"Line ";
     const size_t bufferLength = 64;
@@ -448,6 +462,7 @@ void ErrorHandler::throwError(size_t index, size_t line, size_t col, String* des
 
     esprima::Error* error = new (NoGC) esprima::Error(new UTF16String(msg.data(), msg.length()));
     error->index = index;
+    error->length = length;
     error->lineNumber = line;
     error->column = col;
     error->description = description;
@@ -868,6 +883,24 @@ void Scanner::skipSingleLine()
 
 void Scanner::skipSingleLineComment(void)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    if (UNLIKELY(peekChar(index) == '#' && index >= 2 && peekChar(index - 2) == '/' && peekChar(index - 1) == '/'
+                 && isWhiteSpace(peekChar(index + 1)))) {
+        size_t offset = index + 2;
+        auto matches = [&](const char* name) {
+            size_t cursor = offset;
+            while (*name) {
+                if (peekChar(cursor++) != *name++)
+                    return false;
+            }
+            return true;
+        };
+        if ((!compileHintComments || offset > compileHintComments->offset)
+            && (matches("allFunctionsCalledOnLoad") || matches("functionsCalledOnLoad="))) {
+            compileHintComments = new V8CompileHintComment(offset, compileHintComments);
+        }
+    }
+#endif
     while (!this->eof()) {
         char16_t ch = this->peekCharWithoutEOF();
         ++this->index;

@@ -113,8 +113,6 @@ void Global::finalize()
 {
     RELEASE_ASSERT(inited);
 
-    Global::finalizeGC();
-
 #if defined(ENABLE_THREADING)
     // ThreadLocal::finalize has cancelled and joined asynchronous workers.
     std::lock_guard<std::mutex> guard(g_waiterMutex);

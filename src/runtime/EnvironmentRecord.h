@@ -407,6 +407,9 @@ public:
 
 template <const bool onHeap>
 class DeclarativeEnvironmentRecordIndexedImpl : public DeclarativeEnvironmentRecord {
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+#endif
     friend class DebuggerDevtools;
 
 public:
@@ -589,6 +592,9 @@ public:
 // NOTE
 // DeclarativeEnvironmentRecordNotIndexed record does not create binding self likes FunctionEnvironmentRecord
 class DeclarativeEnvironmentRecordNotIndexed : public DeclarativeEnvironmentRecord {
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+#endif
 #ifdef ESCARGOT_DEBUGGER
     friend class DebuggerEscargot;
     friend class DebuggerDevtools;
@@ -937,12 +943,12 @@ public:
         ASSERT_UNREACHABLE();
     }
 
-#ifdef ESCARGOT_DEBUGGER
+#if defined(ESCARGOT_DEBUGGER) || defined(ESCARGOT_V8_COMPAT)
     virtual IdentifierRecordVector* getRecordVector()
     {
         return NULL;
     }
-#endif /* ESCARGOT_DEBUGGER */
+#endif
 
 private:
     // ArgumentsObject is constructed on EnsureArgumentsObject opcode
@@ -1224,12 +1230,12 @@ public:
         return EnvironmentRecord::BindingSlot(this, SIZE_MAX, false);
     }
 
-#ifdef ESCARGOT_DEBUGGER
+#if defined(ESCARGOT_DEBUGGER) || defined(ESCARGOT_V8_COMPAT)
     virtual IdentifierRecordVector* getRecordVector() override
     {
         return &m_recordVector;
     }
-#endif /* ESCARGOT_DEBUGGER */
+#endif
 
     virtual void createBinding(ExecutionState& state, const AtomicString& name, bool canDelete = false, bool isMutable = true, bool isVarDeclaration = true, Optional<InterpretedCodeBlock*> relatedCodeBlock = nullptr) override;
     virtual EnvironmentRecord::GetBindingValueResult getBindingValue(ExecutionState& state, const AtomicString& name) override;
@@ -1253,6 +1259,9 @@ public:
 };
 
 class ModuleEnvironmentRecord : public DeclarativeEnvironmentRecord {
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+#endif
 #ifdef ESCARGOT_DEBUGGER
     friend class DebuggerEscargot;
     friend class DebuggerDevtools;

@@ -203,6 +203,10 @@ void WeakMapObject::addToHashIndex(size_t storageIndex)
 
 WeakMapObject::WeakMapObjectDataItem* WeakMapObject::insertNew(PointerValue* key, const Value& value)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    if (key->isObject())
+        key->asObject()->retainApiWrapper();
+#endif
     if (!m_hashIndex) {
         for (size_t i = 0; i < m_storage.size(); i++) {
             if (!m_storage[i]->key) {

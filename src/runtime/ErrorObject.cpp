@@ -19,6 +19,9 @@
 
 #include "Escargot.h"
 #include "ErrorObject.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8ErrorStack.h"
+#endif
 #include "heap/Heap.h"
 #include "Context.h"
 #include "SandBox.h"
@@ -218,15 +221,20 @@ ErrorObject::ErrorObject(ExecutionState& state, Object* proto, String* errorMess
     }
 
 #if defined(ENABLE_EXTENDED_API)
-    if (UNLIKELY(triggerCallback)) {
-        ASSERT(context->vmInstance()->isErrorCreationCallbackRegistered());
-        // trigger ErrorCreationCallback
+    if (UNLIKELY(triggerCallback && context->vmInstance()->isErrorCreationCallbackRegistered())) {
         context->vmInstance()->triggerErrorCreationCallback(state, this);
         if (this->hasOwnProperty(state, ObjectPropertyName(context->staticStrings().stack))) {
             // if ErrorCreationCallback is registered and this callback already inserts `stack` property for the created ErrorObject,
             // we just ignore adding `stack` data here
             return;
         }
+    }
+#endif
+
+#if defined(ESCARGOT_V8_COMPAT)
+    if (context->vmInstance()->v8Data()) {
+        V8ErrorStack::install(state, this);
+        return;
     }
 #endif
 

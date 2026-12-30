@@ -158,6 +158,11 @@ void MapObject::buildOrRebuildHashIndex()
 
 void MapObject::addToHashIndex(size_t storageIndex, size_t hash)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    Value key = m_storage[storageIndex].first;
+    if (key.isObject())
+        key.asObject()->retainApiWrapper();
+#endif
     if (!m_hashIndex) {
         return;
     }

@@ -3062,6 +3062,8 @@ public:
     }
 
     Reason m_reason;
+    ByteCodeRegisterIndex m_firstUnusedOperand = 0;
+    ByteCodeRegisterIndex m_operandEnd = 0;
     union {
         ExecutionPauseYieldData m_yieldData;
         ExecutionPauseAwaitData m_awaitData;
@@ -4134,12 +4136,11 @@ public:
         return m_code.size();
     }
 
-    // adds m_code.size() to VMInstance::compiledByteCodeSize(); the disclaim
-    // callback subtracts the same amount (m_code never changes after generation,
-    // so nothing needs to be remembered). literal data and inline cache memory
-    // are intentionally not counted — they can grow at runtime, which would
-    // break the add/subtract symmetry
+    // Register instruction bytes and retained native capacity separately.
+    // The disclaim callback subtracts both; lazy source-location storage is
+    // added when created. GC-managed literals and inline caches are separate.
     void accountCompiledByteCodeSize();
+    size_t nativeStorageSize() const;
 
     bool needsExtendedExecutionState() const
     {

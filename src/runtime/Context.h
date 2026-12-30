@@ -32,6 +32,7 @@
 namespace Escargot {
 
 class VMInstance;
+class JobQueue;
 class ScriptParser;
 class ObjectStructure;
 class ControlFlowRecord;
@@ -89,6 +90,11 @@ class Context : public gc {
     friend class SandBox;
     friend struct OpcodeTable;
     friend class ContextRef;
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+    friend class V8HostHooks;
+    friend class JobQueueRef;
+#endif
     friend class VirtualIdDisabler;
 #if defined(ENABLE_CODE_CACHE)
     friend class CodeCacheWriter;
@@ -313,6 +319,21 @@ public:
         return m_defaultPrivateMemberStructure;
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    Optional<JobQueue*> microtaskQueue() const { return m_microtaskQueue; }
+    using ScriptAbortCallback = void (*)(class ContextRef*);
+    Optional<ScriptAbortCallback> scriptAbortCallback() const { return m_scriptAbortCallback; }
+#endif
+
+    bool useV8SourcePositions() const
+    {
+#if defined(ESCARGOT_V8_COMPAT)
+        return m_v8SourcePositions;
+#else
+        return false;
+#endif
+    }
+
     GlobalObject* globalObject()
     {
         return m_globalObject;
@@ -458,6 +479,12 @@ private:
     RegExpLegacyFeatures m_regexpLegacyFeatures;
 
     InstantiatedFunctionObjects m_instantiatedFunctionObjects;
+#if defined(ESCARGOT_V8_COMPAT)
+    Optional<struct V8ContextData*> m_embedderData;
+    bool m_v8SourcePositions = false;
+    Optional<JobQueue*> m_microtaskQueue;
+    Optional<ScriptAbortCallback> m_scriptAbortCallback;
+#endif
 
 #ifdef ESCARGOT_DEBUGGER
     // debugger support

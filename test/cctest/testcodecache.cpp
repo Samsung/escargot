@@ -2,6 +2,7 @@
 
 #if defined(ENABLE_CODE_CACHE)
 #include "codecache/CodeCacheReaderWriter.h"
+#include "parser/Script.h"
 #include "runtime/Context.h"
 #include "runtime/ThreadLocal.h"
 #include "runtime/VMInstance.h"
@@ -109,5 +110,79 @@ TEST(CodeCacheReader, TruncatedRecordAndShortFile)
     rewind(file.get());
     EXPECT_FALSE(reader.loadData(file.get(), recordSize + 1));
     EXPECT_EQ(reader.bufferIndex(), 0u);
+}
+
+TEST(CodeCacheReader, FunctionSourcePositionsRejectBeforeNarrowing)
+{
+    auto* instance = new VMInstance();
+    auto* context = new Context(instance);
+    auto* source = ScriptSource::createFromASCII("1;", 2);
+    auto* script = new Script(String::emptyString(), source, nullptr, 0, false);
+    CacheStringTable strings;
+    strings.initAdd(AtomicString());
+    struct InvalidPosition {
+        size_t start, end, line, column;
+        const char* error;
+    };
+    const InvalidPosition cases[] = {
+        { 2, 1, 1, 1, "invalid function source range" },
+        { 0, 3, 1, 1, "invalid function source range" },
+        { 0, SIZE_MAX, 1, 1, "invalid function source range" },
+#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+        { 0, 2, UINT32_MAX, 1, "function source position out of range" },
+        { 0, 2, 1, UINT32_MAX, "function source position out of range" },
+        { 0, 2, size_t(UINT32_MAX) + 1, 1, "function source position out of range" },
+#endif
+    };
+    for (const auto& entry : cases) {
+        std::unique_ptr<FILE, int (*)(FILE*)> file(tmpfile(), fclose);
+        ASSERT_NE(file.get(), nullptr);
+        const bool hasRareData = false;
+        // Range, parent, child/parameter/identifier/block counts, function name.
+        const size_t prefix[] = { entry.start, entry.end, SIZE_MAX, 0, 0, 0, 0, 0 };
+        const ExtendedNodeLOC location(entry.line, entry.column, entry.start);
+        ASSERT_EQ(fwrite(&hasRareData, sizeof(hasRareData), 1, file.get()), 1u);
+        ASSERT_EQ(fwrite(prefix, sizeof(prefix), 1, file.get()), 1u);
+        ASSERT_EQ(fwrite(&location, sizeof(location), 1, file.get()), 1u);
+        rewind(file.get());
+        CodeCacheReader reader;
+        reader.setStringTable(&strings);
+        ASSERT_TRUE(reader.loadData(file.get(), sizeof(hasRareData) + sizeof(prefix) + sizeof(location)));
+        size_t parentIndex;
+        GCDisabler disableGC;
+        try {
+            reader.loadInterpretedCodeBlock(context, script, parentIndex);
+            ADD_FAILURE() << "Invalid source position was accepted";
+        } catch (const CodeCacheReader::Error& error) {
+            EXPECT_EQ(error.message, entry.error);
+        }
+    }
+}
+TEST(CodeCacheReader, ChildCodeBlockIndexesRejectBeforeNarrowing)
+{
+    auto* instance = new VMInstance();
+    auto* context = new Context(instance);
+    auto* source = ScriptSource::createFromASCII("1;", 2);
+    auto* script = new Script(String::emptyString(), source, nullptr, 0, false);
+    CacheStringTable strings;
+    strings.initAdd(AtomicString());
+    std::unique_ptr<FILE, int (*)(FILE*)> file(tmpfile(), fclose);
+    ASSERT_NE(file.get(), nullptr);
+    const bool hasRareData = false;
+    const size_t prefix[] = { 0, 2, SIZE_MAX, 1, InterpretedCodeBlockVector::maximumSize() + 1 };
+    ASSERT_EQ(fwrite(&hasRareData, sizeof(hasRareData), 1, file.get()), 1u);
+    ASSERT_EQ(fwrite(prefix, sizeof(prefix), 1, file.get()), 1u);
+    rewind(file.get());
+    CodeCacheReader reader;
+    reader.setStringTable(&strings);
+    ASSERT_TRUE(reader.loadData(file.get(), sizeof(hasRareData) + sizeof(prefix)));
+    size_t parentIndex;
+    GCDisabler disableGC;
+    try {
+        reader.loadInterpretedCodeBlock(context, script, parentIndex);
+        ADD_FAILURE() << "Unrepresentable child index was accepted";
+    } catch (const CodeCacheReader::Error& error) {
+        EXPECT_EQ(error.message, "child code-block index out of range");
+    }
 }
 #endif

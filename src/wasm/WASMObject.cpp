@@ -23,6 +23,9 @@
 #include "wasm.h"
 #include "heap/Heap.h"
 #include "runtime/Context.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/VMInstance.h"
+#endif
 #include "runtime/ThreadLocal.h"
 #include "runtime/Object.h"
 #include "runtime/ArrayBufferObject.h"
@@ -77,6 +80,7 @@ WASMModuleObject::WASMModuleObject(ExecutionState& state, Object* proto, wasm_mo
     addFinalizer([](PointerValue* obj, void* data) {
         WASMModuleObject* self = (WASMModuleObject*)obj;
         wasm_module_delete(self->module());
+        self->source.reset();
     },
                  nullptr);
 }
@@ -157,6 +161,10 @@ WASMMemoryObject::WASMMemoryObject(ExecutionState& state, Object* proto, wasm_me
     , m_buffer(buffer)
 {
     ASSERT(!!m_memory && !!m_buffer);
+#if defined(ESCARGOT_V8_COMPAT)
+    if (state.context()->vmInstance()->v8Data())
+        buffer->setWasmMemoryOwner(this);
+#endif
 
     addFinalizer([](PointerValue* obj, void* data) {
         WASMMemoryObject* self = (WASMMemoryObject*)obj;
@@ -282,11 +290,19 @@ void WASMMemoryObject::refreshBuffer(ExecutionState& state)
     bool isShared = m_buffer->isSharedArrayBufferObject();
     if (!isShared) {
         m_buffer->asArrayBufferObject()->detachArrayBuffer();
+#if defined(ESCARGOT_V8_COMPAT)
+        if (m_buffer->isWasmMemoryBuffer())
+            m_buffer->setDetachKey(Value());
+#endif
     }
 
     // Let newBuffer be the result of creating a fixed length memory buffer from memaddr.
     // Set memory.[[BufferObject]] to newBuffer.
     setBuffer(createFixedLengthMemoryBuffer(state, m_memory, isShared));
+#if defined(ESCARGOT_V8_COMPAT)
+    if (state.context()->vmInstance()->v8Data())
+        m_buffer->setWasmMemoryOwner(this);
+#endif
 }
 
 WASMTableObject::WASMTableObject(ExecutionState& state, wasm_table_t* table)

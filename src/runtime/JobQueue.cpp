@@ -52,6 +52,18 @@ void JobQueue::moveJobsFromFinalizers()
     }
 }
 
+#if defined(ESCARGOT_V8_COMPAT)
+void JobQueue::discardMicrotasks()
+{
+    size_t kept = 0;
+    for (Job* job : m_jobs) {
+        if (!job->isMicrotask())
+            m_jobs[kept++] = job;
+    }
+    m_jobs.resize(kept);
+}
+#endif
+
 void JobQueue::clearJobRelatedWithSpecificContext(Context* context)
 {
     moveJobsFromFinalizers();

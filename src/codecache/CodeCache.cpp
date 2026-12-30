@@ -758,6 +758,7 @@ InterpretedCodeBlock* CodeCache::loadCodeBlockTree(Context* context, Script* scr
     }
 
     ASSERT(GC_is_disabled());
+    InterpretedCodeBlock::MetadataSharingScope metadataSharing;
     // temporal vector to keep the loaded InterpretedCodeBlock (GC is already disabled)
     std::vector<InterpretedCodeBlock*> tempCodeBlockVector;
     std::vector<size_t> parentIndices;
@@ -769,6 +770,7 @@ InterpretedCodeBlock* CodeCache::loadCodeBlockTree(Context* context, Script* scr
     for (size_t i = 0; i < nodeCount; i++) {
         size_t parentIndex;
         InterpretedCodeBlock* codeBlock = m_cacheReader->loadInterpretedCodeBlock(context, script, parentIndex);
+        codeBlock->shareMetadata();
         tempCodeBlockVector.push_back(codeBlock);
         parentIndices.push_back(parentIndex);
 
@@ -792,9 +794,11 @@ InterpretedCodeBlock* CodeCache::loadCodeBlockTree(Context* context, Script* scr
 
         if (codeBlock->hasChildren()) {
             for (size_t j = 0; j < codeBlock->children().size(); j++) {
-                size_t childIndex = (size_t)codeBlock->children()[j];
-                ASSERT(childIndex < tempCodeBlockVector.size());
-                codeBlock->children()[j] = tempCodeBlockVector[childIndex];
+                size_t childIndex = codeBlock->children().serializedIndex(j);
+                if (childIndex >= tempCodeBlockVector.size()) {
+                    throw CodeCacheReader::Error("child code-block index out of range");
+                }
+                codeBlock->children().set(j, tempCodeBlockVector[childIndex]);
             }
         }
     }

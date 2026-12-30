@@ -19,6 +19,9 @@
 
 #include "Escargot.h"
 #include "runtime/JSON.h"
+#if defined(ESCARGOT_V8_COMPAT)
+#include "runtime/V8HostHooks.h"
+#endif
 #include "runtime/Context.h"
 #include "runtime/StringObject.h"
 #include "runtime/StringView.h"
@@ -1320,6 +1323,9 @@ Value JSON::parse(ExecutionState& state, Value text, Value reviver)
 {
     // 1, 2, 3
     String* JText = text.toString(state);
+#if defined(ESCARGOT_V8_COMPAT)
+    V8HostHooks::AllocationSection allocationSection(state);
+#endif
     const size_t len = JText->length();
     auto accessData = JText->bufferAccessData();
 
@@ -1409,7 +1415,16 @@ static bool builtinJSONStringifyStr(ExecutionState& state, Value key, Object* ho
     CHECK_STACK_OVERFLOW(state);
     Value value = holder->get(state, ObjectPropertyName(state, key)).value(state, holder);
     if (value.isObject() || value.isBigInt()) {
-        Value toJson = Object::getV(state, value, ObjectPropertyName(state, strings->toJSON));
+        ObjectPropertyName toJsonName(state, strings->toJSON);
+#if defined(ESCARGOT_V8_COMPAT)
+        // The host's toJSON lookup skips API interceptors. Ordinary
+        // accessors still run with the object as the receiver.
+        Value toJson = value.isObject() && !value.asObject()->isProxyObject() && !value.asObject()->isGlobalObjectProxyObject()
+            ? value.asObject()->ordinaryGet<true>(state, toJsonName, value).value(state, value)
+            : Object::getV(state, value, toJsonName);
+#else
+        Value toJson = Object::getV(state, value, toJsonName);
+#endif
         if (toJson.isCallable()) {
             Value arguments[] = { key.toString(state) };
             value = Object::call(state, toJson, value, 1, arguments);

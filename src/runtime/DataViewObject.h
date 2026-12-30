@@ -46,14 +46,14 @@ public:
 
     void throwTypeErrorIfDetached(ExecutionState& state)
     {
-        if (UNLIKELY(rawBuffer() == nullptr)) {
+        if (UNLIKELY(isOutOfBounds())) {
             ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().DataView.string(), false, String::emptyString(), ErrorObject::Messages::GlobalObject_DetachedBuffer);
         }
     }
 
     virtual void updateBufferCallback(void* bufferStartAddress) override
     {
-        if (buffer() && buffer()->byteLength() < byteLength()) {
+        if (buffer() && !buffer()->isSharedArrayBufferObject() && buffer()->byteLength() < byteLength()) {
             bufferStartAddress = nullptr;
         }
         ArrayBufferView::updateBufferCallback(bufferStartAddress);

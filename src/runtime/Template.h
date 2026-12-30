@@ -69,7 +69,7 @@ class Template : public gc {
 public:
     void set(const Value& propertyName, const TemplateData& data, bool isWritable, bool isEnumerable, bool isConfigurable);
     void setAccessorProperty(const Value& propertyName, Optional<FunctionTemplate*> getter, Optional<FunctionTemplate*> setter, bool isEnumerable, bool isConfigurable);
-    void setNativeDataAccessorProperty(const Value& propertyName, ObjectPropertyNativeGetterSetterData* nativeGetterSetterData, void* privateData);
+    void setNativeDataAccessorProperty(const Value& propertyName, ObjectPropertyNativeGetterSetterData* nativeGetterSetterData, void* privateData, bool prepend = false);
 
     bool has(const Value& propertyName);
     // return true if removed
@@ -84,6 +84,11 @@ public:
         return m_instanceExtraData;
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    struct InstanceInitializer : public gc {
+        virtual void initialize(Context* context, Object* receiver) = 0;
+    };
+#endif
     virtual Object* instantiate(Context* ctx) = 0;
     bool didInstantiate() const
     {
@@ -125,9 +130,9 @@ protected:
     };
 
     void addNativeDataAccessorProperties(Template* other);
-    CachedObjectStructure constructObjectStructure(Context* ctx, ObjectStructureItem* baseItems, size_t baseItemCount);
+    CachedObjectStructure constructObjectStructure(Context* ctx, ObjectStructureItem* baseItems, size_t baseItemCount, bool preferTransition = false);
     void constructObjectPropertyValues(Context* ctx, const BasePropertyValue* baseItems, size_t baseItemCount, ObjectPropertyValueVector& objectPropertyValues);
-    void postProcessing(Object* instantiatedObject);
+    void postProcessing(Context* ctx, Object* instantiatedObject);
 
     Template()
         : m_instanceExtraData(nullptr)
@@ -141,6 +146,9 @@ protected:
     {
         GC_set_bit(desc, GC_WORD_OFFSET(Template, m_properties));
         GC_set_bit(desc, GC_WORD_OFFSET(Template, m_instanceExtraData));
+#if defined(ESCARGOT_V8_COMPAT)
+        GC_set_bit(desc, GC_WORD_OFFSET(Template, m_initializer));
+#endif
         GC_set_bit(desc, GC_WORD_OFFSET(Template, m_cachedObjectStructure.m_objectStructure));
     }
 
@@ -204,13 +212,14 @@ protected:
             m_propertyData = m_propertyData | (attr << 4);
         }
 
-        TemplatePropertyData(ObjectPropertyNativeGetterSetterData* nativeGetterSetterData, void* privateData)
+        TemplatePropertyData(ObjectPropertyNativeGetterSetterData* nativeGetterSetterData, void* privateData, bool prepend)
         {
             m_nativeAccessorData.m_nativeGetterSetterData = nativeGetterSetterData;
             m_nativeAccessorData.m_privateData = privateData;
 
             m_propertyData = 1;
             m_propertyData = m_propertyData | (PropertyNativeAccessorData << 1);
+            m_propertyData |= prepend ? PrependBit : 0;
             m_propertyData = m_propertyData | (nativeGetterSetterData->m_presentAttributes << 4);
         }
 
@@ -225,6 +234,11 @@ protected:
         PropertyType propertyType() const
         {
             return (PropertyType)((m_propertyData >> 1) & 0x3);
+        }
+
+        bool isPrepended() const
+        {
+            return m_propertyData & PrependBit;
         }
 
         ObjectStructurePropertyDescriptor::PresentAttribute presentAttributes() const
@@ -263,6 +277,8 @@ protected:
         }
 
     protected:
+        // Bits 1 and 2 encode the kind. Attributes start at bit 4.
+        static constexpr size_t PrependBit = 1u << 3;
         size_t m_propertyData;
 
         union {
@@ -279,6 +295,10 @@ protected:
 
     // internally, property name is stored as ObjectStructurePropertyName because it only requires the size of `size_t` (4 or 8 bytes) which is memory-efficient
     Vector<std::pair<ObjectStructurePropertyName, TemplatePropertyData>, GCUtil::gc_malloc_allocator<std::pair<ObjectStructurePropertyName, TemplatePropertyData>>> m_properties;
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+    Optional<InstanceInitializer*> m_initializer;
+#endif
     void* m_instanceExtraData;
     CachedObjectStructure m_cachedObjectStructure;
 };

@@ -63,11 +63,16 @@ void Template::setAccessorProperty(const Value& propertyName, Optional<FunctionT
     m_properties.pushBack(std::make_pair(ObjectStructurePropertyName(propertyName), TemplatePropertyData(getter, setter, isEnumerable, isConfigurable)));
 }
 
-void Template::setNativeDataAccessorProperty(const Value& propertyName, ObjectPropertyNativeGetterSetterData* nativeGetterSetterData, void* privateData)
+void Template::setNativeDataAccessorProperty(const Value& propertyName, ObjectPropertyNativeGetterSetterData* nativeGetterSetterData, void* privateData, bool prepend)
 {
     ASSERT(m_cachedObjectStructure.m_objectStructure == nullptr);
     remove(propertyName);
-    m_properties.pushBack(std::make_pair(ObjectStructurePropertyName(propertyName), TemplatePropertyData(nativeGetterSetterData, privateData)));
+    auto property = std::make_pair(ObjectStructurePropertyName(propertyName), TemplatePropertyData(nativeGetterSetterData, privateData, prepend));
+    if (prepend && m_properties.size()) {
+        m_properties.insert(0, property);
+    } else {
+        m_properties.pushBack(property);
+    }
 }
 
 void Template::addNativeDataAccessorProperties(Template* other)
@@ -77,6 +82,11 @@ void Template::addNativeDataAccessorProperties(Template* other)
     ASSERT(this->isObjectTemplate() && other->isObjectTemplate());
 
     auto& fromProperties = other->m_properties;
+    // Inherited prepended accessors follow the child's own accessors.
+    size_t insertionPoint = 0;
+    while (insertionPoint < m_properties.size() && m_properties[insertionPoint].second.isPrepended()) {
+        ++insertionPoint;
+    }
 
     for (size_t i = 0; i < fromProperties.size(); i++) {
         auto type = fromProperties[i].second.propertyType();
@@ -90,13 +100,18 @@ void Template::addNativeDataAccessorProperties(Template* other)
                 }
             }
             if (!isOverriding) {
-                m_properties.pushBack(std::make_pair(fromProperties[i].first, fromProperties[i].second));
+                size_t index = fromProperties[i].second.isPrepended() ? insertionPoint++ : m_properties.size();
+                if (index == m_properties.size()) {
+                    m_properties.pushBack(fromProperties[i]);
+                } else {
+                    m_properties.insert(index, fromProperties[i]);
+                }
             }
         }
     }
 }
 
-Template::CachedObjectStructure Template::constructObjectStructure(Context* ctx, ObjectStructureItem* baseItems, size_t baseItemCount)
+Template::CachedObjectStructure Template::constructObjectStructure(Context* ctx, ObjectStructureItem* baseItems, size_t baseItemCount, bool preferTransition)
 {
     size_t propertyCount = m_properties.size() + baseItemCount;
     ObjectStructureItemTightVector structureItemVector;
@@ -135,7 +150,7 @@ Template::CachedObjectStructure Template::constructObjectStructure(Context* ctx,
     }
 
     CachedObjectStructure s;
-    s.m_objectStructure = ObjectStructure::create(ctx, std::move(structureItemVector));
+    s.m_objectStructure = ObjectStructure::create(ctx, std::move(structureItemVector), preferTransition);
     s.m_objectStructure->markReferencedByInlineCache();
     s.m_inlineCacheable = isInlineCacheable;
     return s;
@@ -188,7 +203,7 @@ void Template::constructObjectPropertyValues(Context* ctx, const BasePropertyVal
     }
 }
 
-void Template::postProcessing(Object* instantiatedObject)
+void Template::postProcessing(Context* ctx, Object* instantiatedObject)
 {
     if (m_instanceExtraData) {
         instantiatedObject->setExtraData(m_instanceExtraData);
@@ -197,6 +212,10 @@ void Template::postProcessing(Object* instantiatedObject)
     if (!m_cachedObjectStructure.m_inlineCacheable) {
         instantiatedObject->markAsNonInlineCachable();
     }
+#if defined(ESCARGOT_V8_COMPAT)
+    if (m_initializer)
+        m_initializer->initialize(ctx, instantiatedObject);
+#endif
 }
 } // namespace Escargot
 

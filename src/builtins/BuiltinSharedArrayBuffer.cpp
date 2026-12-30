@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -40,16 +41,22 @@ static Value builtinSharedArrayBufferConstructor(ExecutionState& state, Value th
         ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().SharedArrayBuffer.string(), false, String::emptyString(), ErrorObject::Messages::GlobalObject_FirstArgumentInvalidLength);
     }
 
-    Optional<uint64_t> maxByteLength;
     // Let requestedMaxByteLength be ? GetArrayBufferMaxByteLengthOption(options).
+    Value maxLengthValue;
     if (UNLIKELY((argc > 1) && argv[1].isObject())) {
         Object* options = argv[1].asObject();
-        Value maxLengthValue = options->get(state, ObjectPropertyName(state.context()->staticStrings().maxByteLength)).value(state, options);
-        if (!maxLengthValue.isUndefined()) {
-            maxByteLength = maxLengthValue.toIndex(state);
-            if (UNLIKELY((maxByteLength.value() == Value::InvalidIndexValue) || (byteLength > maxByteLength.value()))) {
-                ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().SharedArrayBuffer.string(), false, String::emptyString(), ErrorObject::Messages::GlobalObject_InvalidArrayLength);
-            }
+        maxLengthValue = options->get(state, ObjectPropertyName(state.context()->staticStrings().maxByteLength)).value(state, options);
+    }
+#if defined(ESCARGOT_V8_COMPAT)
+    if (!maxLengthValue.isUndefined())
+        ESCARGOT_COUNT_FEATURE(state, kGrowableSharedArrayBuffer);
+    ESCARGOT_COUNT_FEATURE(state, kSharedArrayBufferConstructed);
+#endif
+    Optional<uint64_t> maxByteLength;
+    if (!maxLengthValue.isUndefined()) {
+        maxByteLength = maxLengthValue.toIndex(state);
+        if (UNLIKELY((maxByteLength.value() == Value::InvalidIndexValue) || (byteLength > maxByteLength.value()))) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().SharedArrayBuffer.string(), false, String::emptyString(), ErrorObject::Messages::GlobalObject_InvalidArrayLength);
         }
     }
 
@@ -98,11 +105,13 @@ static Value builtinSharedArrayBufferGrow(ExecutionState& state, Value thisValue
     // Let newByteLength to ? ToIntegerOrInfinity(newLength).
     auto newByteLength = argv[0].toInteger(state);
 
-    if ((newByteLength < O->byteLength()) || (newByteLength > O->maxByteLength())) {
+    // Growable shared buffers reserve their maximum capacity up front.
+    // Growth publishes a new length without changing the buffer address.
+    if (newByteLength < 0 || newByteLength > O->maxByteLength()
+        || !O->backingStore()->sharedDataBlockInfo()->tryGrow(static_cast<size_t>(newByteLength))) {
         ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, state.context()->staticStrings().SharedArrayBuffer.string(), true, state.context()->staticStrings().grow.string(), ErrorObject::Messages::GlobalObject_FirstArgumentInvalidLength);
     }
 
-    O->backingStore()->resize(static_cast<size_t>(newByteLength));
     return Value();
 }
 

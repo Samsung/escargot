@@ -44,7 +44,13 @@ public:
             isSlowMode = isSlowMode || isLeftBindingAffectedByRightExpression();
         }
 
-        size_t rightRegister = dstRegister;
+        // An outer assignment may pass a variable slot as the result register.
+        // Destructuring must return its original RHS even if a target writes
+        // that slot, as in result = ({ value: result } = source).
+        bool preservePatternResult = (m_left->type() == ASTNodeType::ObjectPattern
+                                      || m_left->type() == ASTNodeType::ArrayPattern)
+            && dstRegister >= REGULAR_REGISTER_LIMIT;
+        size_t rightRegister = preservePatternResult ? context->getRegister() : dstRegister;
 
         if (isSlowMode) {
             bool oldCanSkipCopyToRegister = context->m_canSkipCopyToRegister;
@@ -64,6 +70,10 @@ public:
             m_left->generateResolveAddressByteCode(codeBlock, context);
             m_right->generateExpressionByteCode(codeBlock, context, rightRegister);
             m_left->generateStoreByteCode(codeBlock, context, rightRegister, false);
+        }
+        if (preservePatternResult) {
+            codeBlock->pushCode(Move(ByteCodeLOC(m_loc.index), rightRegister, dstRegister), context, m_loc.index);
+            context->giveUpRegister();
         }
     }
 

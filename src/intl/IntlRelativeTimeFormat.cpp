@@ -54,7 +54,7 @@ void* IntlRelativeTimeFormatObject::operator new(size_t size)
     }
     return Heap::mallocCompressedFinalized(Heap::CompressedType::IntlRelativeTimeFormatObject, size, intlRelativeTimeFormatClear);
 #else
-    constexpr static GC_finalizer_closure data = { intlRelativeTimeFormatClear, nullptr };
+    constexpr static GC_finalizer_closure data = { intlRelativeTimeFormatClear };
     return GC_finalized_malloc(size, &data);
 #endif
 }

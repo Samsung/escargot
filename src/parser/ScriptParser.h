@@ -50,6 +50,10 @@ public:
         ErrorCode parseErrorCode;
         String* parseErrorMessage;
 
+        size_t errorIndex = SIZE_MAX;
+        size_t errorLength = 0;
+        size_t errorLine = 0;
+
         InitializeScriptResult();
         Script* scriptThrowsExceptionIfParseError(ExecutionState& state);
     };

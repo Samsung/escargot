@@ -31,9 +31,16 @@ namespace Escargot {
 class WASMOperations {
 public:
     static Value copyStableBufferBytes(ExecutionState& state, Value source);
+    enum class CompileMode { Sync,
+                             Async,
+                             Streaming };
+    static Optional<wasm_module_t*> createModule(ExecutionState& state, const uint8_t* bytes, size_t size, CompileMode mode);
     static Value compileModule(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget);
-    static Object* asyncCompileModule(ExecutionState& state, Value source);
+    enum CompilationTarget { Standalone,
+                             ForInstantiation };
+    static Object* asyncCompileModule(ExecutionState& state, Value source, CompilationTarget target = Standalone);
 
+    static Value createInstance(ExecutionState& state, wasm_module_t* module, wasm_extern_vec_t& imports, Optional<Object*> newTarget);
     static Object* createExportsObject(ExecutionState& state, wasm_module_t* module, wasm_instance_t* instance);
     static void readImportsOfModule(ExecutionState& state, wasm_module_t* module, const Value& importObj, wasm_extern_vec_t* imports);
     static Value instantiateCoreModule(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget);

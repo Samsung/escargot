@@ -216,11 +216,17 @@ option(ESCARGOT_DEBUGGER "Enable debugger" ${ESCARGOT_DEBUGGER})
 option(ESCARGOT_SHADOWREALM "Enable ShadowRealm support" OFF)
 option(ESCARGOT_WASM "Enable WebAssembly support" OFF)
 option(ESCARGOT_CODE_CACHE "Enable code cache" OFF)
+option(ESCARGOT_STRING_COMPRESSION_ZSTD "Use Zstd for in-memory compressible strings (requires libzstd)" OFF)
 option(ESCARGOT_TCO "Enable tail call optimization" ON)
 option(ESCARGOT_NAPI "Enable Node-API (N-API) support and C-style hosting APIs" OFF)
 option(ESCARGOT_C_API "Enable the C embedding API" OFF)
 IF (ESCARGOT_NAPI)
     SET (ESCARGOT_C_API ON)
+ENDIF()
+option(ESCARGOT_V8_COMPAT "Build the source-compatible V8 API adapter" OFF)
+option(ESCARGOT_V8_COMPAT_COBALT "Enable Cobalt 25 V8 API promise checkpoints" OFF)
+IF (ESCARGOT_V8_COMPAT_COBALT AND NOT ESCARGOT_V8_COMPAT)
+    MESSAGE(FATAL_ERROR "ESCARGOT_V8_COMPAT_COBALT requires ESCARGOT_V8_COMPAT")
 ENDIF()
 option(ESCARGOT_SMALL_CONFIG "Enable aggressive memory optimizations for tiny devices" OFF)
 option(ESCARGOT_REGEXP_OPTIMIZATIONS "Enable RegExp interpreter and result fast paths" ON)
@@ -332,6 +338,55 @@ PROCESSORCOUNT (NPROCS)
 INCLUDE (${PROJECT_SOURCE_DIR}/build/config.cmake)
 INCLUDE (${PROJECT_SOURCE_DIR}/build/escargot.cmake)
 
+IF (ESCARGOT_V8_COMPAT)
+    SET (V8_COMPAT_SOURCES
+        compat/v8/V8Compat.cpp
+        compat/v8/V8CppHeap.cpp
+        compat/v8/V8Values.cpp
+        compat/v8/V8Collections.cpp
+        compat/v8/V8Buffers.cpp
+        compat/v8/V8Objects.cpp
+        compat/v8/V8Modules.cpp
+        compat/v8/V8Scripts.cpp
+        compat/v8/V8Extensions.cpp
+        compat/v8/V8Strings.cpp
+        compat/v8/V8Stack.cpp
+        compat/v8/V8Statistics.cpp
+        compat/v8/V8HeapProfiler.cpp
+        compat/v8/V8CpuProfiler.cpp
+        compat/v8/V8Platform.cpp
+        compat/v8/V8Tracing.cpp
+        compat/v8/V8Wasm.cpp
+        compat/v8/V8Serialization.cpp)
+    ADD_LIBRARY (escargot_v8 STATIC ${V8_COMPAT_SOURCES})
+    SET_TARGET_PROPERTIES (escargot_v8 PROPERTIES CXX_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
+    SET (V8_COMPAT_OPTIONS ${ESCARGOT_CXXFLAGS})
+    LIST (REMOVE_ITEM V8_COMPAT_OPTIONS -std=c++11)
+    TARGET_COMPILE_OPTIONS (escargot_v8 PRIVATE ${V8_COMPAT_OPTIONS} ${ESCARGOT_CONFIG_CXXFLAGS})
+    TARGET_COMPILE_FEATURES (escargot_v8 PUBLIC cxx_std_17)
+    TARGET_INCLUDE_DIRECTORIES (escargot_v8 PUBLIC
+        ${PROJECT_SOURCE_DIR}/compat/v8/include ${PROJECT_SOURCE_DIR}/src/api)
+    TARGET_INCLUDE_DIRECTORIES (escargot_v8 PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    TARGET_INCLUDE_DIRECTORIES (escargot_v8 SYSTEM PRIVATE
+        ${PROJECT_SOURCE_DIR}/third_party/rapidjson/include)
+    TARGET_COMPILE_DEFINITIONS (escargot_v8 PRIVATE ${ESCARGOT_DEFINITIONS})
+    TARGET_COMPILE_DEFINITIONS (escargot_v8 PUBLIC ${ESCARGOT_CONFIG_DEFINITIONS})
+    IF (ESCARGOT_V8_COMPAT_COBALT)
+        TARGET_COMPILE_DEFINITIONS (escargot_v8 PUBLIC ESCARGOT_V8_COMPAT_COBALT)
+    ENDIF()
+    TARGET_LINK_LIBRARIES (escargot_v8 PUBLIC ${ESCARGOT_TARGET})
+    IF (ESCARGOT_BUILD_CCTEST)
+        # The core test flags explicitly select C++11; the adapter needs C++17.
+        GET_TARGET_PROPERTY (V8_CCTEST_OPTIONS ${ESCARGOT_CCTEST_TARGET} COMPILE_OPTIONS)
+        LIST (REMOVE_ITEM V8_CCTEST_OPTIONS -std=c++11)
+        SET_TARGET_PROPERTIES (${ESCARGOT_CCTEST_TARGET} PROPERTIES
+            COMPILE_OPTIONS "${V8_CCTEST_OPTIONS}"
+            CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+        TARGET_LINK_LIBRARIES (${ESCARGOT_CCTEST_TARGET} PRIVATE escargot_v8)
+        TARGET_COMPILE_DEFINITIONS (${ESCARGOT_CCTEST_TARGET} PRIVATE ESCARGOT_TEST_V8_COMPAT)
+    ENDIF()
+ENDIF()
+
 # Pkgconfig
 CONFIGURE_FILE(${PROJECT_SOURCE_DIR}/packaging/escargot.pc.in ${CMAKE_BINARY_DIR}/escargot.pc @ONLY)
 
@@ -381,4 +436,5 @@ MESSAGE(STATUS "ESCARGOT_TCO: " ${ESCARGOT_TCO})
 MESSAGE(STATUS "ESCARGOT_TEMPORAL: " ${ESCARGOT_TEMPORAL})
 MESSAGE(STATUS "ESCARGOT_SHADOWREALM: " ${ESCARGOT_SHADOWREALM})
 MESSAGE(STATUS "ESCARGOT_NAPI: " ${ESCARGOT_NAPI})
+MESSAGE(STATUS "ESCARGOT_V8_COMPAT: " ${ESCARGOT_V8_COMPAT})
 MESSAGE(STATUS "ESCARGOT_TEST: " ${ESCARGOT_TEST})

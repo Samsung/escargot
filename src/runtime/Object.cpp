@@ -111,6 +111,14 @@ ObjectRareData::ObjectRareData(Optional<Object*> obj)
     , m_isInlineCacheable(true)
     , m_hasExtendedExtraData(false)
     , m_isHTMLDDA(false)
+#if defined(ESCARGOT_V8_COMPAT)
+    , m_isImmutablePrototype(false)
+    , m_isCodeLike(false)
+    , m_hasNamedInterceptor(false)
+    , m_hasIndexedInterceptor(false)
+    , m_isTemplateLiteral(false)
+    , m_keepApiWrapper(false)
+#endif
     , m_arrayObjectFastModeBufferExpandCount(0)
     , m_extraData(nullptr)
     , m_prototype(obj ? obj->m_prototype.get() : nullptr)
@@ -143,7 +151,11 @@ static Value callGetter(ExecutionState& state, JSGetterSetter* accessor, const V
         if (getter.isObject()) {
             auto* function = getter.asObject();
             if (function->isCallable()) {
+#if defined(ESCARGOT_V8_COMPAT)
+                return function->callAsGetter(state, receiver);
+#else
                 return function->call(state, receiver, 0, nullptr);
+#endif
             }
         }
     }
@@ -502,22 +514,27 @@ Object::Object(ExecutionState& state)
 {
     ASSERT(!!m_prototype);
     m_values.resizeWithUninitializedValues(0, ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER);
+#if defined(ESCARGOT_V8_COMPAT)
+    state.context()->vmInstance()->sampleObjectAllocation(state, this);
+#endif
 }
 
 // https://www.ecma-international.org/ecma-262/10.0/#sec-objectcreate
 Object::Object(ExecutionState& state, Object* proto)
-    : m_structure(state.context()->defaultStructureForObject())
-    , m_prototype(proto)
+    : Object(state, proto, ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER)
 {
-    // proto has been marked as a prototype object
-    ASSERT(!!proto);
-    ASSERT(proto->isEverSetAsPrototypeObject());
-    // create a new ordinary object
-    m_values.resizeWithUninitializedValues(0, ESCARGOT_OBJECT_BUILTIN_PROPERTY_NUMBER);
 }
 
 Object::Object(ExecutionState& state, Object::PrototypeIsNullTag)
-    : m_structure(state.context()->defaultStructureForObject())
+    : Object(state.context()->defaultStructureForObject(), PrototypeIsNull)
+{
+#if defined(ESCARGOT_V8_COMPAT)
+    state.context()->vmInstance()->sampleObjectAllocation(state, this);
+#endif
+}
+
+Object::Object(ObjectStructure* structure, Object::PrototypeIsNullTag)
+    : m_structure(structure)
     , m_prototype(nullptr)
 {
     // create a new ordinary object
@@ -527,6 +544,9 @@ Object::Object(ExecutionState& state, Object::PrototypeIsNullTag)
 Object::Object(ExecutionState& state, Object* proto, size_t defaultSpace)
     : Object(state.context()->defaultStructureForObject(), proto, defaultSpace)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    state.context()->vmInstance()->sampleObjectAllocation(state, this);
+#endif
 }
 
 Object::Object(ObjectStructure* structure, Object* proto, size_t defaultSpace)
@@ -550,7 +570,11 @@ Object::Object(ObjectStructure* structure, ObjectPropertyValueVector&& values, O
 
 Object* Object::createWithStructure(ExecutionState& state, ObjectStructure* structure, ObjectPropertyValueVector&& values)
 {
-    return new Object(structure, std::move(values), state.context()->globalObject()->objectPrototype());
+    auto* object = new Object(structure, std::move(values), state.context()->globalObject()->objectPrototype());
+#if defined(ESCARGOT_V8_COMPAT)
+    state.context()->vmInstance()->sampleObjectAllocation(state, object);
+#endif
+    return object;
 }
 
 Object::Object(ExecutionState& state, size_t propertyCount,
@@ -740,6 +764,11 @@ bool Object::setPrototype(ExecutionState& state, const Value& proto)
     if (proto == lastPrototype) {
         return true;
     }
+#if defined(ESCARGOT_V8_COMPAT)
+    if (hasRareData() && rareData()->m_isImmutablePrototype) {
+        return false;
+    }
+#endif
 
     // 2. Let extensible be the value of the [[Extensible]] internal slot of O.
     // 5. If extensible is false, return false.
@@ -775,6 +804,9 @@ bool Object::setPrototype(ExecutionState& state, const Value& proto)
     }
 
     if (hasRareData()) {
+#if defined(ESCARGOT_V8_COMPAT)
+        rareData()->m_keepApiWrapper = true;
+#endif
         rareData()->m_prototype = o;
     } else {
         m_prototype = o;
@@ -922,7 +954,22 @@ bool Object::defineOwnPropertyMethod(ExecutionState& state, const ObjectProperty
         }
 
         bool shouldDelete = false;
-        Value v = current.isNativeAccessorProperty() ? this->get(state, P).value(state, this) : Value(m_values[idx]);
+        // Native accessors store callback data in the value slot. Lazily
+        // installed built-ins are writable but have no setter: materialize
+        // their ordinary property before writing. Embedder accessors either
+        // have a setter or replace their own slot on the first write.
+        Value v;
+        if (!current.isNativeAccessorProperty()) {
+            v = m_values[idx];
+        } else if (current.isWritable() && !current.nativeGetterSetterData()->m_setter
+                   && !current.nativeGetterSetterData()->m_replaceOnWrite) {
+            getOwnDataPropertyUtilForObject(state, idx, this);
+            auto installed = findPropertyInStructure(P);
+            if (installed.first == SIZE_MAX || installed.second->isNativeAccessorProperty()) {
+                return false;
+            }
+            return defineOwnPropertyMethod(state, P, desc);
+        }
         ObjectPropertyDescriptor newDesc = ObjectPropertyDescriptor::fromObjectStructurePropertyDescriptor(current, v);
 
         // If IsGenericDescriptor(Desc) is true, then
@@ -964,8 +1011,8 @@ bool Object::defineOwnPropertyMethod(ExecutionState& state, const ObjectProperty
                 }
                 // If the [[Writable]] field of current is false, then
                 // Reject, if the [[Value]] field of Desc is present and SameValue(Desc.[[Value]], current.[[Value]]) is false.
-                if (!item->isWritable() && desc.isValuePresent() && !desc.value().equalsToByTheSameValueAlgorithm(state, getOwnDataPropertyUtilForObject(state, idx, this))) {
-                    return false;
+                if (!item->isWritable()) {
+                    return !desc.isValuePresent() || desc.value().equalsToByTheSameValueAlgorithm(state, getOwnDataPropertyUtilForObject(state, idx, this));
                 }
             }
         }
@@ -1036,10 +1083,19 @@ bool Object::defineOwnPropertyMethod(ExecutionState& state, const ObjectProperty
             }
         } else {
             auto oldDesc = findResult.second.value();
-            if (newDesc.isDataDescriptor() && oldDesc->isNativeAccessorProperty()) {
-                auto newNative = new ObjectPropertyNativeGetterSetterData(newDesc.isWritable(), newDesc.isEnumerable(), newDesc.isConfigurable(),
-                                                                          oldDesc->nativeGetterSetterData()->m_getter, oldDesc->nativeGetterSetterData()->m_setter);
-                m_structure = m_structure->replacePropertyDescriptor(idx, ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(newNative));
+            if (newDesc.isDataDescriptor() && oldDesc->isNativeAccessorProperty()
+                && (!desc.isValuePresent() || !oldDesc->nativeGetterSetterData()->m_replaceOnWrite)) {
+                auto* native = oldDesc->nativeGetterSetterData();
+                auto* updated = new ObjectPropertyNativeGetterSetterData(newDesc.isWritable(), newDesc.isEnumerable(), newDesc.isConfigurable(),
+                                                                         native->m_getter, native->m_setter, native->m_actsLikeJSGetterSetter);
+                updated->m_replaceOnWrite = native->m_replaceOnWrite;
+#if defined(ESCARGOT_V8_COMPAT)
+                updated->m_isEmbedderAccessor = native->m_isEmbedderAccessor;
+#endif
+                m_structure = m_structure->replacePropertyDescriptor(idx, ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(updated));
+                if (!desc.isValuePresent()) {
+                    return true;
+                }
             } else {
                 m_structure = m_structure->replacePropertyDescriptor(idx, newDesc.toObjectStructurePropertyDescriptor());
             }
@@ -1358,6 +1414,12 @@ Object::OwnPropertyKeyVector Object::ownPropertyKeys(ExecutionState& state)
 // https://www.ecma-international.org/ecma-262/6.0/#sec-ordinary-object-internal-methods-and-internal-slots-get-p-receiver
 ObjectGetResult Object::get(ExecutionState& state, const ObjectPropertyName& propertyName, const Value& receiver)
 {
+    return ordinaryGet<false>(state, propertyName, receiver);
+}
+
+template <bool skipInterceptors>
+ObjectGetResult Object::ordinaryGet(ExecutionState& state, const ObjectPropertyName& propertyName, const Value& receiver)
+{
     Object* iter = this;
 
     while (true) {
@@ -1372,16 +1434,37 @@ ObjectGetResult Object::get(ExecutionState& state, const ObjectPropertyName& pro
             break;
         }
 
-        if (UNLIKELY(iter->isProxyObject())) {
+        bool dynamicGet = iter->isProxyObject();
+#if defined(ESCARGOT_V8_COMPAT)
+        if (!skipInterceptors && !dynamicGet && iter->hasRareData())
+            dynamicGet = iter->hasPropertyInterceptors();
+#endif
+        if (UNLIKELY(dynamicGet)) {
+            CHECK_STACK_OVERFLOW(state);
             return iter->get(state, propertyName, receiver);
         }
     }
     return ObjectGetResult();
 }
 
+#if defined(ESCARGOT_V8_COMPAT)
+template ObjectGetResult Object::ordinaryGet<true>(ExecutionState&, const ObjectPropertyName&, const Value&);
+#endif
+
 // https://www.ecma-international.org/ecma-262/6.0/#sec-ordinary-object-internal-methods-and-internal-slots-set-p-v-receiver
 bool Object::set(ExecutionState& state, const ObjectPropertyName& propertyName, const Value& v, const Value& receiver)
 {
+    return ordinarySet<false>(state, propertyName, v, receiver);
+}
+
+template <bool bypassInterceptor>
+bool Object::ordinarySet(ExecutionState& state, const ObjectPropertyName& propertyName, const Value& v, const Value& receiver)
+{
+    auto define = [&](Object* target, const ObjectPropertyDescriptor& descriptor) {
+        if (bypassInterceptor && target == this)
+            return static_cast<DerivedObject*>(target)->DerivedObject::defineOwnProperty(state, propertyName, descriptor);
+        return target->defineOwnProperty(state, propertyName, descriptor);
+    };
     Object* current = this;
     ObjectGetResult ownDesc;
     bool hasValue;
@@ -1399,7 +1482,10 @@ bool Object::set(ExecutionState& state, const ObjectPropertyName& propertyName, 
         Object* parentObject = parent.asObject();
         // Preserve exotic [[Set]] behavior and the original receiver. Ordinary
         // prototype hops do not need another native call frame.
-        if (UNLIKELY(!parentObject->hasVTag(g_objectTag) && !parentObject->hasVTag(g_prototypeObjectTag))) {
+        if (UNLIKELY(!parentObject->hasVTag(g_objectTag) && !parentObject->hasVTag(g_prototypeObjectTag))
+            // The built-in Object.prototype only overrides [[SetPrototypeOf]].
+            // Re-entering [[Set]] here would run a declined interceptor twice.
+            && !(bypassInterceptor && parentObject == state.context()->globalObject()->objectPrototype())) {
             CHECK_STACK_OVERFLOW(state);
             return parentObject->set(state, propertyName, v, receiver);
         }
@@ -1433,7 +1519,7 @@ bool Object::set(ExecutionState& state, const ObjectPropertyName& propertyName, 
             existingDesc = ownDesc;
             ObjectPropertyDescriptor propertyDesc(v);
             // 5.e.iv. Return Receiver.[[DefineOwnProperty]](P, valueDesc).
-            return receiverObj->defineOwnProperty(state, propertyName, propertyDesc);
+            return define(receiverObj, propertyDesc);
         }
 
         existingDesc = receiverObj->getOwnProperty(state, propertyName);
@@ -1451,11 +1537,11 @@ bool Object::set(ExecutionState& state, const ObjectPropertyName& propertyName, 
             // 5.e.iii. Let valueDesc be the PropertyDescriptor{[[Value]]: V}.
             ObjectPropertyDescriptor propertyDesc(v);
             // 5.e.iv. Return Receiver.[[DefineOwnProperty]](P, valueDesc).
-            return receiverObj->defineOwnProperty(state, propertyName, propertyDesc);
+            return define(receiverObj, propertyDesc);
         }
         // 5.f. Else Receiver does not currently have a property P,
         // 5.f.i Return CreateDataProperty(Receiver, P, V).
-        return receiverObj->defineOwnProperty(state, propertyName, ObjectPropertyDescriptor(v, ObjectPropertyDescriptor::AllPresent));
+        return define(receiverObj, ObjectPropertyDescriptor(v, ObjectPropertyDescriptor::AllPresent));
     }
     // 6. Assert: IsAccessorDescriptor(ownDesc) is true.
     ASSERT(!ownDesc.isDataProperty());
@@ -1470,6 +1556,10 @@ bool Object::set(ExecutionState& state, const ObjectPropertyName& propertyName, 
     Object::call(state, setter, receiver, 1, argv);
     return true;
 }
+
+#if defined(ESCARGOT_V8_COMPAT)
+template bool Object::ordinarySet<true>(ExecutionState&, const ObjectPropertyName&, const Value&, const Value&);
+#endif
 
 static Object* internalFastToObjectForGetMethodGetV(ExecutionState& state, const Value& O)
 {
@@ -1644,10 +1734,10 @@ bool Object::setIntegrityLevel(ExecutionState& state, Object* O, bool isSealed)
         // For each element k of keys, do
         for (size_t i = 0; i < keys.size(); i++) {
             ObjectGetResult currentDesc = O->getOwnProperty(state, ObjectPropertyName(state, keys[i]));
-            if (currentDesc.isConfigurable()) {
-                // Perform ? DefinePropertyOrThrow(O, k, PropertyDescriptor { [[Configurable]]: false }).
-                ObjectPropertyDescriptor newDesc = currentDesc.convertToPropertyDescriptor(state, O);
-                newDesc.setConfigurable(false);
+            if (currentDesc.hasValue() && currentDesc.isConfigurable()) {
+                // Change only the requested attributes. Converting the full
+                // descriptor would evaluate native and lazy getters.
+                ObjectPropertyDescriptor newDesc(ObjectPropertyDescriptor::NonConfigurablePresent, true);
 
                 O->defineOwnPropertyThrowsException(state, ObjectPropertyName(state, keys[i]), newDesc);
             }
@@ -1662,8 +1752,7 @@ bool Object::setIntegrityLevel(ExecutionState& state, Object* O, bool isSealed)
             if (currentDesc.hasValue()) {
                 if (currentDesc.isConfigurable() || (currentDesc.isDataProperty() && currentDesc.isWritable())) {
                     // Let desc be the PropertyDescriptor { [[Configurable]]: false, [[Writable]]: false }.
-                    ObjectPropertyDescriptor newDesc = currentDesc.convertToPropertyDescriptor(state, O);
-                    newDesc.setConfigurable(false);
+                    ObjectPropertyDescriptor newDesc(ObjectPropertyDescriptor::NonConfigurablePresent, true);
                     if (currentDesc.isDataProperty()) {
                         newDesc.setWritable(false);
                     }
@@ -1703,6 +1792,13 @@ bool Object::testIntegrityLevel(ExecutionState& state, Object* O, bool isSealed)
             // If level is frozen and IsDataDescriptor(currentDesc) is true, then
             // If currentDesc.[[Writable]] is true, return false.
             if (!isSealed && currentDesc.isDataProperty() && currentDesc.isWritable()) {
+#if defined(ESCARGOT_V8_COMPAT)
+                // V8 treats native accessors as accessors for this check until
+                // a lazy property is replaced by an ordinary data property.
+                if (currentDesc.isDataAccessorProperty() && currentDesc.nativeGetterSetterData()->m_isEmbedderAccessor && state.context()->vmInstance()->v8Data()) {
+                    continue;
+                }
+#endif
                 return false;
             }
         }
@@ -1862,6 +1958,25 @@ void Object::throwCannotDefineError(ExecutionState& state, const ObjectStructure
 
 void Object::throwCannotWriteError(ExecutionState& state, Object* object, const ObjectStructurePropertyName& P, bool isGetterOnlyAccessor)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    if (!isGetterOnlyAccessor && state.context()->vmInstance()->v8Data() && !object->Object::isExtensible(state)) {
+        // Inspect stored descriptors only. Looking up the property again could
+        // call a proxy trap a second time while formatting the exception.
+        Optional<Object*> current = object;
+        while (current && current->isOrdinary() && !current->isGlobalObjectProxyObject()) {
+            auto desc = current->structure()->findProperty(P).second;
+            if (desc) {
+                if (current.value() != object && desc->isDataProperty() && desc->isWritable())
+                    current = nullptr;
+                break;
+            }
+            current = current->rawInternalPrototypeObject();
+        }
+        if (!current) {
+            ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Cannot add property %s, object is not extensible", P.toExceptionString());
+        }
+    }
+#endif
     String* tag = object->classTag(state);
     if (isGetterOnlyAccessor) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::Assign_ToGetterOnlyProperty, P.toExceptionString(), tag);
@@ -1872,6 +1987,11 @@ void Object::throwCannotWriteError(ExecutionState& state, Object* object, const 
 
 void Object::throwCannotDeleteError(ExecutionState& state, const ObjectStructurePropertyName& P)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    if (state.context()->vmInstance()->v8Data() && isOrdinary() && !isGlobalObjectProxyObject()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "Cannot delete property '%s' of %s", P.toExceptionString(), classTag(state));
+    }
+#endif
     ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, P.toExceptionString(), false, String::emptyString(), ErrorObject::Messages::DefineProperty_NotConfigurable);
 }
 
@@ -1953,6 +2073,9 @@ ValueVector Object::createListFromArrayLike(ExecutionState& state, Value obj, ui
 
 void Object::deleteOwnProperty(ExecutionState& state, size_t idx)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    retainApiWrapper();
+#endif
     m_structure = m_structure->removeProperty(idx);
     m_values.erase(idx, m_structure->propertyCount() + 1);
 
@@ -2197,8 +2320,22 @@ bool Object::setOwnPropertyUtilForObjectAccCase(ExecutionState& state, size_t id
     return false;
 }
 
-bool Object::defineNativeDataAccessorProperty(ExecutionState& state, const ObjectPropertyName& P, ObjectPropertyNativeGetterSetterData* data, const Value& objectInternalData)
+bool Object::defineNativeDataAccessorProperty(ExecutionState& state, const ObjectPropertyName& P, ObjectPropertyNativeGetterSetterData* data, const Value& objectInternalData, bool replaceExisting)
 {
+    if (replaceExisting) {
+        auto existing = findPropertyInStructure(P);
+        if (existing.first != SIZE_MAX && existing.second.hasValue()) {
+            if (!existing.second->isConfigurable()) {
+                return false;
+            }
+            m_structure = m_structure->replacePropertyDescriptor(existing.first, ObjectStructurePropertyDescriptor::createDataButHasNativeGetterSetterDescriptor(data));
+            m_values[existing.first] = objectInternalData;
+            if (data->m_actsLikeJSGetterSetter) {
+                markAsNonInlineCachable();
+            }
+            return true;
+        }
+    }
     if (hasOwnProperty(state, P))
         return false;
     if (!isExtensible(state))
@@ -2489,6 +2626,19 @@ ValueVectorWithInlineStorage Object::enumerableOwnProperties(ExecutionState& sta
         return properties;
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    if (kind == EnumerableOwnPropertiesType::Key && object->hasPropertyInterceptors()) {
+        InterceptorKeyFilter filter;
+        filter.enumerableOnly = filter.skipSymbols = true;
+        auto keys = object->interceptorKeys(state, filter);
+        ValueVectorWithInlineStorage properties;
+        properties.reserve(keys.size());
+        for (auto& key : keys)
+            properties.pushBack(key);
+        return properties;
+    }
+#endif
+
     // 1. Assert: Type(O) is Object.
     // 2. Let ownKeys be ? O.[[OwnPropertyKeys]]().
     auto ownKeys = object->ownPropertyKeys(state);
@@ -2503,7 +2653,7 @@ ValueVectorWithInlineStorage Object::enumerableOwnProperties(ExecutionState& sta
             auto propertyName = ObjectPropertyName(state, key);
 
             // i. Let desc be ? O.[[GetOwnProperty]](key).
-            auto desc = object->getOwnProperty(state, propertyName);
+            auto desc = object->getOwnPropertyForEnumeration(state, propertyName);
             // ii. If desc is not undefined and desc.[[Enumerable]] is true, then
             if (desc.hasValue() && desc.isEnumerable()) {
                 enumerableOwnPropertiesPushResult(state, properties, object, key, kind);

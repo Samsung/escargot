@@ -2233,6 +2233,13 @@ public:
 #define dataLogIf(...)
 #define dataLogLnIf(...)
 #define MATCH_NEXT() { ++context->term; goto matchAgain; }
+#if defined(ESCARGOT_V8_COMPAT)
+// Charge a retry when backtracking resumes forward matching. Walking
+// backwards through terms and the recursion limit are separate concerns.
+#define RETRY_NEXT() { if (UNLIKELY(remainingBacktracks && !--remainingBacktracks)) return JSRegExpResult::ErrorHitLimit; MATCH_NEXT(); }
+#else
+#define RETRY_NEXT() MATCH_NEXT()
+#endif
 #define BACKTRACK() { --context->term; goto backtrack; }
 #define currentTerm() (*context->term)
 
@@ -2633,7 +2640,7 @@ public:
             int offset = currentTerm().alternative.next;
             context->term += offset;
             if (offset > 0)
-                MATCH_NEXT();
+                RETRY_NEXT();
 
             // We have wrapped back to the first alternative, so the body failed at this
             // start offset. Alternatives flagged onceThrough are anchored by a
@@ -2667,7 +2674,7 @@ public:
 
             context->matchBegin = input.getPos();
 
-            MATCH_NEXT();
+            RETRY_NEXT();
         }
         case ByteTerm::Type::BodyAlternativeEnd:
             ASSERT_UNREACHABLE();
@@ -2677,7 +2684,7 @@ public:
             int offset = currentTerm().alternative.next;
             context->term += offset;
             if (offset > 0)
-                MATCH_NEXT();
+                RETRY_NEXT();
             BACKTRACK();
         }
         case ByteTerm::Type::AlternativeEnd: {
@@ -2710,21 +2717,21 @@ public:
         case ByteTerm::Type::PatternCharacterGreedy:
         case ByteTerm::Type::PatternCharacterNonGreedy:
             if (backtrackPatternCharacter(currentTerm(), context))
-                MATCH_NEXT();
+                RETRY_NEXT();
             BACKTRACK();
         case ByteTerm::Type::PatternCasedCharacterOnce:
         case ByteTerm::Type::PatternCasedCharacterFixed:
         case ByteTerm::Type::PatternCasedCharacterGreedy:
         case ByteTerm::Type::PatternCasedCharacterNonGreedy:
             if (backtrackPatternCasedCharacter(currentTerm(), context))
-                MATCH_NEXT();
+                RETRY_NEXT();
             BACKTRACK();
         case ByteTerm::Type::CharacterClass:
 #if defined(ENABLE_REGEXP_OPTIMIZATIONS)
         case ByteTerm::Type::CharacterClassWithNegativeAssertion:
 #endif
             if (backtrackCharacterClass(currentTerm(), context))
-                MATCH_NEXT();
+                RETRY_NEXT();
             BACKTRACK();
 #if defined(ENABLE_REGEXP_OPTIMIZATIONS)
         case ByteTerm::Type::CheckInputCapturedCharacterClass:
@@ -2739,13 +2746,13 @@ public:
 #endif
         case ByteTerm::Type::BackReference:
             if (backtrackBackReference(currentTerm(), context))
-                MATCH_NEXT();
+                RETRY_NEXT();
             BACKTRACK();
         case ByteTerm::Type::ParenthesesSubpattern: {
             JSRegExpResult result = backtrackParentheses(currentTerm(), context);
 
             if (result == JSRegExpResult::Match) {
-                MATCH_NEXT();
+                RETRY_NEXT();
             } else if (result != JSRegExpResult::NoMatch)
                 return result;
 
@@ -2753,27 +2760,27 @@ public:
         }
         case ByteTerm::Type::ParenthesesSubpatternOnceBegin:
             if (backtrackParenthesesOnceBegin(currentTerm(), context))
-                MATCH_NEXT();
+                RETRY_NEXT();
             BACKTRACK();
         case ByteTerm::Type::ParenthesesSubpatternOnceEnd:
             if (backtrackParenthesesOnceEnd(currentTerm(), context))
-                MATCH_NEXT();
+                RETRY_NEXT();
             BACKTRACK();
         case ByteTerm::Type::ParenthesesSubpatternTerminalBegin:
             if (backtrackParenthesesTerminalBegin(currentTerm(), context))
-                MATCH_NEXT();
+                RETRY_NEXT();
             BACKTRACK();
         case ByteTerm::Type::ParenthesesSubpatternTerminalEnd:
             if (backtrackParenthesesTerminalEnd(currentTerm(), context))
-                MATCH_NEXT();
+                RETRY_NEXT();
             BACKTRACK();
         case ByteTerm::Type::ParentheticalAssertionBegin:
             if (backtrackParentheticalAssertionBegin(currentTerm(), context))
-                MATCH_NEXT();
+                RETRY_NEXT();
             BACKTRACK();
         case ByteTerm::Type::ParentheticalAssertionEnd:
             if (backtrackParentheticalAssertionEnd(currentTerm(), context))
-                MATCH_NEXT();
+                RETRY_NEXT();
             BACKTRACK();
 
         case ByteTerm::Type::CheckInput:
@@ -2813,6 +2820,14 @@ public:
 
         return result;
     }
+
+#if defined(ESCARGOT_V8_COMPAT)
+    unsigned interpret(unsigned backtrackLimit)
+    {
+        remainingBacktracks = backtrackLimit;
+        return interpret();
+    }
+#endif
 
     // WTF_IGNORES_THREAD_SAFETY_ANALYSIS because this function does conditional locking.
     unsigned interpret() WTF_IGNORES_THREAD_SAFETY_ANALYSIS
@@ -2991,6 +3006,9 @@ private:
     BumpPointerPool* allocatorPool { nullptr };
     unsigned startOffset;
     unsigned remainingMatchCount;
+#if defined(ESCARGOT_V8_COMPAT)
+    unsigned remainingBacktracks { 0 };
+#endif
 };
 
 
@@ -4555,6 +4573,26 @@ unsigned interpret(BytecodePattern* bytecode, const UChar* input, unsigned lengt
 {
     return Interpreter<UChar>(bytecode, output, input, length, start).interpret();
 }
+
+#if defined(ESCARGOT_V8_COMPAT)
+unsigned interpret(BytecodePattern* bytecode, const LChar* input, unsigned length, unsigned start, unsigned* output, unsigned backtrackLimit)
+{
+#if defined(ESCARGOT_SMALL_CONFIG)
+    Vector<UChar> widenedInput;
+    widenedInput.grow(length);
+    for (unsigned i = 0; i < length; i++)
+        widenedInput[i] = input[i];
+    return Interpreter<UChar>(bytecode, output, widenedInput.data(), length, start).interpret(backtrackLimit);
+#else
+    return Interpreter<LChar>(bytecode, output, input, length, start).interpret(backtrackLimit);
+#endif
+}
+
+unsigned interpret(BytecodePattern* bytecode, const UChar* input, unsigned length, unsigned start, unsigned* output, unsigned backtrackLimit)
+{
+    return Interpreter<UChar>(bytecode, output, input, length, start).interpret(backtrackLimit);
+}
+#endif
 
 // These should be the same for both UChar & LChar.
 static_assert(sizeof(BackTrackInfoPatternCharacter) == (YarrStackSpaceForBackTrackInfoPatternCharacter * sizeof(uintptr_t)), "");

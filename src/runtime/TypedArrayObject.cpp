@@ -201,9 +201,11 @@ ArrayBuffer* TypedArrayObject::validateTypedArray(ExecutionState& state, const V
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_ThisNotTypedArrayObject);
     }
     ArrayBuffer* buffer = O.asObject()->asTypedArrayObject()->buffer();
-    if (checkDetachedError) {
-        buffer->throwTypeErrorIfDetached(state);
+    if (!checkDetachedError) {
+        // TypedArray.prototype.set converts the offset before checking the target buffer.
+        return buffer;
     }
+    buffer->throwTypeErrorIfDetached(state);
     if (UNLIKELY(O.asObject()->asTypedArrayObject()->wasResetByInvalidByteLength())) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().TypedArray.string(), false, String::emptyString(), ErrorObject::Messages::GlobalObject_DetachedBuffer);
     }

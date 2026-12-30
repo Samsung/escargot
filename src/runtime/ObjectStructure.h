@@ -720,6 +720,7 @@ public:
     virtual Optional<const ObjectStructureItem*> stringPropertiesData() const override;
     virtual size_t propertyCount() const override;
     virtual size_t namedPropertyCount() const override;
+    Optional<ObjectStructure*> findTransition(const ObjectStructurePropertyName& name, const ObjectStructurePropertyDescriptor& desc);
     virtual ObjectStructure* addProperty(const ObjectStructurePropertyName& name, const ObjectStructurePropertyDescriptor& desc) override;
     virtual ObjectStructure* addIndexProperty(uint32_t index, const ObjectStructurePropertyDescriptor& desc) override;
     virtual ObjectStructure* removeProperty(size_t pIndex) override;

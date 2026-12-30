@@ -27,12 +27,29 @@
 namespace Escargot {
 
 class InterpretedCodeBlock;
+class CodeBlockScopeCache;
 class Context;
 class ModuleEnvironmentRecord;
 class ModuleNamespaceObject;
 
+#if defined(ESCARGOT_V8_COMPAT)
+struct V8ScriptMetadata;
+#endif
+
 class Script : public gc {
+#if defined(ESCARGOT_V8_COMPAT)
+    friend class V8Operations;
+    friend class V8UseCounter;
+    bool hasEmbedderOrigin() const;
+    bool hasCompileAllDirective() const;
+    Optional<V8ScriptMetadata*> m_embedderMetadata;
+    void inheritImportOptions(Script* source);
+    void setCompileHintComments(V8CompileHintComment* comments, size_t firstToken);
+    void recordLazyCompilation(InterpretedCodeBlock* block);
+    Value executeWithBindings(ExecutionState& state, bool eval, bool strict, Optional<Object*> bindings);
+#endif
     friend class ScriptParser;
+    friend class InterpretedCodeBlock;
     friend class GlobalObject;
     friend class ModuleNamespaceObject;
 #if defined(ENABLE_CODE_CACHE)
@@ -45,6 +62,11 @@ public:
         String* m_specifier;
         // Type of the module (cached value of [[Assertions]] where items.[[Key]] is "type")
         Platform::ModuleType m_type;
+#if defined(ESCARGOT_V8_COMPAT)
+        int m_specifierOffset = -1;
+        int m_attributeOffset = -1;
+        Optional<Script*> m_resolvedModule;
+#endif
 
         ModuleRequest()
             : m_specifier(nullptr)
@@ -140,6 +162,11 @@ public:
         Vector<Script*, GCUtil::gc_malloc_allocator<Script*>> m_asyncParentModules;
         // [[PendingAsyncDependencies]]
         Optional<size_t> m_pendingAsyncDependencies;
+#if defined(ESCARGOT_V8_COMPAT)
+        // A suspended module can resume at another await before diagnostics
+        // are requested. Resolve this offset lazily against the live code.
+        size_t m_awaitByteCodePosition = SIZE_MAX;
+#endif
 
         Vector<PromiseObject*, GCUtil::gc_malloc_allocator<PromiseObject*>> m_asyncPendingPromises;
 
@@ -181,6 +208,8 @@ public:
 #endif
         , m_srcName(srcName)
         , m_source(source)
+        , m_packedFunctionBodies(nullptr)
+        , m_scopeSharingCache(nullptr)
         , m_topCodeBlock(nullptr)
         , m_moduleData(moduleData)
         , m_hostDefinedData(nullptr)
@@ -199,7 +228,7 @@ public:
         return m_srcName;
     }
 
-    ScriptSource* source()
+    ScriptSource* source() const
     {
         return m_source;
     }
@@ -209,12 +238,21 @@ public:
         return m_source->string();
     }
 
-    void setHostDefinedData(void* data)
+    void inheritHostDefinedData(Script* source)
+    {
+        m_hostDefinedData = source->m_hostDefinedData;
+#if defined(ESCARGOT_V8_COMPAT)
+        if (source->hasEmbedderOrigin())
+            inheritImportOptions(source);
+#endif
+    }
+
+    void setHostDefinedData(Optional<void*> data)
     {
         m_hostDefinedData = data;
     }
 
-    void* hostDefinedData()
+    Optional<void*> hostDefinedData()
     {
         return m_hostDefinedData;
     }
@@ -258,6 +296,10 @@ public:
 
     // https://tc39.es/ecma262/#sec-meta-properties-runtime-semantics-evaluation
     Object* importMetaProperty(ExecutionState& state);
+#if defined(ESCARGOT_V8_COMPAT)
+    Optional<PromiseObject*> importDynamically(ExecutionState& state, String* specifier, Platform::ModuleType type);
+    void inheritClassCompileHints(Script* parent, ClassSourceText* source);
+#endif
 
     // https://tc39.es/ecma262/#sec-getmodulenamespace
     ModuleNamespaceObject* getModuleNamespace(ExecutionState& state);
@@ -325,6 +367,10 @@ private:
 
     // https://tc39.es/ecma262/#sec-source-text-module-record-initialize-environment
     Value moduleInitializeEnvironment(ExecutionState& state);
+#if defined(ESCARGOT_V8_COMPAT)
+    ModuleExecutionResult evaluateSyntheticModule(ExecutionState& state);
+    void initializeEmbedderImportMeta(ExecutionState& state, Object* meta);
+#endif
 
     // https://tc39.es/ecma262/#sec-source-text-module-record-execute-module
     // returns gotException and Value
@@ -344,9 +390,11 @@ private:
 #endif
     String* m_srcName;
     ScriptSource* m_source;
+    Optional<String*> m_packedFunctionBodies;
+    Optional<CodeBlockScopeCache*> m_scopeSharingCache;
     InterpretedCodeBlock* m_topCodeBlock;
     ModuleData* m_moduleData;
-    void* m_hostDefinedData;
+    Optional<void*> m_hostDefinedData;
 
     // original source code's start line offset
     // default value is zero, but it has other value for source codes manipulated by `createFunctionScript`

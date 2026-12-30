@@ -163,6 +163,11 @@ void SetObject::buildOrRebuildHashIndex()
 
 void SetObject::addToHashIndex(size_t storageIndex, size_t hash)
 {
+#if defined(ESCARGOT_V8_COMPAT)
+    Value key = m_storage[storageIndex];
+    if (key.isObject())
+        key.asObject()->retainApiWrapper();
+#endif
     if (!m_hashIndex) {
         return;
     }

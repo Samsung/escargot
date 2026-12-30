@@ -312,7 +312,7 @@ char16_t ScriptSource::charAt(size_t utf16Offset) const
     ASSERT(utf16Offset < m_length);
 
     if (LIKELY(!!m_string)) {
-        return m_string->charAt(utf16Offset);
+        return m_string->bufferAccessDataForRange(utf16Offset, 1).charAt(utf16Offset);
     }
     return cursorAt(utf16Offset).next();
 }
@@ -382,39 +382,43 @@ void ScriptSource::compactUTF8(VMInstance* instance)
 #endif
 }
 
-void ScriptSource::copyUTF16(size_t start, size_t count, char16_t* buffer, uint32_t* byteOffsets) const
+void ScriptSource::copyUTF16(size_t start, size_t count, char16_t* buffer, Optional<uint32_t*> byteOffsets) const
 {
     ASSERT(start <= m_length && count <= m_length - start);
     if (LIKELY(!!m_string)) {
-        for (size_t i = 0; i < count; i++) {
-            buffer[i] = m_string->charAt(start + i);
-        }
-        return;
-    }
-
-    auto ascii = asciiBytes(start, count);
-    if (ascii) {
-        const unsigned char* bytes = reinterpret_cast<const unsigned char*>(ascii.value());
-        for (size_t i = 0; i < count; i++) {
-            buffer[i] = bytes[i];
-        }
-        if (byteOffsets) {
-            size_t byteStart = ascii.value() - m_utf8Data.value();
-            for (size_t i = 0; i <= count; i++) {
-                byteOffsets[i] = static_cast<uint32_t>(byteStart + i);
+        // ASCII script sources can use a flat CompressibleString. Hold a
+        // single range access so location lookups only restore its chunks.
+        if (count) {
+            auto access = m_string->bufferAccessDataForRange(start, count);
+            for (size_t i = 0; i < count; i++) {
+                buffer[i] = access.charAt(start + i);
             }
         }
         return;
     }
+
+    // The lexer already tried the direct ASCII window before requesting
+    // offsets. Decode once with a cursor in that case. Its byte position
+    // works for raw, compressed and reloadable storage alike.
+    if (!byteOffsets) {
+        auto ascii = asciiBytes(start, count);
+        if (ascii) {
+            const unsigned char* bytes = reinterpret_cast<const unsigned char*>(ascii.value());
+            for (size_t i = 0; i < count; i++) {
+                buffer[i] = bytes[i];
+            }
+            return;
+        }
+    }
     UTF8Cursor cursor = cursorAt(start);
     for (size_t i = 0; i < count; i++) {
         if (byteOffsets) {
-            byteOffsets[i] = static_cast<uint32_t>(cursor.bytePosition());
+            byteOffsets.value()[i] = static_cast<uint32_t>(cursor.bytePosition());
         }
         buffer[i] = cursor.next();
     }
     if (byteOffsets) {
-        byteOffsets[count] = static_cast<uint32_t>(cursor.bytePosition());
+        byteOffsets.value()[count] = static_cast<uint32_t>(cursor.bytePosition());
     }
 }
 
@@ -463,6 +467,20 @@ ScriptSource* ScriptSource::createFromUTF8(const char* data, size_t length)
     char* bytes = static_cast<char*>(allocateUTF8Buffer(length));
     memcpy(bytes, data, length);
     return createFromUTF8Buffer(bytes, length, nullptr);
+}
+
+ScriptSource* ScriptSource::createFromOwnedUTF8(VMInstance* instance, std::string&& utf8)
+{
+#if defined(ENABLE_COMPRESSIBLE_STRING)
+    if (utf8.size() >= minimumCompressibleUTF8Length) {
+        auto* storage = new CompressibleString(instance, std::move(utf8));
+        auto access = storage->bufferAccessData();
+        return createFromUTF8Buffer(const_cast<char*>(access.bufferAs8Bit), access.length, storage);
+    }
+#else
+    UNUSED_PARAMETER(instance);
+#endif
+    return createFromUTF8(utf8.data(), utf8.size());
 }
 
 ScriptSource* ScriptSource::createFromAlreadyAllocatedUTF8Buffer(VMInstance* instance, void* buffer, size_t byteLength)
@@ -542,9 +560,10 @@ ScriptSource* ScriptSource::createFromUTF8Buffer(char* bytes, size_t length, Opt
         source->m_utf8Storage = reloadableStorage.value();
         source->m_isReloadableUTF8 = true;
         source->m_utf8Data = nullptr;
-    } else
+        return source;
+    }
 #endif
-        if (byteStorage) {
+    if (byteStorage) {
         source->m_utf8Storage = byteStorage.value();
         source->m_utf8Data = nullptr;
     } else {

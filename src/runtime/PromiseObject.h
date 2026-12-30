@@ -27,6 +27,10 @@ namespace Escargot {
 
 class PromiseObject;
 
+#if defined(ESCARGOT_V8_COMPAT)
+struct V8ContinuationData;
+#endif
+
 struct PromiseReaction {
 public:
     struct Capability {
@@ -74,6 +78,9 @@ public:
 
     Capability m_capability;
     Object* m_handler;
+#if defined(ESCARGOT_V8_COMPAT)
+    Optional<V8ContinuationData*> m_continuationData;
+#endif
 };
 
 class PromiseObject : public DerivedObject {
@@ -108,11 +115,18 @@ public:
         return true;
     }
 
-    void fulfill(ExecutionState& state, Value value);
-    void reject(ExecutionState& state, Value reason, bool reportUnhandled = true);
+    struct JobCheckpoint {
+        void (*callback)(ExecutionState&, void*);
+        void* data;
+        void run(ExecutionState& state) const { callback(state, data); }
+    };
+
+    Optional<Value> resolve(ExecutionState& state, Value value, Optional<JobCheckpoint*> checkpoint = {});
+    void fulfill(ExecutionState& state, Value value, Optional<JobCheckpoint*> checkpoint = {});
+    void reject(ExecutionState& state, Value reason, Optional<JobCheckpoint*> checkpoint = {}, bool reportUnhandled = true);
 
     typedef Vector<PromiseReaction, GCUtil::gc_malloc_allocator<PromiseReaction> > Reactions;
-    void triggerPromiseReactions(ExecutionState& state, Reactions& reactions);
+    void triggerPromiseReactions(ExecutionState& state, Reactions& reactions, Optional<JobCheckpoint*> checkpoint = {});
 
     void appendReaction(Object* onFulfilled, Object* onRejected, PromiseReaction::Capability& capability)
     {
@@ -156,6 +170,8 @@ public:
 
     bool hasResolveHandlers() const { return m_fulfillReactions.size() > 0; }
     bool hasRejectHandlers() const { return m_rejectReactions.size() > 0; }
+    bool hasHandler() const { return m_hasHandler; }
+    void markAsHandled() { m_hasHandler = true; }
 
 protected:
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
@@ -175,7 +191,8 @@ protected:
         GC_set_bit(desc, GC_WORD_OFFSET(PromiseObject, m_rejectReactions));
     }
 
-    PromiseState m_state;
+    PromiseState m_state : 2;
+    bool m_hasHandler : 1;
     HeapEncodedValue m_promiseResult;
     CompressibleHeapVectorOwner<Reactions, PromiseReaction> m_fulfillReactions;
     CompressibleHeapVectorOwner<Reactions, PromiseReaction> m_rejectReactions;

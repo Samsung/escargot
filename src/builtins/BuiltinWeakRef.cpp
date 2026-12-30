@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -28,6 +29,7 @@ namespace Escargot {
 
 static Value builtinWeakRefConstructor(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kWeakReferences);
     if (!newTarget.hasValue()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_ConstructorRequiresNew);
         return Value();
@@ -41,6 +43,9 @@ static Value builtinWeakRefConstructor(ExecutionState& state, Value thisValue, s
         return constructorRealm->globalObject()->weakRefPrototype();
     });
     WeakRefObject* weakRef = new WeakRefObject(state, proto, argv[0].asPointerValue());
+#if defined(ESCARGOT_V8_COMPAT)
+    state.context()->vmInstance()->keepDuringJob(argv[0].asPointerValue());
+#endif
 
     return weakRef;
 }
@@ -53,7 +58,12 @@ static Value builtinWeakRefDeRef(ExecutionState& state, Value thisValue, size_t 
     }
     // Let weakRef be the this value.
     WeakRefObject* weakRef = thisValue.asObject()->asWeakRefObject();
-    return weakRef->targetAsValue();
+    Value target = weakRef->targetAsValue();
+#if defined(ESCARGOT_V8_COMPAT)
+    if (!target.isUndefined())
+        state.context()->vmInstance()->keepDuringJob(target.asPointerValue());
+#endif
+    return target;
 }
 
 void GlobalObject::initializeWeakRef(ExecutionState& state)

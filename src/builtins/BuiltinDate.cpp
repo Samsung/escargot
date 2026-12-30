@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -257,6 +258,7 @@ static Value builtinDateToTimeString(ExecutionState& state, Value thisValue, siz
 
 static Value builtinDateToLocaleString(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kDateToLocaleString);
     RESOLVE_THIS_BINDING_TO_DATE(thisObject, Date, toString);
 #if defined(ENABLE_ICU) && defined(ENABLE_INTL)
     INTL_DATE_TIME_FORMAT_FORMAT("any", "all", DefaultDateTimeFormatAny)
@@ -267,6 +269,7 @@ static Value builtinDateToLocaleString(ExecutionState& state, Value thisValue, s
 
 static Value builtinDateToLocaleDateString(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kDateToLocaleDateString);
     RESOLVE_THIS_BINDING_TO_DATE(thisObject, Date, toString);
 #if defined(ENABLE_ICU) && defined(ENABLE_INTL)
     INTL_DATE_TIME_FORMAT_FORMAT("date", "date", DefaultDateTimeFormatDate)
@@ -277,6 +280,7 @@ static Value builtinDateToLocaleDateString(ExecutionState& state, Value thisValu
 
 static Value builtinDateToLocaleTimeString(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kDateToLocaleTimeString);
     RESOLVE_THIS_BINDING_TO_DATE(thisObject, Date, toString);
 #if defined(ENABLE_ICU) && defined(ENABLE_INTL)
     INTL_DATE_TIME_FORMAT_FORMAT("time", "time", DefaultDateTimeFormatTime)

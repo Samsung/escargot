@@ -38,6 +38,9 @@ public:
     virtual ASTNodeType type() override { return ASTNodeType::Program; }
     ASTScopeContext* scopeContext() { return m_scopeContext; }
     Script::ModuleData* moduleData() { return m_moduleData; }
+#if defined(ESCARGOT_V8_COMPAT)
+    Optional<V8CompileHintComment*> compileHintComments;
+#endif
     NumeralLiteralVector& numeralLiteralVector() { return m_numeralLiteralVector; }
     virtual void generateStatementByteCode(ByteCodeBlock* codeBlock, ByteCodeGenerateContext* context) override
     {

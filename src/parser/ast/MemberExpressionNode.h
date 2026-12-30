@@ -202,7 +202,8 @@ public:
                 // Fast path: arguments.length — return argc without creating ArgumentsObject
                 codeBlock->pushCode(LoadArgumentsElement(ByteCodeLOC(m_loc.index), dstIndex), context, this->m_loc.index);
             } else {
-                codeBlock->pushCode(GetObjectPreComputedCase(ByteCodeLOC(m_loc.index), objectIndex, dstIndex, m_property->asIdentifier()->name()), context, this->m_loc.index);
+                size_t index = codeBlock->m_codeBlock->context()->useV8SourcePositions() ? m_property->m_loc.index : m_loc.index;
+                codeBlock->pushCode(GetObjectPreComputedCase(ByteCodeLOC(index), objectIndex, dstIndex, m_property->asIdentifier()->name()), context, index);
             }
         } else {
             size_t propertyIndex = m_property->getRegister(codeBlock, context);
@@ -348,7 +349,8 @@ public:
                                                               needsToReferOuterClassWhenEvaluatePrivateMember(context)),
                                     context, this->m_loc.index);
             } else {
-                codeBlock->pushCode(GetObjectPreComputedCase(ByteCodeLOC(m_loc.index), objectIndex, resultIndex, m_property->asIdentifier()->name()), context, this->m_loc.index);
+                size_t index = codeBlock->m_codeBlock->context()->useV8SourcePositions() ? m_property->m_loc.index : m_loc.index;
+                codeBlock->pushCode(GetObjectPreComputedCase(ByteCodeLOC(index), objectIndex, resultIndex, m_property->asIdentifier()->name()), context, index);
             }
         } else {
             size_t objectIndex = context->getLastRegisterIndex(1);

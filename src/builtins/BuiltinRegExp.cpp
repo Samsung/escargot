@@ -49,6 +49,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "heap/ScopedGCBuffer.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
@@ -250,6 +251,10 @@ static Value builtinRegExpToString(ExecutionState& state, Value thisValue, size_
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, state.context()->staticStrings().RegExp.string(), true, state.context()->staticStrings().toString.string(), ErrorObject::Messages::GlobalObject_ThisNotObject);
     }
 
+#if defined(ESCARGOT_V8_COMPAT)
+    if (thisValue.asObject() == state.context()->globalObject()->regexpPrototype())
+        V8UseCounter::count(state, V8UseCounter::kRegExpPrototypeToString);
+#endif
     return RegExpObject::regexpToString(state, thisValue.asObject());
 }
 
@@ -715,6 +720,12 @@ static Value builtinRegExpOptionGetterHelper(ExecutionState& state, Value thisVa
 
     if (!thisValue.asObject()->isRegExpObject()) {
         if (thisValue.asObject() == state.context()->globalObject()->regexpPrototype()) {
+#if defined(ESCARGOT_V8_COMPAT)
+            if (option == RegExpObject::Option::Sticky)
+                V8UseCounter::count(state, V8UseCounter::kRegExpPrototypeStickyGetter);
+            else if (option == RegExpObject::Option::Unicode)
+                V8UseCounter::count(state, V8UseCounter::kRegExpPrototypeUnicodeGetter);
+#endif
             return Value();
         } else {
             ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, ErrorObject::Messages::GlobalObject_ThisNotRegExpObject);
@@ -1039,6 +1050,7 @@ static void encodeForRegExpEscape(ExecutionState& state, char32_t cp, LargeStrin
 // https://tc39.es/ecma262/#sec-regexp.escape
 static Value builtinRegExpEscape(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kRegExpEscape);
     // 1. If S is not a String, throw a TypeError exception.
     if (!argv[0].isString()) {
         ErrorObject::throwBuiltinError(state, ErrorCode::TypeError, "First parameter must be String");

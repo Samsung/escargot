@@ -238,14 +238,17 @@ private:
 #if defined(ENABLE_THREADING)
 class SharedDataBlockInfo {
 public:
-    SharedDataBlockInfo(void* data, size_t byteLength, BackingStoreDeleterCallback deleter)
+    SharedDataBlockInfo(void* data, size_t byteLength, BackingStoreDeleterCallback deleter, Optional<void*> deleterData = nullptr)
         : m_data(data)
         , m_byteLength(byteLength)
         , m_refCount(0)
         , m_deleter(deleter)
+        , m_deleterData(deleterData)
     {
         ASSERT(!!deleter);
     }
+
+    Optional<void*> deleterData() const { return m_deleterData; }
 
     virtual ~SharedDataBlockInfo() {}
 
@@ -260,10 +263,18 @@ public:
         return 0;
     }
 
-    virtual void grow(size_t newByteLength)
+    bool tryGrow(size_t newByteLength)
     {
-        UNUSED_PARAMETER(newByteLength);
-        ASSERT_NOT_REACHED();
+        ASSERT(isGrowable() && newByteLength <= maxByteLength());
+        // All wrappers share this length. If another agent wins the race,
+        // check its new length before attempting to publish ours.
+        size_t current = byteLength();
+        while (current < newByteLength) {
+            if (m_byteLength.compare_exchange_weak(current, newByteLength)) {
+                return true;
+            }
+        }
+        return current == newByteLength;
     }
 
     void* data() const
@@ -302,6 +313,7 @@ protected:
     std::atomic<size_t> m_byteLength;
     std::atomic<size_t> m_refCount;
     BackingStoreDeleterCallback m_deleter;
+    Optional<void*> m_deleterData;
 };
 
 class GrowableSharedDataBlockInfo : public SharedDataBlockInfo {
@@ -320,12 +332,6 @@ public:
     virtual size_t maxByteLength() const override
     {
         return m_maxByteLength;
-    }
-
-    virtual void grow(size_t newByteLength) override
-    {
-        ASSERT(newByteLength <= m_maxByteLength);
-        m_byteLength.store(newByteLength);
     }
 
 private:
@@ -363,8 +369,7 @@ public:
 
     virtual void* deleterData() const override
     {
-        ASSERT_NOT_REACHED();
-        return nullptr;
+        return m_sharedDataBlockInfo->deleterData().unwrap();
     }
 
     virtual SharedDataBlockInfo* sharedDataBlockInfo() const override
@@ -382,8 +387,6 @@ public:
     {
         return m_sharedDataBlockInfo->byteLengthRMW(newByteLength);
     }
-
-    virtual void resize(size_t newByteLength) override;
 
     static int clearSharedBackingStore(void* obj);
 

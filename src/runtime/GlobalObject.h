@@ -32,12 +32,23 @@ enum class TypedArrayType : unsigned;
 #define GLOBALOBJECT_BUILTIN_ARRAYBUFFER(F, objName) \
     F(arrayBuffer, FunctionObject, objName)          \
     F(arrayBufferPrototype, Object, objName)
+#if defined(ESCARGOT_V8_COMPAT)
+#define GLOBALOBJECT_V8_ARRAY_METHODS(F, objName)     \
+    F(arrayPrototypeEntries, FunctionObject, objName) \
+    F(arrayPrototypeKeys, FunctionObject, objName)    \
+    F(arrayPrototypeForEach, FunctionObject, objName)
+#define GLOBALOBJECT_V8_OBJECT_METHODS(F, objName) F(objectPrototypeValueOf, FunctionObject, objName)
+#else
+#define GLOBALOBJECT_V8_ARRAY_METHODS(F, objName)
+#define GLOBALOBJECT_V8_OBJECT_METHODS(F, objName)
+#endif
 #define GLOBALOBJECT_BUILTIN_ARRAY(F, objName)             \
     F(array, FunctionObject, objName)                      \
     F(arrayPrototype, Object, objName)                     \
     F(arrayIteratorPrototype, Object, objName)             \
     F(arrayIteratorPrototypeNext, FunctionObject, objName) \
-    F(arrayPrototypeValues, FunctionObject, objName)
+    F(arrayPrototypeValues, FunctionObject, objName)       \
+    GLOBALOBJECT_V8_ARRAY_METHODS(F, objName)
 #define GLOBALOBJECT_BUILTIN_ASYNCFROMSYNCITERATOR(F, objName) \
     F(asyncFromSyncIteratorPrototype, Object, objName)
 #define GLOBALOBJECT_BUILTIN_ASYNCFUNCTION(F, objName) \
@@ -172,12 +183,13 @@ enum class TypedArrayType : unsigned;
     F(number, FunctionObject, objName)          \
     F(numberPrototype, Object, objName)         \
     F(numberProxyObject, NumberObject, objName)
-#define GLOBALOBJECT_BUILTIN_OBJECT(F, objName) \
-    F(object, FunctionObject, objName)          \
-    F(objectCreate, FunctionObject, objName)    \
-    F(objectFreeze, FunctionObject, objName)    \
-    F(objectPrototype, Object, objName)         \
-    F(objectPrototypeToString, FunctionObject, objName)
+#define GLOBALOBJECT_BUILTIN_OBJECT(F, objName)         \
+    F(object, FunctionObject, objName)                  \
+    F(objectCreate, FunctionObject, objName)            \
+    F(objectFreeze, FunctionObject, objName)            \
+    F(objectPrototype, Object, objName)                 \
+    F(objectPrototypeToString, FunctionObject, objName) \
+    GLOBALOBJECT_V8_OBJECT_METHODS(F, objName)
 #define GLOBALOBJECT_BUILTIN_OTHERS(F, objName)      \
     F(eval, FunctionObject, objName)                 \
     F(parseInt, FunctionObject, objName)             \

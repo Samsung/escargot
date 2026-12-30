@@ -18,6 +18,7 @@
  */
 
 #include "Escargot.h"
+#include "runtime/V8UseCounter.h"
 #include "runtime/GlobalObject.h"
 #include "runtime/Context.h"
 #include "runtime/VMInstance.h"
@@ -137,6 +138,10 @@ static Value builtinObjectToString(ExecutionState& state, Value thisValue, size_
     } else if (thisObject->isArgumentsObject()) {
         return strings->lazyObjectArgumentsToString().string();
     } else if (thisObject->isCallable()) {
+#if defined(ESCARGOT_V8_COMPAT)
+        if (thisObject->isCallableTemplateObject())
+            return strings->lazyObjectObjectToString().string();
+#endif
         return strings->lazyObjectFunctionToString().string();
     } else if (thisObject->isErrorObject()) {
         return strings->lazyObjectErrorToString().string();
@@ -295,7 +300,7 @@ static Value builtinObjectPropertyIsEnumerable(ExecutionState& state, Value this
     Object* O = thisValue.toObject(state);
 
     // Let desc be the result of calling the [[GetOwnProperty]] internal method of O with argument name.
-    ObjectGetResult desc = O->getOwnProperty(state, P);
+    ObjectGetResult desc = O->getOwnPropertyForEnumeration(state, P, Object::EnumerationLookup::Attributes);
 
     // If desc is undefined, return false.
     if (!desc.hasValue())
@@ -461,7 +466,15 @@ static ArrayObject* getOwnPropertyKeys(ExecutionState& state, Value o, GetOwnPro
     auto obj = o.asObject();
     // 3. Let keys be obj.[[OwnPropertyKeys]]().
     // 4. ReturnIfAbrupt(keys).
+#if defined(ESCARGOT_V8_COMPAT)
+    InterceptorKeyFilter filter;
+    filter.skipStrings = true;
+    auto keys = type == GetOwnPropertyKeysType::Symbol && obj->hasPropertyInterceptors()
+        ? obj->interceptorKeys(state, filter)
+        : obj->ownPropertyKeys(state);
+#else
     auto keys = obj->ownPropertyKeys(state);
+#endif
 
     // 5. Let nameList be a new empty List.
     ValueVectorWithInlineStorage nameList;
@@ -573,12 +586,12 @@ static Value builtinObjectAssign(ExecutionState& state, Value thisValue, size_t 
             Value nextKey = keys[i];
             ObjectPropertyName nextPropertyName(state, nextKey);
             // Let desc be ? from.[[GetOwnProperty]](nextKey).
-            auto desc = from->getOwnProperty(state, nextPropertyName);
+            auto desc = from->getOwnPropertyForEnumeration(state, nextPropertyName);
             // If desc is not undefined and desc.[[Enumerable]] is true, then
             if (desc.hasValue() && desc.isEnumerable()) {
                 // Let propValue be ? Get(from, nextKey).
                 Value propValue;
-                if (from->isProxyObject()) {
+                if (from->requiresDynamicEnumeration()) {
                     propValue = from->get(state, nextPropertyName).value(state, from);
                 } else {
                     propValue = desc.value(state, from);
@@ -748,6 +761,7 @@ static Value builtinLookupSetter(ExecutionState& state, Value thisValue, size_t 
 // https://tc39.es/ecma262/multipage/fundamental-objects.html#sec-object.groupby
 static Value builtinObjectGroupBy(ExecutionState& state, Value thisValue, size_t argc, Value* argv, Optional<Object*> newTarget)
 {
+    ESCARGOT_COUNT_FEATURE(state, kArrayGroup);
     // Let groups be ? GroupBy(items, callbackfn, PROPERTY).
     auto groups = IteratorObject::groupBy(state, argv[0], argv[1], IteratorObject::GroupByKeyCoercion::Property);
     // Let obj be OrdinaryObjectCreate(null).
@@ -880,8 +894,12 @@ void GlobalObject::installObject(ExecutionState& state)
                                                ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings.toString, builtinObjectToString, 0, NativeFunctionInfo::Strict)),
                                                                         (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
+    auto* valueOf = new NativeFunctionObject(state, NativeFunctionInfo(strings.valueOf, builtinObjectValueOf, 0, NativeFunctionInfo::Strict));
+#if defined(ESCARGOT_V8_COMPAT)
+    m_objectPrototypeValueOf = valueOf;
+#endif
     m_objectPrototype->directDefineOwnProperty(state, ObjectPropertyName(strings.valueOf),
-                                               ObjectPropertyDescriptor(new NativeFunctionObject(state, NativeFunctionInfo(strings.valueOf, builtinObjectValueOf, 0, NativeFunctionInfo::Strict)),
+                                               ObjectPropertyDescriptor(valueOf,
                                                                         (ObjectPropertyDescriptor::PresentAttribute)(ObjectPropertyDescriptor::WritablePresent | ObjectPropertyDescriptor::ConfigurablePresent)));
 
     // ES2017 Object.values

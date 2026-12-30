@@ -2480,7 +2480,7 @@ static void yarrPatternClear(void* obj, void* cd)
 
 void* YarrPattern::operator new(size_t size)
 {
-    constexpr static GC_finalizer_closure data = { yarrPatternClear, nullptr };
+    constexpr static GC_finalizer_closure data = { yarrPatternClear };
     return GC_finalized_atomic_malloc(size, &data);
 }
 

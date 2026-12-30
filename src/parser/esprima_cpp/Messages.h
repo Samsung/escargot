@@ -70,6 +70,7 @@ public:
     static constexpr const char* StrictVarName = "Variable name may not be eval or arguments in strict mode";
     static constexpr const char* StrictParamName = "Parameter name eval or arguments is not allowed in strict mode";
     static constexpr const char* StrictParamDupe = "Strict mode function may not have duplicate parameter names";
+    static constexpr const char* MissingFunctionName = "Function statements require a function name";
     static constexpr const char* StrictFunctionName = "Function name may not be eval or arguments in strict mode";
     static constexpr const char* StrictOctalLiteral = "Octal literals are not allowed in strict mode.";
     static constexpr const char* StrictLeadingZeroLiteral = "Decimals with leading zeros are not allowed in strict mode.";
