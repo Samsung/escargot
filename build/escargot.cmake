@@ -428,6 +428,20 @@ IF (ESCARGOT_BUILD_64BIT AND NOT ESCARGOT_BUILD_64BIT_LARGE AND
     TARGET_LINK_LIBRARIES (${ESCARGOT_TARGET} PUBLIC ${ESCARGOT_CAGE_REGISTER_FLAG})
 ENDIF()
 
+# Since the microcode update for the JCC erratum, Skylake-era Intel CPUs run a
+# jump that crosses or ends at a 32-byte boundary slower. The interpreter is so
+# dense in jumps that unrelated changes to its code move some benchmarks by 10%.
+# Let the assembler pad such jumps. Clang is left out: with it, some benchmarks
+# get faster but others slower.
+IF (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND (ESCARGOT_ARCH STREQUAL "x64" OR ESCARGOT_ARCH STREQUAL "x86_64"))
+    INCLUDE (CheckCXXCompilerFlag)
+    CHECK_CXX_COMPILER_FLAG ("-Wa,-mbranches-within-32B-boundaries" ESCARGOT_HAS_BRANCH_BOUNDARY_FLAG)
+    IF (ESCARGOT_HAS_BRANCH_BOUNDARY_FLAG)
+        SET_PROPERTY (SOURCE ${ESCARGOT_ROOT}/src/interpreter/ByteCodeInterpreter.cpp APPEND_STRING PROPERTY COMPILE_FLAGS
+            " -Wa,-mbranches-within-32B-boundaries")
+    ENDIF()
+ENDIF()
+
 # 2. Build the Escargot shell if enabled
 IF(ESCARGOT_ENABLE_SHELL)
     ADD_EXECUTABLE (escargot_shell ${ESCARGOT_ROOT}/src/shell/Shell.cpp)
