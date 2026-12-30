@@ -131,6 +131,7 @@ public:
     F(uiter_setString, void(CALLCONV*)(UCharIterator * iter, const UChar* s, int32_t length), void)                                                                                                            \
     F(ucnv_close, void(CALLCONV*)(UConverter * converter), void)                                                                                                                                               \
     F(ucnv_toUnicode, void(CALLCONV*)(UConverter * converter, UChar * *target, const UChar* targetLimit, const char** source, const char* sourceLimit, int32_t* offsets, UBool flush, UErrorCode* err), void)  \
+    F(ucnv_setToUCallBack, void(CALLCONV*)(UConverter * converter, UConverterToUCallback newAction, const void* newContext, UConverterToUCallback* oldAction, const void** oldContext, UErrorCode* err), void) \
     F(ucnv_fromUnicode, void(CALLCONV*)(UConverter * converter, char** target, const char* targetLimit, const UChar** source, const UChar* sourceLimit, int32_t* offsets, UBool flush, UErrorCode* err), void) \
     F(ubidi_close, void(CALLCONV*)(UBiDi * pBiDi), void)                                                                                                                                                       \
     F(ubidi_setPara, void(CALLCONV*)(UBiDi * pBiDi, const UChar* text, int32_t length, UBiDiLevel paraLevel, UBiDiLevel* embeddingLevels, UErrorCode* pErrorCode), void)                                       \
