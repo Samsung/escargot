@@ -7069,7 +7069,30 @@ typedef struct {
     int32_t *offsets; /**< Pointer to the buffer that recieves the offsets. *offset = blah ; offset++;. @stable ICU 2.0  */
 } UConverterToUnicodeArgs;
 
+// platform.h
+/** Calling convention of ICU functions and callbacks. */
+#ifndef U_EXPORT2
+#if defined(_WIN32)
+#define U_EXPORT2 __cdecl
+#else
+#define U_EXPORT2
+#endif
+#endif
+
 // ucnv.h
+/**
+ * Function pointer for error callback in the codepage to unicode direction.
+ * Called when an error has occurred in conversion to unicode, or on open/close of the callback (see reason).
+ * @stable ICU 2.0
+ */
+typedef void(U_EXPORT2* UConverterToUCallback)(
+    const void* context,
+    UConverterToUnicodeArgs* args,
+    const char* codeUnits,
+    int32_t length,
+    UConverterCallbackReason reason,
+    UErrorCode* pErrorCode);
+
 /** Maximum length of a converter name including the terminating NULL @stable ICU 2.0 */
 #define UCNV_MAX_CONVERTER_NAME_LENGTH 60
 /** Maximum length of a converter name including path and terminating NULL @stable ICU 2.0 */
