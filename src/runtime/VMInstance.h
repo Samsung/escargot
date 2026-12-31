@@ -27,11 +27,15 @@
 #include "runtime/ToStringRecursionPreventer.h"
 #include "runtime/SetAssociativeCache.h"
 #include "runtime/ExecutionState.h"
+#include <atomic>
+#include <unordered_map>
 
 namespace Escargot {
 
 class Context;
 class CodeBlock;
+class ByteCodeBlock;
+class ThrowOperation;
 class JobQueue;
 class Job;
 class FinalizationRegistryCleanupJob;
@@ -337,6 +341,36 @@ public:
         return m_isFinalized;
     }
 
+    // Stops the running script of this VM, whatever it catches. The script
+    // unwinds with TerminateExecution up to its SandBox.
+    void enableTermination();
+    bool isTerminationEnabled() const
+    {
+        return m_termination;
+    }
+    // Any thread can call this.
+    void requestTermination();
+    void cancelTermination();
+    bool isTerminationRequested() const
+    {
+        return m_isTerminationRequested.load(std::memory_order_relaxed);
+    }
+    // A jump that closes a loop, as offsets in the code of its ByteCodeBlock.
+    // requestTermination() redirects these jumps, so that loops need no check.
+    struct LoopJump {
+        uint32_t m_operandOffset;
+        uint32_t m_target;
+    };
+    void registerLoopJumps(ByteCodeBlock* block, std::vector<LoopJump>&& jumps);
+    void unregisterLoopJumps(ByteCodeBlock* block);
+    // Whether this is the operation that redirected jumps go to.
+    bool isTerminationTarget(const ThrowOperation* code) const;
+    // Restores the limit of ThreadLocal, unless this VM has to terminate.
+    void restoreStackLimit();
+    // The stack is below the limit of ThreadLocal: it either overflows, or a
+    // VM of this thread has to terminate.
+    static NEVER_INLINE void handleStackLimit(ExecutionState& state);
+
     size_t maxCompiledByteCodeSize()
     {
         return m_maxCompiledByteCodeSize;
@@ -556,6 +590,13 @@ private:
     GlobalSymbols m_globalSymbols;
     GlobalSymbolRegistryVector m_globalSymbolRegistry;
     SandBox* m_currentSandBox;
+
+    // Exists once termination is enabled. Neither this nor what it holds is GC
+    // memory: an allocation under the lock could collect a ByteCodeBlock, which
+    // takes the lock again.
+    struct Termination;
+    Termination* m_termination;
+    std::atomic<bool> m_isTerminationRequested;
 
     bool m_isFinalized;
     bool m_inIdleMode;

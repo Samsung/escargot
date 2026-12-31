@@ -96,6 +96,7 @@ alignas(8) static ASCIIStringFromExternalMemory g_emptyString("");
 #endif
 
 MAY_THREAD_LOCAL size_t ThreadLocal::g_stackLimit;
+MAY_THREAD_LOCAL size_t ThreadLocal::g_nativeStackLimit;
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
 MAY_THREAD_LOCAL uintptr_t ThreadLocal::g_cageBase;
 MAY_THREAD_LOCAL String* ThreadLocal::g_emptyStringInstance;
@@ -769,6 +770,8 @@ void ThreadLocal::initialize(uint32_t optionFromGlobal)
     UNUSED_VARIABLE(stackStartAddress);
     g_stackLimit = reinterpret_cast<size_t>(stackEndAddress) - STACK_FREESPACE_FROM_LIMIT;
 #endif
+
+    g_nativeStackLimit = g_stackLimit;
 
     // g_randEngine
     g_randEngine = new std::mt19937(static_cast<unsigned int>(time(NULL)));

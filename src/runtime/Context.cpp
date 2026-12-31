@@ -124,6 +124,11 @@ void Context::throwException(ExecutionState& state, const Value& exception)
 {
     if (LIKELY(vmInstance()->currentSandBox() != nullptr)) {
         ASSERT(!!m_instance);
+        if (UNLIKELY(m_instance->isTerminationRequested())) {
+            // Often native code throws because the termination made a script that
+            // it ran fail. No catch block may run any more.
+            throw TerminateExecution();
+        }
 #if defined(ENABLE_EXTENDED_API)
         if (UNLIKELY(m_instance->isErrorThrowCallbackRegistered() && exception.isObject() && exception.asObject()->isErrorObject())) {
             // trigger ErrorThrowCallback when an ErrorObject is thrown

@@ -34,10 +34,12 @@
 #include "intl/Intl.h"
 #include "interpreter/ByteCode.h"
 #include "heap/CustomAllocator.h"
+#include "util/SpinLock.h"
 #if defined(ENABLE_CODE_CACHE)
 #include "codecache/CodeCache.h"
 #endif
 
+#include <mutex>
 #include <time.h> // for tzname
 #if defined(OS_WINDOWS)
 #include <Windows.h>
@@ -369,6 +371,35 @@ ObjectStructure* VMInstance::regExpResultStructure(bool hasIndices)
 }
 
 #endif
+struct VMInstance::Termination {
+    Termination()
+        : m_stackLimitAddress(ThreadLocal::stackLimitAddress())
+        , m_target(ByteCodeLOC(SIZE_MAX), 0)
+    {
+        m_target.assignOpcodeInAddress();
+    }
+
+    static void store(ByteCodeBlock* block, const LoopJump& jump, size_t target)
+    {
+        reinterpret_cast<std::atomic<size_t>*>(block->m_code.data() + jump.m_operandOffset)->store(target, std::memory_order_relaxed);
+    }
+
+    void redirect(ByteCodeBlock* block, const std::vector<LoopJump>& jumps)
+    {
+        for (const LoopJump& jump : jumps) {
+            store(block, jump, reinterpret_cast<size_t>(&m_target));
+        }
+    }
+
+    // of the thread which runs the VM
+    size_t* m_stackLimitAddress;
+    // Where redirected jumps go, see isTerminationTarget(). The register is unused.
+    ThrowOperation m_target;
+    // guards the members below, the jumps and the changes of m_isTerminationRequested
+    SpinLock m_lock;
+    std::unordered_map<ByteCodeBlock*, std::vector<LoopJump>> m_loopJumps;
+};
+
 VMInstance::~VMInstance()
 {
 #if defined(ENABLE_THREADING)
@@ -448,6 +479,9 @@ VMInstance::~VMInstance()
     }
 #endif
 
+    delete m_termination;
+    m_termination = nullptr;
+
 #if defined(ENABLE_CODE_CACHE)
     delete m_codeCache;
 #endif
@@ -463,6 +497,8 @@ VMInstance::~VMInstance()
 VMInstance::VMInstance(const char* locale, const char* timezone, const char* baseCacheDir)
     : m_staticStrings(&m_atomicStringMap)
     , m_currentSandBox(nullptr)
+    , m_termination(nullptr)
+    , m_isTerminationRequested(false)
     , m_isFinalized(false)
     , m_inIdleMode(false)
     , m_didSomePrototypeObjectDefineIndexedProperty(false)
@@ -674,6 +710,85 @@ VMInstance::VMInstance(const char* locale, const char* timezone, const char* bas
     }
     m_codeCache = new CodeCache(baseCacheDir);
 #endif
+}
+
+void VMInstance::enableTermination()
+{
+    if (!m_termination) {
+        m_termination = new Termination();
+    }
+}
+
+void VMInstance::requestTermination()
+{
+    ASSERT(isTerminationEnabled());
+    std::lock_guard<SpinLock> lock(m_termination->m_lock);
+    // restoreStackLimit() looks at the flag after it restores the limit, so the
+    // flag has to be there first.
+    m_isTerminationRequested.store(true);
+    ThreadLocal::interruptStack(m_termination->m_stackLimitAddress);
+    for (const auto& item : m_termination->m_loopJumps) {
+        m_termination->redirect(item.first, item.second);
+    }
+}
+
+void VMInstance::cancelTermination()
+{
+    ASSERT(m_termination->m_stackLimitAddress == ThreadLocal::stackLimitAddress());
+    std::lock_guard<SpinLock> lock(m_termination->m_lock);
+    m_isTerminationRequested.store(false);
+    ThreadLocal::restoreStackLimit();
+    for (const auto& item : m_termination->m_loopJumps) {
+        size_t code = reinterpret_cast<size_t>(item.first->m_code.data());
+        for (const LoopJump& jump : item.second) {
+            Termination::store(item.first, jump, code + jump.m_target);
+        }
+    }
+}
+
+bool VMInstance::isTerminationTarget(const ThrowOperation* code) const
+{
+    return m_termination && code == &m_termination->m_target;
+}
+
+void VMInstance::registerLoopJumps(ByteCodeBlock* block, std::vector<LoopJump>&& jumps)
+{
+    jumps.shrink_to_fit();
+    std::lock_guard<SpinLock> lock(m_termination->m_lock);
+    auto& registered = m_termination->m_loopJumps[block];
+    registered = std::move(jumps);
+    if (UNLIKELY(isTerminationRequested())) {
+        m_termination->redirect(block, registered);
+    }
+}
+
+void VMInstance::unregisterLoopJumps(ByteCodeBlock* block)
+{
+    std::lock_guard<SpinLock> lock(m_termination->m_lock);
+    m_termination->m_loopJumps.erase(block);
+}
+
+void VMInstance::restoreStackLimit()
+{
+    ThreadLocal::restoreStackLimit();
+    if (m_isTerminationRequested.load()) {
+        ThreadLocal::interruptStack(ThreadLocal::stackLimitAddress());
+    }
+}
+
+void VMInstance::handleStackLimit(ExecutionState& state)
+{
+    VMInstance* self = state.context()->vmInstance();
+    // Another VM of this thread may have to terminate, which its SandBox sees to
+    // when it runs again. Until then this one goes on.
+    self->restoreStackLimit();
+    if (self->isTerminationRequested()) {
+        throw TerminateExecution();
+    }
+
+    if (ThreadLocal::isStackOverflow()) {
+        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Maximum call stack size exceeded");
+    }
 }
 
 #if defined(ENABLE_ICU)

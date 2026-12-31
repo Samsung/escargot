@@ -45,12 +45,25 @@ SandBox::SandBox(Context* s)
 {
     m_oldSandBox = m_context->vmInstance()->m_currentSandBox;
     m_context->vmInstance()->m_currentSandBox = this;
+    if (UNLIKELY(m_context->vmInstance()->isTerminationRequested())) {
+        // Another VM of the thread may have restored the limit.
+        ThreadLocal::interruptStack(ThreadLocal::stackLimitAddress());
+    }
 }
 
 SandBox::~SandBox()
 {
     ASSERT(m_context->vmInstance()->m_currentSandBox == this);
     m_context->vmInstance()->m_currentSandBox = m_oldSandBox;
+}
+
+void SandBox::processTermination(SandBoxResult& result)
+{
+    // There is no error value: script can't see this one.
+    result.result = Value();
+    result.error = Value();
+    m_stackTraceDataVector.clear();
+    m_materializedStackTraceData = NullOption;
 }
 
 void SandBox::processCatch(const Value& error, SandBoxResult& result)
@@ -138,6 +151,8 @@ SandBox::SandBoxResult SandBox::run(Value (*scriptRunner)(ExecutionState&, void*
         result.result = runWithDependencyErrors(state, scriptRunner, data);
     } catch (const Value& err) {
         processCatch(err, result);
+    } catch (const TerminateExecution&) {
+        processTermination(result);
     }
     return result;
 }
@@ -150,6 +165,8 @@ SandBox::SandBoxResult SandBox::run(ExecutionState& parentState, Value (*runner)
         result.result = runWithDependencyErrors(state, runner, data);
     } catch (const Value& err) {
         processCatch(err, result);
+    } catch (const TerminateExecution&) {
+        processTermination(result);
     }
     return result;
 }
@@ -404,6 +421,8 @@ void StackTraceData::buildStackTrace(Context* context, StringBuilder& builder, b
             }
         } catch (const Value& v) {
             // ignore exception
+        } catch (const TerminateExecution&) {
+            // runs outside of SandBox::run()
         }
     }
 

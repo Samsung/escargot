@@ -843,6 +843,21 @@ public:
     bool waitEventFromAnotherThread(unsigned timeoutInMillisecond = 0); // zero means infinity
     void executePendingJobFromAnotherThread();
 
+    // Makes requestTermination() available. Call this on the thread that runs
+    // this VM before it compiles any script: the VM records the jumps that
+    // close the loops of its scripts.
+    void enableTermination();
+    // Stops the script that runs in this VM and keeps other scripts from
+    // running until cancelTermination(). Any thread can call this while the VM
+    // and its thread live. No catch or finally block runs, and Evaluator returns
+    // an undefined error. Stop calling executePendingJob() then.
+    // Script inside of a regular expression, a WebAssembly function or
+    // Atomics.wait() stops only when that returns.
+    void requestTermination();
+    bool isTerminationRequested();
+    // Call this on the thread of the VM, while no script runs.
+    void cancelTermination();
+
     size_t maxCompiledByteCodeSize();
     void setMaxCompiledByteCodeSize(size_t s);
 

@@ -721,14 +721,14 @@ typedef uint16_t LexicalBlockIndex;
 #endif
 
 #ifdef STACK_GROWS_DOWN
-#define CHECK_STACK_OVERFLOW(state)                                                                       \
-    if (UNLIKELY(ThreadLocal::stackLimit() > (size_t)currentStackPointer())) {                            \
-        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Maximum call stack size exceeded"); \
+#define CHECK_STACK_OVERFLOW(state)                                            \
+    if (UNLIKELY(ThreadLocal::stackLimit() > (size_t)currentStackPointer())) { \
+        VMInstance::handleStackLimit(state);                                   \
     }
 #else
-#define CHECK_STACK_OVERFLOW(state)                                                                       \
-    if (UNLIKELY(ThreadLocal::stackLimit() < (size_t)currentStackPointer())) {                            \
-        ErrorObject::throwBuiltinError(state, ErrorCode::RangeError, "Maximum call stack size exceeded"); \
+#define CHECK_STACK_OVERFLOW(state)                                            \
+    if (UNLIKELY(ThreadLocal::stackLimit() < (size_t)currentStackPointer())) { \
+        VMInstance::handleStackLimit(state);                                   \
     }
 #endif
 

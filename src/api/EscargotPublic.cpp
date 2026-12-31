@@ -1675,6 +1675,26 @@ void VMInstanceRef::executePendingJobFromAnotherThread()
     toImpl(this)->executePendingJobFromAnotherThread();
 }
 
+void VMInstanceRef::enableTermination()
+{
+    toImpl(this)->enableTermination();
+}
+
+void VMInstanceRef::requestTermination()
+{
+    toImpl(this)->requestTermination();
+}
+
+bool VMInstanceRef::isTerminationRequested()
+{
+    return toImpl(this)->isTerminationRequested();
+}
+
+void VMInstanceRef::cancelTermination()
+{
+    toImpl(this)->cancelTermination();
+}
+
 size_t VMInstanceRef::maxCompiledByteCodeSize()
 {
     return toImpl(this)->maxCompiledByteCodeSize();
@@ -3714,7 +3734,7 @@ void ContextRef::setSecurityPolicyCheckCallback(SecurityPolicyCheckCallback cb)
 
 StackOverflowDisabler::StackOverflowDisabler(ExecutionStateRef* es)
     : m_executionState(es)
-    , m_originStackLimit(ThreadLocal::stackLimit())
+    , m_originStackLimit(ThreadLocal::g_nativeStackLimit)
 {
 #ifdef STACK_GROWS_DOWN
     size_t newStackLimit = 0;
@@ -3725,14 +3745,15 @@ StackOverflowDisabler::StackOverflowDisabler(ExecutionStateRef* es)
 
     // We assume that StackOverflowDisabler should not be nested-called
     ASSERT(m_originStackLimit != newStackLimit);
-    ASSERT(m_originStackLimit == ThreadLocal::stackLimit());
-    ThreadLocal::g_stackLimit = newStackLimit;
+    ThreadLocal::g_nativeStackLimit = newStackLimit;
+    state->context()->vmInstance()->restoreStackLimit();
 }
 
 StackOverflowDisabler::~StackOverflowDisabler()
 {
     ASSERT(!!m_executionState);
-    ThreadLocal::g_stackLimit = m_originStackLimit;
+    ThreadLocal::g_nativeStackLimit = m_originStackLimit;
+    toImpl(m_executionState)->context()->vmInstance()->restoreStackLimit();
 }
 
 OptionalRef<FunctionObjectRef> ExecutionStateRef::resolveCallee()

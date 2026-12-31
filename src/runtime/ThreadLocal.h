@@ -34,6 +34,8 @@ struct WASMContext {
 };
 #endif
 
+#include <atomic>
+
 struct GC_ms_entry;
 namespace Escargot {
 
@@ -159,7 +161,10 @@ class ThreadLocal {
 #endif
 
     // Global data per thread
+    // Another thread may write this one, see interruptStack().
     static MAY_THREAD_LOCAL size_t g_stackLimit;
+    // The limit that the stack really has.
+    static MAY_THREAD_LOCAL size_t g_nativeStackLimit;
 #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
     static MAY_THREAD_LOCAL uintptr_t g_cageBase;
     static MAY_THREAD_LOCAL String* g_emptyStringInstance;
@@ -264,6 +269,28 @@ class ThreadLocal {
 #endif
     }
 
+    // For a value that another thread may write with an atomic store.
+    static ALWAYS_INLINE size_t readTlsValueAtomic(size_t offset)
+    {
+#if defined(CPU_X86_64)
+        // This is the instruction of a relaxed atomic load, but std::atomic can't
+        // address it by %fs. Without volatile the compiler could reuse an old value.
+        size_t value;
+        asm volatile("mov %%fs:(%1), %0"
+                     : "=r"(value)
+                     : "r"(offset));
+        return value;
+#elif defined(CPU_X86)
+        size_t value;
+        asm volatile("movl %%gs:(%1), %0"
+                     : "=r"(value)
+                     : "r"(offset));
+        return value;
+#else
+        return reinterpret_cast<const std::atomic<size_t>*>(tlsValueAddress(offset))->load(std::memory_order_relaxed);
+#endif
+    }
+
 #endif
 
 public:
@@ -320,24 +347,59 @@ public:
     {
         ASSERT(inited);
 #if defined(ENABLE_TLS_ACCESS_BY_ADDRESS)
-        ASSERT(g_stackLimit == readTlsValue(g_stackLimitTlsOffset));
-        return readTlsValue(g_stackLimitTlsOffset);
+        return readTlsValueAtomic(g_stackLimitTlsOffset);
 #elif defined(ENABLE_TLS_ACCESS_BY_PTHREAD_KEY)
         auto base = tlsBaseAddress();
-        size_t** ptr = reinterpret_cast<size_t**>(base + g_stackLimitKeyOffset);
-        return **ptr;
+        std::atomic<size_t>** ptr = reinterpret_cast<std::atomic<size_t>**>(base + g_stackLimitKeyOffset);
+        return (*ptr)->load(std::memory_order_relaxed);
 #else
-        return g_stackLimit;
+        return reinterpret_cast<const std::atomic<size_t>*>(&g_stackLimit)->load(std::memory_order_relaxed);
 #endif
+    }
+
+    // stackLimit() may be passed only because of interruptStack(). This tells
+    // whether the stack is really exhausted.
+    static bool isStackOverflow()
+    {
+#ifdef STACK_GROWS_DOWN
+        return g_nativeStackLimit > (size_t)currentStackPointer();
+#else
+        return g_nativeStackLimit < (size_t)currentStackPointer();
+#endif
+    }
+
+    static size_t* stackLimitAddress()
+    {
+        return &g_stackLimit;
+    }
+
+    // Makes the next CHECK_STACK_OVERFLOW() of the thread that owns `limit`
+    // take its slow path. Any thread can call this while that one lives: the
+    // limit is one aligned word, which is only compared with.
+    static void interruptStack(size_t* limit)
+    {
+#ifdef STACK_GROWS_DOWN
+        reinterpret_cast<std::atomic<size_t>*>(limit)->store(SIZE_MAX, std::memory_order_relaxed);
+#else
+        reinterpret_cast<std::atomic<size_t>*>(limit)->store(0, std::memory_order_relaxed);
+#endif
+    }
+
+    static void restoreStackLimit()
+    {
+        reinterpret_cast<std::atomic<size_t>*>(&g_stackLimit)->store(g_nativeStackLimit, std::memory_order_relaxed);
+        // An interruption that this overwrites has set its flag before, which
+        // the caller has to look at now.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
     }
 
     // Use this limit if you want to use more stack
     static size_t extendedStackLimit()
     {
 #ifdef STACK_GROWS_DOWN
-        return stackLimit() + STACK_FREESPACE_FROM_LIMIT / 2;
+        return g_nativeStackLimit + STACK_FREESPACE_FROM_LIMIT / 2;
 #else
-        return stackLimit() - STACK_FREESPACE_FROM_LIMIT / 2;
+        return g_nativeStackLimit - STACK_FREESPACE_FROM_LIMIT / 2;
 #endif
     }
 

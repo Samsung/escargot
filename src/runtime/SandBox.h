@@ -93,6 +93,11 @@ private:
     StackTraceData() {}
 };
 
+// Thrown instead of a Value when the VM has to terminate. As it is no Value,
+// neither script nor the runtime handles it on its way to the SandBox.
+struct TerminateExecution {
+};
+
 class SandBox : public gc {
     friend class InterpreterSlowPath;
     friend class ErrorObject;
@@ -146,6 +151,7 @@ public:
 
 protected:
     void processCatch(const Value& error, SandBoxResult& result);
+    void processTermination(SandBoxResult& result);
     void fillStackDataIntoErrorObject(const Value& e);
 
 private:

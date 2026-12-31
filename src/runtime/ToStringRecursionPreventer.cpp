@@ -19,6 +19,7 @@
 
 #include "Escargot.h"
 #include "ToStringRecursionPreventer.h"
+#include "runtime/VMInstance.h"
 #include "Context.h"
 
 namespace Escargot {
