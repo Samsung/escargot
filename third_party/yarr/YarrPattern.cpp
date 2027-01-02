@@ -273,6 +273,14 @@ public:
                     addSortedRange(m_ranges, std::max(asciiLo, 'A')+('a'-'A'), std::min(asciiHi, 'Z')+('a'-'A'));
                 if ((asciiLo <= 'z') && (asciiHi >= 'a'))
                     addSortedRange(m_ranges, std::max(asciiLo, 'a')+('A'-'a'), std::min(asciiHi, 'z')+('A'-'a'));
+
+                // Some non-ASCII characters are equivalent to an ASCII letter in Unicode mode.
+                if (m_canonicalMode == CanonicalMode::Unicode) {
+                    forEachCaseEquivalentOutsideRange(lo, asciiHi, m_canonicalMode, [&](char32_t ch) {
+                        if (!isASCII(ch))
+                            addSorted(ch);
+                    });
+                }
             }
         }
         if (isASCII(hi))
