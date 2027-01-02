@@ -3308,6 +3308,29 @@ TEST(RegExp, ConstructorCopiesOriginalFlagsWithoutReadingFlagGetters)
     EXPECT_EQ("true", evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("regexp-constructor-original-flags.js"), false));
 }
 
+TEST(RegExp, LookbehindBackReferenceRepeatedZeroTimes)
+{
+    const char source[] = R"JS(
+(() => {
+    function check(actual, expected, name) {
+        if (actual !== expected) throw Error(name + ": " + actual);
+    }
+
+    // A back reference that is repeated zero times is removed from the pattern.
+    check(/(?<=(a)\1{0})b/.exec("xaab").index, 3, "back reference");
+    check(/(?<=()\1{0})/.exec("").length, 2, "empty group");
+    check(/(?<!(a)\1{0})b/.exec("ab b").index, 3, "negative lookbehind");
+    check(/(?<=\1{0}(a))b/.exec("ab").index, 1, "reference to a later group");
+    check(/(?<=(?<x>a)\k<x>{0})b/.exec("ab").index, 1, "named group");
+    // The reference that is kept still works.
+    check(/(?<=\1(a)\1{0})b/.exec("ab aab").index, 5, "two references");
+
+    return true;
+})()
+)JS";
+    EXPECT_EQ("true", evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("regexp-lookbehind-zero-backreference.js"), false));
+}
+
 TEST(EnumerateObjectOwnProperties, Basic1)
 {
     Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {

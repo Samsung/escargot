@@ -1070,6 +1070,11 @@ class YarrPatternConstructor {
             return &m_alternative->m_terms[m_termIndex];
         }
 
+        bool isLastTermOf(PatternAlternative* alternative) const
+        {
+            return m_alternative == alternative && m_termIndex == alternative->lastTermIndex();
+        }
+
         bool hasNamedGroup()
         {
             return !m_namedGroup.isNull();
@@ -1668,9 +1673,10 @@ public:
         if (!max) {
             // If we're removing a ForwardReference, we need to remove the corresponding references in
             // m_forwardReferencesInLookbehind, or else we have a bad pointer.
-            // We know that the ForwardReference is the atom we just pushed, so it has to be at the end
-            // of m_forwardReferencesInLookbehind.
-            if (parenthesisMatchDirection() == Backward && m_alternative->m_terms.last().type == PatternTerm::Type::ForwardReference)
+            // The ForwardReference is the atom we just pushed, so if it was recorded, it is at the end
+            // of m_forwardReferencesInLookbehind. A reference to an earlier group of the same lookbehind
+            // is not recorded.
+            if (!m_forwardReferencesInLookbehind.isEmpty() && m_forwardReferencesInLookbehind.last().isLastTermOf(m_alternative))
                 m_forwardReferencesInLookbehind.removeLast();
             m_alternative->removeLastTerm();
             return;
