@@ -304,6 +304,17 @@ public:
     }
 
     virtual ASTNodeType type() override { return ASTNodeType::ClassBody; }
+    virtual void iterateChildrenIdentifier(const std::function<void(AtomicString name, bool isAssignment)>& fn) override
+    {
+        // only the computed keys run in the scope of the class expression
+        for (SentinelNode* element = m_elementList.begin(); element != m_elementList.end(); element = element->next()) {
+            ClassElementNode* p = element->astNode()->asClassElement();
+            if (p->isComputed()) {
+                p->key()->iterateChildrenIdentifier(fn);
+            }
+        }
+    }
+
     virtual void iterateChildren(const std::function<void(Node* node)>& fn) override
     {
         fn(this);

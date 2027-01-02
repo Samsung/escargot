@@ -67,6 +67,11 @@ public:
         context->m_inParameterInitialization = false;
     }
 
+    virtual void iterateChildrenIdentifierAssigmentCase(const std::function<void(AtomicString name, bool isAssignment)>& fn) override
+    {
+        m_argument->iterateChildrenIdentifierAssigmentCase(fn);
+    }
+
     virtual void iterateChildren(const std::function<void(Node* node)>& fn) override
     {
         fn(this);

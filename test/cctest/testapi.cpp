@@ -3308,6 +3308,41 @@ TEST(RegExp, ConstructorCopiesOriginalFlagsWithoutReadingFlagGetters)
     EXPECT_EQ("true", evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("regexp-constructor-original-flags.js"), false));
 }
 
+TEST(Evaluation, OperandBeforeDestructuringAssignment)
+{
+    const char source[] = R"JS(
+(() => {
+    function check(actual, expected, name) {
+        actual = JSON.stringify(actual);
+        if (actual !== expected) throw Error(name + ": " + actual);
+    }
+
+    // An operand keeps the value that the variable had when it was read,
+    // also if a later operand assigns to the variable with a pattern.
+    check((() => { let a = 1; return a + ([a] = [2])[0]; })(), "3", "array pattern");
+    check((() => { let a = 1; return a + ({ p: a } = { p: 2 }).p; })(), "3", "object pattern");
+    check((() => { let a = 1; return a + ({ a } = { a: 2 }).a; })(), "3", "shorthand property");
+    check((() => { let a = 1; return a + ([[a]] = [[2]]).length; })(), "2", "nested pattern");
+    check((() => { let a = 1; return [a, [...a] = [2, 3], a]; })(), "[1,[2,3],[2,3]]", "array rest");
+    check((() => { let a = 1; return [a, { ...a } = { p: 2 }, a]; })(), '[1,{"p":2},{"p":2}]', "object rest");
+    check((() => { let a = 1, b; return a + ([b = a = 7] = []).length; })(), "1", "default value");
+    check((() => { let a = 1, b; return a + ({ [a = 7]: b } = { 7: 3 }, b); })(), "4", "computed key of a pattern");
+    check((() => { let a = 3; a *= ([a] = [2])[0]; return a; })(), "6", "compound assignment");
+    check((() => { let a = 1; return a < ([a] = [9], 5); })(), "true", "comparison");
+    check((() => { let a = {}, b = a; a[([a] = [{}], "x")] = 5; return [b, a]; })(), '[{"x":5},{}]', "base object");
+    check((() => { let a = "p", b = {}; b[a] = ([a] = ["q"], 1); return b; })(), '{"p":1}', "property key");
+    check((() => { let a = { v: 1, f() { return this.v; } }; return a.f(([a] = [{ v: 2 }], 0)); })(), "1", "receiver");
+
+    // The heritage and the computed keys of a class are evaluated in place too.
+    check((() => { let a = 1; return a + (class { [a = 5]() {} }, 1); })(), "2", "computed key of a class");
+    check((() => { let a = 1; return [a, class extends (a = Object) {}][0]; })(), "1", "class heritage");
+
+    return true;
+})()
+)JS";
+    EXPECT_EQ("true", evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("operand-before-destructuring-assignment.js"), false));
+}
+
 TEST(EnumerateObjectOwnProperties, Basic1)
 {
     Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {

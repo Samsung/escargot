@@ -115,6 +115,21 @@ public:
         }
     }
 
+    virtual void iterateChildrenIdentifierAssigmentCase(const std::function<void(AtomicString name, bool isAssignment)>& fn) override
+    {
+        for (SentinelNode* property = m_properties.begin(); property != m_properties.end(); property = property->next()) {
+            if (property->astNode()->isProperty()) {
+                PropertyNode* p = property->astNode()->asProperty();
+                if (!(p->key()->isIdentifier() && !p->computed())) {
+                    p->key()->iterateChildrenIdentifier(fn);
+                }
+                p->value()->iterateChildrenIdentifierAssigmentCase(fn);
+            } else {
+                property->astNode()->iterateChildrenIdentifierAssigmentCase(fn);
+            }
+        }
+    }
+
     virtual void iterateChildren(const std::function<void(Node* node)>& fn) override
     {
         fn(this);

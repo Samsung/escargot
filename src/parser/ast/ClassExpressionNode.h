@@ -128,6 +128,15 @@ public:
         }
     }
 
+    virtual void iterateChildrenIdentifier(const std::function<void(AtomicString name, bool isAssignment)>& fn) override
+    {
+        if (m_class.superClass()) {
+            m_class.superClass()->iterateChildrenIdentifier(fn);
+        }
+
+        m_class.classBody()->iterateChildrenIdentifier(fn);
+    }
+
     virtual void iterateChildren(const std::function<void(Node* node)>& fn) override
     {
         fn(this);
