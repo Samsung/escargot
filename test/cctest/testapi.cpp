@@ -3308,6 +3308,32 @@ TEST(RegExp, ConstructorCopiesOriginalFlagsWithoutReadingFlagGetters)
     EXPECT_EQ("true", evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("regexp-constructor-original-flags.js"), false));
 }
 
+TEST(RegExp, UnicodeIgnoreCaseASCIIRange)
+{
+    const char source[] = R"JS(
+(() => {
+    function check(actual, expected, name) {
+        if (actual !== expected) throw Error(name + ": " + actual);
+    }
+
+    // U+212A (KELVIN SIGN) folds to "k" and U+017F (LATIN SMALL LETTER LONG S) folds to "s".
+    for (const flags of ["ui", "vi"]) {
+        for (const ch of ["\u212a", "\u017f"]) {
+            check(new RegExp("[a-z]", flags).test(ch), true, "lower case range");
+            check(new RegExp("[A-Z]", flags).test(ch), true, "upper case range");
+            check(new RegExp("[^a-z]", flags).test(ch), false, "negated range");
+            check(new RegExp("[a-z]+", flags).exec("a" + ch + "b")[0].length, 3, "repeated range");
+        }
+        check(new RegExp("[a-j]", flags).test("\u212a"), false, "range without k");
+    }
+    check(/[^a-z]/i.test("\u212a"), true, "without the u flag");
+
+    return true;
+})()
+)JS";
+    EXPECT_EQ("true", evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("regexp-unicode-ignore-case-ascii-range.js"), false));
+}
+
 TEST(EnumerateObjectOwnProperties, Basic1)
 {
     Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {
