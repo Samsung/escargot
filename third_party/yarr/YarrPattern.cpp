@@ -127,6 +127,13 @@ public:
 
     void appendInverted(const CharacterClass* other)
     {
+        if (!isUnionSetOp()) {
+            CharacterClassConstructor inverted(m_isCaseInsensitive, m_compileMode);
+            inverted.appendInverted(other);
+            performSetOpWith(&inverted);
+            return;
+        }
+
         auto addSortedInverted = [&](char32_t min, char32_t max,
             const Vector<char32_t>& srcMatches, const Vector<CharacterRange>& srcRanges,
             Vector<char32_t>& destMatches, Vector<CharacterRange>& destRanges) {
@@ -170,7 +177,8 @@ public:
 
                 addSortedMatchOrRange(lo, hiPlusOne);
 
-                lo = nextLo;
+                // A match can be inside of a range that was already handled.
+                lo = std::max(lo, nextLo);
             }
 
             addSortedMatchOrRange(lo, max + 1);
@@ -373,6 +381,24 @@ public:
         std::sort(rhsSortedMatchesUnicode.begin(), rhsSortedMatchesUnicode.end());
 
         unicodeOpSorted(rhsSortedMatchesUnicode, rhsRangesUnicode);
+        updateCharacterWidths();
+    }
+
+    void updateCharacterWidths()
+    {
+        m_characterWidths = CharacterClassWidths::Unknown;
+        if (!m_matches.isEmpty() || !m_ranges.isEmpty())
+            m_characterWidths |= CharacterClassWidths::HasBMPChars;
+
+        for (char32_t ch : m_matchesUnicode)
+            m_characterWidths |= (U_IS_BMP(ch) ? CharacterClassWidths::HasBMPChars : CharacterClassWidths::HasNonBMPChars);
+
+        for (auto& range : m_rangesUnicode) {
+            if (U_IS_BMP(range.begin))
+                m_characterWidths |= CharacterClassWidths::HasBMPChars;
+            if (!U_IS_BMP(range.end))
+                m_characterWidths |= CharacterClassWidths::HasNonBMPChars;
+        }
     }
 
     bool hasInvertedStrings()
@@ -1337,12 +1363,17 @@ public:
         m_currentCharacterClassConstructor = &m_characterClassStack.last();
     }
 
-    void atomCharacterClassPopNested()
+    void atomCharacterClassPopNested(bool invert)
     {
         if (m_characterClassStack.isEmpty())
             return;
 
         CharacterClassConstructor* priorCharacterClassConstructor = m_characterClassStack.size() == 1 ? &m_baseCharacterClassConstructor : &m_characterClassStack[m_characterClassStack.size() - 2];
+        if (invert) {
+            auto nestedCharacterClass = m_currentCharacterClassConstructor->charClass();
+            m_currentCharacterClassConstructor->reset();
+            m_currentCharacterClassConstructor->appendInverted(nestedCharacterClass.get());
+        }
         priorCharacterClassConstructor->performSetOpWith(m_currentCharacterClassConstructor);
         m_characterClassStack.removeLast();
         m_currentCharacterClassConstructor = priorCharacterClassConstructor;
@@ -1378,11 +1409,19 @@ public:
 
             atomParenthesesSubpatternBegin(false);
             unsigned alternativeCount = 0;
+            bool needsSingleCharacters = newCharacterClass->hasSingleCharacters();
             for (unsigned i = 0; i < newCharacterClass->m_strings.size(); ++i) {
                 if (alternativeCount)
                     disjunction(CreateDisjunctionPurpose::ForNextAlternative);
 
                 auto string = newCharacterClass->m_strings[i];
+
+                // Longer strings come first, so the empty string comes after the single characters.
+                if (string.isEmpty() && needsSingleCharacters) {
+                    addCharacterClassTerm();
+                    needsSingleCharacters = false;
+                    disjunction(CreateDisjunctionPurpose::ForNextAlternative);
+                }
 
                 for (auto ch : string)
                     atomPatternCharacter(ch);
@@ -1390,7 +1429,7 @@ public:
                 ++alternativeCount;
             }
 
-            if (newCharacterClass->hasSingleCharacters()) {
+            if (needsSingleCharacters) {
                 if (alternativeCount)
                     disjunction(CreateDisjunctionPurpose::ForNextAlternative);
 

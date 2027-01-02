@@ -398,8 +398,10 @@ private:
 
         void nestedClassBegin(bool invert)
         {
+            flushCachedCharacterIfNeeded();
             m_delegate.atomCharacterClassPushNested();
             nestedParseState.append(NestingState(m_setOp, m_mayContainStrings, m_inverted));
+            m_state = ClassSetConstructionState::Empty;
             m_setOp = CharacterClassSetOp::Default;
             m_mayContainStrings = false;
             m_inverted = invert;
@@ -418,13 +420,14 @@ private:
             }
 
             bool rhsMayContainStrings = m_mayContainStrings;
+            bool inverted = m_inverted;
 
             NestingState lastState = nestedParseState.takeLast();
             m_setOp = lastState.m_setOp;
             m_inverted = lastState.m_inverted;
             m_mayContainStrings = lastState.m_mayContainStrings;
 
-            m_delegate.atomCharacterClassPopNested();
+            m_delegate.atomCharacterClassPopNested(inverted);
             m_state = ClassSetConstructionState::AfterSetOperand;
             computeMayContainStrings(rhsMayContainStrings);
             return false;
@@ -634,7 +637,6 @@ private:
                 if (ch == '-')
                     m_errorCode = ErrorCode::InvalidClassSetOperation;
                 else {
-                    m_delegate.atomCharacterClassAtom(m_character);
                     switchFromDefaultOpToUnionOpIfNeeded();
                     processCharacter();
                 }
@@ -2210,7 +2212,7 @@ private:
  *    void atomClassStringDisjunction(Vector<Vector<char32_t>>&)
  *    void atomCharacterClassSetOp(CharacterClassSetOp setOp)
  *    void atomCharacterClassPushNested()
- *    void atomCharacterClassPopNested()
+ *    void atomCharacterClassPopNested(bool invert)
  *    void atomCharacterClassEnd()
  *    void atomParenthesesSubpatternBegin(bool capture = true, std::optional<String> groupName);
  *    void atomParentheticalAssertionBegin(bool invert, MatchDirection matchDirection);

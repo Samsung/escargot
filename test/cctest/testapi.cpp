@@ -3308,6 +3308,39 @@ TEST(RegExp, ConstructorCopiesOriginalFlagsWithoutReadingFlagGetters)
     EXPECT_EQ("true", evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("regexp-constructor-original-flags.js"), false));
 }
 
+TEST(RegExp, UnicodeSetsNestedClass)
+{
+    const char source[] = R"JS(
+(() => {
+    function check(actual, expected, name) {
+        if (actual !== expected) throw Error(name + ": " + actual);
+    }
+
+    const matches = (source) => [..."aAb2cx_ \u00df\u{1F600}"].filter((ch) => new RegExp(source, "v").test(ch)).join("");
+
+    check(matches("[[^b]]"), "aA2cx_ \u00df\u{1F600}", "negated nested class");
+    check(matches("[\\w&&[^a]]"), "Ab2cx_", "intersection with a negated class");
+    check(matches("[\\w--[^a]]"), "a", "subtraction of a negated class");
+    check(matches("[^[^a]]"), "a", "double negation");
+    check(matches("[[^\\W\\s]]"), "aAb2cx_", "overlapping parts of a negated class");
+    check(matches("[\\w&&\\P{Lu}]"), "ab2cx_", "intersection with a negated property");
+
+    check(matches("[A[c&&c]]"), "Ac", "operation in a nested class after a character");
+    check(matches("[\\d[c--d]]"), "2c", "operation in a nested class after a class");
+    check(matches("[[b--a]2]"), "b2", "character after a nested class");
+    check(matches("[[_--[a-z]]x]"), "x_", "character after a nested subtraction");
+
+    check(matches("[\\u{1F600}[a]]"), "a\u{1F600}", "characters of both widths");
+    check(/[\q{ab|c|}]/v.exec("c")[0], "c", "empty string comes last");
+    check(/[\q{ab|c|}]/v.exec("ab")[0], "ab", "longest string comes first");
+    check(/[\q{ab|c|}]/v.exec("x")[0], "", "empty string");
+
+    return true;
+})()
+)JS";
+    EXPECT_EQ("true", evalScript(g_context.get(), StringRef::createFromASCII(source), StringRef::createFromASCII("regexp-unicode-sets-nested-class.js"), false));
+}
+
 TEST(EnumerateObjectOwnProperties, Basic1)
 {
     Evaluator::execute(g_context.get(), [](ExecutionStateRef* state) -> ValueRef* {
