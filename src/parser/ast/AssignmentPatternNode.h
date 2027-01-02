@@ -131,6 +131,12 @@ public:
         m_left->iterateChildrenIdentifier(fn);
     }
 
+    virtual void iterateChildrenIdentifierAssigmentCase(const std::function<void(AtomicString name, bool isAssignment)>& fn) override
+    {
+        m_left->iterateChildrenIdentifierAssigmentCase(fn);
+        m_right->iterateChildrenIdentifier(fn);
+    }
+
     virtual void iterateChildren(const std::function<void(Node* node)>& fn) override
     {
         fn(this);

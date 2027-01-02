@@ -120,6 +120,15 @@ public:
         }
     }
 
+    virtual void iterateChildrenIdentifierAssigmentCase(const std::function<void(AtomicString name, bool isAssignment)>& fn) override
+    {
+        for (SentinelNode* element = m_elements.begin(); element != m_elements.end(); element = element->next()) {
+            if (element->astNode()) {
+                element->astNode()->iterateChildrenIdentifierAssigmentCase(fn);
+            }
+        }
+    }
+
     virtual void iterateChildren(const std::function<void(Node* node)>& fn) override
     {
         fn(this);
